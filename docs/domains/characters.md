@@ -12,9 +12,10 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 
 ## Decisions
 
-- One full-body model and skeleton per character. The local player sees it with the head hidden and the camera attached to the head; other players see the same body and animations.
-- An automatic adjustment layer stabilises the first-person camera and repositions hands and weapon.
-- Animation is part of the headless simulation: the server evaluates poses to know where head, chest and plates are when a shot is judged.
+- Two animated models per character. First-person arms and weapon are seen only by the local player and animated for that view; they are visual only and stay on the client. A full body is what other players see, what NPCs use and what the server judges hits on.
+- The local player sees their own legs: the full body is drawn under the camera without its head and arms, and must join the first-person arms cleanly at the shoulders.
+- Full-body animation is part of the headless simulation: the server evaluates poses to know where head, chest and plates are when a shot is judged.
+- Shots leave from the eye, whichever model is drawn.
 - Animations are hand-keyed in Blender; no motion capture.
 - Death is a physical ragdoll. Bodies stay for the whole raid and cannot be moved.
 - NPCs use the same body, weapons, ballistics, animations and perception rules as players. Only their behaviour and difficulty settings differ.
@@ -30,6 +31,7 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - The character keeps a gap of 1 cm from everything, so that rounding errors never put it inside the scenery.
 - Obstacles lower than 0.6 m are jumped rather than vaulted. A vault needs the view within 50 degrees of square to the obstacle, the obstacle within 0.6 m, and room to stand on top; otherwise Space is a jump. A vault rises, then moves onto the obstacle, and it starts standing: from crouched or prone, Space first stands the character up.
 - Because the bottom of the capsule is round, a jump can end on the edge of an obstacle slightly taller than the jump itself. With the starting values the 0.5 m crate is reached and the 1 m crate is not.
+- Characters block each other: none passes through another, stands on one or vaults onto one, and a still character is not pushed; whoever walks into it slides along it as along a wall.
 - Every value above is in `data/movement.ron`, together with gravity, the accelerations that make the inertia, and the vault timings.
 - The first-person view is smoothed on stairs by the client, not by the simulation: the eye catches up with a step over a short time set in `data/client.ron`.
 - No camera effects (head bob, landing shake) before the body and animation exist.
@@ -40,11 +42,13 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - Animation compression and the cost of server-side pose evaluation.
 - Hitbox and armour plate representation on the skeleton.
 - Navigation mesh and NPC behaviour model; any library involved needs approval.
-- Animator workload: a single full body seen from inside is the heaviest animation burden of the project.
+- Animator workload: each weapon action is animated twice, once for the first-person arms and once for the full body.
+- How the first-person arms and the full body drawn under the camera join at the shoulders.
+- What a player sees of themselves differs from what others see, for example a weapon that sticks out past a corner: how far to reduce that.
 - Clearing a thin wall in one move instead of ending on top of it.
 - Leaning, sliding, and slowing down when climbing.
 - Vaulting has only been tested on obstacles met square on, on a parapet, and where there is no room on top. Corners, obstacles side by side and a ceiling low above the obstacle have no test of their own yet.
 
 ## Status
 
-Step 2 built: movement of a single local character, in `coriolis_sim::character`, with headless tests of every behaviour on the test ground. No body, no animation, no network yet. The other topics get a detailed plan validated with the owner before any code.
+Step 2 built: movement of a single local character, in `coriolis_sim::character`, with headless tests of every behaviour on the test ground. No body, no animation, no network yet. Characters blocking each other is planned for step 3a and not built. The other topics get a detailed plan validated with the owner before any code.
