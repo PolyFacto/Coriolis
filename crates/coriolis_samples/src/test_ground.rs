@@ -11,7 +11,7 @@
 //! gentle ramp climbs to a platform with a steep ramp on its north side; to
 //! the north, two walls to climb; to the south, two low passages.
 
-use coriolis_core::math::{Aabb, Vec3, ViewAngles};
+use coriolis_core::math::{Aabb, StartPoint, Vec3, ViewAngles};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
 use coriolis_core::solid::{Heading, Solid, Wedge};
 
@@ -138,8 +138,20 @@ const GROUND_MARGIN: f32 = 30.0;
 /// Thickness of the ground.
 const GROUND_THICKNESS: f32 = 0.5;
 
-/// Where the viewer starts on the floor of the room.
-const START_POSITION: (f32, f32) = (0.0, -3.5);
+/// Where the first character starts on the floor of the room: the east end
+/// of the row of start points closest to the south wall.
+const FIRST_START_POSITION: (f32, f32) = (0.0, -3.5);
+
+/// Number of start points in a row, and number of rows. Rows run westwards
+/// from the first start point and follow each other northwards.
+const START_ROW_SIZE: u16 = 4;
+
+/// Number of start points, one for each player a server takes.
+pub const START_POINT_COUNT: usize = (START_ROW_SIZE * START_ROW_SIZE) as usize;
+
+/// Distance between two neighbouring start points, wide enough for two
+/// characters to stand side by side without touching.
+const START_SPACING: f32 = 1.0;
 
 /// Height below which whatever fell off the scene is lost.
 const FALL_LIMIT: f32 = -20.0;
@@ -231,15 +243,6 @@ pub struct Block {
     pub solid: Solid,
 }
 
-/// A place to stand in the scene.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StartPoint {
-    /// Where the feet are, on the floor.
-    pub position: Vec3,
-    /// Direction to look in.
-    pub angles: ViewAngles,
-}
-
 /// The grey test ground reused by the first steps of the roadmap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestGround {
@@ -275,18 +278,26 @@ impl TestGround {
         self.blocks.iter().map(|block| block.solid)
     }
 
-    /// Where a character starts: standing in the room, facing the north
-    /// door, with the corridor and the firing lane straight ahead.
+    /// Where characters start: standing in the room in rows, facing north.
+    /// From the first one the north door, the corridor and the firing lane
+    /// are straight ahead.
     #[must_use]
-    pub fn start(&self) -> StartPoint {
-        StartPoint {
-            position: Vec3::new(START_POSITION.0, START_POSITION.1, 0.0),
-            angles: ViewAngles::default(),
-        }
+    pub fn start_points(&self) -> Vec<StartPoint> {
+        (0..START_ROW_SIZE)
+            .flat_map(|row| (0..START_ROW_SIZE).map(move |column| (row, column)))
+            .map(|(row, column)| StartPoint {
+                position: Vec3::new(
+                    FIRST_START_POSITION.0 - START_SPACING * f32::from(column),
+                    FIRST_START_POSITION.1 + START_SPACING * f32::from(row),
+                    0.0,
+                ),
+                angles: ViewAngles::default(),
+            })
+            .collect()
     }
 
     /// Height below which whatever fell off the scene is lost and should be
-    /// put back at the start.
+    /// put back at a start point.
     #[must_use]
     pub fn fall_limit(&self) -> f32 {
         FALL_LIMIT
@@ -708,20 +719,36 @@ mod tests {
     }
 
     #[test]
-    fn the_character_starts_on_the_floor_of_the_room_clear_of_any_block() {
+    fn characters_start_on_the_floor_of_the_room_clear_of_any_block() {
         const PERSON_HALF_WIDTH: f32 = 0.5;
         const PERSON_HEIGHT: f32 = 2.0;
         let ground = TestGround::generate();
-        let start = ground.start().position;
-        assert!(start.x.abs() < ROOM_HALF_SIZE && start.y.abs() < ROOM_HALF_SIZE);
-        assert!(start.z.abs() < TOLERANCE);
         assert!(ground.fall_limit() < -GROUND_THICKNESS);
-        let person = Aabb::from_corners(
-            start - Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, 0.0),
-            start + Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, PERSON_HEIGHT),
-        );
-        for block in ground.blocks() {
-            assert!(!block.solid.bounds().overlaps(person), "{block:?}");
+        let starts = ground.start_points();
+        assert_eq!(starts.len(), START_POINT_COUNT);
+        assert_eq!(starts[0].position, Vec3::new(0.0, -3.5, 0.0));
+        for start in &starts {
+            let start = start.position;
+            assert!(start.x.abs() < ROOM_HALF_SIZE && start.y.abs() < ROOM_HALF_SIZE);
+            assert!(start.z.abs() < TOLERANCE);
+            let person = Aabb::from_corners(
+                start - Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, 0.0),
+                start + Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, PERSON_HEIGHT),
+            );
+            for block in ground.blocks() {
+                assert!(!block.solid.bounds().overlaps(person), "{block:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_characters_on_neighbouring_start_points_do_not_touch() {
+        const PERSON_WIDTH: f32 = 0.6;
+        let starts = TestGround::generate().start_points();
+        for (index, first) in starts.iter().enumerate() {
+            for second in &starts[index + 1..] {
+                assert!(first.position.distance(second.position) > PERSON_WIDTH + 0.1);
+            }
         }
     }
 

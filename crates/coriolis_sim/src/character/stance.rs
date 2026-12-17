@@ -1,5 +1,7 @@
 //! Standing, crouched and prone, and the time it takes to change.
 
+use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
+
 use super::{MovementIntent, smoothstep};
 use crate::movement_tuning::MovementTuning;
 
@@ -12,6 +14,25 @@ pub enum Stance {
     Crouched,
     /// Upright.
     Standing,
+}
+
+impl Stance {
+    /// The byte that stands for the stance in a packet.
+    fn wire_code(self) -> u8 {
+        match self {
+            Self::Prone => 0,
+            Self::Crouched => 1,
+            Self::Standing => 2,
+        }
+    }
+
+    /// The stance a byte of a packet stands for.
+    fn from_wire_code(code: u8) -> Result<Self, ByteError> {
+        [Self::Prone, Self::Crouched, Self::Standing]
+            .into_iter()
+            .find(|stance| stance.wire_code() == code)
+            .ok_or(ByteError::Invalid("stance"))
+    }
 }
 
 /// The stances that can be risen to, tallest first.
@@ -36,6 +57,27 @@ impl StanceState {
             from: stance,
             to: stance,
             progress: 1.0,
+        }
+    }
+
+    /// Writes the stance to a packet.
+    pub(super) fn encode(self, writer: &mut ByteWriter) {
+        writer.u8(self.from.wire_code());
+        writer.u8(self.to.wire_code());
+        writer.f32(self.progress);
+    }
+
+    /// Reads a stance from a packet.
+    pub(super) fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let stance = Self {
+            from: Stance::from_wire_code(reader.u8()?)?,
+            to: Stance::from_wire_code(reader.u8()?)?,
+            progress: reader.f32()?,
+        };
+        if (0.0..=1.0).contains(&stance.progress) {
+            Ok(stance)
+        } else {
+            Err(ByteError::Invalid("stance progress"))
         }
     }
 
@@ -172,6 +214,24 @@ mod tests {
     #[test]
     fn stances_are_ordered_by_height() {
         assert!(Stance::Prone < Stance::Crouched && Stance::Crouched < Stance::Standing);
+    }
+
+    #[test]
+    fn a_stance_survives_a_packet_and_an_unknown_one_is_refused() {
+        let lowering = StanceState {
+            from: Stance::Standing,
+            to: Stance::Prone,
+            progress: 0.25,
+        };
+        let mut writer = ByteWriter::new();
+        lowering.encode(&mut writer);
+        let mut bytes = writer.into_bytes();
+        assert_eq!(
+            StanceState::decode(&mut ByteReader::new(&bytes)),
+            Ok(lowering)
+        );
+        bytes[0] = 3;
+        assert!(StanceState::decode(&mut ByteReader::new(&bytes)).is_err());
     }
 
     #[test]

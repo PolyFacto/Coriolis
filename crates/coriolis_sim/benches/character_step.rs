@@ -58,7 +58,7 @@ fn after(
 ) -> CharacterState {
     let mut state = CharacterState::standing_at(START);
     for _ in 0..steps {
-        state = step_character(&state, intent, tuning, world, seconds).state;
+        state = step_character(&state, intent, tuning, world, &[], seconds).state;
     }
     state
 }
@@ -114,6 +114,7 @@ fn character_step(criterion: &mut Criterion) {
                     black_box(&situation.intent),
                     &tuning,
                     &world,
+                    &[],
                     seconds,
                 )
             });

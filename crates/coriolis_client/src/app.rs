@@ -1,16 +1,22 @@
 //! The client's window, its event handling and its frame loop.
 
+use std::io;
+use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use coriolis_core::data::{DataError, Record, WatchedRecord, parse_record};
-use coriolis_core::math::Vec3;
+use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
+use coriolis_core::math::{Vec3, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
-use coriolis_physics::{PhysicsError, StaticCollisionWorld};
-use coriolis_render::{Camera, DebugOverlay, DrawItem, Frame, RenderError, Renderer, SurfaceSize};
+use coriolis_net::{PeerAddress, RandomnessError, Transport, UdpTransport};
+use coriolis_render::{
+    Camera, DebugOverlay, DrawItem, Frame, Line, RenderError, Renderer, SurfaceSize,
+};
 use coriolis_samples::TestGround;
+use coriolis_server::MOVEMENT_FILE;
 use coriolis_sim::character::MovementIntent;
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, MovementTuning};
+use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -19,13 +25,16 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::arguments::ServerChoice;
 use crate::debug_draw::capsule_lines;
-use crate::debug_panel::{self, DataFile, FrameStats, PanelInfo};
+use crate::debug_panel::{self, ConnectionInfo, DataFile, FrameStats, MovementValues, PanelInfo};
 use crate::free_camera::FreeCamera;
+use crate::game::Game;
 use crate::input::InputState;
-use crate::player::Player;
-use crate::scene::{self, LIGHTING};
-use crate::settings::ClientSettings;
+use crate::internal_server::{InternalServer, InternalServerError};
+use crate::notice;
+use crate::scene::{self, DrawnPlayer, LIGHTING, PlayerMeshes};
+use crate::settings::{BUILT_IN_SETTINGS, ClientSettings, SETTINGS_FILE};
 
 /// Title of the client window.
 const WINDOW_TITLE: &str = "Coriolis";
@@ -36,19 +45,12 @@ const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 /// Vertical field of view of the camera, in radians.
 const VERTICAL_FOV: f32 = 60.0_f32.to_radians();
 
-/// The movement values, relative to the directory the client is started in.
-const MOVEMENT_FILE: &str = "data/movement.ron";
+/// How the internal server is named to the user.
+const INTERNAL_SERVER_NAME: &str = "the internal server";
 
-/// The movement values as they were when the client was built, used when
-/// the file cannot be.
-pub(crate) const BUILT_IN_MOVEMENT: &str = include_str!("../../../data/movement.ron");
-
-/// The client settings, relative to the directory the client is started in.
-const SETTINGS_FILE: &str = "data/client.ron";
-
-/// The client settings as they were when the client was built, used when
-/// the file cannot be.
-pub(crate) const BUILT_IN_SETTINGS: &str = include_str!("../../../data/client.ron");
+/// Height above the first start point from which the scene is seen while
+/// the server has not described the character yet, in metres.
+const WAITING_EYE_HEIGHT: f32 = 1.7;
 
 /// Colour of the character's volume seen from the free camera, a bright
 /// green that stands out against the test ground.
@@ -78,9 +80,6 @@ pub(crate) enum ClientError {
     /// The test ground could not be turned into meshes.
     #[error("the test ground could not be built: {0}")]
     Mesh(#[from] MeshTooLarge),
-    /// The test ground could not be turned into collision volumes.
-    #[error("the collisions of the test ground could not be built: {0}")]
-    Physics(#[from] PhysicsError),
     /// The copy of a data file built into the client is unusable.
     #[error("the built-in copy of {file} is unusable: {error}")]
     BuiltInData {
@@ -89,40 +88,78 @@ pub(crate) enum ClientError {
         /// What is wrong with its built-in copy.
         error: DataError,
     },
+    /// The server the client runs inside itself could not start.
+    #[error("the internal server could not start: {0}")]
+    InternalServer(#[from] InternalServerError),
+    /// Nothing could be opened to talk to the server.
+    #[error("no way to {server} could be opened: {error}")]
+    Socket {
+        /// The server to reach.
+        server: SocketAddr,
+        /// What the operating system answered.
+        error: io::Error,
+    },
+    /// The connection could not be started.
+    #[error(transparent)]
+    Connection(#[from] RandomnessError),
 }
 
-/// Reads a data file and keeps in step with it. Its built-in copy is used
-/// for as long as the file itself cannot be.
-fn watch_data_file<T: Record>(
-    file: &'static str,
-    built_in: &str,
-) -> Result<WatchedRecord<T>, ClientError> {
-    let fallback =
-        parse_record(built_in).map_err(|error| ClientError::BuiltInData { file, error })?;
-    let record = WatchedRecord::open(file, fallback);
-    let status = record.status();
-    if let Some(error) = &status.last_error {
-        tracing::warn!("{file} is not in use, built-in values are: {error}");
+/// A server to talk to, as chosen on the command line.
+struct ServerLink {
+    /// How the server is named to the user.
+    name: String,
+    transport: Box<dyn Transport>,
+    address: PeerAddress,
+    /// The server itself, when it runs inside the client.
+    internal: Option<InternalServer>,
+}
+
+impl ServerLink {
+    /// Starts the internal server, or opens what it takes to reach a
+    /// dedicated one.
+    fn open(choice: ServerChoice) -> Result<Self, ClientError> {
+        match choice {
+            ServerChoice::Internal => {
+                let link = InternalServer::start()?;
+                Ok(Self {
+                    name: INTERNAL_SERVER_NAME.to_owned(),
+                    transport: Box::new(link.transport),
+                    address: link.address,
+                    internal: Some(link.server),
+                })
+            }
+            ServerChoice::Remote(server) => {
+                let transport = UdpTransport::bind_to_reach(server)
+                    .map_err(|error| ClientError::Socket { server, error })?;
+                Ok(Self {
+                    name: server.to_string(),
+                    transport: Box::new(transport),
+                    address: PeerAddress::Udp(server),
+                    internal: None,
+                })
+            }
+        }
     }
-    if let Some(error) = &status.watch_error {
-        tracing::warn!("changes to {file} will not be noticed: {error}");
-    }
-    Ok(record)
 }
 
 /// Opens the client window and runs until the user closes it.
-pub(crate) fn run() -> Result<(), ClientError> {
+pub(crate) fn run(server: ServerChoice) -> Result<(), ClientError> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::default();
+    let mut app = App {
+        server,
+        session: None,
+        failure: None,
+    };
     event_loop.run_app(&mut app)?;
     app.failure.map_or(Ok(()), Err)
 }
 
 /// The client between the moment the window system starts and the moment
 /// it stops.
-#[derive(Default)]
 struct App {
+    /// The server to play on.
+    server: ServerChoice,
     /// The running session, once the window exists.
     session: Option<Session>,
     /// What made the client stop, if it was not the user.
@@ -142,7 +179,7 @@ impl ApplicationHandler for App {
         if self.session.is_some() {
             return;
         }
-        match Session::new(event_loop) {
+        match Session::new(event_loop, self.server) {
             Ok(session) => self.session = Some(session),
             Err(error) => self.fail(event_loop, error),
         }
@@ -196,26 +233,43 @@ enum Flow {
 struct Session {
     renderer: Renderer,
     overlay_input: egui_winit::State,
+    /// What is drawn: the test ground first, then the other players.
     items: Vec<DrawItem>,
-    world: StaticCollisionWorld,
-    /// Height under which the character has fallen out of the test ground.
-    fall_limit: f32,
-    movement: WatchedRecord<MovementTuning>,
+    /// Number of items that draw the test ground.
+    ground_item_count: usize,
+    player_meshes: PlayerMeshes,
     settings: WatchedRecord<ClientSettings>,
-    player: Player,
+    game: Game,
+    /// How the server is named to the user.
+    server_name: String,
+    /// The server, when it runs inside the client. It is declared after the
+    /// game so that it stops after the game said goodbye.
+    internal_server: Option<InternalServer>,
+    /// Where the scene is seen from while there is no character to follow.
+    waiting_eye: Vec3,
     camera: FreeCamera,
+    /// Where the latest frame was drawn from.
+    camera_position: Vec3,
     view_mode: ViewMode,
     input: InputState,
     /// Whether the mouse currently turns the view.
     is_looking: bool,
+    /// Paces the intents sent to the server: one per simulation step.
     clock: FixedStepClock,
+    steps_per_second: NonZeroU32,
     last_frame: Instant,
     stats: FrameStats,
     window: Arc<Window>,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.game.close(Instant::now());
+    }
+}
+
 impl Session {
-    fn new(event_loop: &ActiveEventLoop) -> Result<Self, ClientError> {
+    fn new(event_loop: &ActiveEventLoop, server: ServerChoice) -> Result<Self, ClientError> {
         let attributes = Window::default_attributes()
             .with_title(WINDOW_TITLE)
             .with_inner_size(INITIAL_WINDOW_SIZE);
@@ -223,12 +277,26 @@ impl Session {
 
         let mut renderer = Renderer::new(Arc::clone(&window), surface_size(window.inner_size()))?;
         let ground = TestGround::generate();
-        let items = scene::upload_test_ground(&mut renderer, &ground)?;
-        let world = StaticCollisionWorld::new(ground.solids())?;
-        let movement = watch_data_file::<MovementTuning>(MOVEMENT_FILE, BUILT_IN_MOVEMENT)?;
-        let settings = watch_data_file(SETTINGS_FILE, BUILT_IN_SETTINGS)?;
-        let player = Player::new(ground.start(), movement.value());
-        let camera = FreeCamera::new(player.eye_at(1.0), player.view());
+        let uploaded = scene::upload(&mut renderer, &ground)?;
+        let settings: WatchedRecord<ClientSettings> =
+            watch_with_built_in(SETTINGS_FILE, BUILT_IN_SETTINGS).map_err(|error| {
+                ClientError::BuiltInData {
+                    file: SETTINGS_FILE,
+                    error,
+                }
+            })?;
+        let link = ServerLink::open(server)?;
+        let game = Game::connect(
+            link.transport,
+            link.address,
+            settings.value().network.connection(),
+            Instant::now(),
+        )?;
+        let waiting_eye = ground
+            .start_points()
+            .first()
+            .map_or(Vec3::ZERO, |start| start.position)
+            + WORLD_UP * WAITING_EYE_HEIGHT;
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -247,17 +315,21 @@ impl Session {
         Ok(Self {
             renderer,
             overlay_input,
-            items,
-            world,
-            fall_limit: ground.fall_limit(),
-            movement,
+            ground_item_count: uploaded.ground.len(),
+            items: uploaded.ground,
+            player_meshes: uploaded.players,
             settings,
-            player,
-            camera,
+            camera: FreeCamera::new(waiting_eye, game.view()),
+            game,
+            server_name: link.name,
+            internal_server: link.internal,
+            waiting_eye,
+            camera_position: waiting_eye,
             view_mode: ViewMode::Character,
             input: InputState::default(),
             is_looking: false,
             clock: FixedStepClock::new(DEFAULT_STEPS_PER_SECOND),
+            steps_per_second: DEFAULT_STEPS_PER_SECOND,
             last_frame: Instant::now(),
             stats: FrameStats::default(),
             window,
@@ -283,7 +355,7 @@ impl Session {
                     if is_pressed && !event.repeat && !overlay_response.consumed {
                         match key {
                             KeyCode::F1 => self.toggle_view_mode(),
-                            KeyCode::F2 => self.player.return_to_start(self.movement.value()),
+                            KeyCode::F2 => self.game.request_return_to_start(),
                             _ => {}
                         }
                     }
@@ -319,17 +391,17 @@ impl Session {
         let delta = (delta_x as f32, delta_y as f32);
         let sensitivity = self.settings.value().mouse_sensitivity;
         match self.view_mode {
-            ViewMode::Character => self.player.look(delta, sensitivity),
+            ViewMode::Character => self.game.look(delta, sensitivity),
             ViewMode::FreeCamera => self.camera.look(delta, sensitivity),
         }
     }
 
     /// Switches between the character and the free camera, which starts
-    /// from the character's eyes.
+    /// from where the scene was last seen.
     fn toggle_view_mode(&mut self) {
         self.view_mode = match self.view_mode {
             ViewMode::Character => {
-                self.camera = FreeCamera::new(self.player.eye_at(1.0), self.player.view());
+                self.camera = FreeCamera::new(self.camera_position, self.game.view());
                 ViewMode::FreeCamera
             }
             ViewMode::FreeCamera => ViewMode::Character,
@@ -337,14 +409,12 @@ impl Session {
         self.input.forget_presses();
     }
 
-    /// Runs one simulation step: data files are applied first, so values
-    /// never change during a step.
-    fn step_simulation(&mut self) {
-        self.movement.poll();
-        self.settings.poll();
-        let (tuning, settings) = (self.movement.value(), self.settings.value());
+    /// Runs one step: the free camera flies, and the server is sent what
+    /// the keys ask of the character for one step of its simulation.
+    fn step_simulation(&mut self, now: Instant) {
+        let settings = self.settings.value();
         let intent = match self.view_mode {
-            ViewMode::Character => self.input.movement_intent(self.player.view()),
+            ViewMode::Character => self.input.movement_intent(self.game.view()),
             ViewMode::FreeCamera => {
                 self.camera.step(
                     self.input.camera_intent(),
@@ -353,21 +423,13 @@ impl Session {
                 );
                 self.input.forget_presses();
                 MovementIntent {
-                    view: self.player.view(),
+                    view: self.game.view(),
                     ..MovementIntent::default()
                 }
             }
         };
-        self.player.step(
-            &intent,
-            tuning,
-            &self.world,
-            self.clock.step().as_secs_f32(),
-            settings.view.step_smoothing_time,
-        );
-        if self.player.is_below(self.fall_limit) {
-            self.player.return_to_start(tuning);
-        }
+        self.game
+            .send_intent(intent, settings.network.intent_repeats, now);
     }
 
     /// Starts or stops turning the view with the mouse. While looking, the
@@ -390,58 +452,124 @@ impl Session {
         self.window.set_cursor_visible(!is_looking);
     }
 
-    /// Advances the simulation by the time elapsed, then draws.
+    /// Reads what the server sent, then sends it what the keys ask for
+    /// each simulation step the elapsed time holds.
+    fn exchange_with_server(&mut self, frame_time: Duration, now: Instant) -> FrameAdvance {
+        self.settings.poll();
+        self.game.receive(self.settings.value().view, now);
+        if let Some((_, rate)) = self.game.admission()
+            && rate != self.steps_per_second
+        {
+            self.steps_per_second = rate;
+            self.clock = FixedStepClock::new(rate);
+        }
+        let advance = self.clock.advance(frame_time);
+        for _ in 0..advance.steps {
+            self.step_simulation(now);
+        }
+        advance
+    }
+
+    /// Lists what draws the other players after what draws the test ground.
+    fn list_other_players(&mut self, now: Instant) {
+        self.items.truncate(self.ground_item_count);
+        let (Some(players), Some(tuning)) = (self.game.players(), self.game.tuning()) else {
+            return;
+        };
+        let blend_time = self.settings.value().view.snapshot_blend_time;
+        for (_, replica) in &players.others {
+            let drawn = replica.drawn_at(now, blend_time);
+            self.player_meshes.draw(
+                &DrawnPlayer {
+                    capsule: replica.state().capsule(&tuning.values),
+                    bottom: drawn.bottom,
+                    eye: drawn.eye,
+                    view: replica.view(),
+                },
+                &mut self.items,
+            );
+        }
+    }
+
+    /// Talks to the server, then draws what it described.
     fn draw_frame(&mut self) -> Result<(), ClientError> {
         let now = Instant::now();
         let frame_time = now.duration_since(self.last_frame);
         self.last_frame = now;
         self.stats.record(frame_time);
 
-        let advance = self.clock.advance(frame_time);
-        for _ in 0..advance.steps {
-            self.step_simulation();
-        }
-        let tuning = self.movement.value();
-        let (camera_position, view, lines) = match self.view_mode {
+        let advance = self.exchange_with_server(frame_time, now);
+        self.list_other_players(now);
+
+        let link = self.game.link_stats(now);
+        let blend_time = self.settings.value().view.snapshot_blend_time;
+        let players = self.game.players();
+        let tuning = self.game.tuning();
+        let own = players.map(|players| (&players.own, players.own.drawn_at(now, blend_time)));
+        let (camera_position, view, lines): (_, _, Vec<Line>) = match self.view_mode {
             ViewMode::Character => (
-                self.player.eye_at(advance.interpolation),
-                self.player.view(),
+                own.map_or(self.waiting_eye, |(_, drawn)| drawn.eye),
+                self.game.view(),
                 Vec::new(),
             ),
             ViewMode::FreeCamera => (
                 self.camera.position_at(advance.interpolation),
                 self.camera.angles(),
-                capsule_lines(
-                    self.player.state().capsule(tuning),
-                    self.player.bottom_at(advance.interpolation),
-                    CHARACTER_VOLUME_COLOR,
-                ),
+                match (own, tuning) {
+                    (Some((replica, drawn)), Some(tuning)) => capsule_lines(
+                        replica.state().capsule(&tuning.values),
+                        drawn.bottom,
+                        CHARACTER_VOLUME_COLOR,
+                    ),
+                    _ => Vec::new(),
+                },
             ),
         };
+        self.camera_position = camera_position;
 
         let size = self.window.inner_size();
+        let movement_status = self
+            .internal_server
+            .as_ref()
+            .map(InternalServer::movement_status);
         let info = PanelInfo {
-            steps_per_second: DEFAULT_STEPS_PER_SECOND.get(),
+            steps_per_second: self.steps_per_second.get(),
             camera_position,
             resolution: (size.width, size.height),
             view_mode: self.view_mode,
-            character: self.player.state(),
-            tuning,
-            movement_file: DataFile {
-                title: "Movement values",
-                path: MOVEMENT_FILE,
-                status: self.movement.status(),
+            connection: ConnectionInfo {
+                server: &self.server_name,
+                state: self.game.state().to_string(),
+                player: self.game.admission().map(|(player, _)| player),
+                player_count: players.map(|players| players.others.len() + 1),
+                link,
+                server_stats: players.map(|players| players.server_stats),
             },
+            character: own.map(|(replica, _)| replica.state()),
+            movement: tuning.map(|tuning| MovementValues {
+                tuning: &tuning.values,
+                revision: tuning.revision,
+                file: movement_status.as_ref().map(|status| DataFile {
+                    title: "Movement values",
+                    path: MOVEMENT_FILE,
+                    status,
+                }),
+            }),
             settings_file: DataFile {
                 title: "Client settings",
                 path: SETTINGS_FILE,
                 status: self.settings.status(),
             },
         };
+        let connection_notice =
+            notice::notice(self.game.state(), &self.server_name, players.is_some());
         let overlay_context = self.overlay_input.egui_ctx().clone();
         let overlay_output =
             overlay_context.run_ui(self.overlay_input.take_egui_input(&self.window), |ui| {
                 debug_panel::show(ui, &self.stats, &info);
+                if let Some(connection_notice) = &connection_notice {
+                    notice::show(ui, connection_notice);
+                }
             });
         self.overlay_input
             .handle_platform_output(&self.window, overlay_output.platform_output);

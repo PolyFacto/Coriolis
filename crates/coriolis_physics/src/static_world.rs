@@ -2,10 +2,10 @@
 
 use coriolis_core::math::{Vec3, WORLD_UP};
 use coriolis_core::solid::Solid;
-use coriolis_sim::collision::{Capsule, CollisionWorld, RayHit, SweepHit};
+use coriolis_sim::collision::{Capsule, CollisionWorld, PlacedCapsule, RayHit, SweepHit};
 use rapier3d::parry::math::{Pose, Vector};
 use rapier3d::parry::query::{self, Ray, RayCast, ShapeCastOptions};
-use rapier3d::parry::shape::{Capsule as CapsuleShape, Compound, SharedShape};
+use rapier3d::parry::shape::{Capsule as CapsuleShape, Compound, Shape, SharedShape};
 use thiserror::Error;
 
 /// How much closer than asked a swept capsule may end up, in metres, before
@@ -54,32 +54,38 @@ impl StaticCollisionWorld {
     }
 }
 
-impl StaticCollisionWorld {
-    /// Checks the outcome of a sweep against the closest points between the
-    /// capsule, where the sweep left it, and the solid that stopped it.
+/// A capsule being swept and how.
+#[derive(Clone, Copy)]
+struct Sweep {
+    capsule: Capsule,
+    bottom: Vec3,
+    direction: Vec3,
+    clearance: f32,
+}
+
+impl Sweep {
+    fn cast_options(self, max_distance: f32) -> ShapeCastOptions {
+        ShapeCastOptions {
+            max_time_of_impact: max_distance,
+            target_distance: self.clearance,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+        }
+    }
+
+    /// Checks the outcome of the sweep against the closest points between
+    /// the capsule, where the sweep left it, and the obstacle that stopped
+    /// it. `swept` is in world space.
     ///
     /// The sweep is iterative and loses accuracy when it starts very close
     /// to what it hits; the closest points are a direct measure. They bring
-    /// the capsule back when the sweep let it come closer than `clearance`
+    /// the capsule back when the sweep let it come closer than the clearance
     /// and, as long as the two do not touch, they give the point and the
     /// normal that are reported.
-    fn refined(
-        &self,
-        swept: SweepHit,
-        solid_index: u32,
-        capsule: Capsule,
-        bottom: Vec3,
-        direction: Vec3,
-        clearance: f32,
-    ) -> SweepHit {
-        let solid = usize::try_from(solid_index)
-            .ok()
-            .and_then(|index| self.solids.shapes().get(index));
-        let Some((solid_pose, solid_shape)) = solid else {
-            return swept;
-        };
-        let (pose, shape) = placed_capsule(capsule, bottom + direction * swept.distance);
-        let closest = query::contact(solid_pose, solid_shape.as_ref(), &pose, &shape, f32::MAX);
+    fn refined(self, swept: SweepHit, obstacle_pose: &Pose, obstacle: &dyn Shape) -> SweepHit {
+        let stopped_at = self.bottom + self.direction * swept.distance;
+        let (pose, shape) = placed_capsule(self.capsule, stopped_at);
+        let closest = query::contact(obstacle_pose, obstacle, &pose, &shape, f32::MAX);
         let Ok(Some(closest)) = closest else {
             return swept;
         };
@@ -89,9 +95,9 @@ impl StaticCollisionWorld {
         } else {
             (swept.point, swept.normal)
         };
-        let shortfall = clearance - closest.dist;
+        let shortfall = self.clearance - closest.dist;
         let distance = if shortfall > CLEARANCE_TOLERANCE {
-            let approach = (-direction.dot(normal)).max(MIN_APPROACH);
+            let approach = (-self.direction.dot(normal)).max(MIN_APPROACH);
             (swept.distance - shortfall / approach).max(0.0)
         } else {
             swept.distance
@@ -154,13 +160,13 @@ impl CollisionWorld for StaticCollisionWorld {
         max_distance: f32,
         clearance: f32,
     ) -> Option<SweepHit> {
-        let (pose, shape) = placed_capsule(capsule, bottom);
-        let options = ShapeCastOptions {
-            max_time_of_impact: max_distance,
-            target_distance: clearance,
-            stop_at_penetration: false,
-            compute_impact_geometry_on_penetration: true,
+        let sweep = Sweep {
+            capsule,
+            bottom,
+            direction,
+            clearance,
         };
+        let (pose, shape) = placed_capsule(capsule, bottom);
         // The scenery is the first shape and sits in world space, so the
         // point and the normal reported on it are in world space too.
         let hit = query::cast_shapes(
@@ -170,7 +176,7 @@ impl CollisionWorld for StaticCollisionWorld {
             &pose,
             to_physics(direction),
             &shape,
-            options,
+            sweep.cast_options(max_distance),
         );
         // The only failure is a pair of shapes the library cannot cast,
         // which a capsule against boxes and convex hulls never is.
@@ -180,7 +186,66 @@ impl CollisionWorld for StaticCollisionWorld {
             point: from_physics(hit.witness1),
             normal: from_physics(hit.normal1),
         };
-        Some(self.refined(swept, hit.subshape1, capsule, bottom, direction, clearance))
+        let solid = usize::try_from(hit.subshape1)
+            .ok()
+            .and_then(|index| self.solids.shapes().get(index));
+        Some(match solid {
+            Some((solid_pose, solid_shape)) => {
+                sweep.refined(swept, solid_pose, solid_shape.as_ref())
+            }
+            None => swept,
+        })
+    }
+
+    fn sweep_capsule_against(
+        &self,
+        capsule: Capsule,
+        bottom: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        clearance: f32,
+        obstacle: PlacedCapsule,
+    ) -> Option<SweepHit> {
+        let sweep = Sweep {
+            capsule,
+            bottom,
+            direction,
+            clearance,
+        };
+        let (pose, shape) = placed_capsule(capsule, bottom);
+        let (obstacle_pose, obstacle_shape) = placed_capsule(obstacle.capsule, obstacle.bottom);
+        let hit = query::cast_shapes(
+            &obstacle_pose,
+            Vector::ZERO,
+            &obstacle_shape,
+            &pose,
+            to_physics(direction),
+            &shape,
+            sweep.cast_options(max_distance),
+        );
+        // Two capsules can always be cast against each other.
+        let hit = hit.ok().flatten()?;
+        // The point is reported in the obstacle's own space, which is only
+        // moved, never turned: the normal needs no change.
+        let swept = SweepHit {
+            distance: hit.time_of_impact,
+            point: from_physics(obstacle_pose.translation + hit.witness1),
+            normal: from_physics(hit.normal1),
+        };
+        Some(sweep.refined(swept, &obstacle_pose, &obstacle_shape))
+    }
+
+    fn capsule_overlaps_capsule(
+        &self,
+        capsule: Capsule,
+        bottom: Vec3,
+        obstacle: PlacedCapsule,
+    ) -> bool {
+        let (pose, shape) = placed_capsule(capsule, bottom);
+        let (obstacle_pose, obstacle_shape) = placed_capsule(obstacle.capsule, obstacle.bottom);
+        // As above, this pair of shapes is always supported.
+        query::intersection_test(&obstacle_pose, &obstacle_shape, &pose, &shape)
+            .is_ok_and(|intersection| intersection.intersecting)
     }
 
     fn capsule_overlaps(&self, capsule: Capsule, bottom: Vec3) -> bool {

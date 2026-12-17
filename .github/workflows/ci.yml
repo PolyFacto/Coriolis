@@ -64,32 +64,48 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       # Slowdown below which a difference is put down to noise.
       NOISE_THRESHOLD: "0.15"
+      # The benchmarks to compare, each as package/benchmark.
+      BENCHMARKS: >-
+        coriolis_sim/character_step
+        coriolis_core/ecs
+        coriolis_server/server_step
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install toolchain
         run: rustup toolchain install
+      # A benchmark the base branch does not have yet has nothing to be
+      # compared with: it is only run.
       - name: Measure the base branch
         shell: bash
         run: |
           git checkout --quiet "origin/$BASE_REF"
-          if [ -f crates/coriolis_sim/benches/character_step.rs ]; then
-            cargo bench --locked -p coriolis_sim --bench character_step -- --save-baseline base
-            echo "HAS_BASELINE=true" >> "$GITHUB_ENV"
-          fi
+          for benchmark in $BENCHMARKS; do
+            package="${benchmark%%/*}"
+            name="${benchmark##*/}"
+            if [ -f "crates/$package/benches/$name.rs" ]; then
+              cargo bench --locked -p "$package" --bench "$name" -- --save-baseline base
+              echo "$benchmark" >> "$RUNNER_TEMP/measured"
+            fi
+          done
           git checkout --quiet "$HEAD_SHA"
       - name: Measure the change
         shell: bash
         run: |
-          if [ "$HAS_BASELINE" != "true" ]; then
-            echo "The base branch has no benchmark yet: nothing to compare with."
-            cargo bench --locked -p coriolis_sim --bench character_step
-            exit 0
-          fi
-          cargo bench --locked -p coriolis_sim --bench character_step -- \
-            --baseline base --noise-threshold "$NOISE_THRESHOLD" | tee benchmark.txt
-          if grep --quiet "Performance has regressed" benchmark.txt; then
+          touch "$RUNNER_TEMP/measured"
+          for benchmark in $BENCHMARKS; do
+            package="${benchmark%%/*}"
+            name="${benchmark##*/}"
+            if grep --quiet --line-regexp "$benchmark" "$RUNNER_TEMP/measured"; then
+              cargo bench --locked -p "$package" --bench "$name" -- \
+                --baseline base --noise-threshold "$NOISE_THRESHOLD" | tee --append benchmark.txt
+            else
+              echo "The base branch has no $name benchmark yet: nothing to compare with."
+              cargo bench --locked -p "$package" --bench "$name"
+            fi
+          done
+          if grep --quiet "Performance has regressed" benchmark.txt 2>/dev/null; then
             echo "::error::A benchmark is slower than on the base branch; see the log above."
             exit 1
           fi

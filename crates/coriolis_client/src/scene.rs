@@ -1,8 +1,12 @@
 //! The test ground as the renderer sees it: meshes, textures and light.
 
-use coriolis_core::math::{Mat4, Vec3};
-use coriolis_render::{DrawItem, Lighting, Renderer};
+use std::f32::consts::PI;
+
+use coriolis_core::math::{Aabb, Mat4, Vec3, ViewAngles, WORLD_UP};
+use coriolis_core::mesh::Mesh;
+use coriolis_render::{DrawItem, Lighting, MeshHandle, Renderer, TextureHandle};
 use coriolis_samples::{BlockKind, TestGround, prototype_grid_texture};
+use coriolis_sim::collision::Capsule;
 
 use crate::app::ClientError;
 
@@ -51,6 +55,22 @@ const MARKER_TINT: Vec3 = Vec3::new(1.0, 0.75, 0.15);
 /// Tint of the person-sized silhouettes, a red that stands out at range.
 const SILHOUETTE_TINT: Vec3 = Vec3::new(0.9, 0.25, 0.2);
 
+/// Tint of the other players' volume, an orange no part of the test ground
+/// has.
+const PLAYER_TINT: Vec3 = Vec3::new(1.0, 0.45, 0.1);
+
+/// Tint of the mark that shows where another player looks, a light blue
+/// that stands out against the volume it sticks out of.
+const VIEW_MARK_TINT: Vec3 = Vec3::new(0.3, 0.85, 1.0);
+
+/// Half the size of the mark that shows where another player looks, in
+/// metres: across, along the view and upwards.
+const VIEW_MARK_HALF_SIZE: Vec3 = Vec3::new(0.09, 0.14, 0.05);
+
+/// Radius and height of the round meshes as uploaded. Drawing scales them
+/// to the size of each character.
+const UNIT: f32 = 1.0;
+
 /// How a kind of block is drawn.
 struct Appearance {
     /// Whether the block carries the prototype grid. Without it, the
@@ -74,11 +94,92 @@ fn appearance_of(kind: BlockKind) -> Appearance {
     Appearance { has_texture, tint }
 }
 
-/// Uploads the test ground to the renderer and lists what to draw.
-pub(crate) fn upload_test_ground(
+/// What the renderer holds to draw the other players.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlayerMeshes {
+    /// Half a sphere of radius 1, pole up, rim on the origin's plane.
+    dome: MeshHandle,
+    /// The side of a cylinder of radius 1 from the origin up to 1.
+    tube: MeshHandle,
+    /// The mark that shows where a player looks, centred on the origin and
+    /// pointing along +Y.
+    view_mark: MeshHandle,
+    texture: TextureHandle,
+}
+
+/// Another player to draw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DrawnPlayer {
+    /// The character's volume.
+    pub(crate) capsule: Capsule,
+    /// Lowest point of the volume.
+    pub(crate) bottom: Vec3,
+    /// Where the character sees from.
+    pub(crate) eye: Vec3,
+    /// Direction the character looks in.
+    pub(crate) view: ViewAngles,
+}
+
+impl PlayerMeshes {
+    /// Adds to `items` what draws a player: its volume, and a mark at eye
+    /// height that sticks out of it towards where the player looks.
+    pub(crate) fn draw(&self, player: &DrawnPlayer, items: &mut Vec<DrawItem>) {
+        let Capsule { radius, height } = player.capsule;
+        let lower_center = player.bottom + WORLD_UP * radius;
+        let upper_center = player.bottom + WORLD_UP * (height - radius);
+        let side_height = (height - 2.0 * radius).max(0.0);
+        let item = |mesh, tint, world_from_local| DrawItem {
+            mesh,
+            texture: Some(self.texture),
+            tint,
+            world_from_local,
+        };
+        items.push(item(
+            self.tube,
+            PLAYER_TINT,
+            Mat4::from_translation(lower_center)
+                * Mat4::from_scale(Vec3::new(radius, radius, side_height)),
+        ));
+        items.push(item(
+            self.dome,
+            PLAYER_TINT,
+            Mat4::from_translation(upper_center) * Mat4::from_scale(Vec3::splat(radius)),
+        ));
+        items.push(item(
+            self.dome,
+            PLAYER_TINT,
+            Mat4::from_translation(lower_center)
+                * Mat4::from_rotation_x(PI)
+                * Mat4::from_scale(Vec3::splat(radius)),
+        ));
+        let (forward, right) = (player.view.forward(), player.view.right());
+        let center = player.eye + forward * radius;
+        items.push(item(
+            self.view_mark,
+            VIEW_MARK_TINT,
+            Mat4::from_cols(
+                right.extend(0.0),
+                forward.extend(0.0),
+                right.cross(forward).extend(0.0),
+                center.extend(1.0),
+            ),
+        ));
+    }
+}
+
+/// What the renderer holds once the scene is uploaded.
+pub(crate) struct UploadedScene {
+    /// What draws the test ground.
+    pub(crate) ground: Vec<DrawItem>,
+    /// What draws the other players.
+    pub(crate) players: PlayerMeshes,
+}
+
+/// Uploads the test ground and the shapes of the players to the renderer.
+pub(crate) fn upload(
     renderer: &mut Renderer,
     ground: &TestGround,
-) -> Result<Vec<DrawItem>, ClientError> {
+) -> Result<UploadedScene, ClientError> {
     let grid = renderer.upload_texture(&prototype_grid_texture())?;
     let mut items = Vec::new();
     for kind in BlockKind::ALL {
@@ -90,7 +191,22 @@ pub(crate) fn upload_test_ground(
             world_from_local: Mat4::IDENTITY,
         });
     }
-    Ok(items)
+    let (mut dome, mut tube, mut view_mark) = (Mesh::default(), Mesh::default(), Mesh::default());
+    dome.push_dome(UNIT)?;
+    tube.push_tube(UNIT, UNIT)?;
+    view_mark.push_box(Aabb::from_corners(
+        -VIEW_MARK_HALF_SIZE,
+        VIEW_MARK_HALF_SIZE,
+    ))?;
+    Ok(UploadedScene {
+        ground: items,
+        players: PlayerMeshes {
+            dome: renderer.upload_mesh(&dome)?,
+            tube: renderer.upload_mesh(&tube)?,
+            view_mark: renderer.upload_mesh(&view_mark)?,
+            texture: grid,
+        },
+    })
 }
 
 #[cfg(test)]

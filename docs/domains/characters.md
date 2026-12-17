@@ -36,6 +36,10 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - The first-person view is smoothed on stairs by the client, not by the simulation: the eye catches up with a step over a short time set in `data/client.ron`.
 - No camera effects (head bob, landing shake) before the body and animation exist.
 
+- Characters block each other, in the shared movement function: another character is an obstacle like a wall to slide along, but never ground to stand on and never something to vault onto. A still character is never moved by another.
+- A character that comes down on another slides off it at `slide_off_speed` (2 m/s in `data/movement.ron`), away from the characters it rests on, or along the gap between them when it lands between two.
+- Until characters have a body, another player is drawn as its collision volume with a mark at eye height that points where the player looks.
+
 ## Open questions
 
 - Animation graph: states, blending, inverse kinematics, procedural recoil and sway, events.
@@ -46,9 +50,10 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - How the first-person arms and the full body drawn under the camera join at the shoulders.
 - What a player sees of themselves differs from what others see, for example a weapon that sticks out past a corner: how far to reduce that.
 - Clearing a thin wall in one move instead of ending on top of it.
+- Known limits of characters blocking each other, none of them met in normal play: a vault follows a set path, so a player who walks onto that path while it runs can end up inside the vaulter (they can always walk apart); a player dropped exactly on top of three players pressed together could stay up there; a newcomer can overlap someone when every start point is blocked on purpose.
 - Leaning, sliding, and slowing down when climbing.
 - Vaulting has only been tested on obstacles met square on, on a parapet, and where there is no room on top. Corners, obstacles side by side and a ceiling low above the obstacle have no test of their own yet.
 
 ## Status
 
-Step 2 built: movement of a single local character, in `coriolis_sim::character`, with headless tests of every behaviour on the test ground. No body, no animation, no network yet. Characters blocking each other is planned for step 3a and not built. The other topics get a detailed plan validated with the owner before any code.
+Step 3a built: movement in `coriolis_sim::character`, with headless tests of every behaviour on the test ground, and characters blocking each other, with headless tests of face-to-face contact, sliding around, doorways, landing on players, vaulting near players and crowded corners. Movement runs on the server only; the client draws what the server says. No body, no animation yet. The other topics get a detailed plan validated with the owner before any code.

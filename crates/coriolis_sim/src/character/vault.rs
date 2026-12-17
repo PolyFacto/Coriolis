@@ -1,5 +1,6 @@
 //! Climbing onto an obstacle along an imposed path.
 
+use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 use coriolis_core::math::{Vec3, WORLD_UP};
 
 use super::motion::Mover;
@@ -49,6 +50,31 @@ impl Vault {
         self.end
     }
 
+    /// Writes the vault to a packet.
+    pub(super) fn encode(self, writer: &mut ByteWriter) {
+        writer.vec3(self.start);
+        writer.vec3(self.end);
+        writer.f32(self.crest);
+        writer.f32(self.elapsed);
+        writer.f32(self.duration);
+    }
+
+    /// Reads a vault from a packet.
+    pub(super) fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let vault = Self {
+            start: reader.vec3()?,
+            end: reader.vec3()?,
+            crest: reader.f32()?,
+            elapsed: reader.f32()?,
+            duration: reader.f32()?,
+        };
+        if vault.elapsed >= 0.0 && vault.duration > 0.0 {
+            Ok(vault)
+        } else {
+            Err(ByteError::Invalid("vault timing"))
+        }
+    }
+
     /// Where the character is, given the share of the time spent rising.
     fn position(self, rise_share: f32) -> Vec3 {
         let progress = self.progress();
@@ -68,10 +94,15 @@ impl Vault {
 /// `facing` the horizontal unit vector it looks along. A vault is found when
 /// the obstacle is within reach and roughly faced, its top is between the
 /// lowest and the tallest heights that are vaulted, there is room to stand
-/// on it, and the way up and across is free.
+/// on it, and the way up and across is free. Another character is never an
+/// obstacle to climb, and one that stands in the way prevents the vault.
 pub(super) fn find(mover: &Mover<'_>, position: Vec3, facing: Vec3) -> Option<Vault> {
     let tuning = &mover.tuning.vault;
-    let hit = mover.sweep(position, facing, tuning.reach)?;
+    let contact = mover.sweep(position, facing, tuning.reach)?;
+    if contact.character.is_some() {
+        return None;
+    }
+    let hit = contact.hit;
     let into_obstacle = -horizontal(hit.normal).normalize_or_zero();
     if into_obstacle.dot(facing) < tuning.min_facing_cosine() {
         return None;
@@ -161,6 +192,23 @@ mod tests {
         assert!((at_crest.z - 1.6).abs() < TOLERANCE);
         let crossing = vault(0.8).position(RISE_SHARE);
         assert!(crossing.y > 0.0 && crossing.y < 1.0);
+    }
+
+    #[test]
+    fn a_vault_survives_a_packet_and_bad_timing_is_refused() {
+        let mut writer = ByteWriter::new();
+        vault(0.25).encode(&mut writer);
+        let bytes = writer.into_bytes();
+        assert_eq!(Vault::decode(&mut ByteReader::new(&bytes)), Ok(vault(0.25)));
+
+        let mut writer = ByteWriter::new();
+        Vault {
+            duration: 0.0,
+            ..vault(0.0)
+        }
+        .encode(&mut writer);
+        let bytes = writer.into_bytes();
+        assert!(Vault::decode(&mut ByteReader::new(&bytes)).is_err());
     }
 
     #[test]

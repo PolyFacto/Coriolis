@@ -1,0 +1,157 @@
+//! Server settings read from a data file.
+
+use std::time::Duration;
+
+use coriolis_core::data::{
+    DataError, InvalidValue, Record, WatchedRecord, load_record, parse_record, require,
+    require_positive, watch_with_built_in,
+};
+use coriolis_net::MAX_PLAYERS;
+use coriolis_sim::MovementTuning;
+use serde::Deserialize;
+use thiserror::Error;
+
+/// The server settings, relative to the directory a server is started in.
+pub const SETTINGS_FILE: &str = "data/server.ron";
+
+/// The server settings as they were when the program was built, used when
+/// the file cannot be.
+pub const BUILT_IN_SETTINGS: &str = include_str!("../../../data/server.ron");
+
+/// The movement values, relative to the directory a server is started in.
+pub const MOVEMENT_FILE: &str = "data/movement.ron";
+
+/// The movement values as they were when the program was built, used when
+/// the file cannot be.
+pub const BUILT_IN_MOVEMENT: &str = include_str!("../../../data/movement.ron");
+
+/// The copy of a data file built into the program is unusable.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the built-in copy of {file} is unusable: {error}")]
+pub struct BuiltInDataError {
+    /// The data file.
+    pub file: &'static str,
+    /// What is wrong with its built-in copy.
+    pub error: DataError,
+}
+
+/// Reads the movement values from their file and keeps in step with it.
+/// The built-in values are used for as long as the file cannot be.
+///
+/// # Errors
+///
+/// Fails when the built-in values themselves are unusable.
+pub fn watch_movement_file() -> Result<WatchedRecord<MovementTuning>, BuiltInDataError> {
+    watch_with_built_in(MOVEMENT_FILE, BUILT_IN_MOVEMENT).map_err(|error| BuiltInDataError {
+        file: MOVEMENT_FILE,
+        error,
+    })
+}
+
+/// What a server lets its owner set.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSettings {
+    /// UDP port the dedicated server listens on.
+    pub port: u16,
+    /// Most players at once.
+    pub max_players: usize,
+    /// Seconds a client may stay silent before it is removed.
+    pub silence_timeout: f32,
+    /// Most intents kept waiting for each player.
+    pub intent_queue_length: usize,
+    /// Number of simulation steps for which held keys keep acting when
+    /// nothing arrives from a player.
+    pub intent_repeat_limit: u32,
+    /// Whether development requests, such as returning to a start point,
+    /// are accepted.
+    pub allow_development_requests: bool,
+    /// Seconds between two summary lines in the console.
+    pub summary_interval: f32,
+}
+
+impl ServerSettings {
+    /// Reads the settings from their file, once. The built-in settings are
+    /// used when the file cannot be, and what is wrong with it is logged.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the built-in settings themselves are unusable.
+    pub fn read() -> Result<Self, BuiltInDataError> {
+        load_record(SETTINGS_FILE.as_ref()).or_else(|error| {
+            tracing::warn!("{SETTINGS_FILE} is not in use, built-in values are: {error}");
+            parse_record(BUILT_IN_SETTINGS).map_err(|error| BuiltInDataError {
+                file: SETTINGS_FILE,
+                error,
+            })
+        })
+    }
+
+    /// How long a client may stay silent before it is removed.
+    #[must_use]
+    pub fn silence_timeout(&self) -> Duration {
+        Duration::from_secs_f32(self.silence_timeout)
+    }
+
+    /// Time between two summary lines in the console.
+    #[must_use]
+    pub fn summary_interval(&self) -> Duration {
+        Duration::from_secs_f32(self.summary_interval)
+    }
+}
+
+impl Record for ServerSettings {
+    fn validate(&self) -> Result<(), InvalidValue> {
+        require(
+            (1..=MAX_PLAYERS).contains(&self.max_players),
+            "max_players",
+            "be between 1 and 16",
+        )?;
+        require_positive(self.silence_timeout, "silence_timeout")?;
+        require(
+            self.intent_queue_length >= 1,
+            "intent_queue_length",
+            "be at least 1",
+        )?;
+        require_positive(self.summary_interval, "summary_interval")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_files_are_valid() {
+        assert!(parse_record::<ServerSettings>(BUILT_IN_SETTINGS).is_ok());
+        assert!(parse_record::<MovementTuning>(BUILT_IN_MOVEMENT).is_ok());
+    }
+
+    #[test]
+    fn the_player_limit_is_what_the_protocol_can_carry() {
+        assert_eq!(MAX_PLAYERS, 16, "update the message of max_players");
+        for (players, is_valid) in [("0", false), ("1", true), ("16", true), ("17", false)] {
+            let text =
+                BUILT_IN_SETTINGS.replace("max_players: 16", &format!("max_players: {players}"));
+            let outcome = parse_record::<ServerSettings>(&text);
+            assert_eq!(outcome.is_ok(), is_valid, "{players}");
+            if !is_valid {
+                assert!(matches!(
+                    outcome,
+                    Err(DataError::OutOfRange {
+                        field: "max_players",
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_would_drop_everyone_at_once_is_refused() {
+        let text = BUILT_IN_SETTINGS.replace("silence_timeout: 5.0", "silence_timeout: 0.0");
+        assert!(parse_record::<ServerSettings>(&text).is_err());
+        let text = BUILT_IN_SETTINGS.replace("intent_queue_length: 4", "intent_queue_length: 0");
+        assert!(parse_record::<ServerSettings>(&text).is_err());
+    }
+}

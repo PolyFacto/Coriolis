@@ -1,5 +1,5 @@
-//! On-screen debug panel: frame statistics, the character, the data files
-//! in use and a reminder of the controls.
+//! On-screen debug panel: frame statistics, the connection, the character,
+//! the data files in use and a reminder of the controls.
 //!
 //! The panel is a development tool, so its text is in English in the code
 //! rather than in translation files.
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
+use coriolis_net::{LinkStats, PlayerId, ServerStats};
 use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
@@ -25,6 +26,12 @@ const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 110, 90);
 
 /// Milliseconds in a second, to display durations.
 const MILLISECONDS_PER_SECOND: f32 = 1000.0;
+
+/// Bytes in a kilobyte, to display data rates.
+const BYTES_PER_KILOBYTE: f32 = 1000.0;
+
+/// What multiplies a share to display it as a percentage.
+const PERCENT: f32 = 100.0;
 
 /// Durations of the most recent frames.
 #[derive(Debug, Default)]
@@ -72,6 +79,33 @@ pub(crate) struct DataFile<'a> {
     pub(crate) status: &'a ReloadStatus,
 }
 
+/// The movement values in use and where they come from.
+pub(crate) struct MovementValues<'a> {
+    /// The values the server sent.
+    pub(crate) tuning: &'a MovementTuning,
+    /// How many times the server changed them, this one included.
+    pub(crate) revision: u32,
+    /// The file the server reads them from, when the server is the one
+    /// inside this client.
+    pub(crate) file: Option<DataFile<'a>>,
+}
+
+/// What the panel says of the connection.
+pub(crate) struct ConnectionInfo<'a> {
+    /// The server, as the user knows it.
+    pub(crate) server: &'a str,
+    /// Where the connection stands, in words.
+    pub(crate) state: String,
+    /// The number the server gave this client.
+    pub(crate) player: Option<PlayerId>,
+    /// Number of players connected, this one included.
+    pub(crate) player_count: Option<usize>,
+    /// Ping, loss and data rates.
+    pub(crate) link: Option<LinkStats>,
+    /// What the server says of its own health.
+    pub(crate) server_stats: Option<ServerStats>,
+}
+
 /// What the panel displays besides the frame statistics.
 pub(crate) struct PanelInfo<'a> {
     /// Simulation steps run each second.
@@ -82,12 +116,12 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) resolution: (u32, u32),
     /// What the keys and the mouse drive.
     pub(crate) view_mode: ViewMode,
-    /// The character.
-    pub(crate) character: &'a CharacterState,
-    /// The movement values in use.
-    pub(crate) tuning: &'a MovementTuning,
-    /// The file the movement values come from.
-    pub(crate) movement_file: DataFile<'a>,
+    /// The connection to the server.
+    pub(crate) connection: ConnectionInfo<'a>,
+    /// The character, once the server described it.
+    pub(crate) character: Option<&'a CharacterState>,
+    /// The movement values, once the server sent them.
+    pub(crate) movement: Option<MovementValues<'a>>,
     /// The file the client settings come from.
     pub(crate) settings_file: DataFile<'a>,
 }
@@ -154,15 +188,75 @@ fn show_character(ui: &mut egui::Ui, info: &PanelInfo<'_>) {
         ViewMode::Character => "View: character",
         ViewMode::FreeCamera => "View: free camera",
     });
+    let Some(character) = info.character else {
+        ui.label("Character: not received from the server yet");
+        return;
+    };
+    ui.label(format!("Speed: {:.1} m/s", character.horizontal_speed()));
+    ui.label(format!("Stance: {}", stance_text(character)));
+    ui.label(format!("State: {}", locomotion_text(&character.locomotion)));
+}
+
+/// What the panel says of the time a packet takes to go to the server and
+/// back.
+fn ping_text(ping: Option<Duration>) -> String {
+    ping.map_or_else(
+        || "not measured yet".to_owned(),
+        |ping| format!("{:.0} ms", milliseconds(ping)),
+    )
+}
+
+/// Shows the connection: server, state, ping, loss, data rates and the
+/// server's health.
+fn show_connection(ui: &mut egui::Ui, connection: &ConnectionInfo<'_>) {
     ui.label(format!(
-        "Speed: {:.1} m/s",
-        info.character.horizontal_speed()
+        "Server: {} ({})",
+        connection.server, connection.state
     ));
-    ui.label(format!("Stance: {}", stance_text(info.character)));
-    ui.label(format!(
-        "State: {}",
-        locomotion_text(&info.character.locomotion)
-    ));
+    if let (Some(player), Some(count)) = (connection.player, connection.player_count) {
+        ui.label(format!("You are {player}; {count} connected"));
+    }
+    if let Some(link) = connection.link {
+        ui.label(format!(
+            "Ping: {}    Loss: {:.1} %",
+            ping_text(link.ping),
+            link.loss * PERCENT
+        ));
+        ui.label(format!(
+            "Sent: {:.1} kB/s    Received: {:.1} kB/s",
+            link.sent_per_second / BYTES_PER_KILOBYTE,
+            link.received_per_second / BYTES_PER_KILOBYTE
+        ));
+    }
+    if let Some(stats) = connection.server_stats {
+        ui.label(format!(
+            "Server: {:.1} steps per second, {:.3} ms per step",
+            stats.steps_per_second,
+            milliseconds(stats.step_time)
+        ));
+    }
+}
+
+/// Shows the movement values: where they come from and what they are.
+fn show_movement(ui: &mut egui::Ui, movement: Option<&MovementValues<'_>>) {
+    let Some(movement) = movement else {
+        ui.label("Movement values: not received from the server yet");
+        return;
+    };
+    if let Some(file) = &movement.file {
+        show_data_file(ui, file);
+    } else {
+        ui.label("Movement values: read by the server from its own file");
+    }
+    ui.collapsing(
+        format!(
+            "Movement values sent by the server (version {})",
+            movement.revision
+        ),
+        |ui| {
+            ui.monospace(format!("{:#?}", movement.tuning));
+        },
+    );
 }
 
 fn milliseconds(duration: Duration) -> f32 {
@@ -186,7 +280,7 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
                 ));
             }
             ui.label(format!(
-                "Simulation: {} steps per second",
+                "Intents sent: {} per second",
                 info.steps_per_second
             ));
             ui.label(format!(
@@ -199,17 +293,16 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
                 position.x, position.y, position.z
             ));
             ui.separator();
+            show_connection(ui, &info.connection);
+            ui.separator();
             show_character(ui, info);
             ui.separator();
-            show_data_file(ui, &info.movement_file);
-            ui.collapsing("Movement values in use", |ui| {
-                ui.monospace(format!("{:#?}", info.tuning));
-            });
+            show_movement(ui, info.movement.as_ref());
             show_data_file(ui, &info.settings_file);
             ui.separator();
             ui.label("Hold the right mouse button to look around");
             ui.label("F1: character / free camera");
-            ui.label("F2: return to the start");
+            ui.label("F2: ask the server to return to a start point");
             ui.label("W A S D (Z Q S D on AZERTY): move");
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");
@@ -272,6 +365,12 @@ mod tests {
     #[test]
     fn a_file_never_read_says_that_built_in_values_are_in_use() {
         assert!(reload_text(&ReloadStatus::default()).contains("built-in"));
+    }
+
+    #[test]
+    fn a_ping_is_shown_in_milliseconds_once_measured() {
+        assert_eq!(ping_text(Some(Duration::from_millis(42))), "42 ms");
+        assert_eq!(ping_text(None), "not measured yet");
     }
 
     #[test]

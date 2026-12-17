@@ -1,0 +1,162 @@
+//! The server a client runs inside itself to play alone.
+//!
+//! It is the same server as the dedicated one, on a thread of its own, and
+//! the client talks to it through the same protocol, in memory instead of
+//! over the network: no port is opened. What is played alone is therefore
+//! what runs online.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use coriolis_core::data::ReloadStatus;
+use coriolis_net::{MemoryNetwork, MemoryTransport, PeerAddress};
+use coriolis_server::{BuiltInDataError, ServerSettings, StartError};
+use thiserror::Error;
+
+/// Name of the thread the internal server runs on.
+const THREAD_NAME: &str = "internal server";
+
+/// Reason the internal server could not start.
+#[derive(Debug, Error)]
+pub(crate) enum InternalServerError {
+    /// The built-in server settings are unusable.
+    #[error(transparent)]
+    Settings(#[from] BuiltInDataError),
+    /// Its thread could not be created.
+    #[error("the thread of the internal server could not be created: {0}")]
+    Thread(#[from] io::Error),
+    /// The server could not be started.
+    #[error(transparent)]
+    Start(#[from] StartError),
+    /// Its thread ended before saying whether the server started.
+    #[error("the internal server stopped before it started")]
+    Vanished,
+}
+
+/// A server running inside the client. Dropping it stops the server.
+pub(crate) struct InternalServer {
+    is_stopped: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    movement_status: Arc<Mutex<ReloadStatus>>,
+}
+
+/// An internal server and what its client needs to talk to it.
+pub(crate) struct InternalLink {
+    pub(crate) server: InternalServer,
+    /// The client's end of the in-memory network.
+    pub(crate) transport: MemoryTransport,
+    /// Where the server listens on that network.
+    pub(crate) address: PeerAddress,
+}
+
+impl InternalServer {
+    /// Starts a server on its own thread and waits until it listens.
+    pub(crate) fn start() -> Result<InternalLink, InternalServerError> {
+        let settings = ServerSettings::read()?;
+        let network = MemoryNetwork::new();
+        let server_transport = network.endpoint();
+        let address = server_transport.address();
+        let is_stopped = Arc::new(AtomicBool::new(false));
+        let movement_status = Arc::new(Mutex::new(ReloadStatus::default()));
+        let (started, has_started) = mpsc::channel();
+
+        let thread = {
+            let is_stopped = Arc::clone(&is_stopped);
+            let movement_status = Arc::clone(&movement_status);
+            thread::Builder::new()
+                .name(THREAD_NAME.to_owned())
+                .spawn(move || {
+                    let mut server = match coriolis_server::start_on_test_ground(
+                        Box::new(server_transport),
+                        settings,
+                    ) {
+                        Ok(server) => server,
+                        Err(error) => {
+                            // The client stopped waiting if this fails, and
+                            // then nobody is left to tell.
+                            let _ = started.send(Err(error));
+                            return;
+                        }
+                    };
+                    if started.send(Ok(())).is_err() {
+                        return;
+                    }
+                    coriolis_server::run(&mut server, &is_stopped, |server| {
+                        movement_status
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone_from(server.movement_status());
+                    });
+                })?
+        };
+        let server = Self {
+            is_stopped,
+            thread: Some(thread),
+            movement_status,
+        };
+        has_started
+            .recv()
+            .map_err(|_| InternalServerError::Vanished)??;
+        Ok(InternalLink {
+            server,
+            transport: network.endpoint(),
+            address,
+        })
+    }
+
+    /// Outcome of the server's latest attempts to read the movement file.
+    pub(crate) fn movement_status(&self) -> ReloadStatus {
+        self.movement_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for InternalServer {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("the internal server stopped on an error of its own");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use coriolis_core::data::parse_record;
+    use coriolis_net::{ClientConnection, ConnectionState};
+
+    use super::*;
+    use crate::settings::{BUILT_IN_SETTINGS, ClientSettings};
+
+    #[test]
+    fn a_client_reaches_its_internal_server_and_stopping_it_ends_its_thread() {
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let settings: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        let link = InternalServer::start().unwrap();
+        let mut connection = ClientConnection::connect(
+            Box::new(link.transport),
+            link.address,
+            settings.network.connection(),
+            Instant::now(),
+        )
+        .unwrap();
+        let start = Instant::now();
+        while !matches!(connection.state(), ConnectionState::Connected { .. }) {
+            assert!(start.elapsed() < PATIENCE, "still {}", connection.state());
+            connection.poll(Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Dropping the server joins its thread: the test ends only if the
+        // server really stops.
+        drop(link.server);
+    }
+}

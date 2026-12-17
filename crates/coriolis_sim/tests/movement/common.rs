@@ -75,7 +75,7 @@ impl Run {
 
     /// Runs one step.
     pub(crate) fn step(&mut self, intent: &MovementIntent) -> CharacterStep {
-        let step = step_character(&self.state, intent, &self.tuning, &self.world, STEP);
+        let step = step_character(&self.state, intent, &self.tuning, &self.world, &[], STEP);
         self.state = step.state;
         step
     }

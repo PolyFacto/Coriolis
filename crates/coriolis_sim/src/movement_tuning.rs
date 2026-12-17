@@ -1,7 +1,7 @@
 //! Tuning values of character movement, read from a data file.
 
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::character::Stance;
 use crate::collision::Capsule;
@@ -10,7 +10,7 @@ use crate::collision::Capsule;
 const VERTICAL_DEGREES: f32 = 90.0;
 
 /// Every value that shapes how a character moves.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MovementTuning {
     /// Top speeds on the ground.
@@ -21,6 +21,9 @@ pub struct MovementTuning {
     pub gravity: f32,
     /// Height a jump rises, in metres.
     pub jump_height: f32,
+    /// Sideways speed given to a character that comes down on another one,
+    /// in metres per second.
+    pub slide_off_speed: f32,
     /// Volume and eye height in each stance, and how long changing takes.
     pub stances: Stances,
     /// What the character can walk on.
@@ -30,7 +33,7 @@ pub struct MovementTuning {
 }
 
 /// Top speeds on the ground, in metres per second.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Speeds {
     /// Standing.
@@ -44,7 +47,7 @@ pub struct Speeds {
 }
 
 /// How fast the speed changes, in metres per second squared.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inertia {
     /// On the ground, towards the direction asked for.
@@ -56,7 +59,7 @@ pub struct Inertia {
 }
 
 /// Volume and eye height in each stance.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stances {
     /// Radius of the character's capsule in every stance, in metres.
@@ -74,7 +77,7 @@ pub struct Stances {
 }
 
 /// Size of the character in one stance, in metres.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StanceShape {
     /// Height of the capsule.
@@ -84,7 +87,7 @@ pub struct StanceShape {
 }
 
 /// What the character can walk on.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ground {
     /// Tallest step climbed without jumping, in metres.
@@ -94,7 +97,7 @@ pub struct Ground {
 }
 
 /// Climbing onto obstacles with the jump key.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultTuning {
     /// How far ahead an obstacle can be, in metres.
@@ -223,6 +226,7 @@ impl Record for MovementTuning {
         require_not_negative(self.inertia.air_acceleration, "inertia.air_acceleration")?;
         require_positive(self.gravity, "gravity")?;
         require_not_negative(self.jump_height, "jump_height")?;
+        require_positive(self.slide_off_speed, "slide_off_speed")?;
 
         let stances = &self.stances;
         require_positive(stances.radius, "stances.radius")?;

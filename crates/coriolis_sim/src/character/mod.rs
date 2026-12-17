@@ -1,25 +1,49 @@
 //! A character moved through the world by intents.
 //!
 //! One step is a function of the previous state, the intent for that step,
-//! the tuning values and the collision world. The state is a small plain
-//! value: it can be copied, stored and replayed, which is what client
-//! prediction needs.
+//! the tuning values, the collision world and the volumes of the other
+//! characters. The state is a small plain value: it can be copied, stored
+//! and replayed, which is what client prediction needs.
+//!
+//! Characters block each other. Each one is moved against where the others
+//! are at that moment and never moves them, so a character that stands still
+//! is not pushed.
 
 mod motion;
 mod stance;
 mod vault;
 
+use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
+use coriolis_core::ecs::{Component, DenseStorage};
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 
 use self::motion::Mover;
 pub use self::stance::{Stance, StanceState};
 pub use self::vault::Vault;
-use crate::collision::{Capsule, CollisionWorld};
+use crate::collision::{Capsule, CollisionWorld, PlacedCapsule};
 use crate::movement_tuning::MovementTuning;
 
 /// Gap kept between a character and the world, in metres. Resting exactly
 /// on a surface would leave every query at the mercy of rounding errors.
 pub const SKIN: f32 = 0.01;
+
+/// Bit of the sprint key in the flags of an intent in a packet.
+const SPRINT_FLAG: u8 = 1 << 0;
+/// Bit of a jump key press.
+const JUMP_FLAG: u8 = 1 << 1;
+/// Bit of a crouch key press.
+const CROUCH_FLAG: u8 = 1 << 2;
+/// Bit of a prone key press.
+const PRONE_FLAG: u8 = 1 << 3;
+/// Every bit that means something in the flags of an intent.
+const INTENT_FLAGS: u8 = SPRINT_FLAG | JUMP_FLAG | CROUCH_FLAG | PRONE_FLAG;
+
+/// The byte that stands for a character on the ground in a packet.
+const GROUNDED_CODE: u8 = 0;
+/// The byte that stands for a character in the air.
+const AIRBORNE_CODE: u8 = 1;
+/// The byte that stands for a character that vaults.
+const VAULTING_CODE: u8 = 2;
 
 /// What a player asks of their character during one simulation step.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -45,6 +69,61 @@ pub struct MovementIntent {
 }
 
 impl MovementIntent {
+    /// The same intent without its key presses: what a key that stays held
+    /// keeps asking for.
+    #[must_use]
+    pub fn without_presses(self) -> Self {
+        Self {
+            jump: false,
+            toggle_crouch: false,
+            toggle_prone: false,
+            ..self
+        }
+    }
+
+    /// Writes the intent to a packet.
+    pub fn encode(&self, writer: &mut ByteWriter) {
+        let flag = |is_set: bool, bit: u8| if is_set { bit } else { 0 };
+        writer.f32(self.forward);
+        writer.f32(self.right);
+        writer.u8(flag(self.sprint, SPRINT_FLAG)
+            | flag(self.jump, JUMP_FLAG)
+            | flag(self.toggle_crouch, CROUCH_FLAG)
+            | flag(self.toggle_prone, PRONE_FLAG));
+        writer.view_angles(self.view);
+    }
+
+    /// Reads an intent from a packet, which may come from anyone.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the packet is too short or holds what no key can ask for:
+    /// more than full speed along an axis, or a flag that does not exist.
+    pub fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let mut axis = || {
+            let value = reader.f32()?;
+            if (-1.0..=1.0).contains(&value) {
+                Ok(value)
+            } else {
+                Err(ByteError::Invalid("movement axis"))
+            }
+        };
+        let (forward, right) = (axis()?, axis()?);
+        let flags = reader.u8()?;
+        if flags & !INTENT_FLAGS != 0 {
+            return Err(ByteError::Invalid("intent flags"));
+        }
+        Ok(Self {
+            forward,
+            right,
+            sprint: flags & SPRINT_FLAG != 0,
+            jump: flags & JUMP_FLAG != 0,
+            toggle_crouch: flags & CROUCH_FLAG != 0,
+            toggle_prone: flags & PRONE_FLAG != 0,
+            view: reader.view_angles()?,
+        })
+    }
+
     /// Whether sprinting is asked for: it only works forwards.
     #[must_use]
     pub fn wants_sprint(&self) -> bool {
@@ -88,7 +167,46 @@ pub struct CharacterState {
     pub locomotion: Locomotion,
 }
 
+impl Component for CharacterState {
+    type Storage = DenseStorage<Self>;
+}
+
 impl CharacterState {
+    /// Writes the character to a packet.
+    pub fn encode(&self, writer: &mut ByteWriter) {
+        writer.vec3(self.position);
+        writer.vec3(self.velocity);
+        self.stance.encode(writer);
+        match self.locomotion {
+            Locomotion::Grounded => writer.u8(GROUNDED_CODE),
+            Locomotion::Airborne => writer.u8(AIRBORNE_CODE),
+            Locomotion::Vaulting(vault) => {
+                writer.u8(VAULTING_CODE);
+                vault.encode(writer);
+            }
+        }
+    }
+
+    /// Reads a character from a packet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the packet is too short or holds a value no character can
+    /// have.
+    pub fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        Ok(Self {
+            position: reader.vec3()?,
+            velocity: reader.vec3()?,
+            stance: StanceState::decode(reader)?,
+            locomotion: match reader.u8()? {
+                GROUNDED_CODE => Locomotion::Grounded,
+                AIRBORNE_CODE => Locomotion::Airborne,
+                VAULTING_CODE => Locomotion::Vaulting(Vault::decode(reader)?),
+                _ => return Err(ByteError::Invalid("locomotion")),
+            },
+        })
+    }
+
     /// A character standing still on the floor at `floor_position`.
     #[must_use]
     pub fn standing_at(floor_position: Vec3) -> Self {
@@ -104,6 +222,15 @@ impl CharacterState {
     #[must_use]
     pub fn capsule(&self, tuning: &MovementTuning) -> Capsule {
         tuning.capsule(self.stance.collision_stance())
+    }
+
+    /// The volume as another character collides with it.
+    #[must_use]
+    pub fn placed_capsule(&self, tuning: &MovementTuning) -> PlacedCapsule {
+        PlacedCapsule {
+            capsule: self.capsule(tuning),
+            bottom: self.position,
+        }
     }
 
     /// Where the eyes are.
@@ -131,12 +258,17 @@ pub struct CharacterStep {
 }
 
 /// Advances a character by one simulation step of `seconds`.
+///
+/// `others` are the volumes of the other characters, where they are at that
+/// moment: the character cannot pass through them, stand on them or vault
+/// onto them, and does not rise where it would overlap one.
 #[must_use]
 pub fn step_character(
     state: &CharacterState,
     intent: &MovementIntent,
     tuning: &MovementTuning,
     world: &dyn CollisionWorld,
+    others: &[PlacedCapsule],
     seconds: f32,
 ) -> CharacterStep {
     if let Locomotion::Vaulting(vault) = state.locomotion {
@@ -148,15 +280,14 @@ pub fn step_character(
     let is_grounded = state.locomotion == Locomotion::Grounded;
     let mover_for = |stance: Stance| Mover {
         world,
+        others,
         capsule: tuning.capsule(stance),
         tuning,
     };
 
     let mut stance = state.stance;
     if is_grounded && let Some(goal) = stance::requested(stance, intent) {
-        stance = stance.heading_for(goal, |raised| {
-            !world.capsule_overlaps(tuning.capsule(raised), state.position)
-        });
+        stance = stance.heading_for(goal, |raised| !mover_for(raised).overlaps(state.position));
     }
     let stance = stance.advanced(tuning, seconds);
 
@@ -223,4 +354,107 @@ fn horizontal(vector: Vec3) -> Vec3 {
 fn smoothstep(progress: f32) -> f32 {
     let progress = progress.clamp(0.0, 1.0);
     progress * progress * (3.0 - 2.0 * progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn through_a_packet(state: &CharacterState) -> Result<CharacterState, ByteError> {
+        let mut writer = ByteWriter::new();
+        state.encode(&mut writer);
+        let bytes = writer.into_bytes();
+        let mut reader = ByteReader::new(&bytes);
+        let decoded = CharacterState::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(decoded)
+    }
+
+    #[test]
+    fn a_character_survives_a_packet() {
+        let mut state = CharacterState::standing_at(Vec3::new(1.0, -2.0, 0.5));
+        state.velocity = Vec3::new(0.5, 4.0, -1.0);
+        assert_eq!(through_a_packet(&state), Ok(state));
+        state.locomotion = Locomotion::Airborne;
+        state.stance = StanceState::settled(Stance::Crouched);
+        assert_eq!(through_a_packet(&state), Ok(state));
+    }
+
+    #[test]
+    fn an_impossible_character_is_refused() {
+        let mut state = CharacterState::standing_at(Vec3::ZERO);
+        state.position.x = f32::NAN;
+        assert!(through_a_packet(&state).is_err());
+
+        let mut writer = ByteWriter::new();
+        CharacterState::standing_at(Vec3::ZERO).encode(&mut writer);
+        let mut bytes = writer.into_bytes();
+        if let Some(locomotion) = bytes.last_mut() {
+            *locomotion = 9;
+        }
+        assert!(CharacterState::decode(&mut ByteReader::new(&bytes)).is_err());
+        assert!(CharacterState::decode(&mut ByteReader::new(&bytes[..10])).is_err());
+    }
+
+    #[test]
+    fn an_intent_survives_a_packet() {
+        let intent = MovementIntent {
+            forward: 1.0,
+            right: -1.0,
+            sprint: true,
+            jump: false,
+            toggle_crouch: true,
+            toggle_prone: false,
+            view: ViewAngles::new(1.0, -0.5),
+        };
+        let mut writer = ByteWriter::new();
+        intent.encode(&mut writer);
+        let bytes = writer.into_bytes();
+        assert_eq!(
+            MovementIntent::decode(&mut ByteReader::new(&bytes)),
+            Ok(intent)
+        );
+    }
+
+    #[test]
+    fn an_intent_no_key_can_ask_for_is_refused() {
+        let encoded = |intent: MovementIntent| {
+            let mut writer = ByteWriter::new();
+            intent.encode(&mut writer);
+            writer.into_bytes()
+        };
+        let too_fast = encoded(MovementIntent {
+            forward: 2.0,
+            ..MovementIntent::default()
+        });
+        assert!(MovementIntent::decode(&mut ByteReader::new(&too_fast)).is_err());
+        let not_a_number = encoded(MovementIntent {
+            right: f32::NAN,
+            ..MovementIntent::default()
+        });
+        assert!(MovementIntent::decode(&mut ByteReader::new(&not_a_number)).is_err());
+        let mut unknown_flag = encoded(MovementIntent::default());
+        unknown_flag[8] = 0x80;
+        assert!(MovementIntent::decode(&mut ByteReader::new(&unknown_flag)).is_err());
+    }
+
+    #[test]
+    fn a_held_key_keeps_asking_but_a_press_does_not() {
+        let intent = MovementIntent {
+            forward: 1.0,
+            sprint: true,
+            jump: true,
+            toggle_crouch: true,
+            toggle_prone: true,
+            ..MovementIntent::default()
+        };
+        assert_eq!(
+            intent.without_presses(),
+            MovementIntent {
+                forward: 1.0,
+                sprint: true,
+                ..MovementIntent::default()
+            }
+        );
+    }
 }

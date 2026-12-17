@@ -8,4 +8,4 @@ mod prototype_texture;
 mod test_ground;
 
 pub use prototype_texture::prototype_grid_texture;
-pub use test_ground::{Block, BlockKind, StartPoint, TestGround};
+pub use test_ground::{Block, BlockKind, START_POINT_COUNT, TestGround};
