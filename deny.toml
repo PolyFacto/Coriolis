@@ -20,6 +20,12 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# The fonts bundled with egui, used only by development tools (debug panel,
+# editor). Both licences allow use and redistribution with their notices.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
 [licenses.private]
 ignore = true
 

@@ -6,8 +6,8 @@ Build order and status. A step starts only after its plan has been validated wit
 
 Goal: two clients connected to a dedicated server, in a grey room, moving and shooting each other with server-validated ballistics.
 
-- **Step 0 — Repository setup.** Workspace, conventions, documentation, CI on Windows and Linux. Owner check: CI is green. Status: in progress, awaiting owner check.
-- **Step 1 — Window and grey room.** Window, fixed-step loop, minimal Vulkan renderer, a code-generated grey room, free camera, frame time display. Owner check: fly around the test ground. Plan: `docs/plans/step-1-window-and-grey-room.md`. Status: planned, not started.
+- **Step 0 — Repository setup.** Workspace, conventions, documentation, CI on Windows and Linux. Owner check: CI is green. Status: done.
+- **Step 1 — Window and grey room.** Window, fixed-step loop, minimal Vulkan renderer, a code-generated grey room, free camera, frame time display. Owner check: fly around the test ground. Plan: `docs/plans/step-1-window-and-grey-room.md`. Status: built, awaiting owner check with `cargo run -p coriolis_client`.
 - **Step 2 — Local first-person movement.** Collisions, character controller (walk, sprint, crouch, prone, jump, basic vaulting up to 2 m), tuning values in a hot-reloadable data file. Owner check: walk the room and tune speeds without recompiling. Status: not started.
 - **Step 3 — Dedicated server and networking.** UDP protocol, authoritative fixed-rate server, prediction, interpolation, bad-connection simulator. Owner check: two clients see each other move with 150 ms simulated latency. Status: not started.
 - **Step 4 — Shooting and projectiles.** Server-simulated projectiles with drop and travel time, lag compensation, simple damage, tracers; "firing range" sample scene. Owner check: two clients shoot each other and hits are fair. Status: not started.

@@ -1,0 +1,51 @@
+//! Failures the renderer can report.
+
+use ash::vk;
+use thiserror::Error;
+
+/// Reason a rendering operation could not be carried out.
+#[derive(Debug, Error)]
+pub enum RenderError {
+    /// The Vulkan library is missing or unusable on this machine.
+    #[error("the Vulkan library could not be loaded: {0}")]
+    Loading(#[from] ash::LoadingError),
+    /// The graphics driver rejected a request.
+    #[error("the graphics driver reported an error: {0}")]
+    Vulkan(#[from] vk::Result),
+    /// The window did not give access to its native handles.
+    #[error("the window cannot be drawn to: {0}")]
+    WindowHandle(#[from] raw_window_handle::HandleError),
+    /// No graphics card offers what the renderer relies on.
+    #[error(
+        "no graphics card on this machine supports Vulkan 1.3 with dynamic rendering, \
+         32-bit depth and filtered sRGB textures"
+    )]
+    NoSuitableDevice,
+    /// Graphics memory could not be reserved or released.
+    #[error("graphics memory allocation failed: {0}")]
+    Allocation(#[from] gpu_allocator::AllocationError),
+    /// A previous failure left the graphics memory allocator unusable.
+    #[error("the graphics memory allocator is unusable after an earlier failure")]
+    AllocatorPoisoned,
+    /// Graphics memory that should be writable from the CPU is not.
+    #[error("graphics memory meant for uploads is not accessible from the CPU")]
+    MemoryNotMapped,
+    /// A shader embedded in the program is corrupt.
+    #[error("an embedded shader is not valid SPIR-V: {0}")]
+    Shader(#[source] std::io::Error),
+    /// The debug overlay could not be drawn.
+    #[error("the debug overlay failed: {0}")]
+    Overlay(#[from] egui_ash_renderer::RendererError),
+    /// A mesh or an image has no content to upload.
+    #[error("a mesh or an image with no content cannot be uploaded")]
+    EmptyResource,
+    /// A mesh or an image is larger than the graphics card can address.
+    #[error("a mesh or an image is too large for the graphics card")]
+    ResourceTooLarge,
+    /// The window started presenting in another colour format.
+    #[error("the colour format of the window changed while the program was running")]
+    ColorFormatChanged,
+    /// A handle does not belong to this renderer.
+    #[error("a mesh or texture handle does not belong to this renderer")]
+    UnknownHandle,
+}

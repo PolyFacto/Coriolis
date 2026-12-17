@@ -14,6 +14,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Shader compiler; keep in step with the Vulkan SDK used for development.
+  SLANG_VERSION: 2026.23.1
 
 jobs:
   check:
@@ -22,11 +24,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            slang_platform: windows-x86_64
+            slang_sha256: 76382805ade1a6569d86f75c37b1460d938967fa741ea5820e54152058ab06e5
+          - os: ubuntu-latest
+            slang_platform: linux-x86_64
+            slang_sha256: 2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea
     steps:
       - uses: actions/checkout@v7
       - name: Install toolchain
         run: rustup toolchain install
+      - name: Install the Slang shader compiler
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive="slang-${SLANG_VERSION}-${{ matrix.slang_platform }}.tar.gz"
+          curl --fail --location --silent --show-error --output "$archive" \
+            "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/$archive"
+          echo "${{ matrix.slang_sha256 }}  $archive" | sha256sum --check
+          mkdir slang
+          tar -xzf "$archive" -C slang
+          echo "SLANGC=${{ runner.temp }}/slang/bin/slangc" >> "$GITHUB_ENV"
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
