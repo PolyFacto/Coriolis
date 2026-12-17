@@ -1,12 +1,19 @@
-//! The grey test ground: a room, a staircase, a corridor and a firing lane.
+//! The grey test ground: a room, a staircase, a corridor, a firing lane and
+//! a movement course.
 //!
 //! Layout, seen from above with +Y pointing up the page: the room is centred
 //! on the origin; its north door opens on a corridor that leads to the firing
-//! lane, which runs north; its east door opens straight outside. A staircase
-//! along the west wall climbs to the terrace on top of the room.
+//! lane, which runs north; its east door opens straight outside, on the
+//! movement course. A staircase along the west wall climbs to the terrace on
+//! top of the room.
+//!
+//! The movement course, east of the room: straight ahead of the east door, a
+//! gentle ramp climbs to a platform with a steep ramp on its north side; to
+//! the north, two walls to climb; to the south, two low passages.
 
 use coriolis_core::math::{Aabb, Vec3, ViewAngles};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
+use coriolis_core::solid::{Heading, Solid, Wedge};
 
 /// Half the side of the room, inside the walls.
 const ROOM_HALF_SIZE: f32 = 5.0;
@@ -131,11 +138,54 @@ const GROUND_MARGIN: f32 = 30.0;
 /// Thickness of the ground.
 const GROUND_THICKNESS: f32 = 0.5;
 
-/// Eye height of a standing person.
-const EYE_HEIGHT: f32 = 1.7;
-
 /// Where the viewer starts on the floor of the room.
 const START_POSITION: (f32, f32) = (0.0, -3.5);
+
+/// Height below which whatever fell off the scene is lost.
+const FALL_LIMIT: f32 = -20.0;
+
+/// Thickness of the walls to climb, enough to stand on comfortably.
+const CLIMB_WALL_THICKNESS: f32 = 0.4;
+
+/// Length of each wall to climb.
+const CLIMB_WALL_LENGTH: f32 = 3.0;
+
+/// Where the south face of the walls to climb is, along Y.
+const CLIMB_WALLS_SOUTH: f32 = 4.0;
+
+/// West end along X and height of the wall that can be climbed.
+const CLIMBABLE_WALL: (f32, f32) = (8.0, 1.5);
+
+/// West end along X and height of the wall that is too tall to climb.
+const TOO_TALL_WALL: (f32, f32) = (12.0, 2.2);
+
+/// Width of a low passage, between its side walls.
+const PASSAGE_WIDTH: f32 = 1.2;
+
+/// South and north ends of the low passages, along Y.
+const PASSAGE_SPAN: (f32, f32) = (-6.0, -4.0);
+
+/// West inner side along X and headroom of the passage that takes crouching.
+const CROUCH_PASSAGE: (f32, f32) = (8.0, 1.3);
+
+/// West inner side along X and headroom of the passage that takes going
+/// prone.
+const PRONE_PASSAGE: (f32, f32) = (11.0, 0.7);
+
+/// West side of the platform the ramps lead to, along X.
+const PLATFORM_WEST: f32 = 16.0;
+
+/// Half the side of the platform; it is centred on the east door's axis.
+const PLATFORM_HALF_SIZE: f32 = 1.0;
+
+/// Height of the platform.
+const PLATFORM_HEIGHT: f32 = 1.5;
+
+/// Slope of the ramp that can be walked up, in radians.
+const GENTLE_RAMP_SLOPE: f32 = 20.0_f32.to_radians();
+
+/// Slope of the ramp that is too steep to stand on, in radians.
+const STEEP_RAMP_SLOPE: f32 = 55.0_f32.to_radians();
 
 /// What a block of the test ground stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,11 +204,13 @@ pub enum BlockKind {
     Marker,
     /// A person-sized silhouette, to judge scale and distance.
     Silhouette,
+    /// A ramp.
+    Ramp,
 }
 
 impl BlockKind {
     /// Every kind of block, in a fixed order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Ground,
         Self::Structure,
         Self::Stair,
@@ -166,24 +218,25 @@ impl BlockKind {
         Self::UntexturedCrate,
         Self::Marker,
         Self::Silhouette,
+        Self::Ramp,
     ];
 }
 
-/// One solid box of the test ground.
+/// One solid piece of the test ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Block {
     /// What the block stands for.
     pub kind: BlockKind,
     /// The volume the block fills.
-    pub bounds: Aabb,
+    pub solid: Solid,
 }
 
-/// A place to look at the scene from.
+/// A place to stand in the scene.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewPoint {
-    /// Position of the eye.
+pub struct StartPoint {
+    /// Where the feet are, on the floor.
     pub position: Vec3,
-    /// Direction the eye looks in.
+    /// Direction to look in.
     pub angles: ViewAngles,
 }
 
@@ -205,23 +258,38 @@ impl TestGround {
         ground.add_crates();
         ground.add_corridor();
         ground.add_firing_lane();
+        ground.add_climb_walls();
+        ground.add_low_passages();
+        ground.add_ramps();
         ground
     }
 
-    /// Every solid box of the scene.
+    /// Every solid piece of the scene.
     #[must_use]
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
 
-    /// Where the viewer starts: standing in the room, facing the north door,
-    /// with the corridor and the firing lane straight ahead.
+    /// Every volume to collide against.
+    pub fn solids(&self) -> impl Iterator<Item = Solid> {
+        self.blocks.iter().map(|block| block.solid)
+    }
+
+    /// Where a character starts: standing in the room, facing the north
+    /// door, with the corridor and the firing lane straight ahead.
     #[must_use]
-    pub fn start(&self) -> ViewPoint {
-        ViewPoint {
-            position: Vec3::new(START_POSITION.0, START_POSITION.1, EYE_HEIGHT),
+    pub fn start(&self) -> StartPoint {
+        StartPoint {
+            position: Vec3::new(START_POSITION.0, START_POSITION.1, 0.0),
             angles: ViewAngles::default(),
         }
+    }
+
+    /// Height below which whatever fell off the scene is lost and should be
+    /// put back at the start.
+    #[must_use]
+    pub fn fall_limit(&self) -> f32 {
+        FALL_LIMIT
     }
 
     /// Builds one mesh out of every block of the given kind.
@@ -232,7 +300,7 @@ impl TestGround {
     pub fn mesh_of(&self, kind: BlockKind) -> Result<Mesh, MeshTooLarge> {
         let mut mesh = Mesh::default();
         for block in self.blocks.iter().filter(|block| block.kind == kind) {
-            mesh.push_box(block.bounds)?;
+            mesh.push_solid(block.solid)?;
         }
         Ok(mesh)
     }
@@ -240,7 +308,14 @@ impl TestGround {
     fn add(&mut self, kind: BlockKind, a: Vec3, b: Vec3) {
         self.blocks.push(Block {
             kind,
-            bounds: Aabb::from_corners(a, b),
+            solid: Solid::Box(Aabb::from_corners(a, b)),
+        });
+    }
+
+    fn add_ramp(&mut self, a: Vec3, b: Vec3, rise: Heading) {
+        self.blocks.push(Block {
+            kind: BlockKind::Ramp,
+            solid: Solid::Wedge(Wedge::new(Aabb::from_corners(a, b), rise)),
         });
     }
 
@@ -462,6 +537,72 @@ impl TestGround {
     }
 }
 
+impl TestGround {
+    /// Two outdoor walls north of the east door: one that can be climbed and
+    /// one just too tall for it.
+    fn add_climb_walls(&mut self) {
+        for (west, height) in [CLIMBABLE_WALL, TOO_TALL_WALL] {
+            self.add(
+                BlockKind::Structure,
+                Vec3::new(west, CLIMB_WALLS_SOUTH, 0.0),
+                Vec3::new(
+                    west + CLIMB_WALL_LENGTH,
+                    CLIMB_WALLS_SOUTH + CLIMB_WALL_THICKNESS,
+                    height,
+                ),
+            );
+        }
+    }
+
+    /// Two covered passages south of the east door, running north to south:
+    /// one that takes crouching and one that takes going prone.
+    fn add_low_passages(&mut self) {
+        let (south, north) = PASSAGE_SPAN;
+        for (west, headroom) in [CROUCH_PASSAGE, PRONE_PASSAGE] {
+            let east = west + PASSAGE_WIDTH;
+            for (from, to) in [(west - WALL_THICKNESS, west), (east, east + WALL_THICKNESS)] {
+                self.add(
+                    BlockKind::Structure,
+                    Vec3::new(from, south, 0.0),
+                    Vec3::new(to, north, headroom),
+                );
+            }
+            self.add(
+                BlockKind::Structure,
+                Vec3::new(west - WALL_THICKNESS, south, headroom),
+                Vec3::new(east + WALL_THICKNESS, north, headroom + SLAB_THICKNESS),
+            );
+        }
+    }
+
+    /// A platform straight east of the east door, with a gentle ramp up its
+    /// west side and a steep one down its north side.
+    fn add_ramps(&mut self) {
+        let half = PLATFORM_HALF_SIZE;
+        let east = PLATFORM_WEST + 2.0 * half;
+        self.add(
+            BlockKind::Structure,
+            Vec3::new(PLATFORM_WEST, -half, 0.0),
+            Vec3::new(east, half, PLATFORM_HEIGHT),
+        );
+        self.add_ramp(
+            Vec3::new(PLATFORM_WEST - ramp_run(GENTLE_RAMP_SLOPE), -half, 0.0),
+            Vec3::new(PLATFORM_WEST, half, PLATFORM_HEIGHT),
+            Heading::East,
+        );
+        self.add_ramp(
+            Vec3::new(PLATFORM_WEST, half, 0.0),
+            Vec3::new(east, half + ramp_run(STEEP_RAMP_SLOPE), PLATFORM_HEIGHT),
+            Heading::South,
+        );
+    }
+}
+
+/// Horizontal length of a ramp of the given slope that reaches the platform.
+fn ramp_run(slope: f32) -> f32 {
+    PLATFORM_HEIGHT / slope.tan()
+}
+
 /// Where the corridor opens on the outside, along Y.
 fn corridor_end() -> f32 {
     ROOM_HALF_SIZE + WALL_THICKNESS + CORRIDOR_LENGTH
@@ -489,14 +630,14 @@ mod tests {
             .blocks()
             .iter()
             .filter(|block| block.kind == kind)
-            .map(|block| block.bounds)
+            .map(|block| block.solid.bounds())
             .collect()
     }
 
     #[test]
     fn every_block_has_a_volume() {
         for block in TestGround::generate().blocks() {
-            assert!(block.bounds.size().min_element() > 0.0, "{block:?}");
+            assert!(block.solid.bounds().size().min_element() > 0.0, "{block:?}");
         }
     }
 
@@ -507,7 +648,7 @@ mod tests {
         for (index, first) in blocks.iter().enumerate() {
             for second in &blocks[index + 1..] {
                 assert!(
-                    !first.bounds.overlaps(second.bounds),
+                    !first.solid.bounds().overlaps(second.solid.bounds()),
                     "{first:?} overlaps {second:?}"
                 );
             }
@@ -518,10 +659,11 @@ mod tests {
     fn nothing_but_the_ground_sinks_below_the_floor() {
         let ground = TestGround::generate();
         for block in ground.blocks() {
+            let bounds = block.solid.bounds();
             if block.kind == BlockKind::Ground {
-                assert!(block.bounds.max().z.abs() < TOLERANCE);
+                assert!(bounds.max().z.abs() < TOLERANCE);
             } else {
-                assert!(block.bounds.min().z >= 0.0, "{block:?}");
+                assert!(bounds.min().z >= 0.0, "{block:?}");
             }
         }
     }
@@ -566,13 +708,20 @@ mod tests {
     }
 
     #[test]
-    fn the_viewer_starts_inside_the_room_clear_of_any_block() {
+    fn the_character_starts_on_the_floor_of_the_room_clear_of_any_block() {
+        const PERSON_HALF_WIDTH: f32 = 0.5;
+        const PERSON_HEIGHT: f32 = 2.0;
         let ground = TestGround::generate();
         let start = ground.start().position;
         assert!(start.x.abs() < ROOM_HALF_SIZE && start.y.abs() < ROOM_HALF_SIZE);
-        let eye = Aabb::from_corners(start - Vec3::splat(0.1), start + Vec3::splat(0.1));
+        assert!(start.z.abs() < TOLERANCE);
+        assert!(ground.fall_limit() < -GROUND_THICKNESS);
+        let person = Aabb::from_corners(
+            start - Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, 0.0),
+            start + Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, PERSON_HEIGHT),
+        );
         for block in ground.blocks() {
-            assert!(!block.bounds.overlaps(eye), "{block:?}");
+            assert!(!block.solid.bounds().overlaps(person), "{block:?}");
         }
     }
 
@@ -581,10 +730,65 @@ mod tests {
         let ground = TestGround::generate();
         for kind in BlockKind::ALL {
             let mesh = ground.mesh_of(kind).unwrap();
-            assert_eq!(
-                mesh.vertices().len(),
-                blocks_of(&ground, kind).len() * BOX_VERTEX_COUNT
-            );
+            let is_made_of_boxes = kind != BlockKind::Ramp;
+            assert!(!mesh.is_empty());
+            if is_made_of_boxes {
+                assert_eq!(
+                    mesh.vertices().len(),
+                    blocks_of(&ground, kind).len() * BOX_VERTEX_COUNT
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_movement_course_has_the_heights_and_slopes_it_is_built_for() {
+        let ground = TestGround::generate();
+        let ramps: Vec<Wedge> = ground
+            .blocks()
+            .iter()
+            .filter_map(|block| match block.solid {
+                Solid::Wedge(wedge) => Some(wedge),
+                Solid::Box(_) => None,
+            })
+            .collect();
+        let slopes: Vec<f32> = ramps
+            .iter()
+            .map(|ramp| (ramp.height() / ramp.run()).atan().to_degrees())
+            .collect();
+        assert_eq!(slopes.len(), 2);
+        assert!((slopes[0] - 20.0).abs() < 0.01 && (slopes[1] - 55.0).abs() < 0.01);
+
+        let structure_tops = |x: f32, y: f32| -> Vec<f32> {
+            blocks_of(&ground, BlockKind::Structure)
+                .into_iter()
+                .filter(|bounds| {
+                    bounds.min().x <= x
+                        && x <= bounds.max().x
+                        && bounds.min().y <= y
+                        && y <= bounds.max().y
+                })
+                .map(|bounds| bounds.max().z)
+                .collect()
+        };
+        let wall_y = CLIMB_WALLS_SOUTH + CLIMB_WALL_THICKNESS / 2.0;
+        assert_eq!(structure_tops(CLIMBABLE_WALL.0 + 1.0, wall_y), [1.5]);
+        assert_eq!(structure_tops(TOO_TALL_WALL.0 + 1.0, wall_y), [2.2]);
+        let passage_y = f32::midpoint(PASSAGE_SPAN.0, PASSAGE_SPAN.1);
+        let headroom = |west: f32| {
+            blocks_of(&ground, BlockKind::Structure)
+                .into_iter()
+                .filter(|bounds| {
+                    let x = west + PASSAGE_WIDTH / 2.0;
+                    bounds.min().x <= x
+                        && x <= bounds.max().x
+                        && bounds.min().y <= passage_y
+                        && passage_y <= bounds.max().y
+                })
+                .map(|bounds| bounds.min().z)
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!((headroom(CROUCH_PASSAGE.0) - 1.3).abs() < TOLERANCE);
+        assert!((headroom(PRONE_PASSAGE.0) - 0.7).abs() < TOLERANCE);
     }
 }

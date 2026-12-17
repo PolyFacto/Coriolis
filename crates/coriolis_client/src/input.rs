@@ -1,72 +1,117 @@
-//! Keyboard state turned into what the user asks of the camera.
+//! Keyboard and mouse turned into what the user asks of the character or of
+//! the free camera.
 
 use std::collections::HashSet;
 
+use coriolis_core::math::ViewAngles;
+use coriolis_sim::character::MovementIntent;
 use winit::keyboard::KeyCode;
 
 use crate::free_camera::CameraIntent;
 
-/// Something the user can ask of the camera by holding a key.
+/// Something the user can ask for with a key. The character and the free
+/// camera share keys, so an action is named after what the character does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Action {
     Forward,
     Backward,
     Left,
     Right,
-    Up,
-    Down,
-    Fast,
+    /// Jump or vault; the free camera flies up.
+    Jump,
+    /// The free camera flies down.
+    Descend,
+    /// Sprint; the free camera flies faster.
+    Sprint,
+    Crouch,
+    Prone,
 }
 
 /// The action a key triggers, if any.
 ///
-/// Keys are identified by their position on the keyboard, so the movement
-/// keys sit under the same fingers on every layout: W, A, S, D on a QWERTY
-/// keyboard are Z, Q, S, D on an AZERTY one.
+/// Keys are identified by their position on the keyboard, so they sit under
+/// the same fingers on every layout: W, A, S, D on a QWERTY keyboard are
+/// Z, Q, S, D on an AZERTY one.
 fn action_of(key: KeyCode) -> Option<Action> {
     match key {
         KeyCode::KeyW => Some(Action::Forward),
         KeyCode::KeyS => Some(Action::Backward),
         KeyCode::KeyA => Some(Action::Left),
         KeyCode::KeyD => Some(Action::Right),
-        KeyCode::Space => Some(Action::Up),
-        KeyCode::ControlLeft => Some(Action::Down),
-        KeyCode::ShiftLeft => Some(Action::Fast),
+        KeyCode::Space => Some(Action::Jump),
+        KeyCode::ControlLeft => Some(Action::Descend),
+        KeyCode::ShiftLeft => Some(Action::Sprint),
+        KeyCode::KeyC => Some(Action::Crouch),
+        KeyCode::KeyX => Some(Action::Prone),
         _ => None,
     }
 }
 
-/// The actions currently held down.
+/// The view turned by a mouse movement: right turns right, down looks down.
+pub(crate) fn turned_by_mouse(
+    view: ViewAngles,
+    (mouse_delta_x, mouse_delta_y): (f32, f32),
+    sensitivity: f32,
+) -> ViewAngles {
+    view.turned(-mouse_delta_x * sensitivity, -mouse_delta_y * sensitivity)
+}
+
+/// The actions currently held down, and those that went down since the
+/// simulation last asked.
 #[derive(Debug, Default)]
 pub(crate) struct InputState {
     held: HashSet<Action>,
+    pressed: HashSet<Action>,
 }
 
 impl InputState {
-    /// Records that a key went down or up.
+    /// Records that a key went down or up. A key that repeats while held
+    /// counts as one press.
     pub(crate) fn set_key(&mut self, key: KeyCode, is_pressed: bool) {
         let Some(action) = action_of(key) else {
             return;
         };
-        if is_pressed {
-            self.held.insert(action);
-        } else {
+        if !is_pressed {
             self.held.remove(&action);
+        } else if self.held.insert(action) {
+            self.pressed.insert(action);
         }
     }
 
     /// Forgets every held key, as when the window loses focus.
     pub(crate) fn release_all(&mut self) {
         self.held.clear();
+        self.pressed.clear();
     }
 
-    /// What the held keys ask of the camera.
-    pub(crate) fn intent(&self) -> CameraIntent {
+    /// Forgets the keys that went down, so that they do not act later.
+    pub(crate) fn forget_presses(&mut self) {
+        self.pressed.clear();
+    }
+
+    /// What the held keys ask of the free camera.
+    pub(crate) fn camera_intent(&self) -> CameraIntent {
         CameraIntent {
             forward: self.axis(Action::Forward, Action::Backward),
             right: self.axis(Action::Right, Action::Left),
-            up: self.axis(Action::Up, Action::Down),
-            fast: self.held.contains(&Action::Fast),
+            up: self.axis(Action::Jump, Action::Descend),
+            fast: self.held.contains(&Action::Sprint),
+        }
+    }
+
+    /// What the keys ask of the character for one simulation step, looking
+    /// along `view`. A key press is handed out once: the next step does not
+    /// see it again.
+    pub(crate) fn movement_intent(&mut self, view: ViewAngles) -> MovementIntent {
+        let pressed = std::mem::take(&mut self.pressed);
+        MovementIntent {
+            forward: self.axis(Action::Forward, Action::Backward),
+            right: self.axis(Action::Right, Action::Left),
+            sprint: self.held.contains(&Action::Sprint),
+            jump: pressed.contains(&Action::Jump),
+            toggle_crouch: pressed.contains(&Action::Crouch),
+            toggle_prone: pressed.contains(&Action::Prone),
+            view,
         }
     }
 
@@ -79,15 +124,24 @@ impl InputState {
 
 #[cfg(test)]
 mod tests {
+    use coriolis_core::math::{WORLD_RIGHT, WORLD_UP};
+
     use super::*;
+
+    const SENSITIVITY: f32 = 0.002;
 
     #[test]
     fn no_key_asks_for_nothing() {
-        assert_eq!(InputState::default().intent(), CameraIntent::default());
+        let mut input = InputState::default();
+        assert_eq!(input.camera_intent(), CameraIntent::default());
+        assert_eq!(
+            input.movement_intent(ViewAngles::default()),
+            MovementIntent::default()
+        );
     }
 
     #[test]
-    fn held_keys_become_an_intent() {
+    fn held_keys_become_a_camera_intent() {
         let mut input = InputState::default();
         input.set_key(KeyCode::KeyW, true);
         input.set_key(KeyCode::KeyA, true);
@@ -95,7 +149,7 @@ mod tests {
         input.set_key(KeyCode::ShiftLeft, true);
         input.set_key(KeyCode::KeyP, true);
         assert_eq!(
-            input.intent(),
+            input.camera_intent(),
             CameraIntent {
                 forward: 1.0,
                 right: -1.0,
@@ -106,20 +160,73 @@ mod tests {
     }
 
     #[test]
+    fn held_keys_become_a_movement_intent() {
+        let mut input = InputState::default();
+        input.set_key(KeyCode::KeyS, true);
+        input.set_key(KeyCode::KeyD, true);
+        input.set_key(KeyCode::ShiftLeft, true);
+        let intent = input.movement_intent(ViewAngles::default());
+        assert_eq!(
+            intent,
+            MovementIntent {
+                forward: -1.0,
+                right: 1.0,
+                sprint: true,
+                ..MovementIntent::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_press_acts_on_one_step_only_even_when_the_key_repeats() {
+        let mut input = InputState::default();
+        input.set_key(KeyCode::Space, true);
+        input.set_key(KeyCode::KeyC, true);
+        input.set_key(KeyCode::KeyX, true);
+        let first = input.movement_intent(ViewAngles::default());
+        assert!(first.jump && first.toggle_crouch && first.toggle_prone);
+
+        input.set_key(KeyCode::Space, true);
+        let second = input.movement_intent(ViewAngles::default());
+        assert!(!second.jump && !second.toggle_crouch && !second.toggle_prone);
+
+        input.set_key(KeyCode::Space, false);
+        input.set_key(KeyCode::Space, true);
+        assert!(input.movement_intent(ViewAngles::default()).jump);
+    }
+
+    #[test]
+    fn forgotten_presses_do_not_act_later() {
+        let mut input = InputState::default();
+        input.set_key(KeyCode::Space, true);
+        input.forget_presses();
+        assert!(!input.movement_intent(ViewAngles::default()).jump);
+    }
+
+    #[test]
     fn opposite_keys_cancel_out_and_released_keys_stop() {
         let mut input = InputState::default();
         input.set_key(KeyCode::KeyW, true);
         input.set_key(KeyCode::KeyS, true);
         input.set_key(KeyCode::Space, true);
         input.set_key(KeyCode::Space, false);
-        assert_eq!(input.intent(), CameraIntent::default());
+        assert_eq!(input.camera_intent(), CameraIntent::default());
     }
 
     #[test]
     fn losing_focus_releases_every_key() {
         let mut input = InputState::default();
         input.set_key(KeyCode::KeyD, true);
+        input.set_key(KeyCode::Space, true);
         input.release_all();
-        assert_eq!(input.intent(), CameraIntent::default());
+        assert_eq!(input.camera_intent(), CameraIntent::default());
+        assert!(!input.movement_intent(ViewAngles::default()).jump);
+    }
+
+    #[test]
+    fn moving_the_mouse_right_and_down_turns_right_and_down() {
+        let view = turned_by_mouse(ViewAngles::default(), (100.0, 100.0), SENSITIVITY);
+        assert!(view.forward().dot(WORLD_RIGHT) > 0.0);
+        assert!(view.forward().dot(WORLD_UP) < 0.0);
     }
 }

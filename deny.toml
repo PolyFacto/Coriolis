@@ -26,6 +26,13 @@ unused-allowed-license = "allow"
 crate = "epaint_default_fonts"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 
+# Watches data files for hot reload. CC0 is a public-domain dedication with
+# no obligation; the exception stays limited to this package so that any
+# other CC0 package is still looked at.
+[[licenses.exceptions]]
+crate = "notify"
+allow = ["CC0-1.0"]
+
 [licenses.private]
 ignore = true
 

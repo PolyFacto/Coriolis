@@ -53,6 +53,47 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  benchmark:
+    name: Benchmark regression
+    # Both measurements are taken on the same machine in the same job, so
+    # that they can be compared: the base branch first, then the change.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      BASE_REF: ${{ github.base_ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # Slowdown below which a difference is put down to noise.
+      NOISE_THRESHOLD: "0.15"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install toolchain
+        run: rustup toolchain install
+      - name: Measure the base branch
+        shell: bash
+        run: |
+          git checkout --quiet "origin/$BASE_REF"
+          if [ -f crates/coriolis_sim/benches/character_step.rs ]; then
+            cargo bench --locked -p coriolis_sim --bench character_step -- --save-baseline base
+            echo "HAS_BASELINE=true" >> "$GITHUB_ENV"
+          fi
+          git checkout --quiet "$HEAD_SHA"
+      - name: Measure the change
+        shell: bash
+        run: |
+          if [ "$HAS_BASELINE" != "true" ]; then
+            echo "The base branch has no benchmark yet: nothing to compare with."
+            cargo bench --locked -p coriolis_sim --bench character_step
+            exit 0
+          fi
+          cargo bench --locked -p coriolis_sim --bench character_step -- \
+            --baseline base --noise-threshold "$NOISE_THRESHOLD" | tee benchmark.txt
+          if grep --quiet "Performance has regressed" benchmark.txt; then
+            echo "::error::A benchmark is slower than on the base branch; see the log above."
+            exit 1
+          fi
+
   deny:
     name: Dependency audit
     runs-on: ubuntu-latest

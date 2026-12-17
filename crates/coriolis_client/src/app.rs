@@ -3,10 +3,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use coriolis_core::data::{DataError, Record, WatchedRecord, parse_record};
+use coriolis_core::math::Vec3;
 use coriolis_core::mesh::MeshTooLarge;
+use coriolis_physics::{PhysicsError, StaticCollisionWorld};
 use coriolis_render::{Camera, DebugOverlay, DrawItem, Frame, RenderError, Renderer, SurfaceSize};
 use coriolis_samples::TestGround;
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock};
+use coriolis_sim::character::MovementIntent;
+use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, MovementTuning};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -15,10 +19,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-use crate::debug_panel::{self, FrameStats, PanelInfo};
+use crate::debug_draw::capsule_lines;
+use crate::debug_panel::{self, DataFile, FrameStats, PanelInfo};
 use crate::free_camera::FreeCamera;
 use crate::input::InputState;
+use crate::player::Player;
 use crate::scene::{self, LIGHTING};
+use crate::settings::ClientSettings;
 
 /// Title of the client window.
 const WINDOW_TITLE: &str = "Coriolis";
@@ -28,6 +35,33 @@ const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 
 /// Vertical field of view of the camera, in radians.
 const VERTICAL_FOV: f32 = 60.0_f32.to_radians();
+
+/// The movement values, relative to the directory the client is started in.
+const MOVEMENT_FILE: &str = "data/movement.ron";
+
+/// The movement values as they were when the client was built, used when
+/// the file cannot be.
+pub(crate) const BUILT_IN_MOVEMENT: &str = include_str!("../../../data/movement.ron");
+
+/// The client settings, relative to the directory the client is started in.
+const SETTINGS_FILE: &str = "data/client.ron";
+
+/// The client settings as they were when the client was built, used when
+/// the file cannot be.
+pub(crate) const BUILT_IN_SETTINGS: &str = include_str!("../../../data/client.ron");
+
+/// Colour of the character's volume seen from the free camera, a bright
+/// green that stands out against the test ground.
+const CHARACTER_VOLUME_COLOR: Vec3 = Vec3::new(0.2, 1.0, 0.3);
+
+/// What the keys and the mouse drive, and where the scene is seen from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewMode {
+    /// The character, seen through its eyes.
+    Character,
+    /// A camera that flies freely; the character stays where it was left.
+    FreeCamera,
+}
 
 /// Reason the client stopped.
 #[derive(Debug, Error)]
@@ -44,6 +78,36 @@ pub(crate) enum ClientError {
     /// The test ground could not be turned into meshes.
     #[error("the test ground could not be built: {0}")]
     Mesh(#[from] MeshTooLarge),
+    /// The test ground could not be turned into collision volumes.
+    #[error("the collisions of the test ground could not be built: {0}")]
+    Physics(#[from] PhysicsError),
+    /// The copy of a data file built into the client is unusable.
+    #[error("the built-in copy of {file} is unusable: {error}")]
+    BuiltInData {
+        /// The data file.
+        file: &'static str,
+        /// What is wrong with its built-in copy.
+        error: DataError,
+    },
+}
+
+/// Reads a data file and keeps in step with it. Its built-in copy is used
+/// for as long as the file itself cannot be.
+fn watch_data_file<T: Record>(
+    file: &'static str,
+    built_in: &str,
+) -> Result<WatchedRecord<T>, ClientError> {
+    let fallback =
+        parse_record(built_in).map_err(|error| ClientError::BuiltInData { file, error })?;
+    let record = WatchedRecord::open(file, fallback);
+    let status = record.status();
+    if let Some(error) = &status.last_error {
+        tracing::warn!("{file} is not in use, built-in values are: {error}");
+    }
+    if let Some(error) = &status.watch_error {
+        tracing::warn!("changes to {file} will not be noticed: {error}");
+    }
+    Ok(record)
 }
 
 /// Opens the client window and runs until the user closes it.
@@ -133,7 +197,14 @@ struct Session {
     renderer: Renderer,
     overlay_input: egui_winit::State,
     items: Vec<DrawItem>,
+    world: StaticCollisionWorld,
+    /// Height under which the character has fallen out of the test ground.
+    fall_limit: f32,
+    movement: WatchedRecord<MovementTuning>,
+    settings: WatchedRecord<ClientSettings>,
+    player: Player,
     camera: FreeCamera,
+    view_mode: ViewMode,
     input: InputState,
     /// Whether the mouse currently turns the view.
     is_looking: bool,
@@ -153,6 +224,11 @@ impl Session {
         let mut renderer = Renderer::new(Arc::clone(&window), surface_size(window.inner_size()))?;
         let ground = TestGround::generate();
         let items = scene::upload_test_ground(&mut renderer, &ground)?;
+        let world = StaticCollisionWorld::new(ground.solids())?;
+        let movement = watch_data_file::<MovementTuning>(MOVEMENT_FILE, BUILT_IN_MOVEMENT)?;
+        let settings = watch_data_file(SETTINGS_FILE, BUILT_IN_SETTINGS)?;
+        let player = Player::new(ground.start(), movement.value());
+        let camera = FreeCamera::new(player.eye_at(1.0), player.view());
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -172,7 +248,13 @@ impl Session {
             renderer,
             overlay_input,
             items,
-            camera: FreeCamera::new(ground.start()),
+            world,
+            fall_limit: ground.fall_limit(),
+            movement,
+            settings,
+            player,
+            camera,
+            view_mode: ViewMode::Character,
             input: InputState::default(),
             is_looking: false,
             clock: FixedStepClock::new(DEFAULT_STEPS_PER_SECOND),
@@ -198,6 +280,13 @@ impl Session {
                     if key == KeyCode::Escape && is_pressed {
                         return Ok(Flow::Quit);
                     }
+                    if is_pressed && !event.repeat && !overlay_response.consumed {
+                        match key {
+                            KeyCode::F1 => self.toggle_view_mode(),
+                            KeyCode::F2 => self.player.return_to_start(self.movement.value()),
+                            _ => {}
+                        }
+                    }
                     // Releases always go through, so a key cannot stay held
                     // because the overlay took the keyboard meanwhile.
                     if !(is_pressed && overlay_response.consumed) {
@@ -220,12 +309,64 @@ impl Session {
     }
 
     fn handle_mouse_motion(&mut self, (delta_x, delta_y): (f64, f64)) {
-        if self.is_looking {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "mouse movements are small numbers of counts"
-            )]
-            self.camera.look(delta_x as f32, delta_y as f32);
+        if !self.is_looking {
+            return;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "mouse movements are small numbers of counts"
+        )]
+        let delta = (delta_x as f32, delta_y as f32);
+        let sensitivity = self.settings.value().mouse_sensitivity;
+        match self.view_mode {
+            ViewMode::Character => self.player.look(delta, sensitivity),
+            ViewMode::FreeCamera => self.camera.look(delta, sensitivity),
+        }
+    }
+
+    /// Switches between the character and the free camera, which starts
+    /// from the character's eyes.
+    fn toggle_view_mode(&mut self) {
+        self.view_mode = match self.view_mode {
+            ViewMode::Character => {
+                self.camera = FreeCamera::new(self.player.eye_at(1.0), self.player.view());
+                ViewMode::FreeCamera
+            }
+            ViewMode::FreeCamera => ViewMode::Character,
+        };
+        self.input.forget_presses();
+    }
+
+    /// Runs one simulation step: data files are applied first, so values
+    /// never change during a step.
+    fn step_simulation(&mut self) {
+        self.movement.poll();
+        self.settings.poll();
+        let (tuning, settings) = (self.movement.value(), self.settings.value());
+        let intent = match self.view_mode {
+            ViewMode::Character => self.input.movement_intent(self.player.view()),
+            ViewMode::FreeCamera => {
+                self.camera.step(
+                    self.input.camera_intent(),
+                    &settings.free_camera,
+                    self.clock.step(),
+                );
+                self.input.forget_presses();
+                MovementIntent {
+                    view: self.player.view(),
+                    ..MovementIntent::default()
+                }
+            }
+        };
+        self.player.step(
+            &intent,
+            tuning,
+            &self.world,
+            self.clock.step().as_secs_f32(),
+            settings.view.step_smoothing_time,
+        );
+        if self.player.is_below(self.fall_limit) {
+            self.player.return_to_start(tuning);
         }
     }
 
@@ -258,15 +399,44 @@ impl Session {
 
         let advance = self.clock.advance(frame_time);
         for _ in 0..advance.steps {
-            self.camera.step(self.input.intent(), self.clock.step());
+            self.step_simulation();
         }
-        let camera_position = self.camera.position_at(advance.interpolation);
+        let tuning = self.movement.value();
+        let (camera_position, view, lines) = match self.view_mode {
+            ViewMode::Character => (
+                self.player.eye_at(advance.interpolation),
+                self.player.view(),
+                Vec::new(),
+            ),
+            ViewMode::FreeCamera => (
+                self.camera.position_at(advance.interpolation),
+                self.camera.angles(),
+                capsule_lines(
+                    self.player.state().capsule(tuning),
+                    self.player.bottom_at(advance.interpolation),
+                    CHARACTER_VOLUME_COLOR,
+                ),
+            ),
+        };
 
         let size = self.window.inner_size();
         let info = PanelInfo {
             steps_per_second: DEFAULT_STEPS_PER_SECOND.get(),
             camera_position,
             resolution: (size.width, size.height),
+            view_mode: self.view_mode,
+            character: self.player.state(),
+            tuning,
+            movement_file: DataFile {
+                title: "Movement values",
+                path: MOVEMENT_FILE,
+                status: self.movement.status(),
+            },
+            settings_file: DataFile {
+                title: "Client settings",
+                path: SETTINGS_FILE,
+                status: self.settings.status(),
+            },
         };
         let overlay_context = self.overlay_input.egui_ctx().clone();
         let overlay_output =
@@ -279,11 +449,12 @@ impl Session {
         self.renderer.draw(Frame {
             camera: Camera {
                 position: camera_position,
-                forward: self.camera.angles().forward(),
+                forward: view.forward(),
                 vertical_fov: VERTICAL_FOV,
             },
             lighting: LIGHTING,
             items: &self.items,
+            lines: &lines,
             overlay: Some(DebugOverlay {
                 primitives: overlay_context
                     .tessellate(overlay_output.shapes, overlay_output.pixels_per_point),

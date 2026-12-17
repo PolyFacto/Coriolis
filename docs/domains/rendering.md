@@ -25,6 +25,7 @@ Everything drawn on screen, and the performance budget it must fit in.
 - Shaders are compiled when the renderer crate is built and embedded in the program.
 - Shaders are written in Slang and compiled to SPIR-V with the `slangc` tool.
 - A clearly visible default texture is used for any mesh without one.
+- The renderer draws debug lines of a plain colour, one pixel wide, hidden by what stands in front of them; at most 8192 per frame. The client uses them for the character's volume seen from the free camera; later debug drawing reuses them.
 - Lighting is fully dynamic; nothing is baked. Time and weather are dictated by the server so all players see the same thing.
 - ORM is packed as occlusion (R), roughness (G), metallic (B). Normal maps use the OpenGL convention, as Blender and glTF do; import has an option to flip the green channel.
 - One standard material first, with tiling, triplanar projection, parallax occlusion mapping, vertex-painted blending, and wetness and snow layers driven by weather. A node-based shader editor comes later.
@@ -56,4 +57,4 @@ Everything drawn on screen, and the performance budget it must fit in.
 
 ## Status
 
-Step 1 built in `coriolis_render`: window surface, swapchain that follows resizes and minimising, one mesh pipeline lit by a sun and an ambient light without shadows, textures with mip levels and anisotropic filtering, the missing-texture fallback, and the `egui` debug overlay. Everything else above is still to come.
+Step 1 built in `coriolis_render`: window surface, swapchain that follows resizes and minimising, one mesh pipeline lit by a sun and an ambient light without shadows, textures with mip levels and anisotropic filtering, the missing-texture fallback, and the `egui` debug overlay. Step 2 added debug lines. Everything else above is still to come.

@@ -18,6 +18,10 @@ Conventions and foundations every other domain builds on.
 - The server is authoritative and sends snapshots; bit-exact determinism between machines is not required.
 - Tuning data lives in typed RON files that can reference each other, hot-reload, and are edited through forms in the editor. The engine provides the mechanism; a game defines its own record types.
 - Until the editor exists, a tuning file is edited as text. Saving it applies the values in under a second, between two simulation steps. A syntax error or an out-of-range value keeps the previous values and is shown in the debug panel; a bad file never crashes a program.
+- The mechanism is `coriolis_core::data`: a record type says how its values are checked, `WatchedRecord` keeps one in step with its file and reports when it was last applied and what is wrong with it. Errors name the line. Files live in `data/` and are read relative to the directory a program is started in; the client embeds a copy of each file as it was when built and uses it while the file itself cannot be.
+- Simulation tuning and client settings are separate files: `data/movement.ron` (record type in `coriolis_sim`, shared with the server later) and `data/client.ron` (record type in the client).
+- Scenery is described by `coriolis_core::solid`: boxes and wedges, a wedge being a box cut along its diagonal to make a ramp. Meshes and collision volumes are both built from them.
+- Benchmarks use `criterion` and live next to the code they measure. The first one measures one character step. On pull requests CI compares them with the base branch, measured in the same job, and fails on a slowdown beyond a 15 % noise threshold.
 - The ECS is built in step 3, when several characters exist. Step 2 has a single character and does without it.
 - A single surface-type system (plasterboard, wood, concrete, glass, grass, ...) drives bullet penetration, footstep sounds, impact effects, decals, acoustic occlusion and thermal signature. It is assigned once per material.
 - Approved dependencies: `ash`, `winit`, `egui`, `rapier3d`, Steam Audio bindings, Opus bindings, Steamworks bindings, `glam`, `serde`, `ron`, `tracing`, `notify`, `criterion`, `cosmic-text`, `ash-window`, `raw-window-handle`, `gpu-allocator`, `bytemuck`, `thiserror`, `egui-winit`, `egui-ash-renderer`, `tracing-subscriber`. Anything else needs the owner's agreement.
@@ -30,10 +34,10 @@ Conventions and foundations every other domain builds on.
 
 - ECS storage layout and the exact replay mechanism.
 - Job system and multithreading model.
-- Debug tooling: console, debug drawing. The free camera and the on-screen statistics panel exist in the client since step 1.
+- Debug tooling: console. The free camera and the on-screen statistics panel exist in the client since step 1, debug lines since step 2.
+- Data files referencing each other, and where data files are found once the client is distributed rather than run from the repository.
 - Profiling: Tracy integration (dependency not yet approved), automated captures.
-- The free camera's speed and mouse sensitivity are constants in the client; they move to a data file when hot-reloadable tuning arrives in step 2.
 
 ## Status
 
-Step 1 built. `coriolis_core` holds build identification, logging, math conventions, and in-memory meshes and images. `coriolis_sim` holds the fixed-step clock. The ECS, data files and surface types do not exist yet.
+Step 2 built. `coriolis_core` holds build identification, logging, math conventions, in-memory meshes and images, scenery solids, and data files with validation and hot reload. `coriolis_sim` holds the fixed-step clock, the collision query interface and the character controller, with a benchmark of one character step. The ECS and surface types do not exist yet.

@@ -2,7 +2,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::math::{Aabb, Vec2, Vec3};
+use crate::math::{Aabb, Vec2, Vec3, WORLD_UP};
+use crate::solid::{Solid, Wedge};
 
 /// One corner of a triangle.
 #[repr(C)]
@@ -16,17 +17,14 @@ pub struct Vertex {
     pub uv: [f32; 2],
 }
 
-/// Number of corners of a box face.
+/// Number of corners of a quad.
 const QUAD_VERTEX_COUNT: usize = 4;
-
-/// The two triangles of a quad, counter-clockwise seen from outside.
-const QUAD_TRIANGLES: [u32; 6] = [0, 1, 2, 0, 2, 3];
 
 /// Corners of a quad, as signs along its two texture axes, counter-clockwise.
 const QUAD_CORNER_SIGNS: [(f32, f32); QUAD_VERTEX_COUNT] =
     [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
 
-/// Orientation of one face of an axis-aligned box.
+/// Orientation of one flat face of a solid.
 struct BoxFace {
     /// Direction the face looks in.
     normal: Vec3,
@@ -97,11 +95,23 @@ impl Mesh {
         self.indices.is_empty()
     }
 
-    /// Adds the six faces of a box.
+    /// Adds the faces of a solid.
     ///
     /// Texture coordinates are the vertex positions in metres projected on each
     /// face, so a texture that represents one metre keeps its real size and
-    /// lines up from one box to the next.
+    /// lines up from one solid to the next.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mesh would hold more vertices than an index can address.
+    pub fn push_solid(&mut self, solid: Solid) -> Result<(), MeshTooLarge> {
+        match solid {
+            Solid::Box(aabb) => self.push_box(aabb),
+            Solid::Wedge(wedge) => self.push_wedge(wedge),
+        }
+    }
+
+    /// Adds the six faces of a box, textured as [`Mesh::push_solid`] describes.
     ///
     /// # Errors
     ///
@@ -110,21 +120,84 @@ impl Mesh {
         let center = aabb.center();
         let half_size = aabb.size() / 2.0;
         for face in &BOX_FACES {
-            let first_index = u32::try_from(self.vertices.len()).map_err(|_| MeshTooLarge)?;
             let face_center = center + face.normal * half_size.dot(face.normal.abs());
-            let u_reach = face.u_axis * half_size.dot(face.u_axis.abs());
-            let v_reach = face.v_axis * half_size.dot(face.v_axis.abs());
-            for (u_sign, v_sign) in QUAD_CORNER_SIGNS {
-                let position = face_center + u_reach * u_sign + v_reach * v_sign;
-                let uv = Vec2::new(position.dot(face.u_axis), position.dot(face.v_axis));
-                self.vertices.push(Vertex {
-                    position: position.to_array(),
-                    normal: face.normal.to_array(),
-                    uv: uv.to_array(),
-                });
-            }
+            let u_reach = half_size.dot(face.u_axis.abs());
+            let v_reach = half_size.dot(face.v_axis.abs());
+            let corners = QUAD_CORNER_SIGNS.map(|(u_sign, v_sign)| {
+                face_center + face.u_axis * u_reach * u_sign + face.v_axis * v_reach * v_sign
+            });
+            self.push_face(&corners, face)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the five faces of a ramp, textured as [`Mesh::push_solid`]
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mesh would hold more vertices than an index can address.
+    pub fn push_wedge(&mut self, wedge: Wedge) -> Result<(), MeshTooLarge> {
+        let [
+            low_left,
+            low_right,
+            base_left,
+            base_right,
+            high_left,
+            high_right,
+        ] = wedge.corners();
+        let up_slope = wedge.rise().direction();
+        let left = WORLD_UP.cross(up_slope);
+        let slope_normal = wedge.slope_normal();
+
+        let slope = BoxFace {
+            normal: slope_normal,
+            u_axis: -left,
+            v_axis: slope_normal.cross(-left),
+        };
+        self.push_face(&[low_left, low_right, high_right, high_left], &slope)?;
+        let back = BoxFace {
+            normal: up_slope,
+            u_axis: left,
+            v_axis: WORLD_UP,
+        };
+        self.push_face(&[base_right, base_left, high_left, high_right], &back)?;
+        let bottom = BoxFace {
+            normal: -WORLD_UP,
+            u_axis: left,
+            v_axis: up_slope,
+        };
+        self.push_face(&[low_right, low_left, base_left, base_right], &bottom)?;
+        let left_side = BoxFace {
+            normal: left,
+            u_axis: -up_slope,
+            v_axis: WORLD_UP,
+        };
+        self.push_face(&[base_left, low_left, high_left], &left_side)?;
+        let right_side = BoxFace {
+            normal: -left,
+            u_axis: up_slope,
+            v_axis: WORLD_UP,
+        };
+        self.push_face(&[low_right, base_right, high_right], &right_side)
+    }
+
+    /// Adds a flat convex face as a fan of triangles. `corners` go
+    /// counter-clockwise seen from outside.
+    fn push_face(&mut self, corners: &[Vec3], face: &BoxFace) -> Result<(), MeshTooLarge> {
+        let first_index = u32::try_from(self.vertices.len()).map_err(|_| MeshTooLarge)?;
+        let corner_count = u32::try_from(corners.len()).map_err(|_| MeshTooLarge)?;
+        for position in corners {
+            let uv = Vec2::new(position.dot(face.u_axis), position.dot(face.v_axis));
+            self.vertices.push(Vertex {
+                position: position.to_array(),
+                normal: face.normal.to_array(),
+                uv: uv.to_array(),
+            });
+        }
+        for corner in 1..corner_count.saturating_sub(1) {
             self.indices
-                .extend(QUAD_TRIANGLES.iter().map(|corner| first_index + corner));
+                .extend([first_index, first_index + corner, first_index + corner + 1]);
         }
         Ok(())
     }
@@ -138,6 +211,7 @@ pub struct MeshTooLarge;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solid::Heading;
 
     const TOLERANCE: f32 = 1e-6;
     const BOX_VERTEX_COUNT: usize = 24;
@@ -203,6 +277,30 @@ mod tests {
                 Vec3::from_array(a.position).distance(Vec3::from_array(b.position));
             let texture_distance = Vec2::from_array(a.uv).distance(Vec2::from_array(b.uv));
             assert!((world_distance - texture_distance).abs() < TOLERANCE);
+        }
+    }
+
+    #[test]
+    fn a_wedge_has_five_faces_wound_counter_clockwise_with_metric_textures() {
+        const WEDGE_VERTEX_COUNT: usize = 3 * 4 + 2 * 3;
+        const WEDGE_INDEX_COUNT: usize = 3 * 6 + 2 * 3;
+        for rise in [Heading::East, Heading::West, Heading::North, Heading::South] {
+            let mut mesh = Mesh::default();
+            mesh.push_solid(Solid::Wedge(Wedge::new(sample_box(), rise)))
+                .unwrap();
+            assert_eq!(mesh.vertices().len(), WEDGE_VERTEX_COUNT);
+            assert_eq!(mesh.indices().len(), WEDGE_INDEX_COUNT);
+            for triangle in mesh.indices().chunks_exact(3) {
+                let [a, b, c] =
+                    [triangle[0], triangle[1], triangle[2]].map(|index| corner(&mesh, index));
+                let [pa, pb, pc] = [a, b, c].map(|vertex| Vec3::from_array(vertex.position));
+                let normal = Vec3::from_array(a.normal);
+                assert!((normal.length() - 1.0).abs() < TOLERANCE);
+                assert!((pb - pa).cross(pc - pa).dot(normal) > 0.0, "{rise:?}");
+                assert!((pa - sample_box().center()).dot(normal) > -TOLERANCE);
+                let texture_distance = Vec2::from_array(a.uv).distance(Vec2::from_array(b.uv));
+                assert!((pa.distance(pb) - texture_distance).abs() < 1e-4);
+            }
         }
     }
 

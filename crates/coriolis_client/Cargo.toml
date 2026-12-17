@@ -8,12 +8,14 @@ publish.workspace = true
 
 [dependencies]
 coriolis_core.workspace = true
+coriolis_physics.workspace = true
 coriolis_render.workspace = true
 coriolis_samples.workspace = true
 coriolis_sim.workspace = true
 
 egui.workspace = true
 egui-winit.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 winit.workspace = true

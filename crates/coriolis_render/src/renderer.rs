@@ -13,6 +13,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::buffer::Buffer;
 use crate::error::RenderError;
 use crate::gpu::{DEPTH_FORMAT, Gpu};
+use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::pipeline::{
     FAR_DEPTH, FRAME_SET, FrameUniforms, MeshPipeline, ObjectConstants, TEXTURE_SET,
 };
@@ -121,6 +122,18 @@ pub struct DrawItem {
     pub world_from_local: Mat4,
 }
 
+/// One straight debug line to draw in a frame, hidden by what stands in
+/// front of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line {
+    /// One end, in the world, in metres.
+    pub from: Vec3,
+    /// The other end.
+    pub to: Vec3,
+    /// Linear colour.
+    pub color: Vec3,
+}
+
 /// A debug user interface to draw on top of the scene.
 pub struct DebugOverlay {
     /// Triangles of the interface, as tessellated by `egui`.
@@ -139,6 +152,8 @@ pub struct Frame<'a> {
     pub lighting: Lighting,
     /// The meshes to draw.
     pub items: &'a [DrawItem],
+    /// The debug lines to draw.
+    pub lines: &'a [Line],
     /// The debug interface drawn on top, if any.
     pub overlay: Option<DebugOverlay>,
 }
@@ -195,6 +210,8 @@ struct FrameSlot {
     image_acquired: vk::Semaphore,
     uniforms: Buffer,
     uniform_set: vk::DescriptorSet,
+    /// The ends of the debug lines of this slot's frame.
+    line_vertices: Buffer,
     /// Overlay textures to release once this slot's last frame is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
 }
@@ -209,6 +226,12 @@ impl FrameSlot {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
         let uniform_set = pipeline.create_frame_set(uniforms.handle())?;
+        let line_vertices = Buffer::cpu_writable(
+            gpu,
+            "debug lines",
+            MAX_LINES * VERTICES_PER_LINE * size_of::<LineVertex>(),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
         let mut slot = Self {
             gpu: Arc::clone(gpu),
             pool,
@@ -217,6 +240,7 @@ impl FrameSlot {
             image_acquired: vk::Semaphore::null(),
             uniforms,
             uniform_set,
+            line_vertices,
             overlay_textures_to_free: Vec::new(),
         };
 
@@ -256,6 +280,14 @@ impl Drop for FrameSlot {
     }
 }
 
+/// What a frame draws with that belongs to its slot.
+#[derive(Clone, Copy)]
+struct SlotResources {
+    uniform_set: vk::DescriptorSet,
+    line_vertices: vk::Buffer,
+    line_vertex_count: u32,
+}
+
 /// Draws a scene and a debug overlay into a window.
 pub struct Renderer {
     // Fields are dropped in this order: everything that uses the device goes
@@ -269,6 +301,7 @@ pub struct Renderer {
     /// Overlay textures to release with the next frame that is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
     pipeline: MeshPipeline,
+    line_pipeline: LinePipeline,
     swapchain: Option<Swapchain>,
     swapchain_is_stale: bool,
     color_format: vk::Format,
@@ -296,6 +329,7 @@ impl Renderer {
         let frame_count =
             u32::try_from(FRAMES_IN_FLIGHT).map_err(|_| RenderError::ResourceTooLarge)?;
         let pipeline = MeshPipeline::new(&gpu, color_format, frame_count)?;
+        let line_pipeline = LinePipeline::new(&gpu, color_format)?;
         let missing_texture =
             create_texture(&gpu, &upload_pool, &pipeline, &Image::missing_texture())?;
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
@@ -326,6 +360,7 @@ impl Renderer {
             missing_texture,
             overlay_textures_to_free: Vec::new(),
             pipeline,
+            line_pipeline,
             swapchain: None,
             swapchain_is_stale: true,
             color_format,
@@ -393,8 +428,9 @@ impl Renderer {
     /// # Errors
     ///
     /// Fails when a handle in `frame` does not belong to this renderer, when
-    /// the window's colour format changed since start-up, or when the
-    /// graphics driver reports an error.
+    /// `frame` holds more debug lines than a frame can draw, when the
+    /// window's colour format changed since start-up, or when the graphics
+    /// driver reports an error.
     pub fn draw(&mut self, mut frame: Frame<'_>) -> Result<(), RenderError> {
         // Texture changes are applied even when nothing ends up drawn, or the
         // overlay would lose them.
@@ -451,12 +487,16 @@ impl Renderer {
 
         slot.uniforms
             .write(bytemuck::bytes_of(&frame_uniforms(&frame.lighting)))?;
-        let (commands, drawn, image_acquired, uniform_set) = (
-            slot.commands,
-            slot.drawn,
-            slot.image_acquired,
-            slot.uniform_set,
-        );
+        let line_vertices = line_vertices(frame.lines, frame.camera.position)?;
+        slot.line_vertices
+            .write(bytemuck::cast_slice(&line_vertices))?;
+        let resources = SlotResources {
+            uniform_set: slot.uniform_set,
+            line_vertices: slot.line_vertices.handle(),
+            line_vertex_count: u32::try_from(line_vertices.len())
+                .map_err(|_| RenderError::TooManyLines)?,
+        };
+        let (commands, drawn, image_acquired) = (slot.commands, slot.drawn, slot.image_acquired);
         let pool = slot.pool.handle;
 
         let begin_info = vk::CommandBufferBeginInfo::default()
@@ -467,7 +507,7 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
-        self.record_frame(commands, target, depth, extent, uniform_set, &frame)?;
+        self.record_frame(commands, target, depth, extent, resources, &frame)?;
 
         let wait_semaphores = [image_acquired];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -555,7 +595,7 @@ impl Renderer {
         target: Target,
         (depth_image, depth_view): (vk::Image, vk::ImageView),
         extent: vk::Extent2D,
-        uniform_set: vk::DescriptorSet,
+        resources: SlotResources,
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
@@ -607,7 +647,7 @@ impl Renderer {
         // SAFETY: the command buffer is being recorded and both attachments
         // were just put in the layouts given here.
         unsafe { device.cmd_begin_rendering(commands, &rendering_info) };
-        let scene = self.record_scene(commands, extent, uniform_set, frame);
+        let scene = self.record_scene(commands, extent, resources, frame);
         let overlay = match (&scene, &frame.overlay) {
             (Ok(()), Some(overlay)) => self
                 .overlay
@@ -633,12 +673,12 @@ impl Renderer {
         scene.and(overlay)
     }
 
-    /// Records the drawing of every mesh of the frame.
+    /// Records the drawing of every mesh of the frame, then of its lines.
     fn record_scene(
         &self,
         commands: vk::CommandBuffer,
         extent: vk::Extent2D,
-        uniform_set: vk::DescriptorSet,
+        resources: SlotResources,
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
@@ -667,7 +707,7 @@ impl Renderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline.layout(),
                 FRAME_SET,
-                &[uniform_set],
+                &[resources.uniform_set],
                 &[],
             );
         }
@@ -714,7 +754,45 @@ impl Renderer {
                 device.cmd_draw_indexed(commands, mesh.index_count, 1, 0, 0, 0);
             }
         }
+        self.record_lines(commands, resources, clip_from_world);
         Ok(())
+    }
+
+    /// Records the drawing of the debug lines of the frame. The viewport set
+    /// for the meshes still applies.
+    fn record_lines(
+        &self,
+        commands: vk::CommandBuffer,
+        resources: SlotResources,
+        clip_from_camera_relative: Mat4,
+    ) {
+        if resources.line_vertex_count == 0 {
+            return;
+        }
+        let device = &self.gpu.device;
+        let constants = LineConstants {
+            clip_from_camera_relative: clip_from_camera_relative.to_cols_array(),
+        };
+        // SAFETY: the command buffer is recording inside a rendering scope
+        // whose attachments match the pipeline, the push constants match its
+        // layout, and the vertex buffer is alive and holds at least
+        // `line_vertex_count` vertices written for this frame.
+        unsafe {
+            device.cmd_bind_pipeline(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.line_pipeline.handle(),
+            );
+            device.cmd_push_constants(
+                commands,
+                self.line_pipeline.layout(),
+                vk::ShaderStageFlags::VERTEX,
+                0,
+                bytemuck::bytes_of(&constants),
+            );
+            device.cmd_bind_vertex_buffers(commands, 0, &[resources.line_vertices], &[0]);
+            device.cmd_draw(commands, resources.line_vertex_count, 1, 0, 0);
+        }
     }
 }
 
@@ -772,6 +850,23 @@ fn frame_uniforms(lighting: &Lighting) -> FrameUniforms {
     }
 }
 
+/// The ends of the lines of a frame, placed relative to the camera so that
+/// precision does not degrade far from the world origin.
+fn line_vertices(lines: &[Line], camera_position: Vec3) -> Result<Vec<LineVertex>, RenderError> {
+    if lines.len() > MAX_LINES {
+        return Err(RenderError::TooManyLines);
+    }
+    Ok(lines
+        .iter()
+        .flat_map(|line| {
+            [line.from, line.to].map(|end| LineVertex {
+                position: (end - camera_position).to_array(),
+                color: line.color.to_array(),
+            })
+        })
+        .collect())
+}
+
 /// Computes the shader values of one mesh. The mesh is placed relative to
 /// the camera before projecting, so precision does not degrade far from the
 /// world origin.
@@ -820,6 +915,34 @@ mod tests {
         assert!((clip.x / clip.w).abs() < TOLERANCE);
         assert!((clip.y / clip.w).abs() < TOLERANCE);
         assert!((clip.w - 10.0).abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn lines_are_placed_relative_to_the_camera() {
+        let camera = Vec3::new(4000.0, -4000.0, 100.0);
+        let line = Line {
+            from: camera + Vec3::X,
+            to: camera + Vec3::Z,
+            color: Vec3::ONE,
+        };
+        let vertices = line_vertices(&[line], camera).unwrap();
+        assert_eq!(vertices.len(), VERTICES_PER_LINE);
+        assert!(Vec3::from_array(vertices[0].position).abs_diff_eq(Vec3::X, TOLERANCE));
+        assert!(Vec3::from_array(vertices[1].position).abs_diff_eq(Vec3::Z, TOLERANCE));
+    }
+
+    #[test]
+    fn more_lines_than_a_frame_can_draw_are_refused() {
+        let line = Line {
+            from: Vec3::ZERO,
+            to: Vec3::X,
+            color: Vec3::ONE,
+        };
+        let lines = vec![line; MAX_LINES + 1];
+        assert!(matches!(
+            line_vertices(&lines, Vec3::ZERO),
+            Err(RenderError::TooManyLines)
+        ));
     }
 
     #[test]

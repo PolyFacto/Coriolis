@@ -1,0 +1,63 @@
+//! The collision queries the simulation needs from the world.
+//!
+//! The simulation never depends on a physics library: it asks its questions
+//! through [`CollisionWorld`], and an engine module answers them.
+
+use coriolis_core::math::Vec3;
+
+/// An upright capsule: a cylinder closed by two half spheres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Capsule {
+    /// Radius of the cylinder and of the half spheres.
+    pub radius: f32,
+    /// Height from the lowest point to the highest, at least twice the radius.
+    pub height: f32,
+}
+
+/// Where a moving capsule is stopped by the world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweepHit {
+    /// Distance travelled before being stopped.
+    pub distance: f32,
+    /// Point of the world the capsule is then closest to.
+    pub point: Vec3,
+    /// Unit vector pointing from that point towards the capsule. On an edge
+    /// or a corner it is not the normal of any face.
+    pub normal: Vec3,
+}
+
+/// Where a ray first touches the world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    /// Distance travelled before touching.
+    pub distance: f32,
+    /// Unit vector pointing out of the surface that is touched.
+    pub normal: Vec3,
+}
+
+/// The static scenery, as seen by what moves through it.
+///
+/// A capsule is placed by its lowest point.
+pub trait CollisionWorld {
+    /// Moves a capsule from `bottom` along the unit vector `direction` and
+    /// reports where, within `max_distance`, it first comes as close as
+    /// `clearance` to the world.
+    ///
+    /// A capsule that starts closer than that is stopped at once by what it
+    /// moves towards, and not at all by what it moves along or away from.
+    fn sweep_capsule(
+        &self,
+        capsule: Capsule,
+        bottom: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        clearance: f32,
+    ) -> Option<SweepHit>;
+
+    /// Whether a capsule placed at `bottom` shares volume with the world.
+    fn capsule_overlaps(&self, capsule: Capsule, bottom: Vec3) -> bool;
+
+    /// Follows a ray from `origin` along the unit vector `direction` and
+    /// reports the first surface within `max_distance`.
+    fn cast_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RayHit>;
+}

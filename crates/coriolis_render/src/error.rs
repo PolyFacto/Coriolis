@@ -45,6 +45,9 @@ pub enum RenderError {
     /// The window started presenting in another colour format.
     #[error("the colour format of the window changed while the program was running")]
     ColorFormatChanged,
+    /// A frame asked for more debug lines than the renderer can draw.
+    #[error("a frame holds more debug lines than the renderer can draw")]
+    TooManyLines,
     /// A handle does not belong to this renderer.
     #[error("a mesh or texture handle does not belong to this renderer")]
     UnknownHandle,

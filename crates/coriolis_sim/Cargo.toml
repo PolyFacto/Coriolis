@@ -6,5 +6,20 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+coriolis_core.workspace = true
+
+serde.workspace = true
+
+[dev-dependencies]
+coriolis_physics.workspace = true
+coriolis_samples.workspace = true
+
+criterion.workspace = true
+
+[[bench]]
+name = "character_step"
+harness = false
+
 [lints]
 workspace = true

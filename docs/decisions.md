@@ -111,3 +111,28 @@ Reason: CC0 is a public-domain dedication with no obligation, more permissive th
 
 Until the editor exists, tuning values are changed by editing the data file; the debug panel only displays them.
 Reason: sliders in the debug panel would duplicate the editor's forms and be thrown away.
+
+## 2026-12-17 — Collision queries through Parry, without a Rapier world
+
+`coriolis_physics` builds the static scenery as one compound shape and queries it with Parry, the geometry library inside `rapier3d`, reached through `rapier3d::parry`. No Rapier simulation world is created yet.
+Reason: step 2 only needs sweeps, overlap tests and rays against scenery that never moves. A simulation world arrives with the first dynamic bodies; the interface `coriolis_sim` defines does not change when it does.
+
+## 2026-12-17 — Simulation tuning and client settings in separate files
+
+Movement values are in `data/movement.ron`, whose record type lives in `coriolis_sim`. The free camera speed, the mouse sensitivity and the smoothing of the view on stairs are in `data/client.ron`, whose record type lives in the client. The step 2 plan put everything in one file.
+Reason: the movement record is shared with the dedicated server from step 3 on, and the simulation must not know about cameras or mice. Both files use the same loading and hot-reload mechanism.
+
+## 2026-12-17 — Prone volume 0.6 m high, vaulting from 0.6 m
+
+The prone capsule is 0.6 m high instead of the 0.5 m of the plan, and obstacles lower than 0.6 m are jumped, not vaulted (`vault.min_height`).
+Reason: a capsule cannot be lower than twice its radius, and the radius is 0.3 m in every stance; the 0.7 m passage still only lets a prone character through. A jump already gets onto anything lower than 0.6 m, so vaulting it would only take longer. Both are values in the tuning file.
+
+## 2026-12-17 — Behaviour tests run on the shipped tuning file
+
+The headless movement tests load `data/movement.ron` and the real test ground.
+Reason: what is tested is what the owner plays. The price is that changing a shipped value can fail a test that checks it (a speed, a jump height, what can be climbed); the test is then updated in the same change, which keeps the two in step.
+
+## 2026-12-17 — Benchmark regressions fail pull requests
+
+On a pull request, CI measures the benchmarks on the base branch and on the change, in the same job on the same machine, and fails when one is slower beyond a 15 % noise threshold.
+Reason: shared CI machines differ too much from one run to the next to compare against stored numbers; measuring both sides together is the comparison that means something. The threshold is to be adjusted if it proves too noisy or too lax.

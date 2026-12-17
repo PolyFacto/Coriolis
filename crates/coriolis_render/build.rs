@@ -37,7 +37,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 2] = [
+const STAGES: [ShaderStage; 4] = [
     ShaderStage {
         source: "mesh.slang",
         entry_point: "vertex_main",
@@ -49,6 +49,18 @@ const STAGES: [ShaderStage; 2] = [
         entry_point: "fragment_main",
         kind: "fragment",
         output: "mesh.frag.spv",
+    },
+    ShaderStage {
+        source: "lines.slang",
+        entry_point: "vertex_main",
+        kind: "vertex",
+        output: "lines.vert.spv",
+    },
+    ShaderStage {
+        source: "lines.slang",
+        entry_point: "fragment_main",
+        kind: "fragment",
+        output: "lines.frag.spv",
     },
 ];
 
