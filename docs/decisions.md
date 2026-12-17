@@ -198,3 +198,28 @@ Reason: a late packet should not make a running character stutter, and a crashed
 
 `coriolis_server` depends on `coriolis_samples` and offers the function that starts a server on the test ground; the dedicated program and the client's internal server both call it.
 Reason: no duplication, and the two cannot drift apart. It moves to the game's side when real maps exist.
+
+## 2026-12-17 — Quality tiers for a bad connection
+
+Up to a ping of 150 ms with ±20 ms of irregularity and 2 % loss, the local character answers as it does alone, the others move fluidly and no key press is lost. Up to 300 ms, ±50 ms and 10 % the game stays playable with small hitches. Beyond that nothing is promised except that no program crashes. The tiers are headless tests.
+Reason: prediction and smoothing need a stated target to be tested against. The owner asked about 100 ms as the normal tier; 150 ms was kept as the stricter promise. The values sit in the usual ranges of online shooters and are ours to move.
+
+## 2026-12-17 — The bad-connection simulator lives on the client
+
+The simulator is set in `data/client.ron`, switched by a key, and acts on the client's transport in both directions. It also works on the internal server. It never ships in a build for players.
+Reason: the owner can judge prediction alone, without starting a server, and compare with and without in a second. Accepted limit: two clients on one PC share the file's values.
+
+## 2026-12-17 — Other players are drawn in the past
+
+Other players are drawn 50 ms behind the newest state received, a delay that grows by itself up to 150 ms on an irregular connection. Without states a player carries on for about 100 ms, then freezes.
+Reason: gliding between known states is the only way to move fluidly when packets are late or lost. Accepted cost: another player is seen where it was half a ping plus that delay earlier; lag compensation in step 4 judges shots accordingly.
+
+## 2026-12-17 — The local character is predicted, contact with players included
+
+The client moves its own character at once with the shared movement function and corrects itself when the server disagrees. A small correction glides in about 100 ms, one beyond about 2 m is applied at once, and prediction stops after 1 s without the server. The other players block the predicted character where they are drawn.
+Reason: keys must answer at once whatever the ping. Not predicting contact would let a player walk into another and be pulled back, which is worse than the small jolt between two moving players already accepted.
+
+## 2026-12-17 — Snapshots acknowledge intents; protocol version 2
+
+Each snapshot tells its receiver the last intent the server applied to its character and how many were waiting. Clients of step 3a are refused by the version check.
+Reason: the client needs the first to know from where to replay its prediction, and the second to send its intents just in time.
