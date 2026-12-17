@@ -91,3 +91,23 @@ Reason: they are only used by development tools, the debug panel and later the e
 
 Every decision is written in this repository's Markdown in the session it is made.
 Reason: contributors, human or AI, must share the same information; private assistant memory is invisible to others.
+
+## 2026-12-17 — Our own character controller
+
+Rapier answers collision queries; our code in `coriolis_sim` moves characters. Rapier's built-in character controller is not used.
+Reason: client prediction replays character movement from step 3 on, which needs every detail of that movement under our control and identical on client and server.
+
+## 2026-12-17 — ECS built in step 3
+
+Step 2 moves a single character without the ECS; the ECS is built in step 3.
+Reason: with one character it would bring nothing, and its design is better driven by the first real need, several networked players. The character state and step function are written to plug into it.
+
+## 2026-12-17 — CC0-1.0 allowed for `notify` only
+
+`notify`, which watches data files for hot reload, is licensed CC0-1.0 and is accepted through an exception in `deny.toml` limited to that package.
+Reason: CC0 is a public-domain dedication with no obligation, more permissive than every licence already allowed. The exception stays targeted so that any other CC0 package is still looked at.
+
+## 2026-12-17 — Tuning through the file only
+
+Until the editor exists, tuning values are changed by editing the data file; the debug panel only displays them.
+Reason: sliders in the debug panel would duplicate the editor's forms and be thrown away.

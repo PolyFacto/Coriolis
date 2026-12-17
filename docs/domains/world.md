@@ -13,6 +13,7 @@ Maps, physics, destruction and the objects players interact with.
 ## Decisions
 
 - Physics uses Rapier behind our own interface, so the library can be replaced.
+- `coriolis_sim` defines the collision queries it needs (shape sweeps, overlap tests); the `coriolis_physics` crate implements them with Rapier and is the only crate that names Rapier types. Characters are moved by our own controller, not by Rapier's.
 - Destruction is limited to head-sized holes in designated light partitions (plasterboard, wood). Load-bearing structure never breaks; no passable breach for now. Destructible walls are grids of removable panels, so breaches remain possible later.
 - A hole opens a line of sight and lets sound and light through; the server accounts for it when filtering what each client receives.
 - A bullet passes through intact glass, loses a little energy and breaks it. Broken glass lets sound through.
@@ -33,4 +34,4 @@ Maps, physics, destruction and the objects players interact with.
 
 ## Status
 
-Not started. Requirements and decisions above were gathered on 2026-12-17; a detailed plan is validated with the owner before any code.
+Not started. Static collision is planned in `docs/plans/step-2-local-movement.md`; the other topics get a detailed plan validated with the owner before any code.
