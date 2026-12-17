@@ -11,13 +11,15 @@ Goal: two clients connected to a dedicated server, in a grey room, moving and sh
 - **Step 2 — Local first-person movement.** Collisions, character controller (walk, sprint, crouch, prone, jump, basic vaulting up to 2 m), tuning values in a hot-reloadable data file. Owner check: walk the room and tune speeds without recompiling. Plan: `docs/plans/step-2-local-movement.md`. Status: done, checked by the owner on 2026-12-17.
 - **Step 3a — Server and connection.** ECS, UDP protocol, authoritative fixed-rate server, players blocking each other, the client's internal server for playing alone. Owner check: a server and two clients on one PC, each player sees the other move. Plan: `docs/plans/step-3a-server-and-connection.md`. Status: done, checked by the owner on 2026-12-17.
 - **Step 3b — Holding a bad connection.** Bad-connection simulator, prediction of the local character, smoothing of the other players. Owner check: two clients see each other move with 150 ms simulated latency, and the local character answers as it does alone. Plan: `docs/plans/step-3b-holding-a-bad-connection.md`. Status: done, checked by the owner on 2026-12-17.
-- **Step 4 — Shooting and projectiles.** Server-simulated projectiles with drop and travel time, lag compensation, simple damage, tracers; "firing range" sample scene. Owner check: two clients shoot each other and hits are fair. Status: not started.
+- **Step 4a — Shooting.** Server-simulated projectiles with drop, drag and travel time, a test weapon with three fire modes, hit zones, hit events and simple damage, tracers; the firing lane at 300 m with moving targets. Owner check: alone and with two clients on a perfect connection, ballistics, zones and fire modes behave as set in the data file. Plan: `docs/plans/step-4a-shooting.md`. Status: planned, not started.
+- **Step 4b — Fair hits despite latency.** Lag compensation with a ceiling, the shooter's tracer and impacts shown at once, figures and drawings that show whether client and server agree. Owner check: with 150 ms simulated latency, shots aimed at a sprinting target count, and two clients shoot each other fairly. Plan: `docs/plans/step-4b-fair-hits.md`, to be gone through again with the owner after 4a has been played. Status: planned, not started.
 
 ## Later, in rough order
 
 Each gets its own questions and plan, and its own sample scene.
 
 - Asset import from Blender (glTF, FBX, textures) and the asset database.
+- Surface types, bullet penetration and ricochets.
 - Editor, first version: object placement, then materials, then lighting.
 - Standard material, dynamic lighting, weather.
 - Animation system, first-person arms and the full body.

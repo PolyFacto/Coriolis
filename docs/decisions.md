@@ -243,3 +243,63 @@ Reason: each packet repeats only the last four intents. On an irregular connecti
 
 When the server's state differs from the predicted one by less than the fixed tolerances, the client reports no correction but still restarts from the server's state and replays. The tolerances were not loosened.
 Reason: a difference of a fraction of a micrometre, left alone, lasts for the whole raid, and one landing turned it into a visible correction on the normal tier. After one silent replay the two computations are identical again.
+
+## 2026-12-17 — Step 4 split in two
+
+Step 4a builds shooting on a perfect connection: projectiles, the test weapon, hit zones, damage, the lengthened firing lane and its targets. Step 4b adds lag compensation and the immediate display of the shooter's tracer and impacts. Both plans were written together; the 4b plan is gone through again with the owner after 4a has been played.
+Reason: the step was about the size of step 3, and the owner gets something to judge halfway.
+
+## 2026-12-17 — One projectile system for everything that is fired
+
+A projectile is a point with a position and a velocity that the server advances every step, testing the whole segment travelled. Bullets and, later, rockets go through it; they differ by their values, by what the client draws (nothing, a tracer, a mesh) and by what happens on impact. Shots judged instantly along a line are ruled out.
+Reason: the owner wants travel time and drop. Two systems would double lag compensation, tests and the surface open to cheating for the same result.
+
+## 2026-12-17 — Ballistics: muzzle speed, gravity and simple drag, per munition
+
+A bullet is slowed by the air through one drag value per munition; there is no wind and no ballistic table. Values belong to the munition (speed, drag, damage) or to the weapon (rate of fire, modes, spread, barrel position), in a data file, so calibres are added as data.
+Reason: the owner wants it simple, with values per calibre in the end. Drag is what tells calibres apart at distance and gives the speed at impact that damage and penetration will use; adding it later would change every trajectory already tuned and tested.
+
+## 2026-12-17 — The bullet leaves from the barrel
+
+A bullet leaves from the barrel and goes where the weapon points. This replaces "shots leave from the eye". The position of the muzzle is computed by the simulation, and the first-person arms follow it. Step 4a builds a muzzle point offset from the eye by values of the weapon; a bullet whose muzzle is masked by a wall hits that wall.
+Reason: the owner's choice, for the behaviour of realistic shooters. Accepted costs: very close the impact is slightly below the line of sight, a player can see a target over a ledge and shoot the ledge, and the muzzle has to exist in the simulation although first-person animation is visual only.
+
+## 2026-12-17 — Temporary hit zones
+
+Until the body and its skeleton exist, a character has three simple hit zones placed from its stance (head, torso, legs), each with a damage multiplier.
+Reason: fairness is judged far better on "aimed at the head, counted as the head" than on a whole capsule, and the chain from zone to damage is the one the real body will use. Only the shapes are thrown away.
+
+## 2026-12-17 — The engine reports hits; health stays out of it
+
+The engine raises a hit event (shooter, victim, zone, distance, speed at impact, damage). Health is not in the engine: the test ground keeps a minimal life counter of its own, with a return to a start point at zero, in the code that starts the test ground.
+Reason: the game's health (limbs, bleeding, healing) will look nothing like one counter and lives in the game's repository. The owner chose this over a generic health component in the engine.
+
+## 2026-12-17 — Three fire modes, enforced by the server
+
+A weapon lists its fire modes among single shot, automatic and burst of N rounds. The server enforces the rate of fire and runs a burst to its end. Whether a weapon fires while sprinting or vaulting is a value of the weapon; the test weapon does not.
+Reason: the owner's list of modes. The rate of fire is enforced from the first day for the same reason movement is: the client is never trusted.
+
+## 2026-12-17 — No penetration or ricochet before surface types exist
+
+In step 4 a bullet stops at the first thing it meets. Surface types, penetration and ricochets get their own roadmap entry after asset import. The list of surface types is open and lives in data, and a projectile is built so that it can carry on after an impact.
+Reason: penetration only means something with real materials and thicknesses. The owner accepted the delay provided nothing has to be rewritten.
+
+## 2026-12-17 — The firing lane is 300 m long and has moving targets
+
+The lane of the test ground goes from 100 m to 300 m, with silhouettes at 50, 100, 200 and 300 m. Characters driven by the server walk fixed paths across it, with the movement, hit zones and life of a player. No temporary whole-screen zoom is added.
+Reason: at 100 m a rifle bullet drops 6 cm in a tenth of a second, which shows nothing. Moving targets let the owner judge lag compensation alone. Scopes magnify inside the lens only, so a zoom key would be thrown away.
+
+## 2026-12-17 — Lag compensation favours the shooter, up to 250 ms
+
+The server judges a shot against the characters where the shooter saw them, and the bullet flies in the shooter's time. It goes back at most 250 ms (`max_rewind`), which covers a ping of 150 ms; beyond that the shooter compensates the surplus. The client only declares the moment it was displaying, which the server checks and bounds.
+Reason: without it every shooter leads by their own ping. Accepted cost, in the owner's words what every online shooter pays: a victim can be hit just after reaching cover on their own screen. The ceiling puts the cost of a bad connection on the one who has it. The real remedies are a ping limit at matchmaking and tighter margins on good connections, both recorded in `docs/domains/networking.md`.
+
+## 2026-12-17 — The shooter's picture is immediate; the server confirms what counts
+
+The client shows the tracer, the impacts on scenery and the impacts on characters at once. Hits, damage and death are announced by the server only. A client setting switches impacts on characters to "only once confirmed", and the debug panel counts the disagreements.
+Reason: the owner wants shooting to feel very reactive. Accepted cost: rarely an impact is shown on a character that the server does not count.
+
+## 2026-12-17 — Recoil will be computed by the server
+
+Recoil is not built before first-person animation. When it is, it is a deviation the server adds to where the player aims, with a random part.
+Reason: a recoil applied by the client can be removed by a cheat or a mouse macro. Computed by the server it can only be compensated with the mouse, as a good player does, and a compensation too perfect to be human is what statistical detection measures.
