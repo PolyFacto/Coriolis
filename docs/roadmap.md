@@ -8,7 +8,7 @@ Goal: two clients connected to a dedicated server, in a grey room, moving and sh
 
 - **Step 0 — Repository setup.** Workspace, conventions, documentation, CI on Windows and Linux. Owner check: CI is green. Status: done.
 - **Step 1 — Window and grey room.** Window, fixed-step loop, minimal Vulkan renderer, a code-generated grey room, free camera, frame time display. Owner check: fly around the test ground. Plan: `docs/plans/step-1-window-and-grey-room.md`. Status: done, checked by the owner on 2026-12-17.
-- **Step 2 — Local first-person movement.** Collisions, character controller (walk, sprint, crouch, prone, jump, basic vaulting up to 2 m), tuning values in a hot-reloadable data file. Owner check: walk the room and tune speeds without recompiling. Plan: `docs/plans/step-2-local-movement.md`. Status: built on 2026-12-17, waiting for the owner's check.
+- **Step 2 — Local first-person movement.** Collisions, character controller (walk, sprint, crouch, prone, jump, basic vaulting up to 2 m), tuning values in a hot-reloadable data file. Owner check: walk the room and tune speeds without recompiling. Plan: `docs/plans/step-2-local-movement.md`. Status: done, checked by the owner on 2026-12-17.
 - **Step 3 — Dedicated server and networking.** UDP protocol, authoritative fixed-rate server, prediction, interpolation, bad-connection simulator. Owner check: two clients see each other move with 150 ms simulated latency. Status: not started.
 - **Step 4 — Shooting and projectiles.** Server-simulated projectiles with drop and travel time, lag compensation, simple damage, tracers; "firing range" sample scene. Owner check: two clients shoot each other and hits are fair. Status: not started.
 
