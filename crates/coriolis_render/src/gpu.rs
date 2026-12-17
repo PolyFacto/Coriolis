@@ -1,0 +1,454 @@
+//! Connection to the graphics card: Vulkan instance, surface and device.
+
+use std::any::Any;
+use std::borrow::Cow;
+use std::ffi::{CStr, c_char, c_void};
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use ash::ext::debug_utils;
+use ash::khr::{surface, swapchain};
+use ash::vk;
+use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+
+use crate::error::RenderError;
+
+/// Layer that checks every Vulkan call in development builds.
+const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// Vulkan version the renderer is written against.
+const REQUIRED_API_VERSION: u32 = vk::API_VERSION_1_3;
+
+/// Format of the depth buffer: 32-bit float, for reversed depth.
+pub(crate) const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+
+/// Format of colour textures: 8 bits per channel, sRGB.
+pub(crate) const TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
+
+/// Priority of the single queue the renderer uses.
+const QUEUE_PRIORITY: f32 = 1.0;
+
+/// Log target of messages that come from the graphics driver and its
+/// validation layer.
+const VULKAN_LOG_TARGET: &str = "vulkan";
+
+/// The Vulkan instance and its debug messenger.
+struct InstanceGuard {
+    instance: ash::Instance,
+    debug: Option<(debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// Keeps the Vulkan library loaded for as long as the instance lives.
+    _entry: ash::Entry,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: the messenger and the instance were created by this guard,
+        // and everything created from the instance is dropped before it.
+        unsafe {
+            if let Some((loader, messenger)) = self.debug.take() {
+                loader.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// The window surface the swapchain presents to.
+struct SurfaceGuard {
+    loader: surface::Instance,
+    handle: vk::SurfaceKHR,
+}
+
+impl Drop for SurfaceGuard {
+    fn drop(&mut self) {
+        // SAFETY: the surface was created by this guard and its swapchains
+        // are destroyed before the `Gpu` that owns it.
+        unsafe { self.loader.destroy_surface(self.handle, None) };
+    }
+}
+
+/// A graphics card that can run the renderer.
+struct PhysicalDeviceChoice {
+    handle: vk::PhysicalDevice,
+    queue_family: u32,
+    is_discrete: bool,
+    /// Highest anisotropic filtering level, when the card supports it.
+    max_sampler_anisotropy: Option<f32>,
+}
+
+/// Everything needed to talk to the graphics card. Shared by every GPU
+/// resource, so the device outlives them all.
+pub(crate) struct Gpu {
+    allocator: ManuallyDrop<Arc<Mutex<Allocator>>>,
+    pub(crate) device: ash::Device,
+    pub(crate) swapchain_loader: swapchain::Device,
+    pub(crate) physical_device: vk::PhysicalDevice,
+    pub(crate) queue_family: u32,
+    pub(crate) queue: vk::Queue,
+    pub(crate) max_sampler_anisotropy: Option<f32>,
+    surface: SurfaceGuard,
+    /// Destroyed after the device and the surface, which were created from it.
+    _instance: InstanceGuard,
+    /// Keeps the window alive for as long as its surface.
+    _window: Arc<dyn Any + Send + Sync>,
+}
+
+impl Gpu {
+    /// Connects to the best graphics card able to draw to `window`.
+    pub(crate) fn new<W>(window: Arc<W>) -> Result<Self, RenderError>
+    where
+        W: HasDisplayHandle + HasWindowHandle + Send + Sync + 'static,
+    {
+        let display_handle = window.display_handle()?.as_raw();
+        let window_handle = window.window_handle()?.as_raw();
+
+        // SAFETY: loading the Vulkan library runs its initialisation code,
+        // which is sound for a conforming Vulkan loader.
+        let entry = unsafe { ash::Entry::load()? };
+        let instance = create_instance(
+            &entry,
+            ash_window::enumerate_required_extensions(display_handle)?,
+        )?;
+
+        // SAFETY: both handles come from `window`, which this `Gpu` keeps
+        // alive until after the surface is destroyed.
+        let surface_handle = unsafe {
+            ash_window::create_surface(
+                &entry,
+                &instance.instance,
+                display_handle,
+                window_handle,
+                None,
+            )?
+        };
+        let surface = SurfaceGuard {
+            loader: surface::Instance::new(&entry, &instance.instance),
+            handle: surface_handle,
+        };
+
+        let choice = pick_physical_device(&instance.instance, &surface)?;
+        let device = create_device(&instance.instance, &choice)?;
+        let allocator = match Allocator::new(&AllocatorCreateDesc {
+            instance: instance.instance.clone(),
+            device: device.clone(),
+            physical_device: choice.handle,
+            debug_settings: gpu_allocator::AllocatorDebugSettings::default(),
+            buffer_device_address: false,
+            allocation_sizes: gpu_allocator::AllocationSizes::default(),
+        }) {
+            Ok(allocator) => allocator,
+            Err(error) => {
+                // SAFETY: nothing has been created from the device yet.
+                unsafe { device.destroy_device(None) };
+                return Err(error.into());
+            }
+        };
+        // SAFETY: the queue family and index were requested at device creation.
+        let queue = unsafe { device.get_device_queue(choice.queue_family, 0) };
+
+        Ok(Self {
+            allocator: ManuallyDrop::new(Arc::new(Mutex::new(allocator))),
+            swapchain_loader: swapchain::Device::new(&instance.instance, &device),
+            device,
+            physical_device: choice.handle,
+            queue_family: choice.queue_family,
+            queue,
+            max_sampler_anisotropy: choice.max_sampler_anisotropy,
+            surface,
+            _instance: instance,
+            _window: window,
+        })
+    }
+
+    /// The surface of the window, with the functions that query it.
+    pub(crate) fn surface(&self) -> (&surface::Instance, vk::SurfaceKHR) {
+        (&self.surface.loader, self.surface.handle)
+    }
+
+    /// The memory allocator, shared with the debug overlay.
+    pub(crate) fn shared_allocator(&self) -> Arc<Mutex<Allocator>> {
+        Arc::clone(&self.allocator)
+    }
+
+    /// Exclusive access to the memory allocator.
+    pub(crate) fn allocator(&self) -> Result<MutexGuard<'_, Allocator>, RenderError> {
+        self.allocator
+            .lock()
+            .map_err(|_| RenderError::AllocatorPoisoned)
+    }
+
+    /// Records commands with `record`, runs them and waits for them to finish.
+    pub(crate) fn run_commands(
+        &self,
+        pool: vk::CommandPool,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<(), RenderError> {
+        let allocate_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `pool` belongs to this device and is only used from the
+        // thread that owns the renderer.
+        let buffers = unsafe { self.device.allocate_command_buffers(&allocate_info)? };
+        let result = self.submit_and_wait(&buffers, record);
+        // SAFETY: the buffers come from `pool` and are no longer executing,
+        // since `submit_and_wait` waits for the queue to go idle.
+        unsafe { self.device.free_command_buffers(pool, &buffers) };
+        result
+    }
+
+    fn submit_and_wait(
+        &self,
+        buffers: &[vk::CommandBuffer],
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<(), RenderError> {
+        let Some(&commands) = buffers.first() else {
+            return Err(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN));
+        };
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let submit_info = vk::SubmitInfo::default().command_buffers(buffers);
+        // SAFETY: the command buffer was just allocated for this device, is
+        // recorded between begin and end, and the queue belongs to the device.
+        unsafe {
+            self.device.begin_command_buffer(commands, &begin_info)?;
+            record(commands);
+            self.device.end_command_buffer(commands)?;
+            self.device
+                .queue_submit(self.queue, &[submit_info], vk::Fence::null())?;
+            self.device.queue_wait_idle(self.queue)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: the allocator is dropped exactly once, here, and never used
+        // again; every resource created from the device holds an `Arc<Gpu>`,
+        // so none is left when this runs. The debug overlay, which shares the
+        // allocator, is dropped by the renderer before its last `Arc<Gpu>`.
+        unsafe {
+            ManuallyDrop::drop(&mut self.allocator);
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+/// Whether `name` is listed in a fixed-size, NUL-terminated name array.
+fn name_matches(candidate: Result<&CStr, std::ffi::FromBytesUntilNulError>, name: &CStr) -> bool {
+    candidate.is_ok_and(|candidate| candidate == name)
+}
+
+fn create_instance(
+    entry: &ash::Entry,
+    window_extensions: &[*const c_char],
+) -> Result<InstanceGuard, RenderError> {
+    let use_validation = cfg!(debug_assertions) && validation_is_available(entry)?;
+    if cfg!(debug_assertions) && !use_validation {
+        tracing::warn!(
+            "Vulkan validation is unavailable: install the Vulkan SDK to have rendering checked"
+        );
+    }
+
+    let mut extensions = window_extensions.to_vec();
+    let mut layers = Vec::new();
+    if use_validation {
+        extensions.push(debug_utils::NAME.as_ptr());
+        layers.push(VALIDATION_LAYER.as_ptr());
+    }
+    let application_info = vk::ApplicationInfo::default().api_version(REQUIRED_API_VERSION);
+    let create_info = vk::InstanceCreateInfo::default()
+        .application_info(&application_info)
+        .enabled_extension_names(&extensions)
+        .enabled_layer_names(&layers);
+
+    // SAFETY: every pointer in `create_info` refers to data that lives until
+    // the call returns, and the names are NUL-terminated.
+    let instance = unsafe { entry.create_instance(&create_info, None)? };
+    let mut guard = InstanceGuard {
+        instance,
+        debug: None,
+        _entry: entry.clone(),
+    };
+
+    if use_validation {
+        let loader = debug_utils::Instance::new(entry, &guard.instance);
+        let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+            .message_severity(
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            )
+            .message_type(
+                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+            )
+            .pfn_user_callback(Some(log_vulkan_message));
+        // SAFETY: the debug utilities extension was enabled on this instance
+        // and the callback stays valid for the life of the program.
+        let messenger = unsafe { loader.create_debug_utils_messenger(&messenger_info, None)? };
+        guard.debug = Some((loader, messenger));
+        tracing::debug!("Vulkan validation is on");
+    }
+    Ok(guard)
+}
+
+/// Whether the validation layer and the extension that reports its messages
+/// are both installed.
+fn validation_is_available(entry: &ash::Entry) -> Result<bool, RenderError> {
+    // SAFETY: enumerating layers and extensions has no precondition.
+    let (layers, extensions) = unsafe {
+        (
+            entry.enumerate_instance_layer_properties()?,
+            entry.enumerate_instance_extension_properties(None)?,
+        )
+    };
+    let has_layer = layers
+        .iter()
+        .any(|layer| name_matches(layer.layer_name_as_c_str(), VALIDATION_LAYER));
+    let has_extension = extensions
+        .iter()
+        .any(|extension| name_matches(extension.extension_name_as_c_str(), debug_utils::NAME));
+    Ok(has_layer && has_extension)
+}
+
+/// Forwards a message from the driver or the validation layer to the log.
+unsafe extern "system" fn log_vulkan_message(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _message_types: vk::DebugUtilsMessageTypeFlagsEXT,
+    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user_data: *mut c_void,
+) -> vk::Bool32 {
+    // SAFETY: Vulkan passes either null or a pointer to callback data that is
+    // valid for the duration of this call, with a NUL-terminated message.
+    let message = unsafe {
+        callback_data
+            .as_ref()
+            .and_then(|data| data.message_as_c_str())
+    }
+    .map_or(Cow::Borrowed("(no message)"), CStr::to_string_lossy);
+
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        tracing::error!(target: VULKAN_LOG_TARGET, "{message}");
+    } else {
+        tracing::warn!(target: VULKAN_LOG_TARGET, "{message}");
+    }
+    vk::FALSE
+}
+
+fn pick_physical_device(
+    instance: &ash::Instance,
+    surface: &SurfaceGuard,
+) -> Result<PhysicalDeviceChoice, RenderError> {
+    // SAFETY: the instance is alive.
+    let devices = unsafe { instance.enumerate_physical_devices()? };
+    let mut best: Option<PhysicalDeviceChoice> = None;
+    for device in devices {
+        let Some(choice) = evaluate_physical_device(instance, surface, device)? else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|best| choice.is_discrete && !best.is_discrete)
+        {
+            best = Some(choice);
+        }
+    }
+    let best = best.ok_or(RenderError::NoSuitableDevice)?;
+    // SAFETY: the chosen device was enumerated from this instance.
+    let properties = unsafe { instance.get_physical_device_properties(best.handle) };
+    tracing::info!(
+        "rendering on {}",
+        properties.device_name_as_c_str().map_or(
+            Cow::Borrowed("an unnamed graphics card"),
+            CStr::to_string_lossy
+        )
+    );
+    Ok(best)
+}
+
+/// Checks that a graphics card offers everything the renderer relies on.
+fn evaluate_physical_device(
+    instance: &ash::Instance,
+    surface: &SurfaceGuard,
+    device: vk::PhysicalDevice,
+) -> Result<Option<PhysicalDeviceChoice>, RenderError> {
+    let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features13);
+    // SAFETY: `device` was enumerated from this instance, and the queried
+    // structures live until the calls return.
+    let (properties, extensions, queue_families, depth_format, texture_format) = unsafe {
+        instance.get_physical_device_features2(device, &mut features);
+        (
+            instance.get_physical_device_properties(device),
+            instance.enumerate_device_extension_properties(device)?,
+            instance.get_physical_device_queue_family_properties(device),
+            instance.get_physical_device_format_properties(device, DEPTH_FORMAT),
+            instance.get_physical_device_format_properties(device, TEXTURE_FORMAT),
+        )
+    };
+    let has_anisotropy = features.features.sampler_anisotropy == vk::TRUE;
+    let has_dynamic_rendering = features13.dynamic_rendering == vk::TRUE;
+
+    let has_swapchain = extensions
+        .iter()
+        .any(|extension| name_matches(extension.extension_name_as_c_str(), swapchain::NAME));
+    let has_depth = depth_format
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+    let has_textures = texture_format.optimal_tiling_features.contains(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+            | vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST,
+    );
+    if properties.api_version < REQUIRED_API_VERSION
+        || !(has_dynamic_rendering && has_swapchain && has_depth && has_textures)
+    {
+        return Ok(None);
+    }
+
+    for (index, family) in (0u32..).zip(&queue_families) {
+        // SAFETY: `index` is a valid queue family of `device` and the surface
+        // belongs to the same instance.
+        let can_present = unsafe {
+            surface
+                .loader
+                .get_physical_device_surface_support(device, index, surface.handle)?
+        };
+        if can_present && family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+            return Ok(Some(PhysicalDeviceChoice {
+                handle: device,
+                queue_family: index,
+                is_discrete: properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+                max_sampler_anisotropy: has_anisotropy
+                    .then_some(properties.limits.max_sampler_anisotropy),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn create_device(
+    instance: &ash::Instance,
+    choice: &PhysicalDeviceChoice,
+) -> Result<ash::Device, RenderError> {
+    let queue_priorities = [QUEUE_PRIORITY];
+    let queue_infos = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(choice.queue_family)
+        .queue_priorities(&queue_priorities)];
+    let extensions = [swapchain::NAME.as_ptr()];
+    let features = vk::PhysicalDeviceFeatures::default()
+        .sampler_anisotropy(choice.max_sampler_anisotropy.is_some());
+    let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+    let create_info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queue_infos)
+        .enabled_extension_names(&extensions)
+        .enabled_features(&features)
+        .push_next(&mut features13);
+    // SAFETY: the physical device comes from this instance, was checked to
+    // support every requested feature, and `create_info` only points to data
+    // that lives until the call returns.
+    Ok(unsafe { instance.create_device(choice.handle, &create_info, None)? })
+}

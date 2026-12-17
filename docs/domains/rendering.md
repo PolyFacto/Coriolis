@@ -16,7 +16,13 @@ Everything drawn on screen, and the performance budget it must fit in.
 
 ## Decisions
 
-- Vulkan through `ash`. Its last release dates from April 2024: confirm it is still maintained before step 1 and re-evaluate if not.
+- Vulkan through `ash` 0.38. Its last release dates from April 2024 but the repository was still active in December 2026, and the crates around it (`ash-window`, `gpu-allocator`, `egui-ash-renderer`) all target that version.
+- The renderer requires Vulkan 1.3 and uses dynamic rendering. Every card of the target class supports it.
+- Depth is reversed with the far plane at infinity, in a 32-bit float buffer, so precision holds over kilometres.
+- Positions are sent to the GPU relative to the camera.
+- Presentation waits for the display's refresh (no tearing). An uncapped mode for measurements comes with the graphics settings.
+- Validation layers are on in development builds when the Vulkan SDK is installed; their messages go to the log.
+- Shaders are compiled when the renderer crate is built and embedded in the program.
 - Shaders are written in Slang and compiled to SPIR-V with the `slangc` tool.
 - A clearly visible default texture is used for any mesh without one.
 - Lighting is fully dynamic; nothing is baked. Time and weather are dictated by the server so all players see the same thing.
@@ -38,6 +44,8 @@ Everything drawn on screen, and the performance budget it must fit in.
 - Dynamic global illumination technique that fits the target hardware and tolerates holes appearing in walls.
 - Shadow budget: how many lights, flashlights and muzzle flashes cast shadows.
 - Shader variants, and precompilation to avoid in-game stutter.
+- The step 1 renderer draws one mesh per draw call with per-draw constants. The GPU-driven, cluster-based organisation decided above is not built yet; it comes with real assets.
+- A change of the window's colour format while running (for instance moving to an HDR display) stops the client with an error instead of being handled.
 - Occlusion culling that handles both room interiors and open terrain.
 - Libraries for mesh simplification and clustering and for texture compression: to be approved when import is built.
 - Texture and mesh streaming: mandatory, since 4K textures on a large map exceed mid-range video memory.
@@ -48,4 +56,4 @@ Everything drawn on screen, and the performance budget it must fit in.
 
 ## Status
 
-Not started. Requirements and decisions above were gathered on 2026-12-17; a detailed plan is validated with the owner before any code.
+Step 1 built in `coriolis_render`: window surface, swapchain that follows resizes and minimising, one mesh pipeline lit by a sun and an ambient light without shadows, textures with mip levels and anisotropic filtering, the missing-texture fallback, and the `egui` debug overlay. Everything else above is still to come.

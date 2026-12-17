@@ -4,5 +4,9 @@
 //! other Coriolis crate.
 
 mod build;
+pub mod image;
+pub mod logging;
+pub mod math;
+pub mod mesh;
 
 pub use build::{BuildInfo, ENGINE_BUILD, ProgramRole};
