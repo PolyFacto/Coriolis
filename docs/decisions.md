@@ -57,6 +57,11 @@ Reason: what a player sees matches what others see, one animation set instead of
 Authoritative server with interest filtering; server-side statistical detection backed by replays; a commercial anti-cheat in standard mode. No BIOS-level requirement.
 Reason: the first layer is the most effective and invisible to players; no single layer stops everything.
 
+## 2026-12-17 — Slang for shaders
+
+Shaders are written in Slang and compiled to SPIR-V with the `slangc` command-line tool.
+Reason: Slang is the modern shading language backed by Khronos, with modules that suit a large shader base. Its Rust bindings are young, so the tool is called instead of linking them.
+
 ## 2026-12-17 — Documentation is the project's memory
 
 Every decision is written in this repository's Markdown in the session it is made.
