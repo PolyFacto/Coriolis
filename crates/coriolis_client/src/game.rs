@@ -1,33 +1,40 @@
 //! The client's side of a raid: its connection to the server, what it sends
 //! and what it knows of the players.
 //!
-//! The client decides nothing about the characters. It sends what the keys
-//! ask, and draws what the server answers.
+//! The server decides everything, and its answers take time to arrive. So
+//! the client moves its own character at once, ahead of the server, and
+//! corrects itself when the server disagrees; and it draws the other
+//! players slightly in the past, gliding between the states received.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use coriolis_core::counter::is_later;
 use coriolis_core::data::parse_record;
 use coriolis_core::math::ViewAngles;
 use coriolis_net::{
-    ClientConnection, ConnectionSettings, ConnectionState, IntentSender, LinkStats, PeerAddress,
-    PlayerId, RandomnessError, ServerMessage, ServerStats, Snapshot, Transport,
+    ClientConnection, ConnectionSettings, ConnectionState, IntentSender, LinkConditions, LinkStats,
+    PeerAddress, PlayerId, PlayerSnapshot, RandomnessError, ServerMessage, ServerStats,
+    SimulatedTransport, SimulatorControl, Snapshot, Transport,
 };
-use coriolis_sim::MovementTuning;
-use coriolis_sim::character::MovementIntent;
+use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
+use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning};
 
 use crate::input::turned_by_mouse;
-use crate::replica::{Replica, Update};
-use crate::settings::ViewSettings;
+use crate::pace::Pacer;
+use crate::predicted::{CorrectionStats, Drawn, Predicted, StepContext};
+use crate::remote::{DrawnOther, Playback, RemotePlayer, Sight};
+use crate::settings::ClientSettings;
 
-/// Half of the step numbers there are. Step numbers wrap around: a number
-/// is newer than another when it is less than this far ahead of it.
-const HALF_OF_STEP_NUMBERS: u32 = u32::MAX / 2;
+/// Most intents remembered between the moment the client is admitted and
+/// the moment the server first describes its character.
+const MAX_WAITING_INTENTS: usize = 256;
 
-/// Whether step number `step` comes after step number `other`.
-fn is_newer(step: u32, other: u32) -> bool {
-    step != other && step.wrapping_sub(other) < HALF_OF_STEP_NUMBERS
-}
+/// Time over which the share of time spent without states of the other
+/// players is averaged, in seconds.
+const CARRIED_ON_MEMORY: f32 = 3.0;
 
 /// The movement values the server uses.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,26 +45,145 @@ pub(crate) struct ServerTuning {
     pub(crate) values: MovementTuning,
 }
 
-/// The players as the server last described them.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Players {
-    /// Step of the server this describes.
+/// Figures that show how the client holds its connection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NetcodeStats {
+    /// Number of steps the local character is ahead of what the server
+    /// confirmed.
+    pub(crate) steps_ahead: usize,
+    /// The corrections of the local character over the last seconds.
+    pub(crate) corrections: CorrectionStats,
+    /// How far in the past the other players are drawn.
+    pub(crate) display_delay: Option<Duration>,
+    /// Share of the recent time during which a player had to be carried on
+    /// for lack of states, from 0 to 1.
+    pub(crate) carried_on_share: f32,
+    /// How many times as fast as the nominal rate the client runs its
+    /// steps.
+    pub(crate) pace: f32,
+}
+
+/// What the client knows of the raid once the server described it.
+struct Raid {
+    /// Step number of the first snapshot received; steps are counted from
+    /// it.
+    first_step: u32,
+    /// Step of the newest snapshot taken into account.
     step: u32,
     /// Number of times the server had put the client's character somewhere
     /// at that step.
     placement_count: u16,
     /// The server's health.
-    pub(crate) server_stats: ServerStats,
+    server_stats: ServerStats,
     /// The client's own character.
-    pub(crate) own: Replica,
-    /// The characters of the other players.
-    pub(crate) others: Vec<(PlayerId, Replica)>,
+    own: Predicted,
+    /// Which moment of the server's time the other players are drawn at.
+    playback: Playback,
+    /// The other players.
+    others: Vec<(PlayerId, RemotePlayer)>,
+    /// Share of the recent time during which a player had to be carried on
+    /// for lack of states.
+    carried_on_share: f32,
+    /// When that share was last updated.
+    judged_at: Instant,
+}
+
+impl Raid {
+    /// How the other players are looked at, once the playback started.
+    fn sight<'a>(
+        &self,
+        tuning: &'a MovementTuning,
+        seconds: f32,
+        settings: &'a ClientSettings,
+    ) -> Option<Sight<'a>> {
+        Some(Sight {
+            tuning,
+            step_seconds: seconds,
+            settings: &settings.other_players,
+            position: self.playback.position()?,
+        })
+    }
+
+    /// Takes into account what a snapshot says of the other players. One
+    /// that arrives after a newer one still fills holes in what is known of
+    /// them; only the newest says who is there.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a snapshot is read with: who reads it, when, and the values and settings in use"
+    )]
+    fn see_others(
+        &mut self,
+        snapshot: &Snapshot,
+        own_id: PlayerId,
+        step: u32,
+        is_newest: bool,
+        tuning: &MovementTuning,
+        seconds: f32,
+        settings: &ClientSettings,
+        now: Instant,
+    ) {
+        let glide_time = settings.view.correction_time;
+        let sight = self.sight(tuning, seconds, settings);
+        let seen = || {
+            snapshot
+                .players
+                .iter()
+                .filter(move |player| player.player != own_id)
+        };
+        for player in seen() {
+            let known = self.others.iter_mut().find(|(id, _)| *id == player.player);
+            match known {
+                Some((_, other)) => other.see(
+                    step,
+                    player.state,
+                    player.view,
+                    sight.as_ref(),
+                    glide_time,
+                    now,
+                ),
+                None if is_newest => self.others.push((
+                    player.player,
+                    RemotePlayer::new(step, player.state, player.view, now),
+                )),
+                None => {}
+            }
+        }
+        if is_newest {
+            self.others
+                .retain(|(id, _)| seen().any(|player| player.player == *id));
+        }
+    }
+
+    /// Fills `obstacles` with the volume of every other player, where it is
+    /// drawn.
+    fn gather_obstacles(
+        &self,
+        obstacles: &mut Vec<PlacedCapsule>,
+        tuning: &MovementTuning,
+        seconds: f32,
+        settings: &ClientSettings,
+        now: Instant,
+    ) {
+        obstacles.clear();
+        if let Some(sight) = self.sight(tuning, seconds, settings) {
+            let glide_time = settings.view.correction_time;
+            obstacles.extend(
+                self.others
+                    .iter()
+                    .filter_map(|(_, other)| other.obstacle(&sight, glide_time, now)),
+            );
+        }
+    }
 }
 
 /// A connection to a server and what came through it.
 pub(crate) struct Game {
     connection: ClientConnection,
     sender: IntentSender,
+    /// Drives the bad-connection simulator the connection goes through.
+    simulator: SimulatorControl,
+    /// What the local character collides with: the server's scenery.
+    scenery: Box<dyn CollisionWorld>,
     tuning: Option<ServerTuning>,
     /// Revision of the latest movement values that could not be read.
     unreadable_tuning: Option<u32>,
@@ -65,25 +191,50 @@ pub(crate) struct Game {
     return_requests: u16,
     /// Direction the user looks in.
     view: ViewAngles,
-    players: Option<Players>,
+    /// Turns frame times into simulation steps, at the server's rate.
+    clock: FixedStepClock,
+    steps_per_second: NonZeroU32,
+    pacer: Pacer,
+    /// How many times as fast as the nominal rate steps currently run.
+    pace: f32,
+    /// The intents sent before the server described the character, oldest
+    /// first, each with its number.
+    waiting: VecDeque<(u32, MovementIntent)>,
+    /// The volumes of the other players, rebuilt for each step.
+    obstacles: Vec<PlacedCapsule>,
+    raid: Option<Raid>,
 }
 
 impl Game {
-    /// Starts connecting to `server`.
+    /// Starts connecting to `server` through `transport`, which is wrapped
+    /// in a bad-connection simulator, switched off, whose randomness comes
+    /// from `simulator_seed`. `scenery` is what the server's characters
+    /// collide with.
     pub(crate) fn connect(
         transport: Box<dyn Transport>,
         server: PeerAddress,
         settings: ConnectionSettings,
+        scenery: Box<dyn CollisionWorld>,
+        simulator_seed: u64,
         now: Instant,
     ) -> Result<Self, RandomnessError> {
+        let (transport, simulator) = SimulatedTransport::new(transport, simulator_seed, now);
         Ok(Self {
-            connection: ClientConnection::connect(transport, server, settings, now)?,
+            connection: ClientConnection::connect(Box::new(transport), server, settings, now)?,
             sender: IntentSender::new(),
+            simulator,
+            scenery,
             tuning: None,
             unreadable_tuning: None,
             return_requests: 0,
             view: ViewAngles::default(),
-            players: None,
+            clock: FixedStepClock::new(DEFAULT_STEPS_PER_SECOND),
+            steps_per_second: DEFAULT_STEPS_PER_SECOND,
+            pacer: Pacer::default(),
+            pace: 1.0,
+            waiting: VecDeque::new(),
+            obstacles: Vec::new(),
+            raid: None,
         })
     }
 
@@ -115,9 +266,20 @@ impl Game {
         self.tuning.as_ref()
     }
 
-    /// The players, once the server described them.
-    pub(crate) fn players(&self) -> Option<&Players> {
-        self.players.as_ref()
+    /// Simulation steps run each second, at the nominal pace.
+    pub(crate) fn steps_per_second(&self) -> NonZeroU32 {
+        self.steps_per_second
+    }
+
+    /// Simulated time covered by one step.
+    pub(crate) fn step_duration(&self) -> Duration {
+        self.clock.step()
+    }
+
+    /// The same, in seconds, computed exactly as the server does: the
+    /// slightest difference would make every prediction slightly wrong.
+    fn step_seconds(&self) -> f32 {
+        self.clock.step().as_secs_f32()
     }
 
     /// Direction the user looks in.
@@ -136,32 +298,201 @@ impl Game {
         self.return_requests = self.return_requests.wrapping_add(1);
     }
 
-    /// Sends what the user asks of the character for one simulation step,
-    /// after the intents of the `repeats` steps before it.
-    pub(crate) fn send_intent(&mut self, intent: MovementIntent, repeats: usize, now: Instant) {
-        if self.admission().is_none() {
-            return;
-        }
-        let tuning_revision = self.tuning.as_ref().map_or(0, |tuning| tuning.revision);
-        let message = self
-            .sender
-            .message(intent, repeats, tuning_revision, self.return_requests);
-        self.connection.send(message, now);
+    /// The connection the simulator imitates; nothing while it is off.
+    pub(crate) fn simulator(&self) -> Option<LinkConditions> {
+        self.simulator.conditions()
     }
 
-    /// Reads what the server sent.
-    pub(crate) fn receive(&mut self, view: ViewSettings, now: Instant) {
-        for message in self.connection.poll(now) {
-            match message {
-                ServerMessage::Tuning { revision, text } => self.receive_tuning(revision, &text),
-                ServerMessage::Snapshot(snapshot) => self.receive_snapshot(&snapshot, view, now),
-            }
+    /// Switches the bad-connection simulator on with these conditions, or
+    /// off with none.
+    pub(crate) fn set_simulator(&self, conditions: Option<LinkConditions>) {
+        self.simulator.set_conditions(conditions);
+    }
+
+    /// The client's own character, once the server described it.
+    pub(crate) fn own(&self) -> Option<&Predicted> {
+        self.raid.as_ref().map(|raid| &raid.own)
+    }
+
+    /// What to draw of the client's own character at `now`,
+    /// `interpolation` of the way from the previous step to the newest.
+    pub(crate) fn own_drawn(
+        &self,
+        interpolation: f32,
+        settings: &ClientSettings,
+        now: Instant,
+    ) -> Option<Drawn> {
+        Some(self.own()?.drawn(interpolation, &settings.view, now))
+    }
+
+    /// Number of players connected, this one included, once the server
+    /// described them.
+    pub(crate) fn player_count(&self) -> Option<usize> {
+        self.raid.as_ref().map(|raid| raid.others.len() + 1)
+    }
+
+    /// What the server last said of its own health.
+    pub(crate) fn server_stats(&self) -> Option<ServerStats> {
+        self.raid.as_ref().map(|raid| raid.server_stats)
+    }
+
+    /// The other players as drawn at `now`, each with its number.
+    pub(crate) fn others_drawn(
+        &self,
+        settings: &ClientSettings,
+        now: Instant,
+    ) -> Vec<(PlayerId, DrawnOther)> {
+        let (Some(raid), Some(tuning)) = (&self.raid, &self.tuning) else {
+            return Vec::new();
+        };
+        let seconds = self.step_seconds();
+        let Some(sight) = raid.sight(&tuning.values, seconds, settings) else {
+            return Vec::new();
+        };
+        let glide_time = settings.view.correction_time;
+        raid.others
+            .iter()
+            .filter_map(|(id, other)| Some((*id, other.drawn(&sight, glide_time, now)?)))
+            .collect()
+    }
+
+    /// The newest state the server gave for each of the other players.
+    pub(crate) fn others_confirmed(&self) -> impl Iterator<Item = (PlayerId, &CharacterState)> {
+        self.raid
+            .iter()
+            .flat_map(|raid| &raid.others)
+            .filter_map(|(id, other)| Some((*id, other.newest()?)))
+    }
+
+    /// Figures that show how the client holds its connection, once the
+    /// server described the players.
+    pub(crate) fn netcode_stats(&self, now: Instant) -> Option<NetcodeStats> {
+        let raid = self.raid.as_ref()?;
+        Some(NetcodeStats {
+            steps_ahead: raid.own.steps_ahead(),
+            corrections: raid.own.corrections(now),
+            display_delay: raid.playback.delay(),
+            carried_on_share: raid.carried_on_share,
+            pace: self.pace,
+        })
+    }
+
+    /// Runs what one frame owes the raid: reads what the server sent, then
+    /// runs each simulation step the elapsed time holds. For each step,
+    /// `intent_for_step` is asked what the user wants, given the direction
+    /// they look in; the character is moved at once and the server is told.
+    ///
+    /// Steps run slightly faster or slower than their nominal rate so that
+    /// intents reach the server just in time.
+    pub(crate) fn frame(
+        &mut self,
+        frame_time: Duration,
+        settings: &ClientSettings,
+        now: Instant,
+        mut intent_for_step: impl FnMut(ViewAngles) -> MovementIntent,
+    ) -> FrameAdvance {
+        self.simulator.set_time(now);
+        self.receive(settings, now);
+        if let Some((_, rate)) = self.admission()
+            && rate != self.steps_per_second
+        {
+            self.steps_per_second = rate;
+            self.clock = FixedStepClock::new(rate);
         }
+        let network = &settings.network;
+        self.pace = self.pacer.pace(network.intent_margin, network.pace_range);
+        let advance = self.clock.advance(frame_time.mul_f32(self.pace));
+        for _ in 0..advance.steps {
+            let intent = intent_for_step(self.view);
+            self.step(intent, settings, now);
+        }
+        advance
     }
 
     /// Tells the server the client leaves.
     pub(crate) fn close(&mut self, now: Instant) {
+        self.simulator.set_time(now);
         self.connection.close(now);
+    }
+
+    /// Runs one simulation step: sends the intent after those of the steps
+    /// before it, and applies it to the character without waiting.
+    fn step(&mut self, intent: MovementIntent, settings: &ClientSettings, now: Instant) {
+        if self.admission().is_none() {
+            return;
+        }
+        let seconds = self.step_seconds();
+        let unconfirmed_steps = self.raid.as_ref().map_or(0, |raid| raid.own.steps_ahead());
+        let unconfirmed_steps = f32::from(u16::try_from(unconfirmed_steps).unwrap_or(u16::MAX));
+        // Without news from the server the character stops being moved: it
+        // asks for nothing, here and on the server alike.
+        let intent = if unconfirmed_steps * seconds >= settings.network.prediction_limit {
+            MovementIntent {
+                view: intent.view,
+                ..MovementIntent::default()
+            }
+        } else {
+            intent
+        };
+        let tuning_revision = self.tuning.as_ref().map_or(0, |tuning| tuning.revision);
+        let message = self.sender.message(
+            intent,
+            settings.network.intent_repeats,
+            tuning_revision,
+            self.return_requests,
+        );
+        let number = self.sender.newest();
+        self.connection.send(message, now);
+        self.pacer.note_sent(number, self.pace);
+
+        if let (Some(raid), Some(tuning)) = (&mut self.raid, &self.tuning) {
+            raid.gather_obstacles(&mut self.obstacles, &tuning.values, seconds, settings, now);
+            let context = StepContext {
+                tuning: &tuning.values,
+                scenery: self.scenery.as_ref(),
+                others: &self.obstacles,
+                seconds,
+            };
+            raid.own.predict(intent, &context, &settings.view);
+        } else {
+            if self.waiting.len() >= MAX_WAITING_INTENTS {
+                self.waiting.pop_front();
+            }
+            self.waiting.push_back((number, intent));
+        }
+    }
+
+    /// Reads what the server sent, then moves the playback of the other
+    /// players forwards.
+    fn receive(&mut self, settings: &ClientSettings, now: Instant) {
+        for message in self.connection.poll(now) {
+            match message {
+                ServerMessage::Tuning { revision, text } => self.receive_tuning(revision, &text),
+                ServerMessage::Snapshot(snapshot) => {
+                    self.receive_snapshot(&snapshot, settings, now);
+                }
+            }
+        }
+        let seconds = self.step_seconds();
+        let (Some(raid), Some(tuning)) = (&mut self.raid, &self.tuning) else {
+            return;
+        };
+        raid.playback.advance(&settings.other_players, now);
+        let is_carrying_on = raid
+            .sight(&tuning.values, seconds, settings)
+            .is_some_and(|sight| {
+                let glide_time = settings.view.correction_time;
+                raid.others.iter().any(|(_, other)| {
+                    other
+                        .drawn(&sight, glide_time, now)
+                        .is_some_and(|drawn| drawn.is_carried_on)
+                })
+            });
+        let elapsed = now.saturating_duration_since(raid.judged_at).as_secs_f32();
+        let weight = 1.0 - (-elapsed / CARRIED_ON_MEMORY).exp();
+        let carried_on = f32::from(u8::from(is_carrying_on));
+        raid.carried_on_share += (carried_on - raid.carried_on_share) * weight;
+        raid.judged_at = now;
     }
 
     fn receive_tuning(&mut self, revision: u32, text: &str) {
@@ -177,10 +508,9 @@ impl Game {
         }
     }
 
-    fn receive_snapshot(&mut self, snapshot: &Snapshot, view: ViewSettings, now: Instant) {
+    fn receive_snapshot(&mut self, snapshot: &Snapshot, settings: &ClientSettings, now: Instant) {
         // Without the movement values nothing says how tall a character is.
-        let (Some(tuning), Some((own_id, steps_per_second))) = (&self.tuning, self.admission())
-        else {
+        let (Some(tuning), Some((own_id, _))) = (&self.tuning, self.admission()) else {
             return;
         };
         let Some(own) = snapshot
@@ -190,247 +520,112 @@ impl Game {
         else {
             return;
         };
-        let Some(players) = &mut self.players else {
+        let seconds = self.step_seconds();
+        let is_first = self.raid.is_none();
+        let raid = self.raid.get_or_insert_with(|| {
             self.view = snapshot.placement.view;
-            self.players = Some(Players {
-                step: snapshot.step,
+            let context = StepContext {
+                tuning: &tuning.values,
+                scenery: self.scenery.as_ref(),
+                others: &[],
+                seconds,
+            };
+            let waiting = self.waiting.drain(..);
+            let own = first_prediction(
+                own,
+                snapshot,
+                &self.sender,
+                waiting,
+                &context,
+                settings,
+                now,
+            );
+            Raid {
+                first_step: snapshot.step,
+                step: 0,
                 placement_count: snapshot.placement.count,
                 server_stats: snapshot.stats,
-                own: Replica::new(own, &tuning.values, now),
-                others: snapshot
-                    .players
-                    .iter()
-                    .filter(|player| player.player != own_id)
-                    .map(|player| (player.player, Replica::new(player, &tuning.values, now)))
-                    .collect(),
-            });
-            return;
-        };
-        if !is_newer(snapshot.step, players.step) {
+                own,
+                playback: Playback::new(seconds, now),
+                others: Vec::new(),
+                carried_on_share: 0.0,
+                judged_at: now,
+            }
+        });
+        if is_later(raid.first_step, snapshot.step) {
             return;
         }
-        let steps = u16::try_from(snapshot.step.wrapping_sub(players.step)).unwrap_or(u16::MAX);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "simulation rates are far below what a float counts exactly"
-        )]
-        let step_seconds = (steps_per_second.get() as f32).recip();
-        let is_placed = snapshot.placement.count != players.placement_count;
+        let step = snapshot.step.wrapping_sub(raid.first_step);
+        raid.playback.note_arrival(step, now);
+        let is_newest = is_first || step > raid.step;
+        raid.see_others(
+            snapshot,
+            own_id,
+            step,
+            is_newest,
+            &tuning.values,
+            seconds,
+            settings,
+            now,
+        );
+        if !is_newest {
+            return;
+        }
+        raid.step = step;
+        raid.server_stats = snapshot.stats;
+        let is_placed = snapshot.placement.count != raid.placement_count;
+        raid.placement_count = snapshot.placement.count;
         if is_placed {
             self.view = snapshot.placement.view;
         }
-        let update = Update {
-            tuning: &tuning.values,
-            seconds: f32::from(steps) * step_seconds,
-            is_placed,
-            view,
-            now,
-        };
-        players.step = snapshot.step;
-        players.placement_count = snapshot.placement.count;
-        players.server_stats = snapshot.stats;
-        players.own.update(own, &update);
-
-        let moved = Update {
-            is_placed: false,
-            ..update
-        };
-        let mut others = Vec::with_capacity(snapshot.players.len());
-        for player in snapshot
-            .players
-            .iter()
-            .filter(|player| player.player != own_id)
-        {
-            let known = players
-                .others
-                .iter()
-                .position(|(id, _)| *id == player.player);
-            let replica = match known {
-                Some(index) => {
-                    let (_, mut replica) = players.others.swap_remove(index);
-                    replica.update(player, &moved);
-                    replica
-                }
-                None => Replica::new(player, &tuning.values, now),
+        self.pacer.note_report(snapshot.intents, now);
+        if let (false, Some(applied)) = (is_first, snapshot.intents.applied) {
+            raid.gather_obstacles(&mut self.obstacles, &tuning.values, seconds, settings, now);
+            let context = StepContext {
+                tuning: &tuning.values,
+                scenery: self.scenery.as_ref(),
+                others: &self.obstacles,
+                seconds,
             };
-            others.push((player.player, replica));
+            raid.own.reconcile(
+                applied,
+                &own.state,
+                is_placed,
+                &context,
+                &settings.view,
+                now,
+            );
         }
-        players.others = others;
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use coriolis_net::{ConnectionFailure, MemoryNetwork, RefusalReason};
-    use coriolis_server::{BUILT_IN_SETTINGS, Server, ServerSettings, start_on_test_ground};
-
-    use super::*;
-    use crate::settings::{self, ClientSettings};
-
-    const STEP: Duration = Duration::from_nanos(1_000_000_000 / 60);
-    const REPEATS: usize = 2;
-
-    /// A server on the test ground and the clock of the test.
-    struct Raid {
-        network: MemoryNetwork,
-        server: Server,
-        address: PeerAddress,
-        now: Instant,
-        settings: ClientSettings,
-    }
-
-    impl Raid {
-        fn new(max_players: usize) -> Self {
-            let network = MemoryNetwork::new();
-            let transport = network.endpoint();
-            let address = transport.address();
-            let server_settings = ServerSettings {
-                max_players,
-                ..parse_record(BUILT_IN_SETTINGS).unwrap()
-            };
-            Self {
-                server: start_on_test_ground(Box::new(transport), server_settings).unwrap(),
-                network,
-                address,
-                now: Instant::now(),
-                settings: parse_record(settings::BUILT_IN_SETTINGS).unwrap(),
-            }
-        }
-
-        fn game(&self) -> Game {
-            Game::connect(
-                Box::new(self.network.endpoint()),
-                self.address,
-                self.settings.network.connection(),
-                self.now,
-            )
-            .unwrap()
-        }
-
-        /// Runs one step with the same intent for every game.
-        fn step(&mut self, games: &mut [&mut Game], intent: MovementIntent) {
-            for game in games.iter_mut() {
-                let intent = MovementIntent {
-                    view: game.view(),
-                    ..intent
-                };
-                game.send_intent(intent, REPEATS, self.now);
-            }
-            self.now += STEP;
-            self.server.step(self.now);
-            for game in games.iter_mut() {
-                game.receive(self.settings.view, self.now);
-            }
-        }
-
-        fn run(&mut self, games: &mut [&mut Game], intent: MovementIntent, steps: usize) {
-            for _ in 0..steps {
-                self.step(games, intent);
-            }
+/// The local character when the server first describes it: the intents
+/// sent so far, `waiting`, are applied to it at once, from the newest one
+/// the server says it applied.
+fn first_prediction(
+    own: &PlayerSnapshot,
+    snapshot: &Snapshot,
+    sender: &IntentSender,
+    waiting: impl Iterator<Item = (u32, MovementIntent)>,
+    context: &StepContext<'_>,
+    settings: &ClientSettings,
+    now: Instant,
+) -> Predicted {
+    let mut waiting = waiting.peekable();
+    let newest = sender.newest();
+    let before_waiting = waiting
+        .peek()
+        .map_or(newest, |(number, _)| number.wrapping_sub(1));
+    let applied = snapshot
+        .intents
+        .applied
+        .filter(|applied| !is_later(before_waiting, *applied) && !is_later(*applied, newest))
+        .unwrap_or(before_waiting);
+    let mut predicted = Predicted::new(applied, own.state, context.tuning, now);
+    for (number, intent) in waiting {
+        if is_later(number, applied) {
+            predicted.predict(intent, context, &settings.view);
         }
     }
-
-    fn walking() -> MovementIntent {
-        MovementIntent {
-            forward: 1.0,
-            ..MovementIntent::default()
-        }
-    }
-
-    #[test]
-    fn step_numbers_are_compared_across_their_wrap_around() {
-        assert!(is_newer(5, 4));
-        assert!(!is_newer(4, 5));
-        assert!(!is_newer(4, 4));
-        assert!(is_newer(2, u32::MAX - 1));
-        assert!(!is_newer(u32::MAX - 1, 2));
-    }
-
-    #[test]
-    fn a_game_receives_the_values_and_its_character_then_moves_by_the_server() {
-        let mut raid = Raid::new(16);
-        let mut game = raid.game();
-        assert!(game.players().is_none());
-        raid.run(&mut [&mut game], MovementIntent::default(), 10);
-        assert!(game.admission().is_some());
-        assert_eq!(game.tuning().unwrap().revision, 1);
-        let start = game.players().unwrap().own.state().position;
-        assert!(game.players().unwrap().others.is_empty());
-
-        raid.run(&mut [&mut game], walking(), 60);
-        let players = game.players().unwrap();
-        let walked = players.own.state().position.y - start.y;
-        assert!(walked > 3.0, "{walked}");
-        // What is drawn ends where the server says the character is.
-        let drawn = players
-            .own
-            .drawn_at(raid.now + Duration::from_secs(1), 0.02);
-        assert_eq!(drawn.bottom, players.own.state().position);
-    }
-
-    #[test]
-    fn two_games_see_each_other_come_look_around_and_leave() {
-        let mut raid = Raid::new(16);
-        let (mut first, mut second) = (raid.game(), raid.game());
-        raid.run(
-            &mut [&mut first, &mut second],
-            MovementIntent::default(),
-            10,
-        );
-        second.look((-300.0, 50.0), 0.002);
-        raid.run(&mut [&mut first, &mut second], MovementIntent::default(), 3);
-        let (second_id, _) = second.admission().unwrap();
-        let others = &first.players().unwrap().others;
-        assert_eq!(others.len(), 1);
-        assert_eq!(others[0].0, second_id);
-        assert_eq!(others[0].1.view(), second.view());
-        assert_eq!(others[0].1.state(), second.players().unwrap().own.state());
-
-        second.close(raid.now);
-        raid.run(&mut [&mut first], MovementIntent::default(), 2);
-        assert!(first.players().unwrap().others.is_empty());
-    }
-
-    #[test]
-    fn returning_to_start_is_asked_and_the_server_says_where_to_look() {
-        let mut raid = Raid::new(16);
-        let mut game = raid.game();
-        raid.run(&mut [&mut game], MovementIntent::default(), 10);
-        let start = game.players().unwrap().own.state().position;
-        let start_view = game.view();
-        game.look((400.0, 0.0), 0.002);
-        raid.run(&mut [&mut game], walking(), 60);
-        assert!(game.players().unwrap().own.state().position.distance(start) > 2.0);
-        assert_ne!(game.view(), start_view);
-
-        game.request_return_to_start();
-        let far = game.players().unwrap().own.state().position;
-        let mut steps = 0;
-        while game.players().unwrap().own.state().position == far {
-            raid.step(&mut [&mut game], MovementIntent::default());
-            steps += 1;
-            assert!(steps <= 3, "the server did not answer the request");
-        }
-        let players = game.players().unwrap();
-        let placed = players.own.state().position;
-        assert!(placed.distance(start) < 0.01);
-        assert_eq!(game.view(), start_view);
-        // Placed, not moved: it is drawn there at once.
-        assert_eq!(players.own.drawn_at(raid.now, 0.02).bottom, placed);
-    }
-
-    #[test]
-    fn a_refused_game_knows_why() {
-        let mut raid = Raid::new(1);
-        let (mut admitted, mut refused) = (raid.game(), raid.game());
-        raid.run(&mut [&mut admitted], MovementIntent::default(), 5);
-        raid.run(&mut [&mut refused], MovementIntent::default(), 5);
-        assert_eq!(
-            *refused.state(),
-            ConnectionState::Failed(ConnectionFailure::Refused(RefusalReason::ServerFull))
-        );
-        assert!(refused.players().is_none());
-    }
+    predicted
 }

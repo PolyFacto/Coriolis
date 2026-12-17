@@ -67,6 +67,7 @@ jobs:
       # The benchmarks to compare, each as package/benchmark.
       BENCHMARKS: >-
         coriolis_sim/character_step
+        coriolis_sim/prediction_replay
         coriolis_core/ecs
         coriolis_server/server_step
     steps:

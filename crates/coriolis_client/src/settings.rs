@@ -1,11 +1,13 @@
-//! Client settings read from a data file: mouse, free camera, view and
-//! network.
+//! Client settings read from a data file: mouse, free camera, view, other
+//! players, network and the bad-connection simulator.
 
 use std::time::Duration;
 
-use coriolis_core::data::{InvalidValue, Record, require, require_positive};
-use coriolis_net::{ConnectionSettings, MAX_INTENTS_PER_PACKET, Version};
+use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
+use coriolis_net::{ConnectionSettings, LinkConditions, MAX_INTENTS_PER_PACKET, Version};
 use serde::Deserialize;
+
+use crate::smoothing::Glide;
 
 /// The client settings, relative to the directory the client is started in.
 pub(crate) const SETTINGS_FILE: &str = "data/client.ron";
@@ -13,6 +15,10 @@ pub(crate) const SETTINGS_FILE: &str = "data/client.ron";
 /// The client settings as they were when the client was built, used when
 /// the file cannot be.
 pub(crate) const BUILT_IN_SETTINGS: &str = include_str!("../../../data/client.ron");
+
+/// Most the client may be asked to change its pace by: beyond that the
+/// character would visibly speed up and slow down.
+const MAX_PACE_RANGE: f32 = 0.2;
 
 /// What the client lets the owner tune that is not part of the simulation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -24,8 +30,12 @@ pub(crate) struct ClientSettings {
     pub(crate) free_camera: FreeCameraSettings,
     /// How the first-person view follows the character.
     pub(crate) view: ViewSettings,
+    /// How the other players are drawn.
+    pub(crate) other_players: OtherPlayersSettings,
     /// How the client talks to its server.
     pub(crate) network: NetworkSettings,
+    /// The bad-connection simulator.
+    pub(crate) simulator: SimulatorSettings,
 }
 
 /// How the free camera flies.
@@ -38,16 +48,46 @@ pub(crate) struct FreeCameraSettings {
     pub(crate) fast_speed_factor: f32,
 }
 
-/// How characters are drawn from what the server says of them.
+/// How the local character is drawn from what is predicted of it.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ViewSettings {
     /// Time, in seconds, the view takes to catch up with about two thirds
     /// of a stair step.
     pub(crate) step_smoothing_time: f32,
-    /// Time, in seconds, a drawn character takes to reach the place the
-    /// server last gave for it.
-    pub(crate) snapshot_blend_time: f32,
+    /// Time, in seconds, the picture takes to glide to the right place
+    /// after a correction.
+    pub(crate) correction_time: f32,
+    /// Distance, in metres, beyond which a correction of the local
+    /// character is shown at once.
+    pub(crate) correction_snap_distance: f32,
+}
+
+impl ViewSettings {
+    /// How the picture of the local character absorbs a correction.
+    pub(crate) fn glide(&self) -> Glide {
+        Glide {
+            time: self.correction_time,
+            snap_distance: self.correction_snap_distance,
+        }
+    }
+}
+
+/// How the other players are drawn from what the server says of them.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OtherPlayersSettings {
+    /// How far in the past they are drawn on a regular connection, in
+    /// seconds.
+    pub(crate) display_delay: f32,
+    /// How far in the past they are drawn at most, in seconds.
+    pub(crate) max_display_delay: f32,
+    /// Time, in seconds, a player carries on along its movement when
+    /// nothing arrives about it.
+    pub(crate) extrapolation_limit: f32,
+    /// Distance, in metres, beyond which a player that turns out to be
+    /// elsewhere is moved there at once.
+    pub(crate) teleport_distance: f32,
 }
 
 /// How the client talks to its server.
@@ -64,6 +104,14 @@ pub(crate) struct NetworkSettings {
     pub(crate) silence_timeout: f32,
     /// How many of the previous steps' intents each packet repeats.
     pub(crate) intent_repeats: usize,
+    /// Longest time, in seconds, the local character keeps moving ahead of
+    /// what the server confirmed.
+    pub(crate) prediction_limit: f32,
+    /// Number of simulation steps of intents kept in reserve on the server
+    /// at the worst moment of the last seconds.
+    pub(crate) intent_margin: f32,
+    /// Most the client speeds up or slows down its steps, as a share.
+    pub(crate) pace_range: f32,
 }
 
 impl NetworkSettings {
@@ -78,6 +126,29 @@ impl NetworkSettings {
     }
 }
 
+/// How bad the connection is while the simulator is on.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SimulatorSettings {
+    /// Time added to the ping, in seconds.
+    pub(crate) added_ping: f32,
+    /// How irregular the delay of each packet is, either way, in seconds.
+    pub(crate) irregularity: f32,
+    /// Share of the packets lost in each direction, from 0 to 1.
+    pub(crate) loss: f32,
+}
+
+impl SimulatorSettings {
+    /// The connection the simulator imitates with these settings.
+    pub(crate) fn conditions(&self) -> LinkConditions {
+        LinkConditions {
+            added_ping: Duration::from_secs_f32(self.added_ping),
+            irregularity: Duration::from_secs_f32(self.irregularity),
+            loss: self.loss,
+        }
+    }
+}
+
 impl Record for ClientSettings {
     fn validate(&self) -> Result<(), InvalidValue> {
         require_positive(self.mouse_sensitivity, "mouse_sensitivity")?;
@@ -87,14 +158,49 @@ impl Record for ClientSettings {
             "free_camera.fast_speed_factor",
         )?;
         require_positive(self.view.step_smoothing_time, "view.step_smoothing_time")?;
-        require_positive(self.view.snapshot_blend_time, "view.snapshot_blend_time")?;
-        require_positive(self.network.connect_timeout, "network.connect_timeout")?;
-        require_positive(self.network.retry_interval, "network.retry_interval")?;
-        require_positive(self.network.silence_timeout, "network.silence_timeout")?;
+        require_positive(self.view.correction_time, "view.correction_time")?;
+        require_positive(
+            self.view.correction_snap_distance,
+            "view.correction_snap_distance",
+        )?;
+
+        let others = &self.other_players;
+        require_positive(others.display_delay, "other_players.display_delay")?;
         require(
-            self.network.intent_repeats < MAX_INTENTS_PER_PACKET,
+            others.max_display_delay.is_finite()
+                && others.max_display_delay >= others.display_delay,
+            "other_players.max_display_delay",
+            "be at least other_players.display_delay",
+        )?;
+        require_not_negative(
+            others.extrapolation_limit,
+            "other_players.extrapolation_limit",
+        )?;
+        require_positive(others.teleport_distance, "other_players.teleport_distance")?;
+
+        let network = &self.network;
+        require_positive(network.connect_timeout, "network.connect_timeout")?;
+        require_positive(network.retry_interval, "network.retry_interval")?;
+        require_positive(network.silence_timeout, "network.silence_timeout")?;
+        require(
+            network.intent_repeats < MAX_INTENTS_PER_PACKET,
             "network.intent_repeats",
-            "must be at most 7",
+            "be at most 7",
+        )?;
+        require_positive(network.prediction_limit, "network.prediction_limit")?;
+        require_not_negative(network.intent_margin, "network.intent_margin")?;
+        require(
+            (0.0..=MAX_PACE_RANGE).contains(&network.pace_range),
+            "network.pace_range",
+            "be between 0 and 0.2",
+        )?;
+
+        require_not_negative(self.simulator.added_ping, "simulator.added_ping")?;
+        require_not_negative(self.simulator.irregularity, "simulator.irregularity")?;
+        require(
+            (0.0..=1.0).contains(&self.simulator.loss),
+            "simulator.loss",
+            "be between 0 and 1",
         )
     }
 }
@@ -105,6 +211,13 @@ mod tests {
 
     use super::*;
 
+    fn refused_field(text: &str) -> Option<&'static str> {
+        match parse_record::<ClientSettings>(text) {
+            Err(DataError::OutOfRange { field, .. }) => Some(field),
+            _ => None,
+        }
+    }
+
     #[test]
     fn the_shipped_settings_are_valid() {
         assert!(parse_record::<ClientSettings>(BUILT_IN_SETTINGS).is_ok());
@@ -113,25 +226,39 @@ mod tests {
     #[test]
     fn a_camera_that_cannot_fly_is_refused() {
         let text = BUILT_IN_SETTINGS.replace("speed: 5.0", "speed: 0.0");
-        assert!(matches!(
-            parse_record::<ClientSettings>(&text),
-            Err(DataError::OutOfRange {
-                field: "free_camera.speed",
-                ..
-            })
-        ));
+        assert_eq!(refused_field(&text), Some("free_camera.speed"));
     }
 
     #[test]
     fn a_packet_cannot_be_asked_to_repeat_more_than_it_carries() {
         assert_eq!(MAX_INTENTS_PER_PACKET, 8, "update the message and the file");
-        let text = BUILT_IN_SETTINGS.replace("intent_repeats: 2", "intent_repeats: 8");
-        assert!(matches!(
-            parse_record::<ClientSettings>(&text),
-            Err(DataError::OutOfRange {
-                field: "network.intent_repeats",
-                ..
-            })
-        ));
+        let text = BUILT_IN_SETTINGS.replace("intent_repeats: 4", "intent_repeats: 8");
+        assert_eq!(refused_field(&text), Some("network.intent_repeats"));
+    }
+
+    #[test]
+    fn the_longest_display_delay_cannot_be_shorter_than_the_usual_one() {
+        let text = BUILT_IN_SETTINGS.replace("max_display_delay: 0.15", "max_display_delay: 0.01");
+        assert_eq!(
+            refused_field(&text),
+            Some("other_players.max_display_delay")
+        );
+    }
+
+    #[test]
+    fn a_simulator_cannot_lose_more_than_everything() {
+        let text = BUILT_IN_SETTINGS.replace("loss: 0.02", "loss: 1.5");
+        assert_eq!(refused_field(&text), Some("simulator.loss"));
+        let text = BUILT_IN_SETTINGS.replace("added_ping: 0.15", "added_ping: -0.1");
+        assert_eq!(refused_field(&text), Some("simulator.added_ping"));
+    }
+
+    #[test]
+    fn the_simulator_imitates_the_connection_of_its_settings() {
+        let settings: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        let conditions = settings.simulator.conditions();
+        assert!((conditions.added_ping.as_secs_f32() - 0.15).abs() < f32::EPSILON);
+        assert!((conditions.irregularity.as_secs_f32() - 0.02).abs() < f32::EPSILON);
+        assert!((conditions.loss - 0.02).abs() < f32::EPSILON);
     }
 }

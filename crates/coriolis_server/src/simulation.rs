@@ -3,28 +3,23 @@
 
 use std::collections::VecDeque;
 
+use coriolis_core::counter::is_later;
 use coriolis_core::ecs::{Component, DenseStorage, Entity, Schedule, World};
 use coriolis_core::math::{StartPoint, ViewAngles};
-use coriolis_net::Placement;
+use coriolis_net::{IntentAck, Placement};
 use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, MovementIntent, Stance, step_character};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 
 use crate::scene::Scene;
 
-/// Whether intent number `a` comes after intent number `b`. Numbers wrap
-/// around, so a number is after another when it is less than half the range
-/// ahead of it.
-fn is_later(a: u32, b: u32) -> bool {
-    a != b && a.wrapping_sub(b) < u32::MAX / 2
-}
-
 /// The intents a player sent that are still to be used, one per step.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct IntentQueue {
-    waiting: VecDeque<MovementIntent>,
-    /// Number of the latest intent ever queued.
-    newest: Option<u32>,
+    /// The intents that wait, each with its number, oldest first.
+    waiting: VecDeque<(u32, MovementIntent)>,
+    /// What the latest step did, as told to the client.
+    ack: IntentAck,
     /// The intent used by the latest step.
     last_used: MovementIntent,
     /// Number of steps in a row that found the queue empty.
@@ -36,17 +31,36 @@ impl Component for IntentQueue {
 }
 
 impl IntentQueue {
-    /// Queues the intents of a packet that were not queued yet. `intents`
-    /// are in order and the last one is number `newest`. At most `capacity`
-    /// intents wait: beyond that the oldest are dropped, so a client that
-    /// sends faster than the simulation runs gains nothing.
+    /// Queues the intents of a packet that can still be used and do not
+    /// wait already. `intents` are in order and the last one is number
+    /// `newest`. At most `capacity` intents wait: beyond that the oldest are
+    /// dropped, so a client that sends faster than the simulation runs
+    /// gains nothing.
+    ///
+    /// Packets arrive in any order. One that was overtaken still brings the
+    /// intents the packets that overtook it had no room to repeat, as long
+    /// as the step they were for has not run: they take their place among
+    /// those that wait.
     pub(crate) fn receive(&mut self, newest: u32, intents: &[MovementIntent], capacity: usize) {
         let mut number = newest.wrapping_sub(u32::try_from(intents.len()).unwrap_or(u32::MAX));
         for intent in intents {
             number = number.wrapping_add(1);
-            if self.newest.is_none_or(|queued| is_later(number, queued)) {
-                self.newest = Some(number);
-                self.waiting.push_back(*intent);
+            let is_too_late = self
+                .ack
+                .applied
+                .is_some_and(|applied| !is_later(number, applied));
+            if is_too_late {
+                continue;
+            }
+            let index = self
+                .waiting
+                .partition_point(|(queued, _)| is_later(number, *queued));
+            if self
+                .waiting
+                .get(index)
+                .is_none_or(|(queued, _)| *queued != number)
+            {
+                self.waiting.insert(index, (number, *intent));
             }
         }
         while self.waiting.len() > capacity {
@@ -58,7 +72,9 @@ impl IntentQueue {
     /// keep acting, without the key presses, for `repeat_limit` steps; after
     /// that the character is asked nothing but keeps looking the same way.
     pub(crate) fn take(&mut self, repeat_limit: u32) -> MovementIntent {
-        if let Some(intent) = self.waiting.pop_front() {
+        self.ack.waiting = u8::try_from(self.waiting.len()).unwrap_or(u8::MAX);
+        if let Some((number, intent)) = self.waiting.pop_front() {
+            self.ack.applied = Some(number);
             self.starved_steps = 0;
             self.last_used = intent;
             return intent;
@@ -73,6 +89,12 @@ impl IntentQueue {
             }
         };
         self.last_used
+    }
+
+    /// What the latest step did with the intents, for the client that sent
+    /// them.
+    pub(crate) fn ack(&self) -> IntentAck {
+        self.ack
     }
 }
 
@@ -289,6 +311,28 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_that_was_overtaken_still_brings_the_intents_nobody_else_carried() {
+        let mut queue = IntentQueue::default();
+        queue.receive(1, &[walking(0.1)], CAPACITY);
+        assert_eq!(queue.take(REPEAT_LIMIT), walking(0.1));
+        // Packet 4 repeats only intent 3 and overtakes the packet of 2.
+        queue.receive(4, &[walking(0.3), walking(0.4)], CAPACITY);
+        queue.receive(2, &[walking(0.1), walking(0.2)], CAPACITY);
+        // Intent 2 takes its place; intent 1, already used, does not return.
+        for forward in [0.2, 0.3, 0.4] {
+            assert_eq!(queue.take(REPEAT_LIMIT), walking(forward));
+        }
+        assert_eq!(queue.ack().applied, Some(4));
+        // Once a later intent was used it is too late.
+        queue.receive(6, &[walking(0.6)], CAPACITY);
+        assert_eq!(queue.take(REPEAT_LIMIT), walking(0.6));
+        queue.receive(5, &[walking(0.5)], CAPACITY);
+        assert_eq!(queue.ack().waiting, 1);
+        assert_eq!(queue.take(REPEAT_LIMIT), walking(0.6));
+        assert_eq!(queue.ack().waiting, 0);
+    }
+
+    #[test]
     fn intents_repeated_from_packet_to_packet_are_queued_once() {
         let mut queue = IntentQueue::default();
         queue.receive(1, &[walking(0.1)], CAPACITY);
@@ -353,5 +397,34 @@ mod tests {
         assert_eq!(queue.take(REPEAT_LIMIT), walking(0.1));
         assert_eq!(queue.take(REPEAT_LIMIT), walking(0.2));
         assert!(queue.waiting.is_empty());
+    }
+
+    #[test]
+    fn the_client_is_told_which_intent_was_applied_and_how_many_waited() {
+        let mut queue = IntentQueue::default();
+        assert_eq!(queue.ack(), IntentAck::default());
+        queue.take(REPEAT_LIMIT);
+        assert_eq!(queue.ack(), IntentAck::default());
+
+        queue.receive(8, &[walking(0.1), walking(0.2)], CAPACITY);
+        queue.take(REPEAT_LIMIT);
+        let first = IntentAck {
+            applied: Some(7),
+            waiting: 2,
+        };
+        assert_eq!(queue.ack(), first);
+        queue.take(REPEAT_LIMIT);
+        let second = IntentAck {
+            applied: Some(8),
+            waiting: 1,
+        };
+        assert_eq!(queue.ack(), second);
+        // A step that had no intent says so and applied no new one.
+        queue.take(REPEAT_LIMIT);
+        let starved = IntentAck {
+            applied: Some(8),
+            waiting: 0,
+        };
+        assert_eq!(queue.ack(), starved);
     }
 }

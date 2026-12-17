@@ -4,7 +4,10 @@ use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 use coriolis_core::math::{Vec3, WORLD_UP};
 
 use super::motion::Mover;
-use super::{CharacterState, Locomotion, SKIN, Stance, StanceState, horizontal, smoothstep};
+use super::{
+    CharacterState, Locomotion, POSITION_TOLERANCE, PROGRESS_TOLERANCE, SKIN, Stance, StanceState,
+    horizontal, smoothstep,
+};
 use crate::movement_tuning::MovementTuning;
 
 /// Extra height looked at above the tallest obstacle that can be climbed, so
@@ -48,6 +51,16 @@ impl Vault {
     #[must_use]
     pub fn end(self) -> Vec3 {
         self.end
+    }
+
+    /// Whether another vault is the same one at the same moment, within
+    /// what two machines may compute differently.
+    pub(super) fn is_close_to(self, other: Self) -> bool {
+        self.start.abs_diff_eq(other.start, POSITION_TOLERANCE)
+            && self.end.abs_diff_eq(other.end, POSITION_TOLERANCE)
+            && (self.crest - other.crest).abs() <= POSITION_TOLERANCE
+            && (self.elapsed - other.elapsed).abs() <= PROGRESS_TOLERANCE
+            && (self.duration - other.duration).abs() <= PROGRESS_TOLERANCE
     }
 
     /// Writes the vault to a packet.

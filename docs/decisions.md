@@ -223,3 +223,23 @@ Reason: keys must answer at once whatever the ping. Not predicting contact would
 
 Each snapshot tells its receiver the last intent the server applied to its character and how many were waiting. Clients of step 3a are refused by the version check.
 Reason: the client needs the first to know from where to replay its prediction, and the second to send its intents just in time.
+
+## 2026-12-17 — Past the prediction limit the client asks for nothing
+
+Once more than one second of intents are unacknowledged, the client keeps sending and predicting intents, but ones that ask nothing except the view. The plan said the character would simply no longer be stepped.
+Reason: the client and the server then keep describing the same thing. Keys pressed during the silence are not played back in a burst when the server returns, and the character stops on the server as it does on screen. Decided while coding step 3b and reported to the owner with it.
+
+## 2026-12-17 — The client paces its whole clock to keep a reserve of intents
+
+The client runs its simulation clock up to 5 % faster or slower so that, at the worst moment of the last three seconds, three intents still wait on the server (`network.intent_margin`, `network.pace_range` in `data/client.ron`). The server keeps up to sixteen (`intent_queue_length` in `data/server.ron`, was four).
+Reason: an intent that arrives late makes the server repeat the held keys, which shows as a correction. Measured over eight random seeds of one minute each: a reserve of three leaves no correction at a ping of 300 ms with ±50 ms and 10 % loss, two leaves about one every two minutes, and a queue of eight is too short for the bursts of that connection. Accepted cost: the other players see this player about 50 ms later than the ping alone would give.
+
+## 2026-12-17 — The server takes intents from packets that were overtaken
+
+An intent brought by a packet that arrives after a later one is still queued in its place, as long as no later intent has been used.
+Reason: each packet repeats only the last four intents. On an irregular connection a packet can overtake several others; the server then skipped the intents only they carried, and key presses were lost. Found by the tier tests of step 3b.
+
+## 2026-12-17 — Rounding differences are resynchronised without counting as corrections
+
+When the server's state differs from the predicted one by less than the fixed tolerances, the client reports no correction but still restarts from the server's state and replays. The tolerances were not loosened.
+Reason: a difference of a fraction of a micrometre, left alone, lasts for the whole raid, and one landing turned it into a visible correction on the normal tier. After one silent replay the two computations are identical again.

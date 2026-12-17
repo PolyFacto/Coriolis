@@ -10,8 +10,11 @@
     // A client that says nothing for this long is removed.
     silence_timeout: 5.0,
     // Most key states kept waiting for each player. One is used per
-    // simulation step; when more arrive, the oldest are dropped.
-    intent_queue_length: 4,
+    // simulation step; when more arrive, the oldest are dropped. On a bad
+    // connection they arrive in bursts, and a client keeps a few in reserve
+    // on purpose: 16 holds the bursts of a ping of 300 ms with 10 % loss,
+    // where 8 does not.
+    intent_queue_length: 16,
     // Number of simulation steps for which the keys a player holds keep
     // acting when nothing arrives from them. After that their character
     // stops, which is why a client that crashed stands still.

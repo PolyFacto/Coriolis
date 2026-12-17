@@ -288,7 +288,7 @@ impl ClientConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{Placement, ServerStats, Snapshot};
+    use crate::packet::{IntentAck, Placement, ServerStats, Snapshot};
     use crate::server::{EndpointSettings, LeaveReason, ServerEndpoint, ServerEvent};
     use crate::transport::{MemoryNetwork, MemoryTransport};
 
@@ -378,6 +378,7 @@ mod tests {
             step,
             stats: ServerStats::default(),
             placement: Placement::default(),
+            intents: IntentAck::default(),
             players: Vec::new(),
         })
     }

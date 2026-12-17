@@ -5,6 +5,7 @@
 
 mod build;
 pub mod bytes;
+pub mod counter;
 pub mod data;
 pub mod ecs;
 pub mod image;

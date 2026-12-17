@@ -4,6 +4,10 @@
 //! the client talks to it through the same protocol, in memory instead of
 //! over the network: no port is opened. What is played alone is therefore
 //! what runs online.
+//!
+//! The client still talks to it through the bad-connection simulator, which
+//! sits on the client's end of the link: a bad connection can be tried
+//! alone.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

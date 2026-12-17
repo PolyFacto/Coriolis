@@ -434,6 +434,7 @@ version = "0.1.0"
 dependencies = [
  "coriolis_core",
  "coriolis_net",
+ "coriolis_physics",
  "coriolis_render",
  "coriolis_samples",
  "coriolis_server",

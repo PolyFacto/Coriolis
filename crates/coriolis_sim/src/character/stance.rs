@@ -2,7 +2,7 @@
 
 use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 
-use super::{MovementIntent, smoothstep};
+use super::{MovementIntent, PROGRESS_TOLERANCE, smoothstep};
 use crate::movement_tuning::MovementTuning;
 
 /// How a character holds its body, from the lowest to the tallest.
@@ -112,6 +112,24 @@ impl StanceState {
         let from = tuning.stances.shape(self.from).eye_height;
         let to = tuning.stances.shape(self.to).eye_height;
         from + (to - from) * smoothstep(self.progress)
+    }
+
+    /// Height of the body, gliding from one stance to the other during a
+    /// change. It is what to draw; what collides is the volume of
+    /// [`StanceState::collision_stance`].
+    #[must_use]
+    pub fn body_height(self, tuning: &MovementTuning) -> f32 {
+        let from = tuning.stances.shape(self.from).height;
+        let to = tuning.stances.shape(self.to).height;
+        from + (to - from) * smoothstep(self.progress)
+    }
+
+    /// Whether another stance is the same one at the same moment of a
+    /// change, within what two machines may compute differently.
+    pub(super) fn is_close_to(self, other: Self) -> bool {
+        self.to == other.to
+            && (self.from == other.from || (self.is_settled() && other.is_settled()))
+            && (self.progress - other.progress).abs() <= PROGRESS_TOLERANCE
     }
 
     /// Top speed on the ground without sprinting. During a change it is the
