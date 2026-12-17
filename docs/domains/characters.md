@@ -5,6 +5,7 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 ## Requirements
 
 - Advanced first-person animation; the player sees their own legs and body.
+- Movement: walk, sprint, crouch, prone, and basic vaulting over a crate or a wall up to 2 m high.
 - Precise hit detection, including armour plates.
 - Visible equipment made of separate pieces (helmet, vest, backpack, clothing); some equipment is not visible.
 - NPCs behave under the same rules as players.
