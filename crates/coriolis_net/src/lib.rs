@@ -20,6 +20,7 @@ mod client;
 mod intents;
 mod packet;
 mod server;
+mod simulator;
 mod transport;
 
 pub use channel::LinkStats;
@@ -28,8 +29,10 @@ pub use client::{
 };
 pub use intents::IntentSender;
 pub use packet::{
-    ClientMessage, MAX_INTENTS_PER_PACKET, MAX_PLAYERS, MAX_TUNING_TEXT_LENGTH, Placement,
-    PlayerId, PlayerSnapshot, RefusalReason, ServerMessage, ServerStats, Snapshot, Version,
+    ClientMessage, IntentAck, MAX_INTENTS_PER_PACKET, MAX_PLAYERS, MAX_TUNING_TEXT_LENGTH,
+    Placement, PlayerId, PlayerSnapshot, RefusalReason, ServerMessage, ServerStats, Snapshot,
+    Version,
 };
 pub use server::{EndpointSettings, LeaveReason, ServerEndpoint, ServerEvent};
+pub use simulator::{LinkConditions, SimulatedTransport, SimulatorControl};
 pub use transport::{MemoryNetwork, MemoryTransport, PeerAddress, Transport, UdpTransport};

@@ -151,7 +151,7 @@ mod tests {
     fn a_server_that_would_drop_everyone_at_once_is_refused() {
         let text = BUILT_IN_SETTINGS.replace("silence_timeout: 5.0", "silence_timeout: 0.0");
         assert!(parse_record::<ServerSettings>(&text).is_err());
-        let text = BUILT_IN_SETTINGS.replace("intent_queue_length: 4", "intent_queue_length: 0");
+        let text = BUILT_IN_SETTINGS.replace("intent_queue_length: 16", "intent_queue_length: 0");
         assert!(parse_record::<ServerSettings>(&text).is_err());
     }
 }

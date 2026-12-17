@@ -7,7 +7,8 @@
 //! A [`Server`] owns the characters of its players as entities and advances
 //! them at a fixed rate. Clients send intents, never positions; the server
 //! takes exactly one intent per character and per step, whatever arrives,
-//! and sends every client the state of every player after each step.
+//! and sends every client the state of every player after each step, with
+//! the number of the last intent it applied to that client's character.
 //!
 //! Step 3a limit, accepted by the owner: every client receives every
 //! player, instead of only those it can perceive. The filtering rules do

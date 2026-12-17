@@ -13,6 +13,7 @@ pub mod character;
 pub mod collision;
 mod fixed_step;
 mod movement_tuning;
+pub mod prediction;
 
 pub use fixed_step::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
 pub use movement_tuning::{

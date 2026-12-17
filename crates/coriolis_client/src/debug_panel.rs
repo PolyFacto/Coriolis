@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
-use coriolis_net::{LinkStats, PlayerId, ServerStats};
+use coriolis_net::{LinkConditions, LinkStats, PlayerId, ServerStats};
 use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
 use crate::app::ViewMode;
+use crate::game::NetcodeStats;
 
 /// Number of recent frames the statistics cover.
 const SAMPLE_COUNT: usize = 120;
@@ -32,6 +33,9 @@ const BYTES_PER_KILOBYTE: f32 = 1000.0;
 
 /// What multiplies a share to display it as a percentage.
 const PERCENT: f32 = 100.0;
+
+/// Centimetres in a metre, to display the size of corrections.
+const CENTIMETRES_PER_METRE: f32 = 100.0;
 
 /// Durations of the most recent frames.
 #[derive(Debug, Default)]
@@ -106,6 +110,18 @@ pub(crate) struct ConnectionInfo<'a> {
     pub(crate) server_stats: Option<ServerStats>,
 }
 
+/// What the panel says of how the client holds its connection.
+pub(crate) struct NetcodeInfo {
+    /// The connection the bad-connection simulator imitates; nothing while
+    /// it is off.
+    pub(crate) simulator: Option<LinkConditions>,
+    /// Prediction and smoothing figures, once the server described the
+    /// players.
+    pub(crate) stats: Option<NetcodeStats>,
+    /// Whether the ghosts of what the server last said are drawn.
+    pub(crate) shows_ghosts: bool,
+}
+
 /// What the panel displays besides the frame statistics.
 pub(crate) struct PanelInfo<'a> {
     /// Simulation steps run each second.
@@ -118,6 +134,8 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) view_mode: ViewMode,
     /// The connection to the server.
     pub(crate) connection: ConnectionInfo<'a>,
+    /// How the client holds that connection.
+    pub(crate) netcode: NetcodeInfo,
     /// The character, once the server described it.
     pub(crate) character: Option<&'a CharacterState>,
     /// The movement values, once the server sent them.
@@ -237,6 +255,66 @@ fn show_connection(ui: &mut egui::Ui, connection: &ConnectionInfo<'_>) {
     }
 }
 
+/// What the panel says of the bad-connection simulator.
+fn simulator_text(simulator: Option<LinkConditions>) -> String {
+    match simulator {
+        Some(conditions) => format!(
+            "Simulator: on, ping +{:.0} ms, irregularity {:.0} ms, loss {:.1} %",
+            milliseconds(conditions.added_ping),
+            milliseconds(conditions.irregularity),
+            conditions.loss * PERCENT
+        ),
+        None => "Simulator: off".to_owned(),
+    }
+}
+
+/// What the panel says of the prediction of the local character.
+fn prediction_text(stats: &NetcodeStats) -> String {
+    format!(
+        "Prediction: {} steps ahead of the server, pace {:+.1} %",
+        stats.steps_ahead,
+        (stats.pace - 1.0) * PERCENT
+    )
+}
+
+/// What the panel says of the corrections of the local character.
+fn corrections_text(stats: &NetcodeStats) -> String {
+    format!(
+        "Corrections over the last seconds: {}, largest {:.1} cm ({} since connecting)",
+        stats.corrections.count,
+        stats.corrections.largest * CENTIMETRES_PER_METRE,
+        stats.corrections.total
+    )
+}
+
+/// What the panel says of the smoothing of the other players.
+fn smoothing_text(stats: &NetcodeStats) -> String {
+    let delay = stats.display_delay.map_or_else(
+        || "not started".to_owned(),
+        |delay| format!("{:.0} ms in the past", milliseconds(delay)),
+    );
+    format!(
+        "Other players: drawn {delay}, carried on without news {:.1} % of the time",
+        stats.carried_on_share * PERCENT
+    )
+}
+
+/// Shows how the client holds its connection: the simulator, the
+/// prediction of the local character and the smoothing of the others.
+fn show_netcode(ui: &mut egui::Ui, netcode: &NetcodeInfo) {
+    ui.label(simulator_text(netcode.simulator));
+    if let Some(stats) = &netcode.stats {
+        ui.label(prediction_text(stats));
+        ui.label(corrections_text(stats));
+        ui.label(smoothing_text(stats));
+    }
+    ui.label(if netcode.shows_ghosts {
+        "Ghosts: shown (what the server last said, without smoothing)"
+    } else {
+        "Ghosts: hidden"
+    });
+}
+
 /// Shows the movement values: where they come from and what they are.
 fn show_movement(ui: &mut egui::Ui, movement: Option<&MovementValues<'_>>) {
     let Some(movement) = movement else {
@@ -280,7 +358,7 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
                 ));
             }
             ui.label(format!(
-                "Intents sent: {} per second",
+                "Simulation: {} steps per second",
                 info.steps_per_second
             ));
             ui.label(format!(
@@ -294,6 +372,7 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             ));
             ui.separator();
             show_connection(ui, &info.connection);
+            show_netcode(ui, &info.netcode);
             ui.separator();
             show_character(ui, info);
             ui.separator();
@@ -303,6 +382,8 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             ui.label("Hold the right mouse button to look around");
             ui.label("F1: character / free camera");
             ui.label("F2: ask the server to return to a start point");
+            ui.label("F3: bad-connection simulator on / off");
+            ui.label("F4: ghosts of what the server last said (own one: free camera)");
             ui.label("W A S D (Z Q S D on AZERTY): move");
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");
@@ -371,6 +452,46 @@ mod tests {
     fn a_ping_is_shown_in_milliseconds_once_measured() {
         assert_eq!(ping_text(Some(Duration::from_millis(42))), "42 ms");
         assert_eq!(ping_text(None), "not measured yet");
+    }
+
+    #[test]
+    fn the_simulator_is_shown_with_the_values_in_use() {
+        assert_eq!(simulator_text(None), "Simulator: off");
+        let text = simulator_text(Some(LinkConditions {
+            added_ping: Duration::from_millis(150),
+            irregularity: Duration::from_millis(20),
+            loss: 0.02,
+        }));
+        assert_eq!(
+            text,
+            "Simulator: on, ping +150 ms, irregularity 20 ms, loss 2.0 %"
+        );
+    }
+
+    #[test]
+    fn prediction_and_smoothing_are_shown_in_figures() {
+        let stats = NetcodeStats {
+            steps_ahead: 12,
+            corrections: crate::predicted::CorrectionStats {
+                count: 3,
+                largest: 0.042,
+                total: 7,
+            },
+            display_delay: Some(Duration::from_millis(50)),
+            carried_on_share: 0.125,
+            pace: 1.02,
+        };
+        let prediction = prediction_text(&stats);
+        assert!(prediction.contains("12 steps ahead"), "{prediction}");
+        assert!(prediction.contains("pace +2.0 %"), "{prediction}");
+        let corrections = corrections_text(&stats);
+        assert!(
+            corrections.contains("3, largest 4.2 cm (7 since"),
+            "{corrections}"
+        );
+        let smoothing = smoothing_text(&stats);
+        assert!(smoothing.contains("50 ms in the past"), "{smoothing}");
+        assert!(smoothing.contains("12.5 %"), "{smoothing}");
     }
 
     #[test]

@@ -27,6 +27,12 @@ impl IntentSender {
         Self::default()
     }
 
+    /// Number of the latest intent sent; the first one is number 1.
+    #[must_use]
+    pub fn newest(&self) -> u32 {
+        self.newest
+    }
+
     /// Takes the intent of a new step and builds the message that carries
     /// it after the `repeats` intents before it; a packet never carries more
     /// than [`MAX_INTENTS_PER_PACKET`] intents. The two other values are
@@ -85,6 +91,7 @@ mod tests {
             panic!("the sender builds intent messages");
         };
         assert_eq!(newest, 4);
+        assert_eq!(sender.newest(), 4);
         assert_eq!(intents, [walking(0.2), walking(0.3), walking(0.4)]);
     }
 

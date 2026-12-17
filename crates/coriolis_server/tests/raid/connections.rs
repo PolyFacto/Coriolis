@@ -178,6 +178,28 @@ fn a_client_of_another_version_is_refused_and_told_so() {
 }
 
 #[test]
+fn a_client_of_step_3a_is_refused() {
+    /// Version of the packet formats before snapshots acknowledged intents.
+    const STEP_3A_PROTOCOL: u16 = 1;
+    let mut raid = Raid::new("version_3a");
+    let mut old = raid.connection(ConnectionSettings {
+        version: Version {
+            protocol: STEP_3A_PROTOCOL,
+            ..Version::current()
+        },
+        ..connection_settings()
+    });
+    raid.settle(&mut old);
+    assert!(matches!(
+        old.state(),
+        ConnectionState::Failed(ConnectionFailure::Refused(
+            RefusalReason::VersionMismatch { .. }
+        ))
+    ));
+    assert_eq!(raid.server.player_count(), 0);
+}
+
+#[test]
 fn clients_notice_a_server_that_stopped() {
     let mut raid = Raid::new("stopped");
     let mut player = raid.join();

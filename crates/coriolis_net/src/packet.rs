@@ -21,7 +21,7 @@ use coriolis_sim::character::{CharacterState, MovementIntent};
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 1;
+const PROTOCOL_VERSION: u16 = 2;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -306,6 +306,21 @@ pub struct Placement {
     pub view: ViewAngles,
 }
 
+/// What a server did with the intents of the client it writes to.
+///
+/// The client predicts its own character: the first number tells it which
+/// of its predictions the server's state answers, the second whether its
+/// intents arrive just in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IntentAck {
+    /// Number of the last intent the server applied to the character;
+    /// nothing before the first one.
+    pub applied: Option<u32>,
+    /// How many intents were waiting when the step took one. Zero means
+    /// that the step had none and made the held keys act once more.
+    pub waiting: u8,
+}
+
 /// Every player after one simulation step of the server, as sent to one of
 /// them.
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +331,8 @@ pub struct Snapshot {
     pub stats: ServerStats,
     /// The last time the receiver's own character was placed.
     pub placement: Placement,
+    /// What the server did with the receiver's intents.
+    pub intents: IntentAck,
     /// The players, at most [`MAX_PLAYERS`].
     pub players: Vec<PlayerSnapshot>,
 }
@@ -348,6 +365,9 @@ impl ServerMessage {
                 writer.f32(snapshot.stats.steps_per_second);
                 writer.u16(snapshot.placement.count);
                 writer.view_angles(snapshot.placement.view);
+                writer.bool(snapshot.intents.applied.is_some());
+                writer.u32(snapshot.intents.applied.unwrap_or(0));
+                writer.u8(snapshot.intents.waiting);
                 writer.u8(u8::try_from(players.len()).unwrap_or(u8::MAX));
                 for player in players {
                     writer.u8(player.player.0);
@@ -378,6 +398,12 @@ impl ServerMessage {
                     count: reader.u16()?,
                     view: reader.view_angles()?,
                 };
+                let has_applied = reader.bool()?;
+                let applied = reader.u32()?;
+                let intents = IntentAck {
+                    applied: has_applied.then_some(applied),
+                    waiting: reader.u8()?,
+                };
                 let count = usize::from(reader.u8()?);
                 if count > MAX_PLAYERS {
                     return Err(ByteError::Invalid("number of players"));
@@ -395,6 +421,7 @@ impl ServerMessage {
                     step,
                     stats,
                     placement,
+                    intents,
                     players,
                 }))
             }
@@ -646,6 +673,10 @@ mod tests {
             placement: Placement {
                 count: 3,
                 view: ViewAngles::new(-2.0, 0.25),
+            },
+            intents: IntentAck {
+                applied: Some(4_000_000_000),
+                waiting: 3,
             },
             players: (0..player_count)
                 .map(|index| PlayerSnapshot {

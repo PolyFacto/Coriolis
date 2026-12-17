@@ -1,5 +1,5 @@
 // Client settings that are not part of the simulation. Saving this file
-// applies it to the running client.
+// applies it to the running client. Durations are in seconds.
 (
     // View rotation per unit of mouse movement, in radians.
     mouse_sensitivity: 0.002,
@@ -10,26 +10,68 @@
         fast_speed_factor: 5.0,
     ),
     view: (
-        // Time, in seconds, the first-person view takes to catch up with
-        // about two thirds of a stair step. Higher values are smoother but
-        // the view lags more.
+        // Time the first-person view takes to catch up with about two
+        // thirds of a stair step. Higher values are smoother but the view
+        // lags more.
         step_smoothing_time: 0.08,
-        // Time, in seconds, a character drawn on screen takes to reach the
-        // place the server last gave for it. Higher values hide irregular
-        // arrivals better but everything is seen later.
-        snapshot_blend_time: 0.025,
+        // Time the picture takes to glide to the right place after the
+        // server corrected the local character, or after another player
+        // turned out to be elsewhere than where it was drawn.
+        correction_time: 0.1,
+        // Beyond this distance, in metres, a correction of the local
+        // character is shown at once: gliding that far would show it going
+        // through walls.
+        correction_snap_distance: 2.0,
+    ),
+    // How the other players are drawn: slightly in the past, gliding
+    // between the places the server gave for them.
+    other_players: (
+        // How far in the past they are drawn on a regular connection.
+        // 0.05 is three simulation steps, which hides two lost packets in a
+        // row.
+        display_delay: 0.05,
+        // The delay grows by itself when packets arrive irregularly, up to
+        // this much.
+        max_display_delay: 0.15,
+        // Time a player carries on along its movement when nothing arrives
+        // about it. After that it freezes.
+        extrapolation_limit: 0.1,
+        // Beyond this distance, in metres, a player that turns out to be
+        // elsewhere is moved there at once instead of gliding.
+        teleport_distance: 3.0,
     ),
     network: (
-        // Time, in seconds, after which a server that does not answer is
-        // given up on.
+        // Time after which a server that does not answer is given up on.
         connect_timeout: 10.0,
-        // Time, in seconds, between two attempts to reach the server.
+        // Time between two attempts to reach the server.
         retry_interval: 0.25,
-        // Time, in seconds, without hearing from the server after which the
-        // connection is considered lost.
+        // Time without hearing from the server after which the connection
+        // is considered lost.
         silence_timeout: 5.0,
         // How many of the previous steps' keys each packet repeats, so that
-        // a lost packet loses no key press. At most 7.
-        intent_repeats: 2,
+        // lost packets lose no key press. At most 7.
+        intent_repeats: 4,
+        // Longest time the local character keeps moving ahead of what the
+        // server confirmed. After that it stands still until the server is
+        // heard again.
+        prediction_limit: 1.0,
+        // Number of simulation steps of keys the client keeps in reserve on
+        // the server at the worst moment of the last seconds. Higher values
+        // survive rougher connections but the other players see this one
+        // later. 3 leaves no correction at a ping of 300 ms with 10 % loss.
+        intent_margin: 3.0,
+        // Most the client speeds up or slows down its own steps to keep
+        // that reserve: 0.05 is 5 %.
+        pace_range: 0.05,
+    ),
+    // The bad-connection simulator, a development tool switched on and off
+    // with F3. It acts on this client only, in both directions.
+    simulator: (
+        // Time added to the ping (there and back).
+        added_ping: 0.15,
+        // How irregular the delay of each packet is, either way.
+        irregularity: 0.02,
+        // Share of the packets lost in each direction: 0.02 is 2 %.
+        loss: 0.02,
     ),
 )

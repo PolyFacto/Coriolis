@@ -361,13 +361,17 @@ impl Server {
                 };
                 self.endpoint.send(*player, tuning, now);
             }
-            let Some(placed) = self.world.get::<Placed>(seat.entity) else {
+            let (Some(placed), Some(queue)) = (
+                self.world.get::<Placed>(seat.entity),
+                self.world.get::<IntentQueue>(seat.entity),
+            ) else {
                 continue;
             };
             let snapshot = ServerMessage::Snapshot(Snapshot {
                 step: self.step,
                 stats: self.stats,
                 placement: placed.0,
+                intents: queue.ack(),
                 players: players.clone(),
             });
             self.endpoint.send(*player, snapshot, now);

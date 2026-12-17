@@ -27,6 +27,16 @@ use crate::movement_tuning::MovementTuning;
 /// on a surface would leave every query at the mercy of rounding errors.
 pub const SKIN: f32 = 0.01;
 
+/// Farthest apart two positions can be, in metres, and still be the same
+/// to a client that compares its prediction with the server's state. Two
+/// machines that run the same step may round differently; anything beyond
+/// that is a real disagreement.
+const POSITION_TOLERANCE: f32 = 1e-4;
+/// The same for two velocities, in metres per second.
+const VELOCITY_TOLERANCE: f32 = 1e-3;
+/// The same for how far a change of stance or a vault has gone.
+const PROGRESS_TOLERANCE: f32 = 1e-4;
+
 /// Bit of the sprint key in the flags of an intent in a packet.
 const SPRINT_FLAG: u8 = 1 << 0;
 /// Bit of a jump key press.
@@ -207,6 +217,25 @@ impl CharacterState {
         })
     }
 
+    /// Whether another state describes the same character at the same
+    /// moment, within what two machines may compute differently. This is
+    /// how a predicted state is compared with the server's.
+    #[must_use]
+    pub fn is_close_to(&self, other: &Self) -> bool {
+        let same_locomotion = match (self.locomotion, other.locomotion) {
+            (Locomotion::Vaulting(vault), Locomotion::Vaulting(other)) => vault.is_close_to(other),
+            (locomotion, other) => locomotion == other,
+        };
+        same_locomotion
+            && self.stance.is_close_to(other.stance)
+            && self
+                .position
+                .abs_diff_eq(other.position, POSITION_TOLERANCE)
+            && self
+                .velocity
+                .abs_diff_eq(other.velocity, VELOCITY_TOLERANCE)
+    }
+
     /// A character standing still on the floor at `floor_position`.
     #[must_use]
     pub fn standing_at(floor_position: Vec3) -> Self {
@@ -378,6 +407,28 @@ mod tests {
         state.locomotion = Locomotion::Airborne;
         state.stance = StanceState::settled(Stance::Crouched);
         assert_eq!(through_a_packet(&state), Ok(state));
+    }
+
+    #[test]
+    fn states_are_compared_within_what_machines_round_differently() {
+        let state = CharacterState::standing_at(Vec3::new(1.0, -2.0, 0.5));
+        let mut rounded = state;
+        rounded.position.x += POSITION_TOLERANCE / 2.0;
+        rounded.velocity.y += VELOCITY_TOLERANCE / 2.0;
+        assert!(state.is_close_to(&rounded));
+
+        let mut moved = state;
+        moved.position.x += 10.0 * POSITION_TOLERANCE;
+        assert!(!state.is_close_to(&moved));
+        let mut faster = state;
+        faster.velocity.z -= 10.0 * VELOCITY_TOLERANCE;
+        assert!(!state.is_close_to(&faster));
+        let mut airborne = state;
+        airborne.locomotion = Locomotion::Airborne;
+        assert!(!state.is_close_to(&airborne));
+        let mut crouched = state;
+        crouched.stance = StanceState::settled(Stance::Crouched);
+        assert!(!state.is_close_to(&crouched));
     }
 
     #[test]

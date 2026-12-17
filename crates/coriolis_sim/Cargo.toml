@@ -21,5 +21,9 @@ criterion.workspace = true
 name = "character_step"
 harness = false
 
+[[bench]]
+name = "prediction_replay"
+harness = false
+
 [lints]
 workspace = true

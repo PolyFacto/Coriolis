@@ -13,9 +13,14 @@ mod game;
 mod input;
 mod internal_server;
 mod notice;
-mod replica;
+mod pace;
+mod predicted;
+#[cfg(test)]
+mod raid_tests;
+mod remote;
 mod scene;
 mod settings;
+mod smoothing;
 
 use std::process::ExitCode;
 

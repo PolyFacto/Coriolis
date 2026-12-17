@@ -2,7 +2,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,13 +9,15 @@ use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
 use coriolis_core::math::{Vec3, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
 use coriolis_net::{PeerAddress, RandomnessError, Transport, UdpTransport};
+use coriolis_physics::{PhysicsError, StaticCollisionWorld};
 use coriolis_render::{
     Camera, DebugOverlay, DrawItem, Frame, Line, RenderError, Renderer, SurfaceSize,
 };
 use coriolis_samples::TestGround;
 use coriolis_server::MOVEMENT_FILE;
+use coriolis_sim::FrameAdvance;
 use coriolis_sim::character::MovementIntent;
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
+use coriolis_sim::collision::Capsule;
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -27,12 +28,15 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::arguments::ServerChoice;
 use crate::debug_draw::capsule_lines;
-use crate::debug_panel::{self, ConnectionInfo, DataFile, FrameStats, MovementValues, PanelInfo};
+use crate::debug_panel::{
+    self, ConnectionInfo, DataFile, FrameStats, MovementValues, NetcodeInfo, PanelInfo,
+};
 use crate::free_camera::FreeCamera;
 use crate::game::Game;
 use crate::input::InputState;
 use crate::internal_server::{InternalServer, InternalServerError};
 use crate::notice;
+use crate::predicted::Predicted;
 use crate::scene::{self, DrawnPlayer, LIGHTING, PlayerMeshes};
 use crate::settings::{BUILT_IN_SETTINGS, ClientSettings, SETTINGS_FILE};
 
@@ -55,6 +59,18 @@ const WAITING_EYE_HEIGHT: f32 = 1.7;
 /// Colour of the character's volume seen from the free camera, a bright
 /// green that stands out against the test ground.
 const CHARACTER_VOLUME_COLOR: Vec3 = Vec3::new(0.2, 1.0, 0.3);
+
+/// Colour of the ghost that shows where the server last confirmed the
+/// character to be, a magenta nothing else is drawn in.
+const CONFIRMED_GHOST_COLOR: Vec3 = Vec3::new(1.0, 0.2, 0.9);
+
+/// Colour of the ghosts that show the newest state received for each of the
+/// other players, without smoothing: a bright yellow.
+const RECEIVED_GHOST_COLOR: Vec3 = Vec3::new(1.0, 0.95, 0.2);
+
+/// Seed of the randomness of the bad-connection simulator. It is fixed:
+/// the simulator is a development tool and need not surprise anyone.
+const SIMULATOR_SEED: u64 = 0x00C0_210F_15ED;
 
 /// What the keys and the mouse drive, and where the scene is seen from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +96,9 @@ pub(crate) enum ClientError {
     /// The test ground could not be turned into meshes.
     #[error("the test ground could not be built: {0}")]
     Mesh(#[from] MeshTooLarge),
+    /// The test ground could not be turned into collision volumes.
+    #[error("the collisions of the test ground could not be built: {0}")]
+    Scenery(#[from] PhysicsError),
     /// The copy of a data file built into the client is unusable.
     #[error("the built-in copy of {file} is unusable: {error}")]
     BuiltInData {
@@ -254,9 +273,8 @@ struct Session {
     input: InputState,
     /// Whether the mouse currently turns the view.
     is_looking: bool,
-    /// Paces the intents sent to the server: one per simulation step.
-    clock: FixedStepClock,
-    steps_per_second: NonZeroU32,
+    /// Whether the ghosts of what the server last said are drawn.
+    shows_ghosts: bool,
     last_frame: Instant,
     stats: FrameStats,
     window: Arc<Window>,
@@ -290,6 +308,8 @@ impl Session {
             link.transport,
             link.address,
             settings.value().network.connection(),
+            Box::new(StaticCollisionWorld::new(ground.solids())?),
+            SIMULATOR_SEED,
             Instant::now(),
         )?;
         let waiting_eye = ground
@@ -328,8 +348,7 @@ impl Session {
             view_mode: ViewMode::Character,
             input: InputState::default(),
             is_looking: false,
-            clock: FixedStepClock::new(DEFAULT_STEPS_PER_SECOND),
-            steps_per_second: DEFAULT_STEPS_PER_SECOND,
+            shows_ghosts: false,
             last_frame: Instant::now(),
             stats: FrameStats::default(),
             window,
@@ -356,6 +375,8 @@ impl Session {
                         match key {
                             KeyCode::F1 => self.toggle_view_mode(),
                             KeyCode::F2 => self.game.request_return_to_start(),
+                            KeyCode::F3 => self.toggle_simulator(),
+                            KeyCode::F4 => self.shows_ghosts = !self.shows_ghosts,
                             _ => {}
                         }
                     }
@@ -409,27 +430,14 @@ impl Session {
         self.input.forget_presses();
     }
 
-    /// Runs one step: the free camera flies, and the server is sent what
-    /// the keys ask of the character for one step of its simulation.
-    fn step_simulation(&mut self, now: Instant) {
-        let settings = self.settings.value();
-        let intent = match self.view_mode {
-            ViewMode::Character => self.input.movement_intent(self.game.view()),
-            ViewMode::FreeCamera => {
-                self.camera.step(
-                    self.input.camera_intent(),
-                    &settings.free_camera,
-                    self.clock.step(),
-                );
-                self.input.forget_presses();
-                MovementIntent {
-                    view: self.game.view(),
-                    ..MovementIntent::default()
-                }
-            }
+    /// Switches the bad-connection simulator on, with the values of the
+    /// settings file, or off.
+    fn toggle_simulator(&mut self) {
+        let conditions = match self.game.simulator() {
+            Some(_) => None,
+            None => Some(self.settings.value().simulator.conditions()),
         };
-        self.game
-            .send_intent(intent, settings.network.intent_repeats, now);
+        self.game.set_simulator(conditions);
     }
 
     /// Starts or stops turning the view with the mouse. While looking, the
@@ -452,43 +460,84 @@ impl Session {
         self.window.set_cursor_visible(!is_looking);
     }
 
-    /// Reads what the server sent, then sends it what the keys ask for
-    /// each simulation step the elapsed time holds.
+    /// Reads what the server sent, then runs each simulation step the
+    /// elapsed time holds: the free camera flies, or the character is moved
+    /// by what the keys ask and the server is told.
     fn exchange_with_server(&mut self, frame_time: Duration, now: Instant) -> FrameAdvance {
-        self.settings.poll();
-        self.game.receive(self.settings.value().view, now);
-        if let Some((_, rate)) = self.game.admission()
-            && rate != self.steps_per_second
-        {
-            self.steps_per_second = rate;
-            self.clock = FixedStepClock::new(rate);
+        if self.settings.poll() && self.game.simulator().is_some() {
+            let conditions = self.settings.value().simulator.conditions();
+            self.game.set_simulator(Some(conditions));
         }
-        let advance = self.clock.advance(frame_time);
-        for _ in 0..advance.steps {
-            self.step_simulation(now);
-        }
-        advance
+        let settings = self.settings.value();
+        let step = self.game.step_duration();
+        let (input, camera, view_mode) = (&mut self.input, &mut self.camera, self.view_mode);
+        self.game
+            .frame(frame_time, settings, now, |view| match view_mode {
+                ViewMode::Character => input.movement_intent(view),
+                ViewMode::FreeCamera => {
+                    camera.step(input.camera_intent(), &settings.free_camera, step);
+                    input.forget_presses();
+                    MovementIntent {
+                        view,
+                        ..MovementIntent::default()
+                    }
+                }
+            })
     }
 
     /// Lists what draws the other players after what draws the test ground.
     fn list_other_players(&mut self, now: Instant) {
         self.items.truncate(self.ground_item_count);
-        let (Some(players), Some(tuning)) = (self.game.players(), self.game.tuning()) else {
-            return;
-        };
-        let blend_time = self.settings.value().view.snapshot_blend_time;
-        for (_, replica) in &players.others {
-            let drawn = replica.drawn_at(now, blend_time);
+        for (_, other) in self.game.others_drawn(self.settings.value(), now) {
             self.player_meshes.draw(
                 &DrawnPlayer {
-                    capsule: replica.state().capsule(&tuning.values),
-                    bottom: drawn.bottom,
-                    eye: drawn.eye,
-                    view: replica.view(),
+                    capsule: Capsule {
+                        radius: other.collision.radius,
+                        height: other.body_height,
+                    },
+                    bottom: other.bottom,
+                    eye: other.eye,
+                    view: other.view,
                 },
                 &mut self.items,
             );
         }
+    }
+
+    /// The debug lines of a frame: the volume of the local character seen
+    /// from the free camera and, when asked for, the ghosts of what the
+    /// server last said.
+    fn debug_lines(&self, drawn_bottom: Option<Vec3>) -> Vec<Line> {
+        let mut lines = Vec::new();
+        let Some(tuning) = self.game.tuning() else {
+            return lines;
+        };
+        let own = self.game.own().zip(drawn_bottom);
+        if let (ViewMode::FreeCamera, Some((own, bottom))) = (self.view_mode, own) {
+            lines.extend(capsule_lines(
+                own.state().capsule(&tuning.values),
+                bottom,
+                CHARACTER_VOLUME_COLOR,
+            ));
+            if self.shows_ghosts {
+                let confirmed = own.confirmed();
+                lines.extend(capsule_lines(
+                    confirmed.capsule(&tuning.values),
+                    confirmed.position,
+                    CONFIRMED_GHOST_COLOR,
+                ));
+            }
+        }
+        if self.shows_ghosts {
+            for (_, received) in self.game.others_confirmed() {
+                lines.extend(capsule_lines(
+                    received.capsule(&tuning.values),
+                    received.position,
+                    RECEIVED_GHOST_COLOR,
+                ));
+            }
+        }
+        lines
     }
 
     /// Talks to the server, then draws what it described.
@@ -502,30 +551,22 @@ impl Session {
         self.list_other_players(now);
 
         let link = self.game.link_stats(now);
-        let blend_time = self.settings.value().view.snapshot_blend_time;
-        let players = self.game.players();
-        let tuning = self.game.tuning();
-        let own = players.map(|players| (&players.own, players.own.drawn_at(now, blend_time)));
-        let (camera_position, view, lines): (_, _, Vec<Line>) = match self.view_mode {
+        let drawn = self
+            .game
+            .own_drawn(advance.interpolation, self.settings.value(), now);
+        let (camera_position, view) = match self.view_mode {
             ViewMode::Character => (
-                own.map_or(self.waiting_eye, |(_, drawn)| drawn.eye),
+                drawn.map_or(self.waiting_eye, |drawn| drawn.eye),
                 self.game.view(),
-                Vec::new(),
             ),
             ViewMode::FreeCamera => (
                 self.camera.position_at(advance.interpolation),
                 self.camera.angles(),
-                match (own, tuning) {
-                    (Some((replica, drawn)), Some(tuning)) => capsule_lines(
-                        replica.state().capsule(&tuning.values),
-                        drawn.bottom,
-                        CHARACTER_VOLUME_COLOR,
-                    ),
-                    _ => Vec::new(),
-                },
             ),
         };
+        let lines = self.debug_lines(drawn.map(|drawn| drawn.bottom));
         self.camera_position = camera_position;
+        let tuning = self.game.tuning();
 
         let size = self.window.inner_size();
         let movement_status = self
@@ -533,7 +574,7 @@ impl Session {
             .as_ref()
             .map(InternalServer::movement_status);
         let info = PanelInfo {
-            steps_per_second: self.steps_per_second.get(),
+            steps_per_second: self.game.steps_per_second().get(),
             camera_position,
             resolution: (size.width, size.height),
             view_mode: self.view_mode,
@@ -541,11 +582,16 @@ impl Session {
                 server: &self.server_name,
                 state: self.game.state().to_string(),
                 player: self.game.admission().map(|(player, _)| player),
-                player_count: players.map(|players| players.others.len() + 1),
+                player_count: self.game.player_count(),
                 link,
-                server_stats: players.map(|players| players.server_stats),
+                server_stats: self.game.server_stats(),
             },
-            character: own.map(|(replica, _)| replica.state()),
+            netcode: NetcodeInfo {
+                simulator: self.game.simulator(),
+                stats: self.game.netcode_stats(now),
+                shows_ghosts: self.shows_ghosts,
+            },
+            character: self.game.own().map(Predicted::state),
             movement: tuning.map(|tuning| MovementValues {
                 tuning: &tuning.values,
                 revision: tuning.revision,
@@ -562,7 +608,7 @@ impl Session {
             },
         };
         let connection_notice =
-            notice::notice(self.game.state(), &self.server_name, players.is_some());
+            notice::notice(self.game.state(), &self.server_name, drawn.is_some());
         let overlay_context = self.overlay_input.egui_ctx().clone();
         let overlay_output =
             overlay_context.run_ui(self.overlay_input.take_egui_input(&self.window), |ui| {
