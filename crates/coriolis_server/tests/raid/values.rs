@@ -1,0 +1,107 @@
+//! Movement values: the server reads them and hands them to its clients.
+
+use std::fs;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use coriolis_core::data::parse_record;
+use coriolis_server::BUILT_IN_MOVEMENT;
+use coriolis_sim::MovementTuning;
+
+use crate::common::{NORTH, Player, Raid, facing, walking};
+
+/// Longest wait for a saved file to reach the clients. The engine's promise
+/// is under a second; the tests allow more so a busy machine does not fail
+/// them.
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// Pause between two steps while waiting for the file to be noticed.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+fn shipped() -> MovementTuning {
+    parse_record(BUILT_IN_MOVEMENT).unwrap()
+}
+
+/// Steps the raid in real time until `done` holds; panics when it takes
+/// too long.
+fn step_until(raid: &mut Raid, player: &mut Player, done: impl Fn(&Raid, &Player) -> bool) {
+    let start = Instant::now();
+    while !done(raid, player) {
+        assert!(start.elapsed() < PATIENCE, "the file was not applied");
+        thread::sleep(POLL_INTERVAL);
+        raid.step(&mut [(&mut *player, facing(NORTH))]);
+    }
+}
+
+#[test]
+fn a_client_receives_the_values_when_it_connects() {
+    let mut raid = Raid::new("values_on_connection");
+    let mut player = raid.join();
+    assert_eq!(player.tuning, Some((1, shipped())));
+    // Once the client has said it has them, they are not sent again.
+    raid.run(&mut [(&mut player, facing(NORTH))], 2.0);
+    assert_eq!(player.tuning_messages, 1);
+}
+
+#[test]
+fn the_values_are_sent_again_until_the_client_says_it_has_them() {
+    let mut raid = Raid::new("values_resent");
+    let mut player = raid.join();
+    player.acknowledges_tuning = false;
+    raid.run(&mut [(&mut player, facing(NORTH))], 2.0);
+    // About four times a second, not at every step.
+    assert!(
+        (6..=10).contains(&player.tuning_messages),
+        "{}",
+        player.tuning_messages
+    );
+    player.acknowledges_tuning = true;
+    raid.run(&mut [(&mut player, facing(NORTH))], 0.2);
+    let received = player.tuning_messages;
+    raid.run(&mut [(&mut player, facing(NORTH))], 2.0);
+    assert_eq!(player.tuning_messages, received);
+}
+
+#[test]
+fn saving_the_file_changes_the_server_and_its_clients() {
+    let mut raid = Raid::new("values_changed");
+    let mut player = raid.join();
+    let slower = BUILT_IN_MOVEMENT.replace("walk: 4.0", "walk: 1.5");
+    assert_ne!(slower, BUILT_IN_MOVEMENT);
+    fs::write(&raid.movement_path, slower).unwrap();
+    step_until(
+        &mut raid,
+        &mut player,
+        |_, player| matches!(&player.tuning, Some((2, tuning)) if (tuning.speeds.walk - 1.5).abs() < 1e-6),
+    );
+    assert!((raid.server.tuning().speeds.walk - 1.5).abs() < 1e-6);
+
+    // The character now walks at the new speed.
+    raid.run(&mut [(&mut player, walking(NORTH))], 1.0);
+    let speed = player.own().state.horizontal_speed();
+    assert!((speed - 1.5).abs() < 0.01, "{speed}");
+}
+
+#[test]
+fn a_bad_file_keeps_the_previous_values_everywhere() {
+    let mut raid = Raid::new("values_bad");
+    let mut player = raid.join();
+    fs::write(&raid.movement_path, "(speeds: oops").unwrap();
+    // Long enough for the file to be read again and refused.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        thread::sleep(POLL_INTERVAL);
+        raid.step(&mut [(&mut player, facing(NORTH))]);
+    }
+    assert_eq!(*raid.server.tuning(), shipped());
+    assert_eq!(player.tuning, Some((1, shipped())));
+    assert_eq!(player.tuning_messages, 1);
+
+    // Fixing the file applies it.
+    let faster = BUILT_IN_MOVEMENT.replace("walk: 4.0", "walk: 5.0");
+    fs::write(&raid.movement_path, faster).unwrap();
+    step_until(&mut raid, &mut player, |raid, player| {
+        (raid.server.tuning().speeds.walk - 5.0).abs() < 1e-6
+            && matches!(&player.tuning, Some((2, _)))
+    });
+}

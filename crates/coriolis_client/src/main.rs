@@ -1,11 +1,19 @@
 //! The Coriolis game client.
+//!
+//! Started with `--connect <address>:<port>` it joins a dedicated server.
+//! Started without argument it plays alone, on a server it runs inside
+//! itself.
 
 mod app;
+mod arguments;
 mod debug_draw;
 mod debug_panel;
 mod free_camera;
+mod game;
 mod input;
-mod player;
+mod internal_server;
+mod notice;
+mod replica;
 mod scene;
 mod settings;
 
@@ -20,7 +28,14 @@ fn main() -> ExitCode {
     }
     tracing::info!("{}", ENGINE_BUILD.startup_banner(ProgramRole::Client));
 
-    match app::run() {
+    let server = match arguments::server_choice(std::env::args().skip(1)) {
+        Ok(server) => server,
+        Err(error) => {
+            tracing::error!("{error}\n{}", arguments::USAGE);
+            return ExitCode::FAILURE;
+        }
+    };
+    match app::run(server) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error}");

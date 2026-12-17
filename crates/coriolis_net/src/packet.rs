@@ -1,0 +1,901 @@
+//! Packet formats, written by hand.
+//!
+//! Every packet starts with a fixed number that identifies the protocol,
+//! then one byte that says what the packet is. Numbers are little-endian
+//! and nothing is padded, except the two packets a client sends before it is
+//! admitted: they are padded to a fixed size at least as long as any answer,
+//! so a server can never be used to send someone more data than it received.
+//!
+//! Reading a packet never trusts it: anything that is too short, too long
+//! or holds a value that cannot be is refused as a whole.
+
+use std::fmt;
+use std::time::Duration;
+
+use coriolis_core::ENGINE_BUILD;
+use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
+use coriolis_core::math::ViewAngles;
+use coriolis_sim::character::{CharacterState, MovementIntent};
+
+/// First bytes of every packet: "CORI" in ASCII.
+const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
+
+/// Version of the packet formats. It changes with any change to them.
+const PROTOCOL_VERSION: u16 = 1;
+
+/// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
+/// the headers of UDP and of either version of IP.
+pub(crate) const MAX_DATAGRAM_SIZE: usize = 1400;
+
+/// Size the packets of a client that is not admitted yet are padded to.
+const HANDSHAKE_SIZE: usize = 128;
+
+/// Longest build identification carried in a packet, in bytes.
+const MAX_BUILD_LENGTH: usize = 32;
+
+/// Most players a snapshot can describe, and so most players of a server.
+/// A snapshot of that many players fits in one datagram whatever they do.
+pub const MAX_PLAYERS: usize = 16;
+
+/// Most intents one packet can carry.
+pub const MAX_INTENTS_PER_PACKET: usize = 8;
+
+/// Room kept in a datagram for what surrounds the text of tuning values.
+const TUNING_ENVELOPE_SIZE: usize = 64;
+
+/// Longest text of tuning values that fits in one packet, in bytes.
+pub const MAX_TUNING_TEXT_LENGTH: usize = MAX_DATAGRAM_SIZE - TUNING_ENVELOPE_SIZE;
+
+/// Duration one unit of the delay written in a packet header stands for.
+const ACK_DELAY_UNIT: Duration = Duration::from_micros(100);
+
+const CONNECT_REQUEST: u8 = 1;
+const CHALLENGE: u8 = 2;
+const CHALLENGE_RESPONSE: u8 = 3;
+const ACCEPTED: u8 = 4;
+const REFUSED: u8 = 5;
+const FROM_CLIENT: u8 = 6;
+const FROM_SERVER: u8 = 7;
+
+const REFUSED_SERVER_FULL: u8 = 1;
+const REFUSED_VERSION_MISMATCH: u8 = 2;
+
+const CLIENT_INTENTS: u8 = 1;
+const CLIENT_DISCONNECT: u8 = 2;
+
+const SERVER_SNAPSHOT: u8 = 1;
+const SERVER_TUNING: u8 = 2;
+
+/// What a program must share with another to talk to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// Version of the packet formats.
+    pub protocol: u16,
+    /// Identification of the engine build.
+    pub build: String,
+}
+
+impl Version {
+    /// The version of the running program.
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            build: ENGINE_BUILD.version.to_owned(),
+        }
+    }
+
+    fn encode(&self, writer: &mut ByteWriter) {
+        let build = self.build.as_bytes();
+        let build = build.get(..MAX_BUILD_LENGTH).unwrap_or(build);
+        writer.u16(self.protocol);
+        writer.u8(u8::try_from(build.len()).unwrap_or(u8::MAX));
+        writer.raw(build);
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let protocol = reader.u16()?;
+        let length = usize::from(reader.u8()?);
+        if length > MAX_BUILD_LENGTH {
+            return Err(ByteError::Invalid("build identification"));
+        }
+        let build = std::str::from_utf8(reader.raw(length)?)
+            .map_err(|_| ByteError::Invalid("build identification"))?;
+        Ok(Self {
+            protocol,
+            build: build.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "build {}, protocol {}", self.build, self.protocol)
+    }
+}
+
+/// Number a server gives each of its players, reused after a player left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlayerId(pub u8);
+
+impl fmt::Display for PlayerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "player {}", self.0)
+    }
+}
+
+/// Why a server does not admit a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// Every place is taken.
+    ServerFull,
+    /// The client is not the same version as the server.
+    VersionMismatch {
+        /// The server's version.
+        server: Version,
+    },
+}
+
+impl fmt::Display for RefusalReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServerFull => f.write_str("the server is full"),
+            Self::VersionMismatch { server } => write!(
+                f,
+                "the server is another version ({server}) than this program ({})",
+                Version::current()
+            ),
+        }
+    }
+}
+
+/// What the receiver of a packet learns about the packets it sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ack {
+    /// Number of the latest packet the sender received.
+    pub(crate) sequence: u16,
+    /// Which of the 32 packets before that one it received: bit 0 for the
+    /// one just before, bit 1 for the one before that, and so on.
+    pub(crate) earlier: u32,
+    /// How long the sender held the latest packet before sending this one.
+    pub(crate) delay: Duration,
+}
+
+/// Start of every packet exchanged once a client is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChannelHeader {
+    /// Number of this packet, one more than the previous one.
+    pub(crate) sequence: u16,
+    /// What the sender received so far; nothing before its first packet.
+    pub(crate) ack: Option<Ack>,
+}
+
+impl ChannelHeader {
+    fn encode(&self, writer: &mut ByteWriter) {
+        writer.u16(self.sequence);
+        writer.bool(self.ack.is_some());
+        let ack = self.ack.unwrap_or(Ack {
+            sequence: 0,
+            earlier: 0,
+            delay: Duration::ZERO,
+        });
+        let delay_units = ack.delay.as_micros() / ACK_DELAY_UNIT.as_micros();
+        writer.u16(ack.sequence);
+        writer.u32(ack.earlier);
+        writer.u16(u16::try_from(delay_units).unwrap_or(u16::MAX));
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let sequence = reader.u16()?;
+        let has_ack = reader.bool()?;
+        let ack = Ack {
+            sequence: reader.u16()?,
+            earlier: reader.u32()?,
+            delay: ACK_DELAY_UNIT * u32::from(reader.u16()?),
+        };
+        Ok(Self {
+            sequence,
+            ack: has_ack.then_some(ack),
+        })
+    }
+}
+
+/// What a client tells the server it is admitted to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientMessage {
+    /// What the player asks of their character.
+    Intents {
+        /// Number of the last intent of the list; each intent is numbered
+        /// one more than the one before it.
+        newest: u32,
+        /// The latest intents, oldest first. Recent ones are repeated from
+        /// packet to packet so that a lost packet loses no key press.
+        intents: Vec<MovementIntent>,
+        /// Revision of the latest tuning values the client received; zero
+        /// before it received any.
+        tuning_revision: u32,
+        /// How many times the player asked to be put back at a start point
+        /// since connecting. The count wraps around.
+        return_requests: u16,
+    },
+    /// The client is closing.
+    Disconnect,
+}
+
+impl ClientMessage {
+    fn encode(&self, writer: &mut ByteWriter) {
+        match self {
+            Self::Intents {
+                newest,
+                intents,
+                tuning_revision,
+                return_requests,
+            } => {
+                let first = intents.len().saturating_sub(MAX_INTENTS_PER_PACKET);
+                let intents = intents.get(first..).unwrap_or(intents);
+                writer.u8(CLIENT_INTENTS);
+                writer.u32(*newest);
+                writer.u32(*tuning_revision);
+                writer.u16(*return_requests);
+                writer.u8(u8::try_from(intents.len()).unwrap_or(u8::MAX));
+                for intent in intents {
+                    intent.encode(writer);
+                }
+            }
+            Self::Disconnect => writer.u8(CLIENT_DISCONNECT),
+        }
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        match reader.u8()? {
+            CLIENT_INTENTS => {
+                let newest = reader.u32()?;
+                let tuning_revision = reader.u32()?;
+                let return_requests = reader.u16()?;
+                let count = usize::from(reader.u8()?);
+                if count == 0 || count > MAX_INTENTS_PER_PACKET {
+                    return Err(ByteError::Invalid("number of intents"));
+                }
+                let intents = (0..count)
+                    .map(|_| MovementIntent::decode(reader))
+                    .collect::<Result<_, _>>()?;
+                Ok(Self::Intents {
+                    newest,
+                    intents,
+                    tuning_revision,
+                    return_requests,
+                })
+            }
+            CLIENT_DISCONNECT => Ok(Self::Disconnect),
+            _ => Err(ByteError::Invalid("client message")),
+        }
+    }
+}
+
+/// One player as a snapshot describes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerSnapshot {
+    /// Who it is.
+    pub player: PlayerId,
+    /// Their character.
+    pub state: CharacterState,
+    /// Where they look.
+    pub view: ViewAngles,
+}
+
+/// What a server says of its own health.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ServerStats {
+    /// Time one simulation step takes to compute, averaged over a moment.
+    pub step_time: Duration,
+    /// Number of steps the server really runs each second.
+    pub steps_per_second: f32,
+}
+
+/// The last time a server put the character of a client somewhere: when it
+/// arrived, when it asked to return to a start point, when it fell out of
+/// the scene.
+///
+/// The view belongs to the client, so the server cannot turn it; it says
+/// here which way the character was put, for the client to look that way.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Placement {
+    /// How many times the character was placed. The count wraps around.
+    pub count: u16,
+    /// The direction to look in after the latest time.
+    pub view: ViewAngles,
+}
+
+/// Every player after one simulation step of the server, as sent to one of
+/// them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    /// Number of the step; each step is numbered one more than the last.
+    pub step: u32,
+    /// The server's health.
+    pub stats: ServerStats,
+    /// The last time the receiver's own character was placed.
+    pub placement: Placement,
+    /// The players, at most [`MAX_PLAYERS`].
+    pub players: Vec<PlayerSnapshot>,
+}
+
+/// What a server tells a client it admitted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerMessage {
+    /// Every player after a step.
+    Snapshot(Snapshot),
+    /// The tuning values in use, as the text of a data file of at most
+    /// [`MAX_TUNING_TEXT_LENGTH`] bytes.
+    Tuning {
+        /// Number of this version of the values; never zero.
+        revision: u32,
+        /// The values.
+        text: String,
+    },
+}
+
+impl ServerMessage {
+    fn encode(&self, writer: &mut ByteWriter) {
+        match self {
+            Self::Snapshot(snapshot) => {
+                let players = &snapshot.players;
+                let players = players.get(..MAX_PLAYERS).unwrap_or(players);
+                let step_micros = snapshot.stats.step_time.as_micros();
+                writer.u8(SERVER_SNAPSHOT);
+                writer.u32(snapshot.step);
+                writer.u32(u32::try_from(step_micros).unwrap_or(u32::MAX));
+                writer.f32(snapshot.stats.steps_per_second);
+                writer.u16(snapshot.placement.count);
+                writer.view_angles(snapshot.placement.view);
+                writer.u8(u8::try_from(players.len()).unwrap_or(u8::MAX));
+                for player in players {
+                    writer.u8(player.player.0);
+                    player.state.encode(writer);
+                    writer.view_angles(player.view);
+                }
+            }
+            Self::Tuning { revision, text } => {
+                let text = text.as_bytes();
+                let text = text.get(..MAX_TUNING_TEXT_LENGTH).unwrap_or(text);
+                writer.u8(SERVER_TUNING);
+                writer.u32(*revision);
+                writer.u16(u16::try_from(text.len()).unwrap_or(u16::MAX));
+                writer.raw(text);
+            }
+        }
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        match reader.u8()? {
+            SERVER_SNAPSHOT => {
+                let step = reader.u32()?;
+                let stats = ServerStats {
+                    step_time: Duration::from_micros(u64::from(reader.u32()?)),
+                    steps_per_second: reader.f32()?,
+                };
+                let placement = Placement {
+                    count: reader.u16()?,
+                    view: reader.view_angles()?,
+                };
+                let count = usize::from(reader.u8()?);
+                if count > MAX_PLAYERS {
+                    return Err(ByteError::Invalid("number of players"));
+                }
+                let players = (0..count)
+                    .map(|_| {
+                        Ok(PlayerSnapshot {
+                            player: PlayerId(reader.u8()?),
+                            state: CharacterState::decode(reader)?,
+                            view: reader.view_angles()?,
+                        })
+                    })
+                    .collect::<Result<_, ByteError>>()?;
+                Ok(Self::Snapshot(Snapshot {
+                    step,
+                    stats,
+                    placement,
+                    players,
+                }))
+            }
+            SERVER_TUNING => {
+                let revision = reader.u32()?;
+                let length = usize::from(reader.u16()?);
+                if revision == 0 || length > MAX_TUNING_TEXT_LENGTH {
+                    return Err(ByteError::Invalid("tuning values"));
+                }
+                let text = std::str::from_utf8(reader.raw(length)?)
+                    .map_err(|_| ByteError::Invalid("tuning values"))?;
+                Ok(Self::Tuning {
+                    revision,
+                    text: text.to_owned(),
+                })
+            }
+            _ => Err(ByteError::Invalid("server message")),
+        }
+    }
+}
+
+/// Everything that travels in a datagram.
+///
+/// A client is admitted in four packets. It sends a request with a number
+/// it drew; the server answers with a number of its own, unpredictable; the
+/// client sends back both numbers combined, which proves that it receives
+/// what is sent to the address it claims; the server accepts or refuses.
+/// The combined number then accompanies every packet of the session.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Packet {
+    /// A client asks to be admitted.
+    ConnectRequest { version: Version, client_salt: u64 },
+    /// The server asks the client to prove it receives its answers.
+    Challenge { client_salt: u64, server_salt: u64 },
+    /// The client proves it.
+    ChallengeResponse { token: u64 },
+    /// The server admits the client.
+    Accepted {
+        token: u64,
+        player: PlayerId,
+        steps_per_second: u16,
+    },
+    /// The server does not admit the client.
+    Refused {
+        client_salt: u64,
+        reason: RefusalReason,
+    },
+    /// An admitted client talks to the server.
+    FromClient {
+        token: u64,
+        header: ChannelHeader,
+        message: ClientMessage,
+    },
+    /// The server talks to an admitted client.
+    FromServer {
+        token: u64,
+        header: ChannelHeader,
+        message: ServerMessage,
+    },
+}
+
+/// The number that accompanies every packet of a session.
+pub(crate) fn session_token(client_salt: u64, server_salt: u64) -> u64 {
+    client_salt ^ server_salt
+}
+
+impl Packet {
+    /// The bytes of the datagram that carries the packet.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut writer = ByteWriter::new();
+        writer.u32(MAGIC);
+        match self {
+            Self::ConnectRequest {
+                version,
+                client_salt,
+            } => {
+                writer.u8(CONNECT_REQUEST);
+                version.encode(&mut writer);
+                writer.u64(*client_salt);
+                writer.pad_to(HANDSHAKE_SIZE);
+            }
+            Self::Challenge {
+                client_salt,
+                server_salt,
+            } => {
+                writer.u8(CHALLENGE);
+                writer.u64(*client_salt);
+                writer.u64(*server_salt);
+            }
+            Self::ChallengeResponse { token } => {
+                writer.u8(CHALLENGE_RESPONSE);
+                writer.u64(*token);
+                writer.pad_to(HANDSHAKE_SIZE);
+            }
+            Self::Accepted {
+                token,
+                player,
+                steps_per_second,
+            } => {
+                writer.u8(ACCEPTED);
+                writer.u64(*token);
+                writer.u8(player.0);
+                writer.u16(*steps_per_second);
+            }
+            Self::Refused {
+                client_salt,
+                reason,
+            } => {
+                writer.u8(REFUSED);
+                writer.u64(*client_salt);
+                match reason {
+                    RefusalReason::ServerFull => writer.u8(REFUSED_SERVER_FULL),
+                    RefusalReason::VersionMismatch { server } => {
+                        writer.u8(REFUSED_VERSION_MISMATCH);
+                        server.encode(&mut writer);
+                    }
+                }
+            }
+            Self::FromClient {
+                token,
+                header,
+                message,
+            } => {
+                writer.u8(FROM_CLIENT);
+                writer.u64(*token);
+                header.encode(&mut writer);
+                message.encode(&mut writer);
+            }
+            Self::FromServer {
+                token,
+                header,
+                message,
+            } => {
+                writer.u8(FROM_SERVER);
+                writer.u64(*token);
+                header.encode(&mut writer);
+                message.encode(&mut writer);
+            }
+        }
+        writer.into_bytes()
+    }
+
+    /// Reads the packet a datagram carries.
+    pub(crate) fn decode(datagram: &[u8]) -> Result<Self, ByteError> {
+        if datagram.len() > MAX_DATAGRAM_SIZE {
+            return Err(ByteError::TooLong);
+        }
+        let mut reader = ByteReader::new(datagram);
+        if reader.u32()? != MAGIC {
+            return Err(ByteError::Invalid("protocol"));
+        }
+        let kind = reader.u8()?;
+        let is_padded = matches!(kind, CONNECT_REQUEST | CHALLENGE_RESPONSE);
+        if is_padded && datagram.len() != HANDSHAKE_SIZE {
+            return Err(ByteError::Invalid("handshake size"));
+        }
+        let packet = match kind {
+            CONNECT_REQUEST => Self::ConnectRequest {
+                version: Version::decode(&mut reader)?,
+                client_salt: reader.u64()?,
+            },
+            CHALLENGE => Self::Challenge {
+                client_salt: reader.u64()?,
+                server_salt: reader.u64()?,
+            },
+            CHALLENGE_RESPONSE => Self::ChallengeResponse {
+                token: reader.u64()?,
+            },
+            ACCEPTED => Self::Accepted {
+                token: reader.u64()?,
+                player: PlayerId(reader.u8()?),
+                steps_per_second: reader.u16()?,
+            },
+            REFUSED => Self::Refused {
+                client_salt: reader.u64()?,
+                reason: match reader.u8()? {
+                    REFUSED_SERVER_FULL => RefusalReason::ServerFull,
+                    REFUSED_VERSION_MISMATCH => RefusalReason::VersionMismatch {
+                        server: Version::decode(&mut reader)?,
+                    },
+                    _ => return Err(ByteError::Invalid("refusal reason")),
+                },
+            },
+            FROM_CLIENT => Self::FromClient {
+                token: reader.u64()?,
+                header: ChannelHeader::decode(&mut reader)?,
+                message: ClientMessage::decode(&mut reader)?,
+            },
+            FROM_SERVER => Self::FromServer {
+                token: reader.u64()?,
+                header: ChannelHeader::decode(&mut reader)?,
+                message: ServerMessage::decode(&mut reader)?,
+            },
+            _ => return Err(ByteError::Invalid("packet kind")),
+        };
+        if !is_padded {
+            reader.finish()?;
+        }
+        Ok(packet)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::math::Vec3;
+    use coriolis_sim::character::{Locomotion, Stance, StanceState};
+
+    use super::*;
+
+    const HEADER: ChannelHeader = ChannelHeader {
+        sequence: 40_000,
+        ack: Some(Ack {
+            sequence: 123,
+            earlier: 0b1011,
+            delay: Duration::from_micros(2_500),
+        }),
+    };
+
+    fn intents(count: usize) -> ClientMessage {
+        ClientMessage::Intents {
+            newest: 77,
+            intents: vec![
+                MovementIntent {
+                    forward: 1.0,
+                    jump: true,
+                    view: ViewAngles::new(0.5, 0.1),
+                    ..MovementIntent::default()
+                };
+                count
+            ],
+            tuning_revision: 3,
+            return_requests: 2,
+        }
+    }
+
+    fn snapshot(player_count: u8) -> ServerMessage {
+        let state = CharacterState {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::new(-1.0, 0.5, 0.0),
+            stance: StanceState::settled(Stance::Crouched),
+            locomotion: Locomotion::Airborne,
+        };
+        ServerMessage::Snapshot(Snapshot {
+            step: 9_000,
+            stats: ServerStats {
+                step_time: Duration::from_micros(350),
+                steps_per_second: 59.5,
+            },
+            placement: Placement {
+                count: 3,
+                view: ViewAngles::new(-2.0, 0.25),
+            },
+            players: (0..player_count)
+                .map(|index| PlayerSnapshot {
+                    player: PlayerId(index),
+                    state,
+                    view: ViewAngles::new(1.0, -0.5),
+                })
+                .collect(),
+        })
+    }
+
+    fn samples() -> Vec<Packet> {
+        vec![
+            Packet::ConnectRequest {
+                version: Version::current(),
+                client_salt: 0x1122_3344_5566_7788,
+            },
+            Packet::Challenge {
+                client_salt: 1,
+                server_salt: 2,
+            },
+            Packet::ChallengeResponse { token: 3 },
+            Packet::Accepted {
+                token: 3,
+                player: PlayerId(5),
+                steps_per_second: 60,
+            },
+            Packet::Refused {
+                client_salt: 1,
+                reason: RefusalReason::ServerFull,
+            },
+            Packet::Refused {
+                client_salt: 1,
+                reason: RefusalReason::VersionMismatch {
+                    server: Version {
+                        protocol: 9,
+                        build: "9.9.9".to_owned(),
+                    },
+                },
+            },
+            Packet::FromClient {
+                token: 3,
+                header: HEADER,
+                message: intents(3),
+            },
+            Packet::FromClient {
+                token: 3,
+                header: ChannelHeader {
+                    sequence: 0,
+                    ack: None,
+                },
+                message: ClientMessage::Disconnect,
+            },
+            Packet::FromServer {
+                token: 3,
+                header: HEADER,
+                message: snapshot(2),
+            },
+            Packet::FromServer {
+                token: 3,
+                header: HEADER,
+                message: ServerMessage::Tuning {
+                    revision: 4,
+                    text: "(speed: 4.0)".to_owned(),
+                },
+            },
+        ]
+    }
+
+    /// A sequence of numbers that looks random and is the same on every
+    /// run.
+    fn noise(seed: u32) -> impl Iterator<Item = u8> {
+        let mut state = seed;
+        std::iter::repeat_with(move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state.to_le_bytes()[3]
+        })
+    }
+
+    #[test]
+    fn every_packet_is_read_back_as_it_was_written() {
+        for packet in samples() {
+            assert_eq!(Packet::decode(&packet.encode()), Ok(packet));
+        }
+    }
+
+    #[test]
+    fn the_packets_of_a_client_not_admitted_yet_are_longer_than_any_answer() {
+        let version = Version {
+            protocol: u16::MAX,
+            build: "x".repeat(MAX_BUILD_LENGTH + 10),
+        };
+        let longest_answer = Packet::Refused {
+            client_salt: u64::MAX,
+            reason: RefusalReason::VersionMismatch {
+                server: version.clone(),
+            },
+        };
+        let request = Packet::ConnectRequest {
+            version,
+            client_salt: u64::MAX,
+        };
+        assert_eq!(request.encode().len(), HANDSHAKE_SIZE);
+        assert_eq!(
+            Packet::ChallengeResponse { token: 1 }.encode().len(),
+            HANDSHAKE_SIZE
+        );
+        assert!(longest_answer.encode().len() <= HANDSHAKE_SIZE);
+        let short_request = &request.encode()[..HANDSHAKE_SIZE - 1];
+        assert!(Packet::decode(short_request).is_err());
+    }
+
+    #[test]
+    fn the_largest_snapshot_fits_in_one_datagram() {
+        let ServerMessage::Snapshot(mut snapshot) = snapshot(u8::try_from(MAX_PLAYERS).unwrap())
+        else {
+            unreachable!("the helper builds a snapshot");
+        };
+        // A character that vaults is the longest to describe. One is taken
+        // from a real packet, since a vault cannot be built by hand.
+        let mut writer = ByteWriter::new();
+        writer.vec3(Vec3::ZERO);
+        writer.vec3(Vec3::ZERO);
+        writer.raw(&[2, 2, 0, 0, 0x80, 0x3F, 2]);
+        writer.vec3(Vec3::ZERO);
+        writer.vec3(Vec3::ONE);
+        for value in [1.0, 0.5, 1.0] {
+            writer.f32(value);
+        }
+        let bytes = writer.into_bytes();
+        let vaulting = CharacterState::decode(&mut ByteReader::new(&bytes)).unwrap();
+        assert!(matches!(vaulting.locomotion, Locomotion::Vaulting(_)));
+        for player in &mut snapshot.players {
+            player.state = vaulting;
+        }
+        let packet = Packet::FromServer {
+            token: 1,
+            header: HEADER,
+            message: ServerMessage::Snapshot(snapshot),
+        };
+        let datagram = packet.encode();
+        assert!(datagram.len() <= MAX_DATAGRAM_SIZE, "{}", datagram.len());
+        assert_eq!(Packet::decode(&datagram), Ok(packet));
+    }
+
+    #[test]
+    fn the_longest_tuning_text_fits_in_one_datagram() {
+        let packet = Packet::FromServer {
+            token: 1,
+            header: HEADER,
+            message: ServerMessage::Tuning {
+                revision: 1,
+                text: "x".repeat(MAX_TUNING_TEXT_LENGTH),
+            },
+        };
+        let datagram = packet.encode();
+        assert!(datagram.len() <= MAX_DATAGRAM_SIZE);
+        assert_eq!(Packet::decode(&datagram), Ok(packet));
+    }
+
+    #[test]
+    fn too_many_intents_are_cut_to_the_latest_and_none_is_refused() {
+        let packet = Packet::FromClient {
+            token: 1,
+            header: HEADER,
+            message: intents(MAX_INTENTS_PER_PACKET + 3),
+        };
+        let Ok(Packet::FromClient {
+            message: ClientMessage::Intents { intents: kept, .. },
+            ..
+        }) = Packet::decode(&packet.encode())
+        else {
+            panic!("the packet should be readable");
+        };
+        assert_eq!(kept.len(), MAX_INTENTS_PER_PACKET);
+
+        let empty = Packet::FromClient {
+            token: 1,
+            header: HEADER,
+            message: intents(0),
+        };
+        assert!(Packet::decode(&empty.encode()).is_err());
+    }
+
+    #[test]
+    fn a_truncated_packet_is_refused_wherever_it_is_cut() {
+        for packet in samples() {
+            let datagram = packet.encode();
+            let is_padded = datagram.len() == HANDSHAKE_SIZE;
+            for length in 0..datagram.len() {
+                let cut = &datagram[..length];
+                assert!(Packet::decode(cut).is_err(), "{packet:?} cut to {length}");
+            }
+            if !is_padded {
+                let mut longer = datagram.clone();
+                longer.push(0);
+                assert!(Packet::decode(&longer).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_packet_with_changed_bytes_never_panics() {
+        for (index, packet) in samples().into_iter().enumerate() {
+            let datagram = packet.encode();
+            let mut noise = noise(u32::try_from(index).unwrap());
+            for _ in 0..2_000 {
+                let mut changed = datagram.clone();
+                let position = usize::from(noise.next().unwrap()) % changed.len();
+                changed[position] = noise.next().unwrap();
+                let _ = Packet::decode(&changed);
+            }
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic_and_are_refused_without_the_protocol_number() {
+        for seed in 0..500 {
+            let length = usize::try_from(seed * 3).unwrap();
+            let datagram: Vec<u8> = noise(seed).take(length).collect();
+            assert!(Packet::decode(&datagram).is_err());
+            // The same bytes behind a valid start reach deeper into the
+            // reading code.
+            for kind in 0..=8 {
+                let mut writer = ByteWriter::new();
+                writer.u32(MAGIC);
+                writer.u8(kind);
+                writer.raw(&datagram);
+                let _ = Packet::decode(writer.as_slice());
+            }
+        }
+        let oversized = vec![0; MAX_DATAGRAM_SIZE + 1];
+        assert_eq!(Packet::decode(&oversized), Err(ByteError::TooLong));
+    }
+
+    #[test]
+    fn an_impossible_intent_makes_the_whole_packet_refused() {
+        let packet = Packet::FromClient {
+            token: 1,
+            header: HEADER,
+            message: ClientMessage::Intents {
+                newest: 1,
+                intents: vec![MovementIntent {
+                    forward: 50.0,
+                    ..MovementIntent::default()
+                }],
+                tuning_revision: 0,
+                return_requests: 0,
+            },
+        };
+        assert!(Packet::decode(&packet.encode()).is_err());
+    }
+}

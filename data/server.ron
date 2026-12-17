@@ -1,0 +1,24 @@
+// Server settings, read once when a server starts: the dedicated server, and
+// the one the client runs inside itself to play alone.
+// Durations are in seconds.
+(
+    // UDP port the dedicated server listens on. The server inside a client
+    // opens no port.
+    port: 27015,
+    // Most players at once; the next one is refused. At most 16.
+    max_players: 16,
+    // A client that says nothing for this long is removed.
+    silence_timeout: 5.0,
+    // Most key states kept waiting for each player. One is used per
+    // simulation step; when more arrive, the oldest are dropped.
+    intent_queue_length: 4,
+    // Number of simulation steps for which the keys a player holds keep
+    // acting when nothing arrives from them. After that their character
+    // stops, which is why a client that crashed stands still.
+    intent_repeat_limit: 12,
+    // Whether development requests, such as returning to a start point with
+    // F2, are accepted.
+    allow_development_requests: true,
+    // Time between two summary lines in the console.
+    summary_interval: 10.0,
+)

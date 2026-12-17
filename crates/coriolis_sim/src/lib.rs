@@ -2,7 +2,8 @@
 //!
 //! Engine building blocks that decide the outcome of a raid live here, written
 //! once and run identically on both sides so that client prediction and the
-//! server's verdict agree.
+//! server's verdict agree. What travels between the two, a character or an
+//! intent, is written to packets and read back here as well.
 //!
 //! This crate must never depend on rendering, audio or windowing: it has to
 //! run headless, in tests and on the server. It holds no game-specific

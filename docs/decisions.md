@@ -173,3 +173,28 @@ Reason: good randomness comes from the operating system, differently on Windows 
 
 Built from the start: intents only, every received value checked, one character step per simulation step whatever a client sends, a version check, and a handshake against forged addresses. Postponed: encryption, player identification, and sending a client only what it can perceive.
 Reason: the first group is expensive to add afterwards. Filtering needs visibility and hearing rules that do not exist yet. Until the postponed parts exist a server is for one PC or a local network only, never the internet; filtering is in place at the latest before any test with real players.
+
+## 2026-12-17 — Coming down on a player slides off
+
+A character that lands on another one does not stay there: it slides off at `slide_off_speed`, a new value in `data/movement.ron` (2 m/s). Between two players it slides along the gap rather than bouncing from one to the other.
+Reason: the owner decided nobody stands on a player, and the plan left open how one gets off. Added during the coding of step 3a and reported to the owner with it; the value is theirs to tune.
+
+## 2026-12-17 — Movement values travel as text
+
+The server sends its movement values as the RON text of the record, in a single packet, instead of a hand-written binary layout.
+Reason: a new tuning value then needs no protocol change, and the client checks what it receives with the very code that checks the file. Accepted cost: about 1 kB per sending, which only happens on connection and on change, and a ceiling of 1336 bytes after which the values have to be split.
+
+## 2026-12-17 — The server says which way to look only when it places a character
+
+The direction a player looks in belongs to the client and travels in its intents. The server overrides it only when it puts the character somewhere, and counts those placements so the client applies each one once.
+Reason: the view has to answer the mouse at once, whatever the latency, and a start point still has to face the right way.
+
+## 2026-12-17 — A player the server hears nothing from keeps walking briefly
+
+With no intent to use for a player, the server repeats the held keys of the last one, without any key press, for twelve steps (0.2 s), then stands the character still.
+Reason: a late packet should not make a running character stutter, and a crashed client should not run into a wall for five seconds.
+
+## 2026-12-17 — One start code for the dedicated and the internal server
+
+`coriolis_server` depends on `coriolis_samples` and offers the function that starts a server on the test ground; the dedicated program and the client's internal server both call it.
+Reason: no duplication, and the two cannot drift apart. It moves to the game's side when real maps exist.

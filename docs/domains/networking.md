@@ -24,6 +24,16 @@ Server model, protocol, replays and anti-cheat.
 - The server is the only reference for movement values: it reads `data/movement.ron` and sends the values to its clients on connection and on every change.
 - Development requests such as returning to the start are requests to the server, which can be set to refuse them.
 - Temporary exceptions accepted for step 3a: no encryption, no player identification, and every client receives every player instead of only what it can perceive. Such a server is for one PC or a local network, never the internet. Filtering is built with the visibility and hearing rules, at the latest before any test with real players.
+- The protocol lives in `coriolis_net` and is written by hand on `std` UDP sockets. Every packet starts with the four bytes `CORI` and is at most 1400 bytes. A connection takes two round trips: the client's request and proof are padded to be larger than the server's answers, so a forged address cannot make a server send more than it received. Before the proof the server only remembers a short-lived request, at most 64 of them at a time.
+- Every packet of a connection says which packets of the other side arrived. Ping and loss are measured from that; nothing is resent by the transport itself.
+- A client sends one packet per simulation step, carrying the intent of that step after the intents of the two steps before it (`network.intent_repeats` in `data/client.ron`), so that losing up to two packets in a row loses no key press. The server keeps at most four intents waiting per player (`intent_queue_length` in `data/server.ron`) and drops the oldest beyond that. A player it has nothing from keeps its held keys, without any press, for twelve steps (`intent_repeat_limit`), then stands still.
+- The server sends every client the state of every player after every step. No delta compression yet.
+- Movement values travel as the RON text of the record, in one packet, with a version number that the client sends back in every packet; the server sends them again four times a second until then. Values whose text would not fit in one packet (1336 bytes) are refused by the server, which keeps the previous ones.
+- When the server puts a character somewhere (arrival, return to a start point, fall out of the scene) it tells the client which way to look. Otherwise the view belongs to the client and travels in its intents.
+- A newcomer gets the first start point with nobody on it; when all are taken, the one farthest from everybody.
+- Server settings are `data/server.ron`, read once when the server starts: port (27015), player limit (16), silence timeout, intent queue, whether development requests are allowed, and the interval of the console summary.
+- The server's console says who arrives, who leaves and why, who is refused and why, and every ten seconds how many players are connected, the real step rate, the time one step costs and how late the operating system woke it up at worst.
+- The client, in step 3a, draws each character gliding to the newest state the server gave, over `view.snapshot_blend_time` (25 ms). Step 3b replaces this with prediction for the local character and proper smoothing for the others.
 - Players sign in through Steam only.
 - The server records replays. They serve moderation and free-camera capture; players do not get replays.
 - Anti-cheat has three layers: the authoritative, filtering server; statistical detection with reports and replays; a commercial anti-cheat in standard mode. No BIOS-level requirement.
@@ -31,9 +41,12 @@ Server model, protocol, replays and anti-cheat.
 
 ## Open questions
 
-- Send rates, delta compression, encryption and authentication with Steam tickets.
+- Delta compression, sending less often than every step, encryption and authentication with Steam tickets.
 - Hiding server addresses against denial-of-service attacks.
 - A clean server stop that tells clients, and automatic reconnection.
+- Movement values that outgrow one packet: the text then has to be split or sent in a compact form.
+- Server settings are not reloaded while the server runs.
+- A dedicated server only stops when its terminal is closed, without telling its clients; they notice after the silence timeout.
 - Load-test bots.
 - Hosting cost of one process per raid at 60 steps per second.
 - This repository should become private before any test with real players.
@@ -41,4 +54,4 @@ Server model, protocol, replays and anti-cheat.
 
 ## Status
 
-Nothing built. Step 3a (server and connection) has a plan validated by the owner on 2026-12-17: `docs/plans/step-3a-server-and-connection.md`. Step 3b (bad-connection simulator, prediction, smoothing) is prepared after 3a has been played.
+Step 3a built and checked by the owner on 2026-12-17 (a dedicated server and two clients on one PC). `coriolis_net` holds the protocol, the in-memory and UDP transports and both ends of a connection. `coriolis_server` is a library (fixed-rate server, intent queues, start points, snapshots) with a thin dedicated program; the client runs the same library on a thread to play alone. Headless tests cover arrival, departure, silence, a full server, a version mismatch, forged and malformed packets, intents sent too fast, lost packets, movement values, and one exchange over real UDP. Measured on the owner's PC (Windows 11): one step of a full server of 16 players costs about 0.24 ms, and the server is woken up at most about 1.5 ms late while holding 60 steps per second. Step 3b (bad-connection simulator, prediction, smoothing) is prepared after 3a has been played.

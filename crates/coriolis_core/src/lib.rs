@@ -4,7 +4,9 @@
 //! other Coriolis crate.
 
 mod build;
+pub mod bytes;
 pub mod data;
+pub mod ecs;
 pub mod image;
 pub mod logging;
 pub mod math;

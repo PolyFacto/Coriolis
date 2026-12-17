@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -114,6 +115,12 @@ pub enum DataError {
         /// What is wrong.
         reason: String,
     },
+    /// The record could not be turned into text.
+    #[error("the values could not be written: {reason}")]
+    Unwritable {
+        /// What is wrong.
+        reason: String,
+    },
     /// A value is out of range.
     #[error("{}{field} must {requirement}", line_prefix(*.line))]
     OutOfRange {
@@ -148,6 +155,19 @@ pub fn parse_record<T: Record>(text: &str) -> Result<T, DataError> {
         requirement: invalid.requirement,
     })?;
     Ok(record)
+}
+
+/// Writes a record as the text of a data file, without comments, so that
+/// [`parse_record`] reads the same values back. This is how values read from
+/// a file by one program are handed to another.
+///
+/// # Errors
+///
+/// Fails when the record holds something the format cannot express.
+pub fn record_text<T: Serialize>(record: &T) -> Result<String, DataError> {
+    ron::to_string(record).map_err(|error| DataError::Unwritable {
+        reason: error.to_string(),
+    })
 }
 
 /// Reads a record from a data file.
@@ -324,6 +344,28 @@ impl<T: Record> WatchedRecord<T> {
     }
 }
 
+/// Reads a data file and keeps in step with it. `built_in`, the text of the
+/// file as it was when the program was built, is used for as long as the
+/// file itself cannot be. What is wrong with the file is logged.
+///
+/// # Errors
+///
+/// Fails when the built-in text itself is unusable.
+pub fn watch_with_built_in<T: Record>(
+    path: impl Into<PathBuf>,
+    built_in: &str,
+) -> Result<WatchedRecord<T>, DataError> {
+    let record = WatchedRecord::open(path, parse_record(built_in)?);
+    let file = record.path().display();
+    if let Some(error) = &record.status().last_error {
+        tracing::warn!("{file} is not in use, built-in values are: {error}");
+    }
+    if let Some(error) = &record.status().watch_error {
+        tracing::warn!("changes to {file} will not be noticed: {error}");
+    }
+    Ok(record)
+}
+
 /// Starts reporting the changes of one file.
 ///
 /// The directory is watched rather than the file, because many editors save
@@ -358,14 +400,14 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, PartialEq, Deserialize)]
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Speeds {
         walk: f32,
         sprint: f32,
     }
 
-    #[derive(Debug, PartialEq, Deserialize)]
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Sample {
         walk: f32,
@@ -403,6 +445,13 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn a_record_written_as_text_is_read_back_unchanged() {
+        let sample: Sample = parse_record(VALID).unwrap();
+        let text = record_text(&sample).unwrap();
+        assert_eq!(parse_record::<Sample>(&text).unwrap(), sample);
     }
 
     #[test]

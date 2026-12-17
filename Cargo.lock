@@ -433,9 +433,10 @@ name = "coriolis_client"
 version = "0.1.0"
 dependencies = [
  "coriolis_core",
- "coriolis_physics",
+ "coriolis_net",
  "coriolis_render",
  "coriolis_samples",
+ "coriolis_server",
  "coriolis_sim",
  "egui",
  "egui-winit",
@@ -450,6 +451,7 @@ name = "coriolis_core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "criterion",
  "glam 0.34.3",
  "notify",
  "ron",
@@ -457,6 +459,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "coriolis_net"
+version = "0.1.0"
+dependencies = [
+ "coriolis_core",
+ "coriolis_sim",
+ "getrandom",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -497,6 +510,14 @@ name = "coriolis_server"
 version = "0.1.0"
 dependencies = [
  "coriolis_core",
+ "coriolis_net",
+ "coriolis_physics",
+ "coriolis_samples",
+ "coriolis_sim",
+ "criterion",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

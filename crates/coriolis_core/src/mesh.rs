@@ -2,6 +2,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use std::f32::consts::{FRAC_PI_2, TAU};
+
 use crate::math::{Aabb, Vec2, Vec3, WORLD_UP};
 use crate::solid::{Solid, Wedge};
 
@@ -23,6 +25,25 @@ const QUAD_VERTEX_COUNT: usize = 4;
 /// Corners of a quad, as signs along its two texture axes, counter-clockwise.
 const QUAD_CORNER_SIGNS: [(f32, f32); QUAD_VERTEX_COUNT] =
     [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+
+/// Number of flat sides that approximate a round shape.
+const ROUND_SIDES: u16 = 16;
+
+/// Number of bands between the rim of a dome and its pole.
+const DOME_BANDS: u16 = 4;
+
+/// One point of the line that a round shape is the revolution of.
+struct ProfilePoint {
+    /// Distance from the vertical axis.
+    distance: f32,
+    /// Height above the mesh's origin.
+    height: f32,
+    /// Unit vector pointing out of the surface, as its part away from the
+    /// axis and its part upwards.
+    normal: Vec2,
+    /// Texture coordinate up the surface.
+    v: f32,
+}
 
 /// Orientation of one flat face of a solid.
 struct BoxFace {
@@ -182,6 +203,84 @@ impl Mesh {
         self.push_face(&[low_right, base_right, high_right], &right_side)
     }
 
+    /// Adds half a sphere, open underneath: its rim lies on the horizontal
+    /// plane through the mesh's origin and its pole points up.
+    ///
+    /// Texture coordinates are in metres around the dome and up its side.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mesh would hold more vertices than an index can address.
+    pub fn push_dome(&mut self, radius: f32) -> Result<(), MeshTooLarge> {
+        let profile: Vec<ProfilePoint> = (0..=DOME_BANDS)
+            .map(|band| {
+                let latitude = f32::from(band) / f32::from(DOME_BANDS) * FRAC_PI_2;
+                let (sin, cos) = latitude.sin_cos();
+                ProfilePoint {
+                    distance: radius * cos,
+                    height: radius * sin,
+                    normal: Vec2::new(cos, sin),
+                    v: radius * latitude,
+                }
+            })
+            .collect();
+        self.push_revolved(&profile, radius)
+    }
+
+    /// Adds the side of an upright cylinder, open at both ends, from the
+    /// horizontal plane through the mesh's origin up to `height`.
+    ///
+    /// Texture coordinates are in metres around the tube and up its side.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mesh would hold more vertices than an index can address.
+    pub fn push_tube(&mut self, radius: f32, height: f32) -> Result<(), MeshTooLarge> {
+        let profile = [0.0, height].map(|height| ProfilePoint {
+            distance: radius,
+            height,
+            normal: Vec2::X,
+            v: height,
+        });
+        self.push_revolved(&profile, radius)
+    }
+
+    /// Adds the surface swept by a line turning around the vertical axis.
+    /// `profile` gives the line from its lowest point to its highest;
+    /// `u_radius` is the radius at which texture coordinates are in metres
+    /// around the axis.
+    fn push_revolved(
+        &mut self,
+        profile: &[ProfilePoint],
+        u_radius: f32,
+    ) -> Result<(), MeshTooLarge> {
+        let first_index = u32::try_from(self.vertices.len()).map_err(|_| MeshTooLarge)?;
+        let ring_count = u32::try_from(profile.len()).map_err(|_| MeshTooLarge)?;
+        for point in profile {
+            for step in 0..=ROUND_SIDES {
+                let longitude = f32::from(step) / f32::from(ROUND_SIDES) * TAU;
+                let outward = Vec3::new(longitude.cos(), longitude.sin(), 0.0);
+                let position = outward * point.distance + WORLD_UP * point.height;
+                let normal = outward * point.normal.x + WORLD_UP * point.normal.y;
+                self.vertices.push(Vertex {
+                    position: position.to_array(),
+                    normal: normal.to_array(),
+                    uv: [longitude * u_radius, point.v],
+                });
+            }
+        }
+        let ring_size = u32::from(ROUND_SIDES) + 1;
+        for ring in 0..ring_count.saturating_sub(1) {
+            for step in 0..u32::from(ROUND_SIDES) {
+                let low = first_index + ring * ring_size + step;
+                let high = low + ring_size;
+                self.indices
+                    .extend([low, low + 1, high + 1, low, high + 1, high]);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds a flat convex face as a fan of triangles. `corners` go
     /// counter-clockwise seen from outside.
     fn push_face(&mut self, corners: &[Vec3], face: &BoxFace) -> Result<(), MeshTooLarge> {
@@ -300,6 +399,63 @@ mod tests {
                 assert!((pa - sample_box().center()).dot(normal) > -TOLERANCE);
                 let texture_distance = Vec2::from_array(a.uv).distance(Vec2::from_array(b.uv));
                 assert!((pa.distance(pb) - texture_distance).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dome_is_half_a_sphere_above_the_origin() {
+        const RADIUS: f32 = 0.3;
+        let mut mesh = sample_mesh();
+        mesh.push_dome(RADIUS).unwrap();
+        let dome = &mesh.vertices()[BOX_VERTEX_COUNT..];
+        let heights = dome.iter().map(|vertex| vertex.position[2]);
+        assert!(heights.clone().fold(f32::INFINITY, f32::min).abs() < 1e-6);
+        assert!((heights.fold(f32::NEG_INFINITY, f32::max) - RADIUS).abs() < 1e-6);
+        for vertex in dome {
+            let position = Vec3::from_array(vertex.position);
+            assert!((position.length() - RADIUS).abs() < 1e-6);
+            assert!((position / RADIUS).abs_diff_eq(Vec3::from_array(vertex.normal), 1e-5));
+        }
+        assert!(
+            mesh.indices()[BOX_INDEX_COUNT..]
+                .iter()
+                .all(|index| usize::try_from(*index).unwrap() >= BOX_VERTEX_COUNT)
+        );
+    }
+
+    #[test]
+    fn a_tube_is_the_side_of_a_cylinder_standing_on_the_origin() {
+        const RADIUS: f32 = 0.3;
+        const HEIGHT: f32 = 1.2;
+        let mut mesh = Mesh::default();
+        mesh.push_tube(RADIUS, HEIGHT).unwrap();
+        for vertex in mesh.vertices() {
+            let position = Vec3::from_array(vertex.position);
+            let normal = Vec3::from_array(vertex.normal);
+            assert!((position.truncate().length() - RADIUS).abs() < 1e-6);
+            assert!(position.z.abs() < 1e-6 || (position.z - HEIGHT).abs() < 1e-6);
+            assert!(normal.z.abs() < 1e-6 && (normal.length() - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn round_shapes_wind_counter_clockwise_seen_from_outside() {
+        let mut mesh = Mesh::default();
+        mesh.push_dome(0.5).unwrap();
+        mesh.push_tube(0.5, 2.0).unwrap();
+        for triangle in mesh.indices().chunks_exact(3) {
+            let [a, b, c] =
+                [triangle[0], triangle[1], triangle[2]].map(|index| corner(&mesh, index));
+            let [pa, pb, pc] = [a, b, c].map(|vertex| Vec3::from_array(vertex.position));
+            let winding = (pb - pa).cross(pc - pa);
+            // At the pole of a dome a band closes into triangles with no area.
+            if winding.length() > 1e-7 {
+                let outward = [a, b, c]
+                    .map(|vertex| Vec3::from_array(vertex.normal))
+                    .iter()
+                    .sum::<Vec3>();
+                assert!(winding.dot(outward) > 0.0);
             }
         }
     }

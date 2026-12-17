@@ -1,0 +1,13 @@
+//! A server and its clients, headless: arrivals and departures, what the
+//! server accepts and refuses, and what every client is told.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "a helper that cannot prepare its test should fail it"
+)]
+
+mod common;
+mod connections;
+mod integrity;
+mod movement;
+mod values;

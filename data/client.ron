@@ -14,5 +14,22 @@
         // about two thirds of a stair step. Higher values are smoother but
         // the view lags more.
         step_smoothing_time: 0.08,
+        // Time, in seconds, a character drawn on screen takes to reach the
+        // place the server last gave for it. Higher values hide irregular
+        // arrivals better but everything is seen later.
+        snapshot_blend_time: 0.025,
+    ),
+    network: (
+        // Time, in seconds, after which a server that does not answer is
+        // given up on.
+        connect_timeout: 10.0,
+        // Time, in seconds, between two attempts to reach the server.
+        retry_interval: 0.25,
+        // Time, in seconds, without hearing from the server after which the
+        // connection is considered lost.
+        silence_timeout: 5.0,
+        // How many of the previous steps' keys each packet repeats, so that
+        // a lost packet loses no key press. At most 7.
+        intent_repeats: 2,
     ),
 )

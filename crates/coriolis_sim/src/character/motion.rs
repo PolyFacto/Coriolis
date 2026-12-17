@@ -1,10 +1,10 @@
 //! Moving a capsule through the world: sliding along what it touches,
 //! climbing steps, staying on the ground and landing.
 
-use coriolis_core::math::{Vec3, WORLD_UP};
+use coriolis_core::math::{Vec3, WORLD_FORWARD, WORLD_UP};
 
 use super::{Locomotion, SKIN, horizontal};
-use crate::collision::{Capsule, CollisionWorld, SweepHit};
+use crate::collision::{Capsule, CollisionWorld, PlacedCapsule, SweepHit};
 use crate::movement_tuning::MovementTuning;
 
 /// Most surfaces a single move slides along before giving up.
@@ -56,6 +56,25 @@ const PROBE_LIFT: f32 = 0.01;
 /// Least extra distance climbing a step must gain over sliding, in metres.
 const MIN_STEP_GAIN: f32 = 1e-4;
 
+/// What stopped a move: the scenery or another character.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Contact {
+    /// Where the move was stopped.
+    pub(super) hit: SweepHit,
+    /// Lowest point of the character that was met, when it was one.
+    pub(super) character: Option<Vec3>,
+}
+
+/// How far beyond touching a character still counts as resting on it, in
+/// metres, when looking for everyone a character came down on. A character
+/// that bounces between two others is within this of both.
+const SUPPORT_SLACK: f32 = 0.05;
+
+/// Smallest length of the mean of the directions away from the characters
+/// one rests on for that mean to be the way off them. Below it the directions
+/// cancel out, as between two characters side by side.
+const MIN_AGREEMENT: f32 = 0.5;
+
 /// How a slide treats the surfaces it meets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlideKind {
@@ -74,6 +93,8 @@ struct Slide {
     was_obstructed: bool,
     /// Whether the slide ended on ground that can be stood on.
     has_landed: bool,
+    /// Whether the slide came down on another character.
+    came_down_on_a_character: bool,
 }
 
 /// Outcome of moving a character for one step.
@@ -86,10 +107,13 @@ pub(super) struct Moved {
     pub(super) landing_speed: Option<f32>,
 }
 
-/// Moves one capsule through the world.
+/// Moves one capsule through the world, among other characters.
 #[derive(Clone, Copy)]
 pub(super) struct Mover<'a> {
     pub(super) world: &'a dyn CollisionWorld,
+    /// The volumes of the other characters, which block like the scenery
+    /// but are never ground.
+    pub(super) others: &'a [PlacedCapsule],
     pub(super) capsule: Capsule,
     pub(super) tuning: &'a MovementTuning,
 }
@@ -103,27 +127,79 @@ impl Mover<'_> {
         bottom: Vec3,
         direction: Vec3,
         max_distance: f32,
-    ) -> Option<SweepHit> {
-        let hit = self.world.sweep_capsule(
-            self.capsule,
-            bottom,
-            direction,
-            max_distance,
-            CAST_CLEARANCE,
-        )?;
-        let approach = (-direction.dot(hit.normal)).max(MIN_APPROACH);
+    ) -> Option<Contact> {
+        let scenery = self
+            .world
+            .sweep_capsule(
+                self.capsule,
+                bottom,
+                direction,
+                max_distance,
+                CAST_CLEARANCE,
+            )
+            .map(|hit| Contact {
+                hit,
+                character: None,
+            });
+        let characters = self
+            .others
+            .iter()
+            .filter(|other| self.is_within_reach(bottom, max_distance, other))
+            .filter_map(|other| {
+                let hit = self.world.sweep_capsule_against(
+                    self.capsule,
+                    bottom,
+                    direction,
+                    max_distance,
+                    CAST_CLEARANCE,
+                    *other,
+                )?;
+                Some(Contact {
+                    hit,
+                    character: Some(other.bottom),
+                })
+            });
+        // When the scenery and a character stop the move at the same place,
+        // the scenery is what is reported.
+        let nearest = scenery
+            .into_iter()
+            .chain(characters)
+            .min_by(|a, b| a.hit.distance.total_cmp(&b.hit.distance))?;
+        let approach = (-direction.dot(nearest.hit.normal)).max(MIN_APPROACH);
         let back_off = (SKIN - CAST_CLEARANCE) / approach;
-        Some(SweepHit {
-            distance: (hit.distance - back_off).max(0.0),
-            ..hit
+        Some(Contact {
+            hit: SweepHit {
+                distance: (nearest.hit.distance - back_off).max(0.0),
+                ..nearest.hit
+            },
+            ..nearest
         })
+    }
+
+    /// Whether a move of `max_distance` from `bottom` could come anywhere
+    /// near another character. Every point of a capsule is within its height
+    /// of its lowest point, which gives a cheap test that spares most of the
+    /// exact ones.
+    fn is_within_reach(&self, bottom: Vec3, max_distance: f32, other: &PlacedCapsule) -> bool {
+        let reach = max_distance + SKIN + self.capsule.height + other.capsule.height;
+        bottom.distance_squared(other.bottom) <= reach * reach
+    }
+
+    /// Whether the capsule placed at `bottom` shares volume with the scenery
+    /// or with another character.
+    pub(super) fn overlaps(&self, bottom: Vec3) -> bool {
+        self.world.capsule_overlaps(self.capsule, bottom)
+            || self.others.iter().any(|other| {
+                self.world
+                    .capsule_overlaps_capsule(self.capsule, bottom, *other)
+            })
     }
 
     /// How far the capsule can go from `bottom` along `direction`, up to
     /// `max_distance`, while staying a skin away from the world.
     pub(super) fn free_distance(&self, bottom: Vec3, direction: Vec3, max_distance: f32) -> f32 {
         self.sweep(bottom, direction, max_distance)
-            .map_or(max_distance, |hit| hit.distance)
+            .map_or(max_distance, |contact| contact.hit.distance)
     }
 
     /// Whether the capsule can go `distance` along `direction` while staying
@@ -133,9 +209,12 @@ impl Mover<'_> {
     }
 
     /// Whether a contact holds the capsule up on a surface it can walk on.
-    /// `bottom` is where the capsule is when stopped by the contact.
-    fn is_ground(&self, hit: &SweepHit, bottom: Vec3) -> bool {
-        hit.normal.z >= MIN_SUPPORT_NORMAL_Z
+    /// `bottom` is where the capsule is when stopped by the contact. Another
+    /// character is never ground.
+    fn is_ground(&self, contact: &Contact, bottom: Vec3) -> bool {
+        let hit = &contact.hit;
+        contact.character.is_none()
+            && hit.normal.z >= MIN_SUPPORT_NORMAL_Z
             && self.surface_normal(hit, bottom).z >= self.tuning.ground.min_walkable_normal_z()
     }
 
@@ -160,6 +239,7 @@ impl Mover<'_> {
             velocity,
             was_obstructed: false,
             has_landed: false,
+            came_down_on_a_character: false,
         };
         let mut time_left = seconds;
         let mut planes = [Vec3::ZERO; MAX_SLIDES];
@@ -170,10 +250,11 @@ impl Mover<'_> {
                 break;
             }
             let direction = slide.velocity / speed;
-            let Some(hit) = self.sweep(slide.position, direction, distance) else {
+            let Some(contact) = self.sweep(slide.position, direction, distance) else {
                 slide.position += direction * distance;
                 break;
             };
+            let hit = contact.hit;
             slide.was_obstructed = true;
             slide.position += direction * hit.distance;
             time_left *= 1.0 - hit.distance / distance;
@@ -182,12 +263,14 @@ impl Mover<'_> {
                 SlideKind::Horizontal => wall_plane(hit.normal),
                 SlideKind::Free => hit.normal,
             };
-            if kind == SlideKind::Free
-                && slide.velocity.dot(hit.normal) < 0.0
-                && self.is_ground(&hit, slide.position)
-            {
-                slide.has_landed = true;
-                break;
+            if kind == SlideKind::Free && slide.velocity.dot(hit.normal) < 0.0 {
+                if self.is_ground(&contact, slide.position) {
+                    slide.has_landed = true;
+                    break;
+                }
+                if contact.character.is_some() && hit.normal.z >= MIN_SUPPORT_NORMAL_Z {
+                    slide.came_down_on_a_character = true;
+                }
             }
             if plane == Vec3::ZERO {
                 slide.velocity = Vec3::ZERO;
@@ -283,6 +366,12 @@ impl Mover<'_> {
         let mut slide = self.slide(position, velocity - half_fall, seconds, SlideKind::Free);
         if !slide.has_landed {
             slide.velocity -= half_fall;
+            if slide.came_down_on_a_character
+                && let Some(way_off) = self.way_off_characters(slide.position)
+            {
+                slide.velocity =
+                    way_off * self.tuning.slide_off_speed + WORLD_UP * slide.velocity.z;
+            }
         }
         if slide.has_landed {
             Moved {
@@ -301,14 +390,55 @@ impl Mover<'_> {
         }
     }
 
+    /// The horizontal direction that takes a capsule at `position` off the
+    /// characters it rests on, so that nobody stays on someone's head; none
+    /// when it rests on nobody.
+    ///
+    /// It points away from them. When that leads nowhere, as between two
+    /// characters side by side, it points along the gap between them
+    /// instead. A capsule exactly above a character is sent forwards along
+    /// the world's axis, as good a way as any.
+    fn way_off_characters(&self, position: Vec3) -> Option<Vec3> {
+        let feet = position + WORLD_UP * self.capsule.radius;
+        let mut sum = Vec3::ZERO;
+        let mut count = 0.0;
+        let mut nearest: Option<(f32, Vec3)> = None;
+        for other in self.others {
+            let head_height =
+                (other.capsule.height - other.capsule.radius).max(other.capsule.radius);
+            let above = feet - (other.bottom + WORLD_UP * head_height);
+            let distance = above.length();
+            let reach = self.capsule.radius + other.capsule.radius + SUPPORT_SLACK;
+            if distance > reach || above.z < distance * MIN_SUPPORT_NORMAL_Z {
+                continue;
+            }
+            let away = horizontal(above).try_normalize().unwrap_or(WORLD_FORWARD);
+            sum += away;
+            count += 1.0;
+            if nearest.is_none_or(|(closest, _)| distance < closest) {
+                nearest = Some((distance, away));
+            }
+        }
+        let (_, away_from_nearest) = nearest?;
+        if sum.length() >= MIN_AGREEMENT * count {
+            return Some(sum.normalize());
+        }
+        let along_the_gap = WORLD_UP.cross(away_from_nearest);
+        Some(if along_the_gap.dot(sum) < 0.0 {
+            -along_the_gap
+        } else {
+            along_the_gap
+        })
+    }
+
     /// Where a capsule dropped from `position` comes to rest on ground it
     /// can stand on, within `max_drop`; the second value is the point of the
     /// world it rests on.
     pub(super) fn landing_below(&self, position: Vec3, max_drop: f32) -> Option<(Vec3, Vec3)> {
-        let hit = self.sweep(position, -WORLD_UP, max_drop)?;
-        let landing = position - WORLD_UP * hit.distance;
-        self.is_ground(&hit, landing)
-            .then_some((landing, hit.point))
+        let contact = self.sweep(position, -WORLD_UP, max_drop)?;
+        let landing = position - WORLD_UP * contact.hit.distance;
+        self.is_ground(&contact, landing)
+            .then_some((landing, contact.hit.point))
     }
 }
 

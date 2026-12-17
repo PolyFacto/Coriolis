@@ -23,6 +23,9 @@
     gravity: 9.81,
     // How high a jump rises.
     jump_height: 0.5,
+    // Sideways speed given to a character that comes down on another one,
+    // so that nobody stays on someone's head.
+    slide_off_speed: 2.0,
     stances: (
         // Radius of the character's volume, the same in every stance.
         radius: 0.3,

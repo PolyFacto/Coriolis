@@ -76,6 +76,15 @@ impl ViewAngles {
     }
 }
 
+/// A place to stand in a scene and a direction to look in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StartPoint {
+    /// Where the feet are, on the floor.
+    pub position: Vec3,
+    /// Direction to look in.
+    pub angles: ViewAngles,
+}
+
 /// Axis-aligned box, the building block of code-generated geometry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {

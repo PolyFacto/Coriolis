@@ -10,9 +10,11 @@ publish = false
 
 [workspace.dependencies]
 coriolis_core = { path = "crates/coriolis_core" }
+coriolis_net = { path = "crates/coriolis_net" }
 coriolis_physics = { path = "crates/coriolis_physics" }
 coriolis_render = { path = "crates/coriolis_render" }
 coriolis_samples = { path = "crates/coriolis_samples" }
+coriolis_server = { path = "crates/coriolis_server" }
 coriolis_sim = { path = "crates/coriolis_sim" }
 
 ash = "0.38"
@@ -22,6 +24,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 egui = { version = "0.36", features = ["default_fonts"] }
 egui-ash-renderer = { version = "0.13", features = ["gpu-allocator"] }
 egui-winit = { version = "0.36", default-features = false, features = ["wayland", "x11"] }
+getrandom = "0.4"
 glam = { version = "0.34", features = ["bytemuck"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 notify = { version = "9.0", default-features = false }

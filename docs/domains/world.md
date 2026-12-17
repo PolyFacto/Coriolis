@@ -38,4 +38,4 @@ Maps, physics, destruction and the objects players interact with.
 
 ## Status
 
-Step 2 built: static collision against the test ground, through `coriolis_physics`. The other topics get a detailed plan validated with the owner before any code.
+Step 3a built: static collision against the test ground and collision between characters' capsules, through `coriolis_physics`. The test ground has 16 start points, in a 4 by 4 grid one metre apart behind the firing line, the first one being where a lone player has always started. The other topics get a detailed plan validated with the owner before any code.

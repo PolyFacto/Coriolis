@@ -1,7 +1,9 @@
 //! The collision queries the simulation needs from the world.
 //!
 //! The simulation never depends on a physics library: it asks its questions
-//! through [`CollisionWorld`], and an engine module answers them.
+//! through [`CollisionWorld`], and an engine module answers them. The
+//! questions are about the static scenery and about other characters, each
+//! of which is a capsule placed somewhere.
 
 use coriolis_core::math::Vec3;
 
@@ -12,6 +14,15 @@ pub struct Capsule {
     pub radius: f32,
     /// Height from the lowest point to the highest, at least twice the radius.
     pub height: f32,
+}
+
+/// A capsule somewhere in the world: the volume of another character.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedCapsule {
+    /// Its size.
+    pub capsule: Capsule,
+    /// Its lowest point.
+    pub bottom: Vec3,
 }
 
 /// Where a moving capsule is stopped by the world.
@@ -35,7 +46,8 @@ pub struct RayHit {
     pub normal: Vec3,
 }
 
-/// The static scenery, as seen by what moves through it.
+/// The static scenery and the other characters, as seen by what moves among
+/// them.
 ///
 /// A capsule is placed by its lowest point.
 pub trait CollisionWorld {
@@ -56,6 +68,26 @@ pub trait CollisionWorld {
 
     /// Whether a capsule placed at `bottom` shares volume with the world.
     fn capsule_overlaps(&self, capsule: Capsule, bottom: Vec3) -> bool;
+
+    /// The same question as [`CollisionWorld::sweep_capsule`], asked about
+    /// one other capsule instead of the scenery.
+    fn sweep_capsule_against(
+        &self,
+        capsule: Capsule,
+        bottom: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        clearance: f32,
+        obstacle: PlacedCapsule,
+    ) -> Option<SweepHit>;
+
+    /// Whether a capsule placed at `bottom` shares volume with another one.
+    fn capsule_overlaps_capsule(
+        &self,
+        capsule: Capsule,
+        bottom: Vec3,
+        obstacle: PlacedCapsule,
+    ) -> bool;
 
     /// Follows a ray from `origin` along the unit vector `direction` and
     /// reports the first surface within `max_distance`.

@@ -1,6 +1,6 @@
 [package]
 name = "coriolis_server"
-description = "The Coriolis authoritative dedicated server."
+description = "The Coriolis authoritative server: a library, and the dedicated server program around it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,21 @@ publish.workspace = true
 
 [dependencies]
 coriolis_core.workspace = true
+coriolis_net.workspace = true
+coriolis_physics.workspace = true
+coriolis_samples.workspace = true
+coriolis_sim.workspace = true
+
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "server_step"
+harness = false
 
 [lints]
 workspace = true
