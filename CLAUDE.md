@@ -16,8 +16,10 @@ Coriolis is a custom game engine written in Rust, built for a first-person PvP/P
 
 ## Process
 
+- Always plan before starting anything, so nothing is forgotten: gather the facts, ask the questions, present the plan, then wait.
 - A plan is validated by asking the owner questions, one topic at a time. "Ok" means "next question", not "start coding".
 - Never create or modify project files without an explicit go-ahead from the owner for that piece of work.
+- Each coding task runs in its own conversation, never in one long conversation. A preparation conversation ends with a hand-off written under `docs/plans/`; the coding conversation starts by reading this file, `docs/roadmap.md` and that plan.
 - One branch per task; merge only when CI is green.
 - Every milestone ends with something the owner can launch and judge.
 - End each piece of work with a plain report: what is done, what is tested, what is not, what remains.
@@ -29,6 +31,7 @@ Anything that matters to the project is written in this repository's Markdown, i
 
 - `docs/decisions.md`: structural decisions and their reasons. Do not undo one without the owner's agreement.
 - `docs/roadmap.md`: build order and the status of each step.
+- `docs/plans/`: one hand-off plan per step, written before its coding conversation.
 - `docs/domains/`: one file per engine domain, each with requirements, decisions, open questions and status. Read the one you are about to work on; update it in the same change as the code.
   - `core.md`: units, coordinates, tick rate, ECS, data files, surface types, approved dependencies.
   - `rendering.md`: lighting, materials, weather, vegetation, scopes, performance targets.
