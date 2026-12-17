@@ -17,7 +17,7 @@ Conventions and foundations every other domain builds on.
 - The server is authoritative and sends snapshots; bit-exact determinism between machines is not required.
 - Tuning data lives in typed RON files that can reference each other, hot-reload, and are edited through forms in the editor. The engine provides the mechanism; a game defines its own record types.
 - A single surface-type system (plasterboard, wood, concrete, glass, grass, ...) drives bullet penetration, footstep sounds, impact effects, decals, acoustic occlusion and thermal signature. It is assigned once per material.
-- Approved dependencies: `ash`, `winit`, `egui`, `rapier3d`, Steam Audio bindings, Opus bindings, Steamworks bindings, `glam`, `serde`, `ron`, `tracing`, `notify`, `criterion`, `cosmic-text`. Anything else needs the owner's agreement.
+- Approved dependencies: `ash`, `winit`, `egui`, `rapier3d`, Steam Audio bindings, Opus bindings, Steamworks bindings, `glam`, `serde`, `ron`, `tracing`, `notify`, `criterion`, `cosmic-text`, `ash-window`, `raw-window-handle`, `gpu-allocator`, `bytemuck`, `thiserror`, `egui-winit`, `egui-ash-renderer`. Anything else needs the owner's agreement.
 
 ## Open questions
 

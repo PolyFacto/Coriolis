@@ -17,6 +17,8 @@ Everything drawn on screen, and the performance budget it must fit in.
 ## Decisions
 
 - Vulkan through `ash`. Its last release dates from April 2024: confirm it is still maintained before step 1 and re-evaluate if not.
+- Shaders are written in Slang and compiled to SPIR-V with the `slangc` tool.
+- A clearly visible default texture is used for any mesh without one.
 - Lighting is fully dynamic; nothing is baked. Time and weather are dictated by the server so all players see the same thing.
 - ORM is packed as occlusion (R), roughness (G), metallic (B). Normal maps use the OpenGL convention, as Blender and glTF do; import has an option to flip the green channel.
 - One standard material first, with tiling, triplanar projection, parallax occlusion mapping, vertex-painted blending, and wetness and snow layers driven by weather. A node-based shader editor comes later.
@@ -35,7 +37,7 @@ Everything drawn on screen, and the performance budget it must fit in.
 
 - Dynamic global illumination technique that fits the target hardware and tolerates holes appearing in walls.
 - Shadow budget: how many lights, flashlights and muzzle flashes cast shadows.
-- Shader language (Slang or HLSL to SPIR-V), variants, and precompilation to avoid in-game stutter.
+- Shader variants, and precompilation to avoid in-game stutter.
 - Occlusion culling that handles both room interiors and open terrain.
 - Libraries for mesh simplification and clustering and for texture compression: to be approved when import is built.
 - Texture and mesh streaming: mandatory, since 4K textures on a large map exceed mid-range video memory.
