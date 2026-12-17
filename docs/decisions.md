@@ -49,6 +49,8 @@ Reason: keeps navigation and player collision static during a raid, which remove
 
 ## 2026-12-17 — One full body per character
 
+Replaced on 2026-12-17 by "Two models per character" below.
+
 A single model and skeleton serves the local first-person view, the view of other players, and the server's hit detection. Animation is therefore part of the headless simulation.
 Reason: what a player sees matches what others see, one animation set instead of two, and the server needs poses to judge hits.
 
@@ -136,3 +138,38 @@ Reason: what is tested is what the owner plays. The price is that changing a shi
 
 On a pull request, CI measures the benchmarks on the base branch and on the change, in the same job on the same machine, and fails when one is slower beyond a 15 % noise threshold.
 Reason: shared CI machines differ too much from one run to the next to compare against stored numbers; measuring both sides together is the comparison that means something. The threshold is to be adjusted if it proves too noisy or too lax.
+
+## 2026-12-17 — Two models per character
+
+A character has two animated models: first-person arms and weapon, seen only by the local player and animated for that view, and a full body used for other players, NPCs and the server's hit detection. The local player also sees their own legs: the full body is drawn under the camera without its head and arms. This replaces "One full body per character".
+Reason: the owner's choice. First-person animation can be made to look right without having to be correct from outside, which removes the heaviest animation burden of the project, and first-person animation leaves the simulation. Accepted costs: each weapon action is animated twice, the two models must join cleanly at the shoulders, and what a player sees of themselves no longer matches exactly what others see. Full-body animation stays part of the headless simulation, because the server needs poses to judge hits.
+
+## 2026-12-17 — Step 3 split in two
+
+Step 3a builds the ECS, the protocol, the server and the connection on a perfect link. Step 3b adds the bad-connection simulator, prediction and smoothing, and is prepared after 3a has been played.
+Reason: the step was about twice the size of step 2, and the owner gets something to judge halfway.
+
+## 2026-12-17 — Playing alone goes through an internal server
+
+A client started with no address runs the server inside itself, from step 3a on. The server's logic is therefore a library that both the server program and the client use, and the solo movement path of step 2 is removed.
+Reason: a single movement path, so what is tested alone is what runs online, and nothing to throw away when the local mode already decided arrives.
+
+## 2026-12-17 — Players block each other
+
+A character cannot pass through another one, stand on one or vault onto one, and a still character is not pushed. This is part of the shared movement function.
+Reason: expected of a tactical shooter. Built in step 3a because adding it after prediction would mean reworking movement and prediction. Accepted costs: a player can deliberately get in another's way, and with latency contact between two moving players can give a small jolt.
+
+## 2026-12-17 — The server is the only reference for movement values
+
+The server reads `data/movement.ron` and sends the values to its clients, on connection and on every change. A client connected to a remote server ignores its own copy.
+Reason: client and server must compute with the same values, and a difference between two files would show up as characters jumping about with no visible cause. Hot reload keeps working for every connected client.
+
+## 2026-12-17 — `getrandom` approved
+
+`getrandom` is an approved direct dependency, used for the unpredictable code of the connection handshake.
+Reason: good randomness comes from the operating system, differently on Windows and Linux, which is what this small standard library does. It was already in the dependency tree through other packages.
+
+## 2026-12-17 — Security scope of step 3a
+
+Built from the start: intents only, every received value checked, one character step per simulation step whatever a client sends, a version check, and a handshake against forged addresses. Postponed: encryption, player identification, and sending a client only what it can perceive.
+Reason: the first group is expensive to add afterwards. Filtering needs visibility and hearing rules that do not exist yet. Until the postponed parts exist a server is for one PC or a local network only, never the internet; filtering is in place at the latest before any test with real players.
