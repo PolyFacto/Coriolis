@@ -1,4 +1,5 @@
-//! On-screen debug panel: frame statistics and a reminder of the controls.
+//! On-screen debug panel: frame statistics, the character, the data files
+//! in use and a reminder of the controls.
 //!
 //! The panel is a development tool, so its text is in English in the code
 //! rather than in translation files.
@@ -6,13 +7,21 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
+use coriolis_sim::MovementTuning;
+use coriolis_sim::character::{CharacterState, Locomotion, Stance};
+
+use crate::app::ViewMode;
 
 /// Number of recent frames the statistics cover.
 const SAMPLE_COUNT: usize = 120;
 
 /// Where the panel first appears, in points from the top-left corner.
 const INITIAL_POSITION: [f32; 2] = [12.0, 12.0];
+
+/// Colour of the errors the panel reports.
+const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 110, 90);
 
 /// Milliseconds in a second, to display durations.
 const MILLISECONDS_PER_SECOND: f32 = 1000.0;
@@ -53,14 +62,107 @@ impl FrameStats {
     }
 }
 
+/// A data file the client keeps in step with.
+pub(crate) struct DataFile<'a> {
+    /// What the file holds, as shown in the panel.
+    pub(crate) title: &'a str,
+    /// Where the file is, relative to where the client was started.
+    pub(crate) path: &'a str,
+    /// Outcome of the latest attempts to read it.
+    pub(crate) status: &'a ReloadStatus,
+}
+
 /// What the panel displays besides the frame statistics.
-pub(crate) struct PanelInfo {
+pub(crate) struct PanelInfo<'a> {
     /// Simulation steps run each second.
     pub(crate) steps_per_second: u32,
     /// Where the camera is.
     pub(crate) camera_position: Vec3,
     /// Size of the drawn image, in pixels.
     pub(crate) resolution: (u32, u32),
+    /// What the keys and the mouse drive.
+    pub(crate) view_mode: ViewMode,
+    /// The character.
+    pub(crate) character: &'a CharacterState,
+    /// The movement values in use.
+    pub(crate) tuning: &'a MovementTuning,
+    /// The file the movement values come from.
+    pub(crate) movement_file: DataFile<'a>,
+    /// The file the client settings come from.
+    pub(crate) settings_file: DataFile<'a>,
+}
+
+/// How the panel names a stance.
+fn stance_name(stance: Stance) -> &'static str {
+    match stance {
+        Stance::Standing => "standing",
+        Stance::Crouched => "crouched",
+        Stance::Prone => "prone",
+    }
+}
+
+/// What the panel says of the character's stance.
+fn stance_text(character: &CharacterState) -> String {
+    let goal = stance_name(character.stance.goal());
+    if character.stance.is_settled() {
+        goal.to_owned()
+    } else {
+        format!("going {goal}")
+    }
+}
+
+/// What the panel says of how the character relates to the ground.
+fn locomotion_text(locomotion: &Locomotion) -> &'static str {
+    match locomotion {
+        Locomotion::Grounded => "grounded",
+        Locomotion::Airborne => "airborne",
+        Locomotion::Vaulting(_) => "vaulting",
+    }
+}
+
+/// What the panel says of when a file's values were last applied.
+fn reload_text(status: &ReloadStatus) -> String {
+    match status.last_reload {
+        Some(when) => format!("applied {:.0} s ago", when.elapsed().as_secs_f32()),
+        None => "never read: built-in values in use".to_owned(),
+    }
+}
+
+/// Shows where a data file stands: when it was applied and what is wrong
+/// with it, if anything.
+fn show_data_file(ui: &mut egui::Ui, file: &DataFile<'_>) {
+    ui.label(format!(
+        "{} ({}): {}",
+        file.title,
+        file.path,
+        reload_text(file.status)
+    ));
+    if let Some(error) = &file.status.last_error {
+        ui.colored_label(ERROR_COLOR, format!("Not applied: {error}"));
+    }
+    if let Some(error) = &file.status.watch_error {
+        ui.colored_label(
+            ERROR_COLOR,
+            format!("Saving it will not be noticed: {error}"),
+        );
+    }
+}
+
+/// Shows the character: what drives the view, speed, stance and state.
+fn show_character(ui: &mut egui::Ui, info: &PanelInfo<'_>) {
+    ui.label(match info.view_mode {
+        ViewMode::Character => "View: character",
+        ViewMode::FreeCamera => "View: free camera",
+    });
+    ui.label(format!(
+        "Speed: {:.1} m/s",
+        info.character.horizontal_speed()
+    ));
+    ui.label(format!("Stance: {}", stance_text(info.character)));
+    ui.label(format!(
+        "State: {}",
+        locomotion_text(&info.character.locomotion)
+    ));
 }
 
 fn milliseconds(duration: Duration) -> f32 {
@@ -68,7 +170,7 @@ fn milliseconds(duration: Duration) -> f32 {
 }
 
 /// Draws the debug panel.
-pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo) {
+pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
     egui::Window::new("Debug")
         .default_pos(INITIAL_POSITION)
         .resizable(false)
@@ -97,16 +199,30 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo) {
                 position.x, position.y, position.z
             ));
             ui.separator();
+            show_character(ui, info);
+            ui.separator();
+            show_data_file(ui, &info.movement_file);
+            ui.collapsing("Movement values in use", |ui| {
+                ui.monospace(format!("{:#?}", info.tuning));
+            });
+            show_data_file(ui, &info.settings_file);
+            ui.separator();
             ui.label("Hold the right mouse button to look around");
-            ui.label("W A S D (Z Q S D on AZERTY): fly");
-            ui.label("Space / left Ctrl: up / down");
-            ui.label("Left Shift: fly faster");
+            ui.label("F1: character / free camera");
+            ui.label("F2: return to the start");
+            ui.label("W A S D (Z Q S D on AZERTY): move");
+            ui.label("Left Shift: sprint");
+            ui.label("Space: jump, or vault when moving towards an obstacle");
+            ui.label("C: crouch    X: prone");
+            ui.label("Free camera: Space / left Ctrl go up / down, left Shift flies faster");
             ui.label("Escape: quit");
         });
 }
 
 #[cfg(test)]
 mod tests {
+    use coriolis_sim::character::StanceState;
+
     use super::*;
 
     const TOLERANCE: f32 = 1e-3;
@@ -137,6 +253,25 @@ mod tests {
             stats.record(Duration::from_millis(10));
         }
         assert_eq!(stats.worst(), Some(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn a_stance_is_named_and_a_change_of_stance_is_told_apart() {
+        let mut character = CharacterState::standing_at(Vec3::ZERO);
+        assert_eq!(stance_text(&character), "standing");
+        character.stance = StanceState::settled(Stance::Prone);
+        assert_eq!(stance_text(&character), "prone");
+    }
+
+    #[test]
+    fn the_state_of_the_character_is_named() {
+        assert_eq!(locomotion_text(&Locomotion::Grounded), "grounded");
+        assert_eq!(locomotion_text(&Locomotion::Airborne), "airborne");
+    }
+
+    #[test]
+    fn a_file_never_read_says_that_built_in_values_are_in_use() {
+        assert!(reload_text(&ReloadStatus::default()).contains("built-in"));
     }
 
     #[test]

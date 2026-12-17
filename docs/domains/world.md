@@ -14,6 +14,10 @@ Maps, physics, destruction and the objects players interact with.
 
 - Physics uses Rapier behind our own interface, so the library can be replaced.
 - `coriolis_sim` defines the collision queries it needs (shape sweeps, overlap tests); the `coriolis_physics` crate implements them with Rapier and is the only crate that names Rapier types. Characters are moved by our own controller, not by Rapier's.
+- For now `coriolis_physics` holds only static scenery, built from boxes and wedges as one compound shape and queried through Parry, the geometry library inside Rapier (`rapier3d::parry`). A Rapier simulation world comes with the first dynamic bodies.
+- Three queries exist: sweeping a capsule until it is stopped, testing whether a capsule overlaps the scenery, and casting a ray. A sweep takes the gap to keep from the scenery; its result is checked against the closest points between the capsule and what stopped it, because the sweep alone loses accuracy when it starts very close to a surface.
+- The behaviour tests of `coriolis_sim` run against `coriolis_physics` and the test ground of `coriolis_samples`, both development dependencies of `coriolis_sim`. The arrangement proposed in the step 2 plan works as it is.
+- The test ground has what movement needs to be judged: 0.5 m and 1 m crates, stacked crates, a staircase, walls of 1.5 m and 2.2 m, ramps of 20 and 55 degrees, passages with 1.3 m and 0.7 m of headroom. A character that falls 20 m below it is put back at its start.
 - Destruction is limited to head-sized holes in designated light partitions (plasterboard, wood). Load-bearing structure never breaks; no passable breach for now. Destructible walls are grids of removable panels, so breaches remain possible later.
 - A hole opens a line of sight and lets sound and light through; the server accounts for it when filtering what each client receives.
 - A bullet passes through intact glass, loses a little energy and breaks it. Broken glass lets sound through.
@@ -34,4 +38,4 @@ Maps, physics, destruction and the objects players interact with.
 
 ## Status
 
-Not started. Static collision is planned in `docs/plans/step-2-local-movement.md`; the other topics get a detailed plan validated with the owner before any code.
+Step 2 built: static collision against the test ground, through `coriolis_physics`. The other topics get a detailed plan validated with the owner before any code.

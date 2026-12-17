@@ -36,6 +36,9 @@ const STRUCTURE_TINT: Vec3 = Vec3::ONE;
 /// Tint of the staircase, a pale sand.
 const STAIR_TINT: Vec3 = Vec3::new(0.95, 0.85, 0.7);
 
+/// Tint of the ramps, a pale blue that sets them apart from the stairs.
+const RAMP_TINT: Vec3 = Vec3::new(0.7, 0.82, 0.95);
+
 /// Tint of the crates, a light wood.
 const CRATE_TINT: Vec3 = Vec3::new(0.9, 0.68, 0.42);
 
@@ -62,6 +65,7 @@ fn appearance_of(kind: BlockKind) -> Appearance {
         BlockKind::Ground => (true, GROUND_TINT),
         BlockKind::Structure => (true, STRUCTURE_TINT),
         BlockKind::Stair => (true, STAIR_TINT),
+        BlockKind::Ramp => (true, RAMP_TINT),
         BlockKind::Crate => (true, CRATE_TINT),
         BlockKind::UntexturedCrate => (false, UNTEXTURED_TINT),
         BlockKind::Marker => (true, MARKER_TINT),

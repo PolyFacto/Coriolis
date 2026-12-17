@@ -3,16 +3,9 @@
 use std::time::Duration;
 
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
-use coriolis_samples::ViewPoint;
 
-/// Flying speed, in metres per second.
-const SPEED: f32 = 5.0;
-
-/// How many times faster the camera flies while the fast key is held.
-const FAST_SPEED_FACTOR: f32 = 5.0;
-
-/// View rotation per unit of mouse movement, in radians.
-const MOUSE_SENSITIVITY: f32 = 0.002;
+use crate::input::turned_by_mouse;
+use crate::settings::FreeCameraSettings;
 
 /// What the user asks of the camera during one simulation step.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -39,33 +32,35 @@ pub(crate) struct FreeCamera {
 }
 
 impl FreeCamera {
-    /// Places the camera at a view point.
-    pub(crate) fn new(start: ViewPoint) -> Self {
+    /// Places the camera at `position`, looking along `angles`.
+    pub(crate) fn new(position: Vec3, angles: ViewAngles) -> Self {
         Self {
-            previous_position: start.position,
-            position: start.position,
-            angles: start.angles,
+            previous_position: position,
+            position,
+            angles,
         }
     }
 
-    /// Turns the view by a mouse movement: right turns right, down looks down.
-    pub(crate) fn look(&mut self, mouse_delta_x: f32, mouse_delta_y: f32) {
-        self.angles = self.angles.turned(
-            -mouse_delta_x * MOUSE_SENSITIVITY,
-            -mouse_delta_y * MOUSE_SENSITIVITY,
-        );
+    /// Turns the view by a mouse movement.
+    pub(crate) fn look(&mut self, mouse_delta: (f32, f32), sensitivity: f32) {
+        self.angles = turned_by_mouse(self.angles, mouse_delta, sensitivity);
     }
 
     /// Advances the camera by one simulation step.
-    pub(crate) fn step(&mut self, intent: CameraIntent, step: Duration) {
+    pub(crate) fn step(
+        &mut self,
+        intent: CameraIntent,
+        settings: &FreeCameraSettings,
+        step: Duration,
+    ) {
         let direction = (self.angles.forward() * intent.forward
             + self.angles.right() * intent.right
             + WORLD_UP * intent.up)
             .clamp_length_max(1.0);
         let speed = if intent.fast {
-            SPEED * FAST_SPEED_FACTOR
+            settings.speed * settings.fast_speed_factor
         } else {
-            SPEED
+            settings.speed
         };
         self.previous_position = self.position;
         self.position += direction * speed * step.as_secs_f32();
@@ -91,12 +86,15 @@ mod tests {
 
     const TOLERANCE: f32 = 1e-4;
     const ONE_SECOND: Duration = Duration::from_secs(1);
+    const SPEED: f32 = 5.0;
+    const FAST_SPEED_FACTOR: f32 = 5.0;
+    const SETTINGS: FreeCameraSettings = FreeCameraSettings {
+        speed: SPEED,
+        fast_speed_factor: FAST_SPEED_FACTOR,
+    };
 
     fn camera() -> FreeCamera {
-        FreeCamera::new(ViewPoint {
-            position: Vec3::ZERO,
-            angles: ViewAngles::default(),
-        })
+        FreeCamera::new(Vec3::ZERO, ViewAngles::default())
     }
 
     fn assert_close(actual: Vec3, expected: Vec3) {
@@ -114,6 +112,7 @@ mod tests {
                 forward: 1.0,
                 ..CameraIntent::default()
             },
+            &SETTINGS,
             ONE_SECOND,
         );
         assert_close(camera.position_at(1.0), WORLD_FORWARD * SPEED);
@@ -129,6 +128,7 @@ mod tests {
                 up: 1.0,
                 fast: false,
             },
+            &SETTINGS,
             ONE_SECOND,
         );
         assert!((camera.position_at(1.0).length() - SPEED).abs() < TOLERANCE);
@@ -143,6 +143,7 @@ mod tests {
                 fast: true,
                 ..CameraIntent::default()
             },
+            &SETTINGS,
             ONE_SECOND,
         );
         assert_close(
@@ -158,18 +159,16 @@ mod tests {
             up: 1.0,
             ..CameraIntent::default()
         };
-        camera.step(intent, ONE_SECOND);
-        camera.step(intent, ONE_SECOND);
+        camera.step(intent, &SETTINGS, ONE_SECOND);
+        camera.step(intent, &SETTINGS, ONE_SECOND);
         assert_close(camera.position_at(0.0), WORLD_UP * SPEED);
         assert_close(camera.position_at(0.5), WORLD_UP * SPEED * 1.5);
     }
 
     #[test]
-    fn moving_the_mouse_right_and_down_turns_right_and_down() {
+    fn the_mouse_turns_the_view() {
         let mut camera = camera();
-        camera.look(100.0, 100.0);
-        let forward = camera.angles().forward();
-        assert!(forward.dot(WORLD_RIGHT) > 0.0);
-        assert!(forward.dot(WORLD_UP) < 0.0);
+        camera.look((100.0, 0.0), 0.002);
+        assert!(camera.angles().forward().dot(WORLD_RIGHT) > 0.0);
     }
 }

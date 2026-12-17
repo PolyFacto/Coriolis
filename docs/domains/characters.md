@@ -26,6 +26,12 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - Steps up to about 0.35 m are climbed without jumping; slopes are walkable up to about 45 degrees and the character slides down steeper ones. Going down, the character stays on the ground.
 - The engine applies no fall damage; it reports the landing speed for the game to use.
 - The character is moved by our own controller in `coriolis_sim`, one step being a function of the previous state, the intent, the tuning values and the collision world, so the movement can be replayed for prediction. Its volume is a capsule per stance; prone is a low compact volume until the real body exists.
+- The capsule has a radius of 0.3 m in every stance and is 1.8 m high standing, 1.25 m crouched and 0.6 m prone: a capsule cannot be lower than twice its radius, so prone is 0.6 m and not the 0.5 m first planned. While a stance changes, the taller of the two volumes collides.
+- The character keeps a gap of 1 cm from everything, so that rounding errors never put it inside the scenery.
+- Obstacles lower than 0.6 m are jumped rather than vaulted. A vault needs the view within 50 degrees of square to the obstacle, the obstacle within 0.6 m, and room to stand on top; otherwise Space is a jump. A vault rises, then moves onto the obstacle, and it starts standing: from crouched or prone, Space first stands the character up.
+- Because the bottom of the capsule is round, a jump can end on the edge of an obstacle slightly taller than the jump itself. With the starting values the 0.5 m crate is reached and the 1 m crate is not.
+- Every value above is in `data/movement.ron`, together with gravity, the accelerations that make the inertia, and the vault timings.
+- The first-person view is smoothed on stairs by the client, not by the simulation: the eye catches up with a step over a short time set in `data/client.ron`.
 - No camera effects (head bob, landing shake) before the body and animation exist.
 
 ## Open questions
@@ -37,7 +43,8 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - Animator workload: a single full body seen from inside is the heaviest animation burden of the project.
 - Clearing a thin wall in one move instead of ending on top of it.
 - Leaning, sliding, and slowing down when climbing.
+- Vaulting has only been tested on obstacles met square on, on a parapet, and where there is no room on top. Corners, obstacles side by side and a ceiling low above the obstacle have no test of their own yet.
 
 ## Status
 
-Not started. Movement is planned in `docs/plans/step-2-local-movement.md`; the other topics get a detailed plan validated with the owner before any code.
+Step 2 built: movement of a single local character, in `coriolis_sim::character`, with headless tests of every behaviour on the test ground. No body, no animation, no network yet. The other topics get a detailed plan validated with the owner before any code.

@@ -1,0 +1,17 @@
+[package]
+name = "coriolis_physics"
+description = "Collision queries of the Coriolis engine, implemented with Rapier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+coriolis_core.workspace = true
+coriolis_sim.workspace = true
+
+rapier3d.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

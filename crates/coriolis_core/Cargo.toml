@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
+notify.workspace = true
+ron.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

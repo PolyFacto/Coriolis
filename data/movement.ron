@@ -1,0 +1,64 @@
+// Character movement. Saving this file applies it to the running client.
+// Distances are in metres, durations in seconds, speeds in metres per second.
+(
+    // Top speeds on the ground.
+    speeds: (
+        walk: 4.0,
+        // Only while moving forwards.
+        sprint: 6.5,
+        crouched: 2.0,
+        prone: 0.8,
+    ),
+    // How fast the speed changes, in metres per second gained each second.
+    // Higher values make the character more nervous, lower values heavier.
+    inertia: (
+        // Starting to move or changing direction on the ground.
+        acceleration: 20.0,
+        // Stopping when no key is held.
+        deceleration: 25.0,
+        // Steering while airborne. Keep it low: almost no air control.
+        air_acceleration: 1.0,
+    ),
+    // Downward acceleration while airborne.
+    gravity: 9.81,
+    // How high a jump rises.
+    jump_height: 0.5,
+    stances: (
+        // Radius of the character's volume, the same in every stance.
+        radius: 0.3,
+        // Height of the volume and of the eyes in each stance. A height
+        // cannot be lower than twice the radius.
+        standing: (height: 1.8, eye_height: 1.7),
+        crouched: (height: 1.25, eye_height: 1.15),
+        prone: (height: 0.6, eye_height: 0.35),
+        // Time between standing and crouched.
+        crouch_time: 0.3,
+        // Time to go prone or to get up from prone.
+        prone_time: 1.0,
+    ),
+    ground: (
+        // Tallest step climbed without jumping.
+        step_height: 0.35,
+        // Steepest slope that can be walked on; steeper ones are slid down.
+        max_slope_degrees: 45.0,
+    ),
+    // Climbing onto an obstacle with the jump key, while moving towards it.
+    vault: (
+        // How far ahead the obstacle can be.
+        reach: 0.6,
+        // Lower obstacles are jumped instead of vaulted.
+        min_height: 0.6,
+        // Up to this height the pass is quick; above, it is a slower climb.
+        low_max_height: 1.2,
+        // Taller obstacles cannot be climbed.
+        max_height: 2.0,
+        // Duration of a quick pass.
+        low_time: 0.6,
+        // Duration of a climb.
+        high_time: 1.2,
+        // Share of that time spent rising; the rest moves onto the obstacle.
+        rise_share: 0.6,
+        // How far from square to the obstacle the view may be, in degrees.
+        max_facing_angle_degrees: 50.0,
+    ),
+)

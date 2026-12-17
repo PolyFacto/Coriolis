@@ -1,10 +1,13 @@
 //! The Coriolis game client.
 
 mod app;
+mod debug_draw;
 mod debug_panel;
 mod free_camera;
 mod input;
+mod player;
 mod scene;
+mod settings;
 
 use std::process::ExitCode;
 

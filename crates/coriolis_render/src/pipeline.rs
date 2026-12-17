@@ -35,7 +35,8 @@ const MAX_ANISOTROPY: f32 = 16.0;
 /// Anisotropy level that amounts to no anisotropic filtering.
 const NO_ANISOTROPY: f32 = 1.0;
 
-/// Width of rasterised lines; Vulkan wants a value even for filled triangles.
+/// Width of rasterised lines, in pixels; Vulkan wants a value even for
+/// filled triangles.
 const LINE_WIDTH: f32 = 1.0;
 
 /// Depth of the far plane with reversed depth; also what the depth buffer is
@@ -235,22 +236,6 @@ impl MeshPipeline {
     }
 
     fn create_pipeline(&self, color_format: vk::Format) -> Result<vk::Pipeline, RenderError> {
-        let vertex_module = ShaderModule::new(&self.gpu, VERTEX_SHADER)?;
-        let fragment_module = ShaderModule::new(&self.gpu, FRAGMENT_SHADER)?;
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vertex_module.handle)
-                .name(SHADER_ENTRY_POINT),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fragment_module.handle)
-                .name(SHADER_ENTRY_POINT),
-        ];
-
-        let vertex_bindings = [vk::VertexInputBindingDescription::default()
-            .stride(size_as_u32::<Vertex>()?)
-            .input_rate(vk::VertexInputRate::VERTEX)];
         let vertex_attributes = [
             vertex_attribute(
                 0,
@@ -260,61 +245,117 @@ impl MeshPipeline {
             vertex_attribute(1, vk::Format::R32G32B32_SFLOAT, offset_of!(Vertex, normal))?,
             vertex_attribute(2, vk::Format::R32G32_SFLOAT, offset_of!(Vertex, uv))?,
         ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&vertex_bindings)
-            .vertex_attribute_descriptions(&vertex_attributes);
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::BACK)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .line_width(LINE_WIDTH);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(true)
-            .depth_write_enable(true)
-            .depth_compare_op(vk::CompareOp::GREATER);
-        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let color_blend =
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let color_formats = [color_format];
-        let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&color_formats)
-            .depth_attachment_format(DEPTH_FORMAT);
-
-        let create_info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&rasterization)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth_stencil)
-            .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic)
-            .layout(self.layout)
-            .push_next(&mut rendering);
-        // SAFETY: the shader modules and the layout belong to this device and
-        // every structure `create_info` points to lives until the call returns.
-        let pipelines = unsafe {
-            self.gpu
-                .device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[create_info], None)
-                .map_err(|(_, error)| error)?
-        };
-        pipelines
-            .first()
-            .copied()
-            .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))
+        create_graphics_pipeline(
+            &self.gpu,
+            &PipelineDescription {
+                vertex_shader: VERTEX_SHADER,
+                fragment_shader: FRAGMENT_SHADER,
+                vertex_stride: size_as_u32::<Vertex>()?,
+                vertex_attributes: &vertex_attributes,
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                cull_mode: vk::CullModeFlags::BACK,
+                layout: self.layout,
+                color_format,
+            },
+        )
     }
+}
+
+/// What distinguishes one graphics pipeline of the renderer from another.
+pub(crate) struct PipelineDescription<'a> {
+    /// Compiled vertex stage.
+    pub(crate) vertex_shader: &'a [u8],
+    /// Compiled fragment stage.
+    pub(crate) fragment_shader: &'a [u8],
+    /// Size of one vertex, in bytes.
+    pub(crate) vertex_stride: u32,
+    /// Where each shader input is found in a vertex.
+    pub(crate) vertex_attributes: &'a [vk::VertexInputAttributeDescription],
+    /// What the vertices form: triangles or lines.
+    pub(crate) topology: vk::PrimitiveTopology,
+    /// Which side of a triangle is not drawn.
+    pub(crate) cull_mode: vk::CullModeFlags,
+    /// Layout the pipeline's descriptor sets and push constants follow.
+    pub(crate) layout: vk::PipelineLayout,
+    /// Format of the colour target.
+    pub(crate) color_format: vk::Format,
+}
+
+/// Builds a pipeline that draws into the renderer's colour and depth targets,
+/// with the reversed depth test every pipeline of the renderer shares.
+pub(crate) fn create_graphics_pipeline(
+    gpu: &Arc<Gpu>,
+    description: &PipelineDescription<'_>,
+) -> Result<vk::Pipeline, RenderError> {
+    let vertex_module = ShaderModule::new(gpu, description.vertex_shader)?;
+    let fragment_module = ShaderModule::new(gpu, description.fragment_shader)?;
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vertex_module.handle)
+            .name(SHADER_ENTRY_POINT),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment_module.handle)
+            .name(SHADER_ENTRY_POINT),
+    ];
+
+    let vertex_bindings = [vk::VertexInputBindingDescription::default()
+        .stride(description.vertex_stride)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&vertex_bindings)
+        .vertex_attribute_descriptions(description.vertex_attributes);
+    let input_assembly =
+        vk::PipelineInputAssemblyStateCreateInfo::default().topology(description.topology);
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(description.cull_mode)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(LINE_WIDTH);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::GREATER);
+    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let color_formats = [description.color_format];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_formats)
+        .depth_attachment_format(DEPTH_FORMAT);
+
+    let create_info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&rasterization)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic)
+        .layout(description.layout)
+        .push_next(&mut rendering);
+    // SAFETY: the shader modules and the layout belong to this device and
+    // every structure `create_info` points to lives until the call returns.
+    let pipelines = unsafe {
+        gpu.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[create_info], None)
+            .map_err(|(_, error)| error)?
+    };
+    pipelines
+        .first()
+        .copied()
+        .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))
 }
 
 impl Drop for MeshPipeline {
@@ -362,11 +403,12 @@ impl Drop for ShaderModule {
 }
 
 /// Size of a type shared with shaders, as Vulkan wants it.
-fn size_as_u32<T>() -> Result<u32, RenderError> {
+pub(crate) fn size_as_u32<T>() -> Result<u32, RenderError> {
     u32::try_from(size_of::<T>()).map_err(|_| RenderError::ResourceTooLarge)
 }
 
-fn vertex_attribute(
+/// Describes where one shader input is found in a vertex.
+pub(crate) fn vertex_attribute(
     location: u32,
     format: vk::Format,
     offset: usize,

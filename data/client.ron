@@ -1,0 +1,18 @@
+// Client settings that are not part of the simulation. Saving this file
+// applies it to the running client.
+(
+    // View rotation per unit of mouse movement, in radians.
+    mouse_sensitivity: 0.002,
+    free_camera: (
+        // Flying speed, in metres per second.
+        speed: 5.0,
+        // How many times faster the camera flies while Left Shift is held.
+        fast_speed_factor: 5.0,
+    ),
+    view: (
+        // Time, in seconds, the first-person view takes to catch up with
+        // about two thirds of a stair step. Higher values are smoother but
+        // the view lags more.
+        step_smoothing_time: 0.08,
+    ),
+)

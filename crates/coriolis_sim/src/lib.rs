@@ -8,6 +8,12 @@
 //! run headless, in tests and on the server. It holds no game-specific
 //! gameplay; that belongs to the game's own repository.
 
+pub mod character;
+pub mod collision;
 mod fixed_step;
+mod movement_tuning;
 
 pub use fixed_step::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
+pub use movement_tuning::{
+    Ground, Inertia, MovementTuning, Speeds, StanceShape, Stances, VaultTuning,
+};

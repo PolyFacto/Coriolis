@@ -1,7 +1,7 @@
 //! Vulkan renderer of the Coriolis engine.
 //!
-//! The renderer draws meshes lit by one sun and an ambient light, plus an
-//! optional debug overlay, into a window. It knows nothing about windowing
+//! The renderer draws meshes lit by one sun and an ambient light, debug lines
+//! and an optional debug overlay, into a window. It knows nothing about windowing
 //! libraries beyond the raw handles of the window it draws to.
 
 #![expect(
@@ -12,6 +12,7 @@
 mod buffer;
 mod error;
 mod gpu;
+mod line_pipeline;
 mod pipeline;
 mod projection;
 mod renderer;
@@ -20,6 +21,6 @@ mod texture;
 
 pub use error::RenderError;
 pub use renderer::{
-    Camera, DebugOverlay, DrawItem, Frame, Lighting, MeshHandle, Renderer, SurfaceSize,
+    Camera, DebugOverlay, DrawItem, Frame, Lighting, Line, MeshHandle, Renderer, SurfaceSize,
     TextureHandle,
 };
