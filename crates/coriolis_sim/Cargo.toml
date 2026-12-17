@@ -1,0 +1,10 @@
+[package]
+name = "coriolis_sim"
+description = "Headless simulation toolkit shared by the Coriolis client and dedicated server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

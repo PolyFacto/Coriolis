@@ -1,0 +1,83 @@
+# Coriolis
+
+Coriolis is a custom game engine written in Rust, built for a first-person PvP/PvE extraction shooter with an authoritative dedicated server. It targets Windows x64 and Linux. The code is written by AI engineers; the owner is a 3D artist who validates plans and playable milestones and does not review code line by line. The rules below replace that review, so they are not optional.
+
+## Scope of this repository
+
+- This repository holds the engine, its editor, and sample scenes that exercise each engine system.
+- It never holds gameplay specific to the game (weapons, health, inventory, quests, loot, maps). That lives in a separate, private repository that depends on the engine.
+- Sample scenes should look like real slices of the target game (a long firing range, a multi-storey building) so the engine does not drift into generality.
+- The repository is public: never commit purchased assets (sounds, fonts), proprietary binaries (DLSS, XeSS), or anything from `design/`.
+
+## Language
+
+- Everything in the repository is in English: code, comments, docs, commit messages.
+- Conversation with the owner is in French, in terms of concrete consequences rather than implementation detail.
+
+## Process
+
+- A plan is validated by asking the owner questions, one topic at a time. "Ok" means "next question", not "start coding".
+- Never create or modify project files without an explicit go-ahead from the owner for that piece of work.
+- One branch per task; merge only when CI is green.
+- Every milestone ends with something the owner can launch and judge.
+- End each piece of work with a plain report: what is done, what is tested, what is not, what remains.
+- Never add an external dependency without the owner's agreement. Approved ones are listed in `docs/domains/core.md`.
+
+## Documentation is the project's memory
+
+Anything that matters to the project is written in this repository's Markdown, in the same session it is decided. Private assistant memory is only for personal working preferences; it is never the reference, because other contributors cannot see it.
+
+- `docs/decisions.md`: structural decisions and their reasons. Do not undo one without the owner's agreement.
+- `docs/roadmap.md`: build order and the status of each step.
+- `docs/domains/`: one file per engine domain, each with requirements, decisions, open questions and status. Read the one you are about to work on; update it in the same change as the code.
+  - `core.md`: units, coordinates, tick rate, ECS, data files, surface types, approved dependencies.
+  - `rendering.md`: lighting, materials, weather, vegetation, scopes, performance targets.
+  - `world.md`: maps, physics, destruction, doors, streaming, level logic.
+  - `characters.md`: body, animation, hit detection, NPCs.
+  - `audio.md`: 3D audio, propagation, voice chat.
+  - `networking.md`: server model, protocol, replays, anti-cheat, security.
+  - `editor.md`: editor, asset import, collaboration.
+  - `platform.md`: platforms, input, UI, text, crash reports, distribution.
+- `design/` (git-ignored, French): private game design material. Never committed here.
+
+## Code rules
+
+- No magic numbers: every value has a named constant, or lives in a data file when it is a tuning value.
+- No duplication: reuse or extract shared code instead of copying it.
+- No dead code, no commented-out code, no deprecated APIs.
+- No silent shortcuts: no `todo!`, no stub, no workaround left behind without telling the owner.
+- `unsafe` is denied workspace-wide. A crate that wraps a C/C++ library or the GPU may allow it locally; every `unsafe` block then carries a `// SAFETY:` comment.
+- No `unwrap`/`expect` outside tests: handle or propagate the error.
+- Every public item is documented.
+- Lint exceptions use `#[expect(..., reason = "...")]`, never a bare `#[allow]`.
+
+## Architecture
+
+Four programs: client, dedicated server, editor (later), backend (later, outside the engine).
+
+Layers, each depending only on the ones above it in this list:
+
+1. `coriolis_core`: foundation (math, ECS, assets, logging, profiling).
+2. `coriolis_sim`: simulation toolkit, identical on client and server (tick loop, movement, projectiles, animation poses). It never depends on rendering, audio or windowing, so it runs headless in tests and on the server.
+3. Engine modules (render, audio, physics, net), each isolated behind its own crate. Created when first needed, not before.
+4. Programs: `coriolis_client`, `coriolis_server`.
+
+Invariants:
+
+- The client is never trusted. It sends intents; the server decides.
+- The server sends a client only what that client is entitled to perceive.
+- Only the backend talks to the database; a raid server never does.
+- Tuning values are data files, hot-reloadable, not code.
+
+## Checks
+
+Run all of these before declaring work done; CI runs the same on Windows and Linux.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+```
+
+Every simulation system has headless tests. Performance-sensitive code gets a benchmark, and CI flags regressions once the first benchmark exists.

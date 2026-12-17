@@ -1,0 +1,13 @@
+[package]
+name = "coriolis_server"
+description = "The Coriolis authoritative dedicated server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+coriolis_core.workspace = true
+
+[lints]
+workspace = true

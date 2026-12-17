@@ -1,0 +1,10 @@
+[package]
+name = "coriolis_core"
+description = "Foundation layer shared by every Coriolis program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
