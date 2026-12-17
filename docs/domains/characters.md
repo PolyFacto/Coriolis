@@ -15,7 +15,9 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - Two animated models per character. First-person arms and weapon are seen only by the local player and animated for that view; they are visual only and stay on the client. A full body is what other players see, what NPCs use and what the server judges hits on.
 - The local player sees their own legs: the full body is drawn under the camera without its head and arms, and must join the first-person arms cleanly at the shoulders.
 - Full-body animation is part of the headless simulation: the server evaluates poses to know where head, chest and plates are when a shot is judged.
-- Shots leave from the eye, whichever model is drawn.
+- A bullet leaves from the barrel and goes where the weapon points, as in realistic shooters; this replaces "shots leave from the eye". Consequences: very close, the impact is slightly below the line of sight; behind a ledge a player can see a target and shoot the ledge; the weapon can be blocked by a wall. The server must know where the muzzle is, so its position is computed by the simulation and the first-person arms follow it through inverse kinematics. Step 4a builds the simplest form, a muzzle point offset from the eye by values of the weapon.
+- Until the real body exists, a character has three simple hit zones placed from its stance (head, torso, legs), each with a damage multiplier. Temporary: the shapes are replaced by hitboxes on the skeleton.
+- Recoil, when it is built with the first-person animation, is a deviation computed by the server with a random part: a cheat cannot remove it, only compensate it with the mouse as a player does, which statistical detection can then measure.
 - Animations are hand-keyed in Blender; no motion capture.
 - Death is a physical ragdoll. Bodies stay for the whole raid and cannot be moved.
 - NPCs use the same body, weapons, ballistics, animations and perception rules as players. Only their behaviour and difficulty settings differ.

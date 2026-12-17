@@ -15,7 +15,10 @@ Server model, protocol, replays and anti-cheat.
 - Known limit: an enemy who is audible but not visible must still be sent, so a cheat can locate audible players. Server-side detection compensates.
 - Official servers only, on Linux. Matchmaking starts one server process per raid; it is destroyed when the raid ends.
 - In-house protocol over UDP, with client prediction, reconciliation, interpolation of others and lag compensation.
-- The server simulates each projectile along its whole trajectory and tests the full segment travelled each step.
+- The server simulates each projectile along its whole trajectory and tests the full segment travelled each step. One system serves everything that is fired: a bullet and a rocket differ by their values, by what the client draws and by what happens on impact.
+- Lag compensation favours the shooter up to a ceiling: the server judges a shot against the characters where the shooter saw them, going back at most 250 ms (`max_rewind`). Beyond that the shooter compensates the surplus. The client only declares the moment it was displaying; the server checks and bounds it. Accepted cost: a victim can be hit just after reaching cover on their own screen.
+- What the shooter sees is immediate: tracer, impacts on scenery and impacts on characters are shown by the client at once; the server alone confirms hits, damage and death. Rarely an impact is shown that the server does not count. A client setting switches impacts on characters to "only once confirmed".
+- Matchmaking must limit the ping to enter a raid and offer servers per region: it is the only real remedy to the delay between two players.
 - A local mode runs the server inside the client, for development and training. It gives no progression. It also places server code on players' machines. From step 3a on it is how the client plays alone: started with no address, it runs the server's library on its own thread and opens no network port.
 - A client connects by address when it starts, keeps trying for about 10 s, then shows an error. A server refuses a client of another version and a client beyond its player limit, each with a clear message.
 - A client that closes disappears at once; one that falls silent stays frozen for about 5 s, then disappears. When the server stops, clients show that the connection is lost; there is no automatic reconnection yet.
@@ -56,6 +59,8 @@ Server model, protocol, replays and anti-cheat.
 - Server settings are not reloaded while the server runs.
 - A dedicated server only stops when its terminal is closed, without telling its clients; they notice after the silence timeout.
 - Load-test bots.
+- The display delay of the other players and the reserve of intents add about 100 ms to what lag compensation has to cover, whatever the ping. Objective after step 4b: on a good connection they tighten by themselves towards 30 to 40 ms.
+- Spread and recoil against prediction: a deviation the client can compute in advance gives an exact tracer but lets a cheat compensate it; one only the server knows cannot be compensated but makes the tracer shown at once differ from the real bullet. To be settled with the owner in step 4b.
 - Nothing removes the simulator from a build for players yet: there is no packaging step. It has to be compiled out when packaging exists.
 - No dedicated test makes the server refuse a vault the client predicted: other players do not block a vault, so the case only arises through an earlier disagreement, which the other correction tests cover.
 - Two players walking into each other each see the other where it was a moment earlier: both walk a little too far and are pushed back by the server, as a short glide. Accepted for now; judged again with real play.
