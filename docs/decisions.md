@@ -468,3 +468,38 @@ Reason: measured while coding. With counters written directly in memory the CPU 
 
 Objects that move (the characters of other players) are sent again each frame, up to 1,024 of them and 8,192 runs; beyond, drawing stops with an error. The scene itself is sent once.
 Reason: decided while coding. A fixed size keeps per-frame memory allocated once; 1,024 is far above the hit zones of fifteen players. Animated characters of later steps get their own path.
+
+## 2026-12-18 — Occlusion never leaves an object out
+
+Each frame the renderer draws first what was visible in the previous frame, tests everything else against the depth just obtained, and draws in the same frame what has just come into sight. Objects, then their clusters, moving objects included.
+Reason: decided by the owner while planning step 5b. Testing against the previous frame only is simpler and a little cheaper, but an object or a player coming into sight can appear a frame late, exactly when a corner is passed; in a PvP shooter that cannot be made up for, whereas the extra cost is measured by the flight report.
+
+## 2026-12-18 — F6 freezes the culling; what was left out stays absent
+
+F6 freezes the culling at the view of that moment, on foot or from the free camera. The frozen field of view is drawn as a pyramid of lines, a mention on screen says the culling is frozen, and the figures gain the clusters culled because hidden. There is no view mode that draws what was left out as a ghost.
+Reason: decided by the owner while planning step 5b. Occlusion is judged at eye level, so the freeze must work on foot; the pyramid tells from afar where the view was. The ghost view is a second drawing path to write and keep, and the world with holes and the figures are enough to judge; it can be added later.
+
+## 2026-12-18 — CI on Linux is the reference for reference images
+
+The fixed views are drawn by CI on Linux with software Vulkan, without a window, and compared with images committed in the repository. A difference fails a required job and hands out the reference, the new image and their difference; the owner validates new images, which are always CI's. CI on Windows draws none.
+Reason: decided by the owner while planning step 5b. Two machines do not draw the same pixels, so one must be the reference, and CI is the only one where forgetting is impossible; a driver update on the owner's PC could change images without a change of code. Not verified when decided: that software Vulkan on GitHub's machines runs our mesh shaders. The first branch of step 5b checks it first; the fallback is the owner's PC as the reference, to be decided again by the owner.
+
+## 2026-12-18 — Six reference views at 1280 by 720, with a small tolerance
+
+The avenue, the overview, the street and a room of the district, the firing lane of the test ground, and the overview with coloured clusters. A view fails when more than a few pixels differ visibly; the two thresholds are values of a data file. The references are drawn by the renderer of step 5a before occlusion is built, which must leave them unchanged.
+Reason: decided by the owner while planning step 5b. The views cover the long sight line, the mass of objects, interiors, the other scene and the cutting of models. The size keeps a public repository light. An update of software Vulkan on CI may move a few edge pixels, which must not block; a missing object or a changed colour must.
+
+## 2026-12-18 — `png` is approved for image files
+
+Reference images are PNG files read and written by `png` 0.18, which will also read textures at step 6a. It stays out of what the server compiles.
+Reason: decided by the owner on the preparation's recommendation. Pure Rust, MIT or Apache-2.0, the reference of the field; GitHub displays the images. A format of our own would weigh about 2.7 MB per image in a public repository and only postpone the same decision by two steps. It brings `crc32fast`, `fdeflate`, `flate2`, `miniz_oxide`, `simd-adler32` and `adler2`, all under licences already allowed.
+
+## 2026-12-18 — The district is not made denser for step 5b; a second flight on foot
+
+The district keeps its constants. The supplied flight is replayed after occlusion, and the owner recorded a second flight entirely on foot, through the avenue, a street, a building and its rooms (`data/flights/district_on_foot.ron`), replayed before and after occlusion.
+Reason: decided by the owner while planning step 5b. A denser district would make the reports of step 5a impossible to compare with the next ones; clusters and triangles drawn already show the gain. The supplied flight is mostly a fly-over, where almost nothing hides anything. Density is reconsidered at step 6a with the owner's models.
+
+## 2026-12-18 — Step 5b is built in two branches
+
+The reference images are one branch, merged once the owner has validated them; occlusion and the freeze are a second one, with its own conversation.
+Reason: decided by the owner on the preparation's recommendation. Occlusion is then written under a guard already validated, and whether software Vulkan on CI can draw the views is known before anything is built on it.
