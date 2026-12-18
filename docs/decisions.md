@@ -303,3 +303,8 @@ Reason: the owner wants shooting to feel very reactive. Accepted cost: rarely an
 
 Recoil is not built before first-person animation. When it is, it is a deviation the server adds to where the player aims, with a random part.
 Reason: a recoil applied by the client can be removed by a cheat or a mouse macro. Computed by the server it can only be compensated with the mouse, as a good player does, and a compensation too perfect to be human is what statistical detection measures.
+
+## 2026-12-18 — Zeroing is built in step 4a and set in game
+
+A weapon lists its zeroing distances in its data (the test weapon: 50, 100, 200 and 300 m, starting at 100 m) and the player steps through them with two keys. The server holds the setting and raises the barrel by a fixed angle per distance, computed from the munition's values so that a level shot crosses the line of sight at that distance. It corrects height only; the barrel stays parallel to the view sideways. The line of sight is the middle of the screen until sights exist. This replaces the first choice of the step 4a plan, which left zeroing for the step that brings sights.
+Reason: asked for by the owner, as in every realistic shooter. It costs one angle at the start of a shot and makes the 300 m lane far easier to judge, since the owner knows where the bullet must land. Keys rather than a single value in the file because it is the final behaviour and uses the mechanism of the fire-mode key; held by the server because the client is never trusted.
