@@ -15,10 +15,12 @@
 mod buffer;
 mod cluster_pipeline;
 pub mod culling;
+mod depth_pyramid;
 mod error;
 mod gpu;
 mod interface;
 mod line_pipeline;
+pub mod occlusion;
 mod pipeline;
 mod projection;
 mod renderer;

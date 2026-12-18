@@ -94,12 +94,14 @@ pub(crate) struct Figures {
 /// What the graphics card left out and drew, over the frames of a flight.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CullingCounts {
-    /// Instances at least partly in view.
+    /// Instances at least partly in view and not hidden behind something.
     pub(crate) objects_left: Count,
     /// Clusters left out because out of view.
     pub(crate) clusters_out_of_view: Count,
     /// Clusters left out because seen from behind.
     pub(crate) clusters_facing_away: Count,
+    /// Clusters left out because hidden behind something else.
+    pub(crate) clusters_hidden: Count,
     /// Clusters drawn.
     pub(crate) clusters_drawn: Count,
     /// Triangles of the clusters drawn.
@@ -117,6 +119,7 @@ impl CullingCounts {
             objects_left: count(|culling| culling.objects_left),
             clusters_out_of_view: count(|culling| culling.clusters_out_of_view),
             clusters_facing_away: count(|culling| culling.clusters_facing_away),
+            clusters_hidden: count(|culling| culling.clusters_hidden),
             clusters_drawn: count(|culling| culling.clusters_drawn),
             triangles_drawn: count(|culling| culling.triangles_drawn),
         })
@@ -234,6 +237,7 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
         "Objects left after culling: {}\n\
          Clusters culled, out of view: {}\n\
          Clusters culled, facing away: {}\n\
+         Clusters culled, hidden: {}\n\
          Clusters drawn: {}\n\
          Triangles drawn: {}\n\
          (Counted by the graphics card and read back a few frames late: the first view of\n\
@@ -241,6 +245,7 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
         culling.objects_left.text(),
         culling.clusters_out_of_view.text(),
         culling.clusters_facing_away.text(),
+        culling.clusters_hidden.text(),
         culling.clusters_drawn.text(),
         culling.triangles_drawn.text(),
     )
@@ -287,8 +292,9 @@ mod tests {
                     triangles: 1_000_000,
                     culling: Some(CullingFigures {
                         objects_left: u64::from(number) * 2,
-                        clusters_out_of_view: 20_000 - u64::from(number) * 15,
+                        clusters_out_of_view: 20_000 - u64::from(number) * 18,
                         clusters_facing_away: u64::from(number) * 5,
+                        clusters_hidden: u64::from(number) * 3,
                         clusters_drawn: u64::from(number) * 10,
                         triangles_drawn: u64::from(number) * 1000,
                     }),
@@ -321,7 +327,8 @@ mod tests {
         assert_eq!(culling.objects_left.peak, 400);
         assert_eq!(culling.clusters_drawn.peak, 2000);
         assert_eq!(culling.clusters_facing_away.peak, 1000);
-        assert_eq!(culling.clusters_out_of_view.peak, 20_000 - 15);
+        assert_eq!(culling.clusters_hidden.peak, 600);
+        assert_eq!(culling.clusters_out_of_view.peak, 20_000 - 18);
         assert_eq!(figures.draw_calls.peak, 200);
         assert!((figures.draw_calls.mean - 100.5).abs() < 1e-9);
     }
@@ -395,8 +402,9 @@ mod tests {
             "Clusters in the scene: 20000",
             "Triangles in the scene: 1000000",
             "Objects left after culling: mean 201, peak 400",
-            "Clusters culled, out of view: mean 18492, peak 19985",
+            "Clusters culled, out of view: mean 18191, peak 19982",
             "Clusters culled, facing away: mean 502, peak 1000",
+            "Clusters culled, hidden: mean 302, peak 600",
             "Clusters drawn: mean 1005, peak 2000",
             "Triangles drawn: mean 100500, peak 200000",
             "Draw calls: mean 100, peak 200",

@@ -10,7 +10,7 @@ use crate::error::RenderError;
 use crate::gpu::{DEPTH_FORMAT, Gpu};
 
 /// Name `slangc` gives to the entry point of every compiled stage.
-const SHADER_ENTRY_POINT: &std::ffi::CStr = c"main";
+pub(crate) const SHADER_ENTRY_POINT: &std::ffi::CStr = c"main";
 
 /// Width of rasterised lines, in pixels; Vulkan wants a value even for
 /// filled triangles.
@@ -85,7 +85,7 @@ pub(crate) fn create_graphics_pipeline(
         .map(|(stage, module)| {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(*stage)
-                .module(module.handle)
+                .module(module.handle())
                 .name(SHADER_ENTRY_POINT)
         })
         .collect();
@@ -161,13 +161,14 @@ pub(crate) fn create_graphics_pipeline(
 }
 
 /// A compiled shader stage, needed only while a pipeline is being built.
-struct ShaderModule {
+pub(crate) struct ShaderModule {
     gpu: Arc<Gpu>,
     handle: vk::ShaderModule,
 }
 
 impl ShaderModule {
-    fn new(gpu: &Arc<Gpu>, spirv: &[u8]) -> Result<Self, RenderError> {
+    /// Hands a compiled stage to the graphics card.
+    pub(crate) fn new(gpu: &Arc<Gpu>, spirv: &[u8]) -> Result<Self, RenderError> {
         let code = ash::util::read_spv(&mut Cursor::new(spirv)).map_err(RenderError::Shader)?;
         let create_info = vk::ShaderModuleCreateInfo::default().code(&code);
         // SAFETY: `code` holds whole SPIR-V words produced by `slangc`.
@@ -176,6 +177,11 @@ impl ShaderModule {
             gpu: Arc::clone(gpu),
             handle,
         })
+    }
+
+    /// The Vulkan handle of the module.
+    pub(crate) fn handle(&self) -> vk::ShaderModule {
+        self.handle
     }
 }
 

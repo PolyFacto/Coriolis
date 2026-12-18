@@ -13,6 +13,17 @@ pub(crate) fn clip_from_view(vertical_fov: f32, aspect_ratio: f32, near: f32) ->
     perspective_infinite_reverse(vertical_fov, aspect_ratio, near)
 }
 
+/// A pixel count as a float, for viewports, aspect ratios and screen
+/// coordinates.
+pub(crate) fn pixels_as_f32(pixels: u32) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "window sizes are far below the 2^24 pixels a float counts exactly"
+    )]
+    let pixels = pixels as f32;
+    pixels
+}
+
 /// Rotation from world space to the view space of a camera at the origin.
 ///
 /// Rendering is camera-relative: positions are expressed relative to the

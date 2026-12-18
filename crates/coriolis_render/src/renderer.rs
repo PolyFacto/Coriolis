@@ -16,20 +16,24 @@ use crate::cluster_pipeline::{
     ClusterPipeline, DRAW_CONSTANT_STAGES, GeometryTables, MAX_TEXTURES,
 };
 use crate::culling::Frustum;
+use crate::depth_pyramid::{DepthPyramid, PyramidPipeline};
 use crate::error::RenderError;
 use crate::gpu::{DEPTH_FORMAT, DeviceInfo, Gpu};
 use crate::interface::{
-    BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_OUT_OF_VIEW,
-    COUNTER_COUNT, COUNTER_OBJECTS_LEFT, COUNTER_TRIANGLES_DRAWN, DrawConstants, FRAME_SET,
-    FrameUniforms, GEOMETRY_SET, InstanceRecord, RunRecord, VIEW_CLUSTERS, VIEW_NORMAL,
-    VIEW_OBJECTS,
+    BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
+    COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_OBJECTS_LEFT, COUNTER_TRIANGLES_DRAWN,
+    DRAW_IS_EARLY, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
+    InstanceRecord, RunRecord, VIEW_CLUSTERS, VIEW_NORMAL, VIEW_OBJECTS,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
+use crate::occlusion::{GridSize, ScreenProjection};
 use crate::pipeline::FAR_DEPTH;
-use crate::projection::{clip_from_view, view_from_camera_relative_world};
+use crate::projection::{clip_from_view, pixels_as_f32, view_from_camera_relative_world};
 use crate::scene::{Batch, Geometry, Instance, MeshHandle, TextureHandle, Totals, table_place};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
-use crate::texture::{GpuImage, LayoutChange, change_layout, subresource_range, upload_texture};
+use crate::texture::{
+    DEPTH_STAGES, GpuImage, LayoutChange, change_layout, subresource_range, upload_texture,
+};
 
 /// Number of frames the CPU may prepare while the GPU is still drawing.
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -60,7 +64,18 @@ const TRANSFER: vk::PipelineStageFlags = vk::PipelineStageFlags::TRANSFER;
 
 /// How the renderer draws, in the words of a flight report.
 const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by the graphics \
-                           card when out of view or facing away (step 5a)";
+                           card when out of view, facing away or hidden behind what the \
+                           previous frame showed, in two passes around a pyramid of depths \
+                           (step 5b)";
+
+/// Number of passes that draw a batch that remembers what was visible: the
+/// early one and the late one.
+const REMEMBERING_PASS_COUNT: u64 = 2;
+
+/// Accesses of the task shaders to what a batch remembers.
+const REMEMBERED_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::SHADER_READ.as_raw() | vk::AccessFlags::SHADER_WRITE.as_raw(),
+);
 
 /// Swapchain image just acquired, about to be drawn to.
 const TARGET_TO_DRAWABLE: LayoutChange = LayoutChange {
@@ -82,12 +97,6 @@ const TARGET_TO_PRESENTABLE: LayoutChange = LayoutChange {
     destination_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
 };
 
-/// Pipeline stages that read or write the depth buffer.
-const DEPTH_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
-    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw()
-        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS.as_raw(),
-);
-
 /// Depth buffer whose previous content is discarded, about to be drawn to.
 const DEPTH_TO_DRAWABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
@@ -105,6 +114,14 @@ pub struct SurfaceSize {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+}
+
+impl SurfaceSize {
+    /// Width divided by height.
+    #[must_use]
+    pub fn aspect_ratio(self) -> f32 {
+        pixels_as_f32(self.width) / pixels_as_f32(self.height)
+    }
 }
 
 /// When a drawn frame is shown.
@@ -135,6 +152,22 @@ impl DebugView {
     /// Every view, in the order a list shows them.
     pub const ALL: [Self; 3] = [Self::Normal, Self::Clusters, Self::Objects];
 
+    /// The name of the view in the debug panel and in data files.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Clusters => "clusters",
+            Self::Objects => "objects",
+        }
+    }
+
+    /// The view of that name, if there is one.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.name() == name)
+    }
+
     /// The view as the shaders name it.
     fn mode(self) -> u32 {
         match self {
@@ -149,12 +182,15 @@ impl DebugView {
 /// shaders counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CullingFigures {
-    /// Number of instances at least partly in view.
+    /// Number of instances at least partly in view and not hidden behind
+    /// something else.
     pub objects_left: u64,
     /// Number of clusters left out because out of view.
     pub clusters_out_of_view: u64,
     /// Number of clusters left out because seen from behind.
     pub clusters_facing_away: u64,
+    /// Number of clusters left out because hidden behind something else.
+    pub clusters_hidden: u64,
     /// Number of clusters drawn.
     pub clusters_drawn: u64,
     /// Number of triangles of the clusters drawn.
@@ -243,6 +279,34 @@ pub struct Frame<'a> {
     /// Counting has a cost: it is asked for while the figures are looked
     /// at, not in normal play.
     pub counts_culling: bool,
+    /// Whether what is drawn stays what the latest frame that did not ask
+    /// for this saw: the graphics card keeps judging from where the camera
+    /// was then, against what was drawn then, while the scene is drawn
+    /// from the camera of this frame. A development tool, to fly around
+    /// what was left out.
+    pub freezes_culling: bool,
+}
+
+/// One of the two passes that draw the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Draws what is remembered as visible in the previous frame.
+    Early,
+    /// Judges everything against what the early pass drew, draws what is
+    /// visible and not drawn yet, and remembers what is visible.
+    Late,
+}
+
+/// Where culling judges from, and the depth buffer whose pyramid of depths
+/// it judges against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CullingView {
+    /// Where the viewpoint is in the world.
+    position: Vec3,
+    /// Takes positions relative to the viewpoint to its clip space.
+    clip_from_viewpoint_relative: Mat4,
+    /// Size of the depth buffer.
+    depth_size: GridSize,
 }
 
 /// The geometry of every mesh in graphics memory.
@@ -296,6 +360,8 @@ impl GeometryBuffers {
 struct SceneBatch {
     _instances: Buffer,
     _runs: Buffer,
+    /// Which clusters of each run were visible in the previous frame.
+    _visibility: Buffer,
     run_count: u32,
     totals: Totals,
 }
@@ -308,6 +374,8 @@ struct BatchDraw {
     /// What tells its instances from those of the other batch when each is
     /// given a colour of its own.
     color_offset: u32,
+    /// Whether the batch remembers which of its clusters were visible.
+    remembers: bool,
 }
 
 /// A pool command buffers are allocated from.
@@ -405,7 +473,14 @@ impl FrameSlot {
             storage,
         )?;
         let moving_set = pipeline.create_batch_set()?;
-        pipeline.write_batch(moving_set, moving_instances.handle(), moving_runs.handle());
+        // Instances that move have no place to remember from: all of them
+        // are judged in the late pass.
+        pipeline.write_batch(
+            moving_set,
+            moving_instances.handle(),
+            moving_runs.handle(),
+            None,
+        );
         let line_vertices = Buffer::cpu_writable(
             gpu,
             "debug lines",
@@ -471,6 +546,7 @@ impl FrameSlot {
             objects_left: read(COUNTER_OBJECTS_LEFT),
             clusters_out_of_view: read(COUNTER_CLUSTERS_OUT_OF_VIEW),
             clusters_facing_away: read(COUNTER_CLUSTERS_FACING_AWAY),
+            clusters_hidden: read(COUNTER_CLUSTERS_HIDDEN),
             clusters_drawn: read(COUNTER_CLUSTERS_DRAWN),
             triangles_drawn: read(COUNTER_TRIANGLES_DRAWN),
         });
@@ -502,6 +578,9 @@ struct FrameResources {
     line_vertices: vk::Buffer,
     line_vertex_count: u32,
     clip_from_camera_relative: Mat4,
+    /// Whether the culling is frozen: nothing is remembered and the
+    /// pyramid of depths is not built again.
+    is_frozen: bool,
 }
 
 /// What a frame draws that is worked out before the frame is begun.
@@ -510,6 +589,20 @@ struct FrameContent {
     moving: Batch,
     line_vertices: Vec<LineVertex>,
     clip_from_camera_relative: Mat4,
+    /// Where culling judges from.
+    culling: CullingView,
+    /// Whether that is where an earlier frame saw the scene from.
+    is_frozen: bool,
+}
+
+/// What the passes of a frame draw to.
+#[derive(Clone, Copy)]
+struct Attachments {
+    color: vk::ImageView,
+    depth: vk::ImageView,
+    extent: vk::Extent2D,
+    /// Colour shown where nothing is drawn.
+    sky: Vec3,
 }
 
 /// What a frame is drawn to, besides the image of the window.
@@ -546,7 +639,17 @@ pub struct Renderer {
     overlay_textures_to_free: Vec<egui::TextureId>,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
+    /// The pyramid of depths of the depth buffer, once there is one.
+    pyramid: Option<DepthPyramid>,
+    /// Which swapchain the pyramid was created for.
+    pyramid_generation: u64,
+    pyramid_pipeline: PyramidPipeline,
+    /// Where the latest frame that was not frozen judged culling from,
+    /// while the pyramid of depths still holds what it drew.
+    culling: Option<CullingView>,
     swapchain: Option<Swapchain>,
+    /// Counts the swapchains created so far.
+    swapchain_generation: u64,
     swapchain_is_stale: bool,
     pacing: Pacing,
     color_format: vk::Format,
@@ -576,6 +679,7 @@ impl Renderer {
             u32::try_from(FRAMES_IN_FLIGHT).map_err(|_| RenderError::ResourceTooLarge)?;
         let pipeline = ClusterPipeline::new(&gpu, color_format, frame_count)?;
         let line_pipeline = LinePipeline::new(&gpu, color_format)?;
+        let pyramid_pipeline = PyramidPipeline::new(&gpu)?;
         let geometry_set = pipeline.create_geometry_set()?;
         let scene_set = pipeline.create_batch_set()?;
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
@@ -612,7 +716,12 @@ impl Renderer {
             overlay_textures_to_free: Vec::new(),
             pipeline,
             line_pipeline,
+            pyramid: None,
+            pyramid_generation: 0,
+            pyramid_pipeline,
+            culling: None,
             swapchain: None,
+            swapchain_generation: 0,
             swapchain_is_stale: true,
             pacing: Pacing::default(),
             color_format,
@@ -652,7 +761,7 @@ impl Renderer {
     }
 
     /// Graphics memory the renderer holds for its meshes, its textures, its
-    /// depth buffer and the overlay, in bytes. The images of the window,
+    /// depth buffer, its pyramid of depths and the overlay, in bytes. The images of the window,
     /// which the driver allocates, are not counted.
     ///
     /// # Errors
@@ -734,11 +843,20 @@ impl Renderer {
         };
         let instances = table("scene instances", bytemuck::cast_slice(&batch.instances))?;
         let runs = table("scene runs", bytemuck::cast_slice(&batch.runs))?;
-        self.pipeline
-            .write_batch(self.scene_set, instances.handle(), runs.handle());
+        // Nothing is remembered of a new scene: its first frame judges
+        // everything in the late pass.
+        let nothing_visible = vec![0_u32; batch.runs.len()];
+        let visibility = table("scene visibility", bytemuck::cast_slice(&nothing_visible))?;
+        self.pipeline.write_batch(
+            self.scene_set,
+            instances.handle(),
+            runs.handle(),
+            Some(visibility.handle()),
+        );
         self.scene = Some(SceneBatch {
             _instances: instances,
             _runs: runs,
+            _visibility: visibility,
             run_count: table_place(batch.runs.len())?,
             totals: batch.totals,
         });
@@ -784,10 +902,26 @@ impl Renderer {
         if moving.instances.len() > MAX_MOVING_INSTANCES || moving.runs.len() > MAX_MOVING_RUNS {
             return Err(RenderError::TooManyMovingInstances);
         }
+        let clip_from_camera_relative = clip_from_camera_relative(&frame.camera, surface.extent);
+        // Culling stays frozen only while the pyramid of depths still holds
+        // what the frame it was frozen at drew.
+        let frozen = self.culling.filter(|_| frame.freezes_culling);
+        let culling = if let Some(frozen) = frozen {
+            frozen
+        } else {
+            self.refresh_pyramid(surface)?;
+            CullingView {
+                position: frame.camera.position,
+                clip_from_viewpoint_relative: clip_from_camera_relative,
+                depth_size: grid_size(surface.extent),
+            }
+        };
         let content = FrameContent {
             moving,
             line_vertices: line_vertices(frame.lines, frame.camera.position)?,
-            clip_from_camera_relative: clip_from_camera_relative(&frame.camera, surface.extent),
+            clip_from_camera_relative,
+            culling,
+            is_frozen: frozen.is_some(),
         };
 
         let slot_index = self.next_frame;
@@ -809,6 +943,8 @@ impl Renderer {
             &frame,
         )?;
         self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
+        // The pyramid of depths now holds what this frame drew.
+        self.culling = Some(culling);
         Ok(if frame.counts_culling {
             self.counted
         } else {
@@ -893,6 +1029,7 @@ impl Renderer {
             set: self.scene_set,
             run_count: scene.run_count,
             color_offset: 0,
+            remembers: true,
         });
         let max_task_groups = self.gpu.max_task_groups;
         let moving = &content.moving;
@@ -900,6 +1037,7 @@ impl Renderer {
         slot.uniforms.write(bytemuck::bytes_of(&frame_uniforms(
             frame,
             content.clip_from_camera_relative,
+            &content.culling,
         )))?;
         slot.moving_instances
             .write(bytemuck::cast_slice(&moving.instances))?;
@@ -915,6 +1053,7 @@ impl Renderer {
                 // The instances of the scene come first.
                 color_offset: u32::try_from(scene_totals.objects)
                     .map_err(|_| RenderError::ResourceTooLarge)?,
+                remembers: false,
             })
         };
         let resources = FrameResources {
@@ -927,13 +1066,21 @@ impl Renderer {
             line_vertex_count: u32::try_from(content.line_vertices.len())
                 .map_err(|_| RenderError::TooManyLines)?,
             clip_from_camera_relative: content.clip_from_camera_relative,
+            is_frozen: content.is_frozen,
         };
         let figures = FrameFigures {
             draw_calls: resources
                 .batches
                 .iter()
                 .flatten()
-                .map(|batch| u64::from(batch.run_count.div_ceil(max_task_groups)))
+                .map(|batch| {
+                    let pass_count = if batch.remembers && !content.is_frozen {
+                        REMEMBERING_PASS_COUNT
+                    } else {
+                        1
+                    };
+                    pass_count * u64::from(batch.run_count.div_ceil(max_task_groups))
+                })
                 .sum(),
             objects: scene_totals.objects + moving.totals.objects,
             clusters: scene_totals.clusters + moving.totals.clusters,
@@ -1069,11 +1216,41 @@ impl Renderer {
             return Err(RenderError::ColorFormatChanged);
         }
         self.swapchain = replacement;
+        self.swapchain_generation += 1;
         self.swapchain_is_stale = self.swapchain.is_none();
         Ok(())
     }
 
-    /// Records every command of a frame: the scene, then the overlay.
+    /// Replaces the pyramid of depths when the depth buffer it is built
+    /// from is no longer the one frames are drawn to.
+    fn refresh_pyramid(&mut self, surface: Surface) -> Result<(), RenderError> {
+        if self.pyramid.is_some() && self.pyramid_generation == self.swapchain_generation {
+            return Ok(());
+        }
+        // SAFETY: the device is alive. Waiting makes it safe to replace the
+        // pyramid the frames in flight read.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        // What the old pyramid held is lost: nothing can stay frozen on it.
+        self.culling = None;
+        self.pyramid = None;
+        let pyramid = DepthPyramid::new(
+            &self.gpu,
+            &self.pyramid_pipeline,
+            self.upload_pool.handle,
+            surface.depth,
+            grid_size(surface.extent),
+        )?;
+        for slot in &self.frames {
+            self.pipeline.write_pyramid(slot.frame_set, &pyramid);
+        }
+        self.pyramid = Some(pyramid);
+        self.pyramid_generation = self.swapchain_generation;
+        Ok(())
+    }
+
+    /// Records every command of a frame: the early pass and the pyramid of
+    /// depths built from it, unless the culling is frozen, then the late
+    /// pass, the lines and the overlay.
     fn record_frame(
         &mut self,
         commands: vk::CommandBuffer,
@@ -1100,40 +1277,35 @@ impl Renderer {
             depth_range,
             DEPTH_TO_DRAWABLE,
         );
-
-        let sky = frame.lighting.sky_color;
-        let color_attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(target.view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [sky.x, sky.y, sky.z, 1.0],
-                },
-            })];
-        let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: FAR_DEPTH,
-                    stencil: 0,
-                },
-            });
-        let rendering_info = vk::RenderingInfo::default()
-            .render_area(extent.into())
-            .layer_count(1)
-            .color_attachments(&color_attachments)
-            .depth_attachment(&depth_attachment);
+        let attachments = Attachments {
+            color: target.view,
+            depth: depth_view,
+            extent,
+            sky: frame.lighting.sky_color,
+        };
 
         self.record_counter_clear(commands, resources);
-        // SAFETY: the command buffer is being recorded and both attachments
-        // were just put in the layouts given here.
-        unsafe { device.cmd_begin_rendering(commands, &rendering_info) };
-        self.record_scene(commands, extent, resources);
+        if !resources.is_frozen {
+            self.record_remembered_barrier(commands);
+            self.begin_rendering(commands, attachments, Pass::Early);
+            self.record_batches(commands, extent, resources, Pass::Early);
+            // SAFETY: rendering was begun above on this command buffer.
+            unsafe { device.cmd_end_rendering(commands) };
+            if let Some(pyramid) = &self.pyramid {
+                pyramid.record_build(commands, &self.pyramid_pipeline)?;
+            }
+            self.record_remembered_barrier(commands);
+        }
+        // A frozen frame has no early pass: its late pass starts from
+        // nothing, like an early one.
+        let first_pass = if resources.is_frozen {
+            Pass::Early
+        } else {
+            Pass::Late
+        };
+        self.begin_rendering(commands, attachments, first_pass);
+        self.record_batches(commands, extent, resources, Pass::Late);
+        self.record_lines(commands, resources);
         let overlay = match &frame.overlay {
             Some(overlay) => self
                 .overlay
@@ -1158,6 +1330,72 @@ impl Renderer {
             TARGET_TO_PRESENTABLE,
         );
         overlay
+    }
+
+    /// Begins a rendering scope on the attachments of a frame. The scope
+    /// that draws first clears them, and what it leaves is kept for the
+    /// scope that follows the building of the pyramid of depths; that one
+    /// goes on from what the first left.
+    fn begin_rendering(&self, commands: vk::CommandBuffer, attachments: Attachments, pass: Pass) {
+        let (load, depth_store) = match pass {
+            Pass::Early => (vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE),
+            Pass::Late => (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::DONT_CARE),
+        };
+        let sky = attachments.sky;
+        let color_attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(attachments.color)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [sky.x, sky.y, sky.z, 1.0],
+                },
+            })];
+        let depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(attachments.depth)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(load)
+            .store_op(depth_store)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: FAR_DEPTH,
+                    stencil: 0,
+                },
+            });
+        let rendering_info = vk::RenderingInfo::default()
+            .render_area(attachments.extent.into())
+            .layer_count(1)
+            .color_attachments(&color_attachments)
+            .depth_attachment(&depth_attachment);
+        // SAFETY: the command buffer is being recorded outside a rendering
+        // scope and both attachments are in the layouts given here.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_begin_rendering(commands, &rendering_info);
+        }
+    }
+
+    /// Records that the task shaders that follow wait for those before
+    /// them to be done with what the scene remembers. The command buffer
+    /// must be outside a rendering scope.
+    fn record_remembered_barrier(&self, commands: vk::CommandBuffer) {
+        // SAFETY: the command buffer is being recorded outside a rendering
+        // scope.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                commands,
+                vk::PipelineStageFlags::TASK_SHADER_EXT,
+                vk::PipelineStageFlags::TASK_SHADER_EXT,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(REMEMBERED_ACCESS)
+                    .dst_access_mask(REMEMBERED_ACCESS)],
+                &[],
+                &[],
+            );
+        }
     }
 
     /// Records the clearing of the counters of the frame, when it counts.
@@ -1224,12 +1462,14 @@ impl Renderer {
         Ok(())
     }
 
-    /// Records the drawing of the batches of the frame, then of its lines.
-    fn record_scene(
+    /// Records the drawing of the batches of the frame by one pass. The
+    /// early pass only draws the batches that remember what was visible.
+    fn record_batches(
         &self,
         commands: vk::CommandBuffer,
         extent: vk::Extent2D,
         resources: FrameResources,
+        pass: Pass,
     ) {
         let device = &self.gpu.device;
         let viewport = vk::Viewport::default()
@@ -1242,41 +1482,58 @@ impl Renderer {
             device.cmd_set_viewport(commands, 0, &[viewport]);
             device.cmd_set_scissor(commands, 0, &[extent.into()]);
         }
-        if resources.batches.iter().any(Option::is_some) {
-            // SAFETY: the command buffer is recording inside a rendering
-            // scope whose attachments match the pipeline, and both sets
-            // belong to the pipeline's layout. A batch only exists once the
-            // geometry it names is in graphics memory and in its set.
-            unsafe {
-                device.cmd_bind_pipeline(
-                    commands,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline.handle(),
-                );
-                for (set, descriptors) in [
-                    (FRAME_SET, resources.frame_set),
-                    (GEOMETRY_SET, self.geometry_set),
-                ] {
-                    device.cmd_bind_descriptor_sets(
+        let batches = resources
+            .batches
+            .into_iter()
+            .flatten()
+            .filter(|batch| pass == Pass::Late || batch.remembers);
+        let mut is_bound = false;
+        for batch in batches {
+            if !is_bound {
+                // SAFETY: the command buffer is recording inside a
+                // rendering scope whose attachments match the pipeline,
+                // and both sets belong to the pipeline's layout. A batch
+                // only exists once the geometry it names is in graphics
+                // memory and in its set, and a frame is only drawn once
+                // the pyramid of depths is in its set.
+                unsafe {
+                    device.cmd_bind_pipeline(
                         commands,
                         vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline.layout(),
-                        set,
-                        &[descriptors],
-                        &[],
+                        self.pipeline.handle(),
                     );
+                    for (set, descriptors) in [
+                        (FRAME_SET, resources.frame_set),
+                        (GEOMETRY_SET, self.geometry_set),
+                    ] {
+                        device.cmd_bind_descriptor_sets(
+                            commands,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipeline.layout(),
+                            set,
+                            &[descriptors],
+                            &[],
+                        );
+                    }
                 }
+                is_bound = true;
             }
+            let mut flags = 0;
+            if pass == Pass::Early {
+                flags |= DRAW_IS_EARLY;
+            }
+            // While the culling is frozen nothing is remembered: the late
+            // pass judges and draws everything.
+            if batch.remembers && !resources.is_frozen {
+                flags |= DRAW_REMEMBERS;
+            }
+            self.record_batch(commands, batch, flags);
         }
-        for batch in resources.batches.into_iter().flatten() {
-            self.record_batch(commands, batch);
-        }
-        self.record_lines(commands, resources);
     }
 
     /// Records the drawing of one batch: as few draw calls as the graphics
     /// card allows, each starting one task shader per run of clusters.
-    fn record_batch(&self, commands: vk::CommandBuffer, batch: BatchDraw) {
+    fn record_batch(&self, commands: vk::CommandBuffer, batch: BatchDraw, flags: u32) {
         let device = &self.gpu.device;
         // SAFETY: the command buffer is recording with the cluster pipeline
         // bound, and the set belongs to the pipeline's layout and names the
@@ -1297,6 +1554,7 @@ impl Renderer {
             let constants = DrawConstants {
                 first_run,
                 color_offset: batch.color_offset,
+                flags,
             };
             // SAFETY: the push constants match the pipeline layout, the runs
             // drawn are within the batch, and their number is within what
@@ -1318,7 +1576,7 @@ impl Renderer {
     }
 
     /// Records the drawing of the debug lines of the frame. The viewport set
-    /// for the scene still applies.
+    /// for the batches still applies.
     fn record_lines(&self, commands: vk::CommandBuffer, resources: FrameResources) {
         if resources.line_vertex_count == 0 {
             return;
@@ -1369,16 +1627,6 @@ impl From<SurfaceSize> for vk::Extent2D {
     }
 }
 
-/// A pixel count as a float, for viewports and aspect ratios.
-fn pixels_as_f32(pixels: u32) -> f32 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "window sizes are far below the 2^24 pixels a float counts exactly"
-    )]
-    let pixels = pixels as f32;
-    pixels
-}
-
 /// The matrix that takes positions relative to a camera, in the axes of the
 /// world, to the clip space of an image of the given size.
 fn clip_from_camera_relative(camera: &Camera, extent: vk::Extent2D) -> Mat4 {
@@ -1387,13 +1635,31 @@ fn clip_from_camera_relative(camera: &Camera, extent: vk::Extent2D) -> Mat4 {
         * view_from_camera_relative_world(camera.forward)
 }
 
-/// The shader values of a frame.
-fn frame_uniforms(frame: &Frame<'_>, clip_from_camera_relative: Mat4) -> FrameUniforms {
+/// The size of an image, as the rules of occlusion take it.
+fn grid_size(extent: vk::Extent2D) -> GridSize {
+    GridSize {
+        width: extent.width,
+        height: extent.height,
+    }
+}
+
+/// The shader values of a frame drawn through `clip_from_camera_relative`
+/// and culled from `culling`.
+fn frame_uniforms(
+    frame: &Frame<'_>,
+    clip_from_camera_relative: Mat4,
+    culling: &CullingView,
+) -> FrameUniforms {
     let lighting = &frame.lighting;
+    let screen = ScreenProjection::new(culling.clip_from_viewpoint_relative, culling.depth_size);
     FrameUniforms {
         clip_from_camera_relative: clip_from_camera_relative.to_cols_array(),
         camera_position: frame.camera.position.extend(0.0).to_array(),
-        frustum_planes: Frustum::new(clip_from_camera_relative).planes(),
+        culling_position: culling.position.extend(0.0).to_array(),
+        frustum_planes: Frustum::new(culling.clip_from_viewpoint_relative).planes(),
+        screen_right: screen.right_and_scale(),
+        screen_down: screen.down_and_scale(),
+        view_forward: screen.forward_and_near(),
         direction_to_sun: lighting
             .direction_to_sun
             .normalize_or_zero()
@@ -1403,8 +1669,12 @@ fn frame_uniforms(frame: &Frame<'_>, clip_from_camera_relative: Mat4) -> FrameUn
         ambient_radiance: lighting.ambient_radiance.extend(0.0).to_array(),
         view_mode: frame.view.mode(),
         counts_culling: u32::from(frame.counts_culling),
+        depth_width: culling.depth_size.width,
+        depth_height: culling.depth_size.height,
+        pyramid_level_count: culling.depth_size.pyramid_level_count(),
         padding_0: 0,
         padding_1: 0,
+        padding_2: 0,
     }
 }
 
@@ -1447,6 +1717,20 @@ mod tests {
             overlay: None,
             view: DebugView::Clusters,
             counts_culling: true,
+            freezes_culling: false,
+        }
+    }
+
+    const EXTENT: vk::Extent2D = vk::Extent2D {
+        width: 800,
+        height: 800,
+    };
+
+    fn culling_from(camera: &Camera) -> CullingView {
+        CullingView {
+            position: camera.position,
+            clip_from_viewpoint_relative: clip_from_camera_relative(camera, EXTENT),
+            depth_size: grid_size(EXTENT),
         }
     }
 
@@ -1458,11 +1742,12 @@ mod tests {
             forward: WORLD_FORWARD,
             vertical_fov: 1.0,
         };
-        let extent = vk::Extent2D {
-            width: 800,
-            height: 800,
-        };
-        let uniforms = frame_uniforms(&frame(camera), clip_from_camera_relative(&camera, extent));
+        let uniforms = frame_uniforms(
+            &frame(camera),
+            clip_from_camera_relative(&camera, EXTENT),
+            &culling_from(&camera),
+        );
+        assert_eq!(uniforms.culling_position[..3], far_away.to_array());
         assert_eq!(uniforms.camera_position[..3], far_away.to_array());
         // A point ten metres ahead of the camera, once the camera is
         // subtracted, lands in the middle of the screen ten metres deep.
@@ -1485,13 +1770,54 @@ mod tests {
             forward: WORLD_FORWARD,
             vertical_fov: 1.0,
         };
-        let uniforms = frame_uniforms(&frame(camera), Mat4::IDENTITY);
+        let uniforms = frame_uniforms(&frame(camera), Mat4::IDENTITY, &culling_from(&camera));
         assert_eq!(uniforms.view_mode, VIEW_CLUSTERS);
         assert_eq!(uniforms.counts_culling, 1);
         // The sun direction reaches the shader normalised.
         assert!((uniforms.direction_to_sun[2] - 1.0).abs() < TOLERANCE);
         let modes = DebugView::ALL.map(DebugView::mode);
         assert_eq!(modes, [VIEW_NORMAL, VIEW_CLUSTERS, VIEW_OBJECTS]);
+    }
+
+    #[test]
+    fn frozen_culling_judges_from_where_it_was_frozen_while_the_camera_draws() {
+        let frozen_at = Camera {
+            position: Vec3::new(10.0, 20.0, 2.0),
+            forward: WORLD_FORWARD,
+            vertical_fov: 1.0,
+        };
+        let flying = Camera {
+            position: Vec3::new(-40.0, 5.0, 30.0),
+            forward: Vec3::X,
+            vertical_fov: 1.0,
+        };
+        let drawn_through = clip_from_camera_relative(&flying, EXTENT);
+        let uniforms = frame_uniforms(&frame(flying), drawn_through, &culling_from(&frozen_at));
+        // The scene is drawn from the flying camera.
+        assert_eq!(uniforms.camera_position[..3], flying.position.to_array());
+        let ahead_of_flying = Mat4::from_cols_array(&uniforms.clip_from_camera_relative)
+            * Vec4::new(5.0, 0.0, 0.0, 1.0);
+        assert!((ahead_of_flying.x / ahead_of_flying.w).abs() < TOLERANCE);
+        assert!((ahead_of_flying.w - 5.0).abs() < TOLERANCE);
+        // What is worth drawing is judged from where the view was frozen:
+        // a point ahead of that viewpoint is inside its planes, and it is
+        // the direction the depths of the pyramid are measured along.
+        assert_eq!(
+            uniforms.culling_position[..3],
+            frozen_at.position.to_array()
+        );
+        let ahead = WORLD_FORWARD * 10.0;
+        for plane in uniforms.frustum_planes {
+            assert!(Vec4::from_array(plane).dot(ahead.extend(1.0)) > 0.0);
+        }
+        let forward = Vec4::from_array(uniforms.view_forward);
+        assert!(forward.truncate().abs_diff_eq(WORLD_FORWARD, TOLERANCE));
+        assert!((forward.w - NEAR_PLANE).abs() < TOLERANCE);
+        assert_eq!((uniforms.depth_width, uniforms.depth_height), (800, 800));
+        assert_eq!(
+            uniforms.pyramid_level_count,
+            grid_size(EXTENT).pyramid_level_count()
+        );
     }
 
     #[test]

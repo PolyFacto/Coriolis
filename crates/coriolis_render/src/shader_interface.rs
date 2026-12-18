@@ -20,6 +20,13 @@ shader_interface! {
         /// bottom, top and near. The far plane is at infinity.
         FRUSTUM_PLANE_COUNT = 5;
 
+        /// Number of halvings between the depth buffer and the first level
+        /// of the pyramid of depths: that level is half its size.
+        PYRAMID_BASE_SHIFT = 1;
+        /// Number of pixels added on each side of the rectangle a ball
+        /// covers on screen, against rounding.
+        RECTANGLE_MARGIN = 1;
+
         /// View mode: the scene as it is.
         VIEW_NORMAL = 0;
         /// View mode: each cluster in a colour of its own.
@@ -33,6 +40,13 @@ shader_interface! {
         /// Flag of the first run of an instance.
         RUN_STARTS_INSTANCE = 1;
 
+        /// Flag of a draw call of the early pass: it draws what is
+        /// remembered as visible and judges nothing on what hides it.
+        DRAW_IS_EARLY = 1;
+        /// Flag of a draw call whose batch remembers, run by run, which
+        /// clusters were visible in the previous frame.
+        DRAW_REMEMBERS = 2;
+
         /// Counter of the instances left after culling.
         COUNTER_OBJECTS_LEFT = 0;
         /// Counter of the clusters culled because out of view.
@@ -43,8 +57,10 @@ shader_interface! {
         COUNTER_CLUSTERS_DRAWN = 3;
         /// Counter of the triangles of the clusters drawn.
         COUNTER_TRIANGLES_DRAWN = 4;
+        /// Counter of the clusters culled because hidden behind something.
+        COUNTER_CLUSTERS_HIDDEN = 5;
         /// Number of counters.
-        COUNTER_COUNT = 5;
+        COUNTER_COUNT = 6;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -52,6 +68,8 @@ shader_interface! {
         FRAME_UNIFORMS_BINDING = 0;
         /// Binding of the counters the shaders add to.
         COUNTERS_BINDING = 1;
+        /// Binding of the pyramid of depths.
+        PYRAMID_BINDING = 2;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -74,6 +92,17 @@ shader_interface! {
         INSTANCES_BINDING = 0;
         /// Binding of the runs of clusters of the batch.
         RUNS_BINDING = 1;
+        /// Binding of what the batch remembers: one word per run, one bit
+        /// per cluster of the run, set when the cluster was visible.
+        VISIBILITY_BINDING = 2;
+
+        /// Binding of the level a level of the pyramid is built from.
+        PYRAMID_SOURCE_BINDING = 0;
+        /// Binding of the level being built.
+        PYRAMID_TARGET_BINDING = 1;
+        /// Number of texels along each side of the square one group of the
+        /// shader that builds the pyramid writes.
+        PYRAMID_GROUP_SIDE = 8;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -82,10 +111,22 @@ shader_interface! {
         clip_from_camera_relative: float4x4,
         /// Where the camera is in the world.
         camera_position: float4,
-        /// The planes that bound what the camera sees, relative to the
-        /// camera: a point is inside when its dot product with the first
-        /// three values, plus the fourth, is positive.
+        /// Where the viewpoint that culling judges from is in the world:
+        /// the camera, unless the culling is frozen.
+        culling_position: float4,
+        /// The planes that bound what that viewpoint sees, relative to it:
+        /// a point is inside when its dot product with the first three
+        /// values, plus the fourth, is positive.
         frustum_planes: [float4; 5],
+        /// Unit vector towards the right of the screen of that viewpoint,
+        /// then what a distance to the right divided by the distance ahead
+        /// is multiplied by to give a normalised screen coordinate.
+        screen_right: float4,
+        /// The same towards the bottom of the screen.
+        screen_down: float4,
+        /// Unit vector that viewpoint looks along, then the distance of
+        /// its near plane.
+        view_forward: float4,
         /// Unit vector from any surface towards the sun.
         direction_to_sun: float4,
         /// Light received by a surface that faces the sun.
@@ -96,10 +137,18 @@ shader_interface! {
         view_mode: uint,
         /// Whether the shaders add to the counters; zero when they do not.
         counts_culling: uint,
+        /// Width of the depth buffer the pyramid of depths was built from.
+        depth_width: uint,
+        /// Height of that depth buffer.
+        depth_height: uint,
+        /// Number of levels of the pyramid of depths.
+        pyramid_level_count: uint,
         /// Unused.
         padding_0: uint,
         /// Unused.
         padding_1: uint,
+        /// Unused.
+        padding_2: uint,
     }
 
     /// One vertex of a mesh.
@@ -177,5 +226,15 @@ shader_interface! {
         /// What tells the instances of this batch from those of the others
         /// when each is given a colour of its own.
         color_offset: uint,
+        /// Flags of the call.
+        flags: uint,
+    }
+
+    /// Values of the building of one level of the pyramid of depths.
+    struct PyramidConstants {
+        /// Width of the level it is built from.
+        source_width: uint,
+        /// Height of that level.
+        source_height: uint,
     }
 }

@@ -24,6 +24,12 @@ pub(crate) struct LayoutChange {
     pub(crate) destination_stage: vk::PipelineStageFlags,
 }
 
+/// Pipeline stages that read or write the depth buffer.
+pub(crate) const DEPTH_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS.as_raw(),
+);
+
 /// Fresh image about to receive copied data.
 const PREPARE_FOR_COPY: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,

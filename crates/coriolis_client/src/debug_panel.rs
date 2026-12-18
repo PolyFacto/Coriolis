@@ -452,15 +452,6 @@ fn milliseconds(duration: Duration) -> f32 {
     duration.as_secs_f32() * MILLISECONDS_PER_SECOND
 }
 
-/// How the panel names a way of drawing the scene.
-fn view_name(view: DebugView) -> &'static str {
-    match view {
-        DebugView::Normal => "normal",
-        DebugView::Clusters => "clusters",
-        DebugView::Objects => "objects",
-    }
-}
-
 #[expect(
     clippy::cast_precision_loss,
     reason = "amounts of graphics memory stay far below what an f64 holds exactly"
@@ -496,10 +487,11 @@ fn figures_text(frame: &FrameFigures) -> Vec<String> {
             frame.objects, culling.objects_left
         ),
         format!(
-            "Clusters: {} in the scene, {} out of view, {} facing away, {} drawn",
+            "Clusters: {} in the scene, {} out of view, {} facing away, {} hidden, {} drawn",
             frame.clusters,
             culling.clusters_out_of_view,
             culling.clusters_facing_away,
+            culling.clusters_hidden,
             culling.clusters_drawn
         ),
         format!(
@@ -516,7 +508,7 @@ fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut 
     ui.horizontal(|ui| {
         ui.label("Scene drawn as:");
         for candidate in DebugView::ALL {
-            ui.radio_value(view, candidate, view_name(candidate));
+            ui.radio_value(view, candidate, candidate.name());
         }
     });
     let Some(figures) = figures else {
@@ -592,6 +584,7 @@ pub(crate) fn show(
             ui.label("F4: ghosts of what the server last said (own one: free camera),");
             ui.label("    and what it judged of your rounds: their path, the targets hit");
             ui.label("F5: record what is seen as a flight, on foot or flying; F5 again writes it");
+            ui.label("F6: freeze the culling, then fly away with F1 to see what was left out");
             ui.label("W A S D (Z Q S D on AZERTY): move");
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");
@@ -665,14 +658,16 @@ mod tests {
             objects_left: 900,
             clusters_out_of_view: 150_000,
             clusters_facing_away: 10_000,
-            clusters_drawn: 20_000,
+            clusters_hidden: 12_000,
+            clusters_drawn: 8000,
             triangles_drawn: 1_500_000,
         });
         assert_eq!(
             figures_text(&frame),
             [
                 "Objects: 5078 in the scene, 900 left after culling",
-                "Clusters: 180000 in the scene, 150000 out of view, 10000 facing away, 20000 drawn",
+                "Clusters: 180000 in the scene, 150000 out of view, 10000 facing away, \
+                 12000 hidden, 8000 drawn",
                 "Triangles: 13670004 in the scene, 1500000 drawn",
                 "Draw calls: 2",
             ]
@@ -686,8 +681,6 @@ mod tests {
             memory,
             "Video memory: 64 MiB used by the engine, 11000 MiB offered by the card"
         );
-        let names = DebugView::ALL.map(view_name);
-        assert_eq!(names, ["normal", "clusters", "objects"]);
     }
 
     #[test]

@@ -508,3 +508,23 @@ Reason: decided by the owner on the preparation's recommendation. Occlusion is t
 
 Step 5b is built in one branch: occlusion, the freeze, the figures and the reports. That it leaves out nothing visible is proven on the owner's PC, by capturing six fixed views before and after and comparing them pixel by pixel. The reference images drawn by CI are postponed and planned again with the owner before step 7 or step 8. This replaces "Step 5b is built in two branches" and puts off, without undoing them, "CI on Linux is the reference for reference images" and "Six reference views at 1280 by 720, with a small tolerance"; `png` stays approved and unused until then.
 Reason: decided by the owner on the assistant's recommendation, when the first branch started and the owner asked what the images were for. A whole branch of infrastructure came before anything visible or measurable in game, while the same proof can be had at once on the owner's PC. Accepted cost: until the reference images exist, nothing automatic watches the picture between steps. Learnt before stopping: the software Vulkan device of GitHub's Linux machines (Mesa 26.2.4) offers everything the renderer requires, mesh shaders included; nothing was drawn with it.
+
+## 2026-12-18 — What the scene remembers is one bit per cluster; moving objects are not remembered
+
+The renderer keeps, in graphics memory, one bit per cluster of the scene: whether the latest frame found it visible. The early pass draws those; the late pass judges everything, draws the rest and writes the bits again. Moving objects have no memory: they are all judged by the late pass.
+Reason: decided while coding step 5b. Runs of 32 clusters make a bit per cluster one word per run, written by the one task shader that judges it. Moving objects are rebuilt every frame and are few (at most 1,024); judging them against the depth of the scene hides them correctly without remembering anything.
+
+## 2026-12-18 — The pyramid of depths starts at half the size of the image
+
+The first level of the pyramid is half the depth buffer, each next one half of the one before, each texel keeping the farthest depth it covers. A sphere is read in the level where its rectangle on screen fits in two texels by two.
+Reason: decided while coding step 5b. A full-size first level would only serve spheres one or two pixels wide and would quadruple the memory (3.4 MiB at 1920 by 1080 as built). The rules are written once more on the CPU in `coriolis_render::occlusion`, apart from the rules of step 5a in `culling`, so that they are tested without a card.
+
+## 2026-12-18 — A frozen frame is one pass against the frozen pyramid
+
+While the culling is frozen, a frame has no early pass, builds no pyramid and remembers nothing: one pass judges everything from the frozen viewpoint against the pyramid of the last frame before the freeze. A replay ignores the freeze.
+Reason: decided while coding step 5b. The frozen picture is then exactly what the last live frame judged worth drawing, whatever the camera does afterwards, and the measured path of a replay cannot be altered by a key.
+
+## 2026-12-18 — A flight file may name its view mode
+
+A flight file has an optional `view` field (`"normal"`, `"clusters"`, `"objects"`); a recorded flight never writes it.
+Reason: added while coding step 5b, a departure from its plan reported to the owner: the sixth fixed view is the overview with coloured clusters, and a replay was the only way to capture a view without a hand on the keyboard.

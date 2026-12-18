@@ -30,7 +30,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::arguments::ServerChoice;
-use crate::debug_draw::capsule_lines;
+use crate::debug_draw::{ViewPyramid, capsule_lines, view_pyramid_lines};
 use crate::debug_panel::{
     self, ConnectionInfo, DataFile, DrawnFigures, FrameStats, NetcodeInfo, PanelInfo, ServerValues,
     ShootingInfo,
@@ -79,6 +79,14 @@ const CONFIRMED_GHOST_COLOR: Vec3 = Vec3::new(1.0, 0.2, 0.9);
 /// Colour of the ghosts that show the newest state received for each of the
 /// other players, without smoothing: a bright yellow.
 const RECEIVED_GHOST_COLOR: Vec3 = Vec3::new(1.0, 0.95, 0.2);
+
+/// Colour of the pyramid that shows where the culling was frozen from, an
+/// orange nothing else is drawn in.
+const FROZEN_VIEW_COLOR: Vec3 = Vec3::new(1.0, 0.55, 0.1);
+
+/// Length of that pyramid, in metres: long enough to be found from above
+/// the district.
+const FROZEN_VIEW_LENGTH: f32 = 25.0;
 
 /// Colour of the lines that show the rounds in flight, a pale yellow.
 const TRACER_COLOR: Vec3 = Vec3::new(1.0, 0.95, 0.6);
@@ -342,6 +350,11 @@ struct Session {
     camera: FreeCamera,
     /// Where the latest frame was drawn from.
     camera_position: Vec3,
+    /// Where the latest frame looked.
+    camera_view: ViewAngles,
+    /// What the scene was seen through when the culling was frozen, while
+    /// it is.
+    frozen_view: Option<ViewPyramid>,
     view_mode: ViewMode,
     input: InputState,
     /// Who has the mouse, the view or the cursor.
@@ -437,11 +450,13 @@ impl Session {
             flight_note: None,
             settings,
             camera: FreeCamera::new(waiting_eye, game.view()),
+            camera_view: game.view(),
             game,
             server_name: link.name,
             internal_server: link.internal,
             waiting_eye,
             camera_position: waiting_eye,
+            frozen_view: None,
             view_mode: ViewMode::Character,
             input: InputState::default(),
             look: LookControl::default(),
@@ -502,6 +517,7 @@ impl Session {
                             KeyCode::F3 => self.toggle_simulator(),
                             KeyCode::F4 => self.shows_ghosts = !self.shows_ghosts,
                             KeyCode::F5 => self.toggle_flight_recording(),
+                            KeyCode::F6 => self.toggle_frozen_culling(),
                             _ => {}
                         }
                     }
@@ -569,6 +585,24 @@ impl Session {
         };
         self.input.forget_presses();
         self.input.set_trigger(false);
+    }
+
+    /// Freezes the culling at what the latest frame saw, or brings
+    /// everything back: while frozen, the renderer keeps drawing what was
+    /// worth drawing from there, wherever the camera goes.
+    fn toggle_frozen_culling(&mut self) {
+        let size = surface_size(self.window.inner_size());
+        self.frozen_view = match self.frozen_view {
+            // A minimised window shows nothing to freeze.
+            Some(_) => None,
+            None if size.height == 0 => None,
+            None => Some(ViewPyramid {
+                eye: self.camera_position,
+                view: self.camera_view,
+                vertical_fov: VERTICAL_FOV,
+                aspect_ratio: size.aspect_ratio(),
+            }),
+        };
     }
 
     /// Starts recording what is seen, through the eyes of the character or
@@ -917,7 +951,12 @@ impl Session {
     /// graphics card, so that the report says what was culled.
     fn draw_replayed(&mut self, view: FlightSample) -> Result<(), ClientError> {
         self.camera_position = view.position;
+        let drawn_as = self
+            .replay
+            .as_ref()
+            .map_or(DebugView::Normal, |run| run.replay.flight().view());
         let figures = self.renderer.draw(Frame {
+            view: drawn_as,
             counts_culling: true,
             ..frame_of(&self.moving, view.position, view.view, &[], None)
         })?;
@@ -999,8 +1038,16 @@ impl Session {
                 },
             );
         }
-        let lines = self.debug_lines(drawn.map(|drawn| drawn.bottom));
+        let mut lines = self.debug_lines(drawn.map(|drawn| drawn.bottom));
+        if let Some(frozen_view) = &self.frozen_view {
+            lines.extend(view_pyramid_lines(
+                frozen_view,
+                FROZEN_VIEW_LENGTH,
+                FROZEN_VIEW_COLOR,
+            ));
+        }
         self.camera_position = camera_position;
+        self.camera_view = view;
         let hud = (self.view_mode == ViewMode::Character && drawn.is_some()).then(|| self.hud(now));
 
         let data_status = self
@@ -1021,6 +1068,9 @@ impl Session {
             if let Some(connection_notice) = &connection_notice {
                 notice::show(ui, connection_notice);
             }
+            if self.frozen_view.is_some() {
+                hud::show_frozen_culling(ui);
+            }
         });
         self.overlay_input
             .handle_platform_output(&self.window, overlay_output.platform_output);
@@ -1035,6 +1085,7 @@ impl Session {
             view: debug_view,
             // The figures shown are those the panel asked for a frame ago.
             counts_culling: self.panel_is_open,
+            freezes_culling: self.frozen_view.is_some(),
             ..frame_of(&self.moving, camera_position, view, &lines, Some(overlay))
         })?;
         self.figures = if panel_is_open {
@@ -1073,6 +1124,7 @@ fn frame_of<'a>(
         overlay,
         view: DebugView::Normal,
         counts_culling: false,
+        freezes_culling: false,
     }
 }
 

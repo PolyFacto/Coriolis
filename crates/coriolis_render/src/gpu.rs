@@ -504,9 +504,10 @@ fn evaluate_physical_device(
     let has_swapchain = extensions
         .iter()
         .any(|extension| name_matches(extension.extension_name_as_c_str(), swapchain::NAME));
-    let has_depth = depth_format
-        .optimal_tiling_features
-        .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+    // Shaders read the depth buffer to build the pyramid of depths.
+    let has_depth = depth_format.optimal_tiling_features.contains(
+        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+    );
     let has_textures = texture_format.optimal_tiling_features.contains(
         vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
             | vk::FormatFeatureFlags::BLIT_SRC

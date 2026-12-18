@@ -2,9 +2,17 @@
 // sun and a constant ambient light.
 //
 // One task shader judges a run of clusters of one instance: the instance,
-// then each cluster, is left out when it is out of view, and a cluster also
-// when it faces away. One mesh shader draws each cluster that is left. The
-// rules are those of `culling.rs`, where they are tested.
+// then each cluster, is left out when it is out of view or hidden behind
+// something else, and a cluster also when it faces away. One mesh shader
+// draws each cluster that is left. The rules are those of `culling.rs` and
+// `occlusion.rs`, where they are tested.
+//
+// A frame draws in two passes. The early pass draws the clusters remembered
+// as visible in the previous frame. A pyramid of depths is built from the
+// depth buffer it leaves. The late pass judges everything against that
+// pyramid, draws what is visible and was not drawn yet, and remembers what
+// is visible for the next frame. Nothing visible is ever left out: what
+// comes into sight is drawn by the late pass of the same frame.
 //
 // Matrices are stored column-major and multiply column vectors, as in the
 // engine's math library. Positions are made relative to the camera before
@@ -15,6 +23,7 @@
 
 [[vk::binding(FRAME_UNIFORMS_BINDING, FRAME_SET)]] ConstantBuffer<FrameUniforms> frame;
 [[vk::binding(COUNTERS_BINDING, FRAME_SET)]] RWStructuredBuffer<uint> counters;
+[[vk::binding(PYRAMID_BINDING, FRAME_SET)]] Texture2D<float> pyramid;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(CLUSTER_VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<uint> cluster_vertices;
@@ -24,6 +33,7 @@
 
 [[vk::binding(INSTANCES_BINDING, BATCH_SET)]] StructuredBuffer<InstanceRecord> instances;
 [[vk::binding(RUNS_BINDING, BATCH_SET)]] StructuredBuffer<RunRecord> runs;
+[[vk::binding(VISIBILITY_BINDING, BATCH_SET)]] RWStructuredBuffer<uint> visibility;
 
 [[vk::push_constant]] ConstantBuffer<DrawConstants> draw;
 
@@ -59,8 +69,68 @@ float3 to_camera_relative(InstanceRecord instance, float3 local)
     return origin + to_world_axes(instance, local);
 }
 
-// Whether a ball, placed relative to the camera, is wholly outside what the
-// camera sees.
+// Takes a position from the mesh's own space to the axes of the world,
+// relative to the viewpoint culling judges from.
+float3 to_viewpoint_relative(InstanceRecord instance, float3 local)
+{
+    float3 origin = instance.translation_scale.xyz - frame.culling_position.xyz;
+    return origin + to_world_axes(instance, local);
+}
+
+// What takes a normalised screen coordinate, from -1 to 1, to a share of
+// the screen, from 0 to 1: a scale, then an offset.
+static const float2 NDC_TO_SHARE = float2(0.5, 0.5);
+
+// The farthest depth one texel of a level of the pyramid holds.
+float farthest_depth(uint2 texel, uint level)
+{
+    return pyramid.Load(int3(texel, level));
+}
+
+// Whether a ball, placed relative to the viewpoint, is hidden behind what
+// the depth buffer the pyramid was built from holds: its nearest point is
+// farther than the farthest depth of the texels it may cover.
+bool sphere_is_hidden(float3 center, float radius)
+{
+    float ahead = dot(frame.view_forward.xyz, center);
+    float near = frame.view_forward.w;
+    // A ball that reaches the near plane may cover anything.
+    if (ahead - radius <= near)
+    {
+        return false;
+    }
+    // Seen from above, the ball is a disc and the viewpoint a point: the two
+    // lines from the viewpoint that touch the disc bound it sideways. The
+    // same holds seen from the side.
+    float2 along = float2(dot(frame.screen_right.xyz, center), dot(frame.screen_down.xyz, center));
+    float2 scale = float2(frame.screen_right.w, frame.screen_down.w);
+    float reach = ahead * ahead - radius * radius;
+    float2 root = radius * sqrt(along * along + reach);
+    float2 size = float2(frame.depth_width, frame.depth_height);
+    float2 last_pixel = size - 1.0;
+    float2 low = (along * ahead - root) / reach * scale * NDC_TO_SHARE.x + NDC_TO_SHARE.y;
+    float2 high = (along * ahead + root) / reach * scale * NDC_TO_SHARE.x + NDC_TO_SHARE.y;
+    uint2 first = uint2(clamp(floor(low * size) - float(RECTANGLE_MARGIN), 0.0, last_pixel));
+    uint2 last = uint2(clamp(floor(high * size) + float(RECTANGLE_MARGIN), 0.0, last_pixel));
+
+    // The finest level whose texels are at least as wide as the rectangle:
+    // the rectangle then lies within two texels by two.
+    uint extent = max(last.x - first.x, last.y - first.y);
+    uint halvings = extent <= 1 ? 0 : firstbithigh(extent - 1) + 1;
+    uint level = min(max(halvings, PYRAMID_BASE_SHIFT) - PYRAMID_BASE_SHIFT, frame.pyramid_level_count - 1);
+    uint shift = level + PYRAMID_BASE_SHIFT;
+    // Pixels beyond the last texel belong to it: an odd side leaves some.
+    uint2 last_texel = max(uint2(frame.depth_width, frame.depth_height) >> shift, 1) - 1;
+    uint2 from = min(first >> shift, last_texel);
+    uint2 to = min(last >> shift, last_texel);
+    float farthest = min(
+        min(farthest_depth(from, level), farthest_depth(uint2(to.x, from.y), level)),
+        min(farthest_depth(uint2(from.x, to.y), level), farthest_depth(to, level)));
+    return near / (ahead - radius) < farthest;
+}
+
+// Whether a ball, placed relative to the viewpoint, is wholly outside what
+// the viewpoint sees.
 bool sphere_is_out_of_view(float3 center, float radius)
 {
     for (uint plane = 0; plane < FRUSTUM_PLANE_COUNT; plane++)
@@ -85,59 +155,113 @@ bool cone_faces_away(float3 apex, float3 axis, float cutoff)
 [numthreads(1, 1, 1)]
 void task_main(uint3 group : SV_GroupID)
 {
-    RunRecord run = runs[draw.first_run + group.x];
+    uint run_place = draw.first_run + group.x;
+    RunRecord run = runs[run_place];
     InstanceRecord instance = instances[run.instance];
     float scale = instance.translation_scale.w;
+    bool is_early = (draw.flags & DRAW_IS_EARLY) != 0;
+    bool remembers = (draw.flags & DRAW_REMEMBERS) != 0;
+    // One bit per cluster of the run: set when it was visible last frame.
+    uint remembered = remembers ? visibility[run_place] : 0;
 
     RunPayload payload;
     payload.instance = run.instance;
+    // Number of clusters this pass hands to the mesh shaders.
+    uint handed = 0;
+    // The bits of the clusters found visible by this pass.
+    uint visible = 0;
     uint drawn = 0;
     uint out_of_view = 0;
     uint facing_away = 0;
+    uint hidden = 0;
     uint triangles = 0;
     uint objects_left = 0;
 
-    float3 instance_center = to_camera_relative(instance, instance.bounds.xyz);
-    if (sphere_is_out_of_view(instance_center, instance.bounds.w * scale))
+    float3 instance_center = to_viewpoint_relative(instance, instance.bounds.xyz);
+    float instance_radius = instance.bounds.w * scale;
+    if (sphere_is_out_of_view(instance_center, instance_radius))
     {
         out_of_view = run.cluster_count;
     }
     else
     {
-        objects_left = run.flags & RUN_STARTS_INSTANCE;
+        // The early pass judges nothing on what hides it: the pyramid is
+        // built from what it draws.
+        bool instance_is_hidden = !is_early && sphere_is_hidden(instance_center, instance_radius);
+        if (!instance_is_hidden)
+        {
+            objects_left = run.flags & RUN_STARTS_INSTANCE;
+        }
         bool judges_facing = (instance.flags & INSTANCE_IS_STRETCHED) == 0;
         for (uint place = 0; place < run.cluster_count; place++)
         {
+            uint bit = 1u << place;
+            bool was_remembered = (remembered & bit) != 0;
+            // The early pass only draws what is remembered, and of a hidden
+            // instance only what the early pass drew counts as drawn.
+            if ((is_early || instance_is_hidden) && !was_remembered)
+            {
+                hidden++;
+                continue;
+            }
             uint cluster_place = run.first_cluster + place;
             ClusterRecord cluster = clusters[cluster_place];
-            float3 center = to_camera_relative(instance, cluster.bounds.xyz);
-            if (sphere_is_out_of_view(center, cluster.bounds.w * scale))
+            float3 center = to_viewpoint_relative(instance, cluster.bounds.xyz);
+            float radius = cluster.bounds.w * scale;
+            if (sphere_is_out_of_view(center, radius))
             {
                 out_of_view++;
                 continue;
             }
-            float3 apex = to_camera_relative(instance, cluster.cone_apex_cutoff.xyz);
+            float3 apex = to_viewpoint_relative(instance, cluster.cone_apex_cutoff.xyz);
             float3 axis = normalize(to_world_axes(instance, cluster.cone_axis.xyz));
             if (judges_facing && cone_faces_away(apex, axis, cluster.cone_apex_cutoff.w))
             {
                 facing_away++;
                 continue;
             }
-            payload.clusters[drawn] = cluster_place;
-            drawn++;
-            triangles += cluster.triangle_count;
+            // A remembered cluster that reaches this point was drawn by the
+            // early pass, which applied the same two rules.
+            bool is_visible = is_early || (!instance_is_hidden && !sphere_is_hidden(center, radius));
+            if (is_visible)
+            {
+                visible |= bit;
+            }
+            if (is_early || (is_visible && !was_remembered))
+            {
+                payload.clusters[handed] = cluster_place;
+                handed++;
+            }
+            if (is_visible || was_remembered)
+            {
+                drawn++;
+                triangles += cluster.triangle_count;
+            }
+            else
+            {
+                hidden++;
+            }
         }
     }
 
-    if (frame.counts_culling != 0)
+    // The late pass speaks for the whole frame: it remembers and it counts.
+    if (!is_early)
     {
-        InterlockedAdd(counters[COUNTER_OBJECTS_LEFT], objects_left);
-        InterlockedAdd(counters[COUNTER_CLUSTERS_OUT_OF_VIEW], out_of_view);
-        InterlockedAdd(counters[COUNTER_CLUSTERS_FACING_AWAY], facing_away);
-        InterlockedAdd(counters[COUNTER_CLUSTERS_DRAWN], drawn);
-        InterlockedAdd(counters[COUNTER_TRIANGLES_DRAWN], triangles);
+        if (remembers)
+        {
+            visibility[run_place] = visible;
+        }
+        if (frame.counts_culling != 0)
+        {
+            InterlockedAdd(counters[COUNTER_OBJECTS_LEFT], objects_left);
+            InterlockedAdd(counters[COUNTER_CLUSTERS_OUT_OF_VIEW], out_of_view);
+            InterlockedAdd(counters[COUNTER_CLUSTERS_FACING_AWAY], facing_away);
+            InterlockedAdd(counters[COUNTER_CLUSTERS_HIDDEN], hidden);
+            InterlockedAdd(counters[COUNTER_CLUSTERS_DRAWN], drawn);
+            InterlockedAdd(counters[COUNTER_TRIANGLES_DRAWN], triangles);
+        }
     }
-    DispatchMesh(drawn, 1, 1, payload);
+    DispatchMesh(handed, 1, 1, payload);
 }
 
 struct VertexOutput
