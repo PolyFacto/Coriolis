@@ -7,6 +7,7 @@ Coriolis is a custom game engine written in Rust, built for a first-person PvP/P
 - This repository holds the engine, its editor, and sample scenes that exercise each engine system.
 - It never holds gameplay specific to the game (weapons, health, inventory, quests, loot, maps). That lives in a separate, private repository that depends on the engine.
 - Sample scenes should look like real slices of the target game (a long firing range, a multi-storey building) so the engine does not drift into generality.
+- From step 6a, `content/` holds the engine's sample assets as exported from Blender, their settings and the maps of the sample scenes; real game assets live in the game's repository. `imported/` is the cache of converted assets and any folder named `local` under `content/` is for private models: git ignores both.
 - The repository is public: never commit purchased assets (sounds, fonts), proprietary binaries (DLSS, XeSS), or anything from `design/`.
 
 ## Language
