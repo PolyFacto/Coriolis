@@ -358,3 +358,38 @@ Reason: decided by the owner. A cheat that removes recoil on the client changes 
 
 The ceiling of lag compensation in `data/server.ron` is 0.2 s, to be adjusted after playing. This replaces the 0.35 s of the entry above.
 Reason: decided by the owner, who found 0.35 s high: it is the longest a player can be hit after reaching cover, 2.3 m at a sprint. 0.2 s is the default of the Counter-Strike servers and was the ceiling of Valorant before it went down to 0.14 s. Known cost: with the present display delay and reserve of intents, 0.2 s covers a ping of about 50 ms, so at 150 ms a shooter has to lead by about 0.1 s and the promise of the normal tier does not hold for shots; the panel and the counters report it. Tightening those two margins on a good connection, already recorded as the next objective, is what brings the two together. The agreement tests of the normal tier keep running with a ceiling of 0.35 s, and one test covers a shot cut at 0.2 s.
+
+## 2026-12-18 — Rendering comes next, as phase 2
+
+After phase 1 the renderer is rebuilt before anything else, in steps 5a to 9 of `docs/roadmap.md`, run one after the other up to an imported, lit and shadowed environment. Asset import arrives right after the foundations, in a minimal form, so that levels of detail and materials are judged on the owner's models; surface types arrive with it, and penetration and ricochets right behind. Material, light and shadows come before continuous detail.
+Reason: decided by the owner, who preferred the large foundation work to a short gameplay step. Import alone felt premature while the step 1 renderer, which draws one mesh per call, is to be replaced. The owner is a 3D artist: a picture that can be judged matters more than finishing geometry first, and the cluster hierarchy was already to wait for real environments to measure it.
+
+## 2026-12-18 — Hardware ray tracing is required
+
+The engine requires a graphics card with hardware ray tracing and has a single lighting path. Lighting is kept isolated so that a mode without it stays possible; adding one is reconsidered with the figures of the beta.
+Reason: decided by the owner after seeing the figures. In the Steam survey of November 2026 about 69 % of players have a discrete card with ray tracing, about 18 % a card without (GTX 1000 and 1600 series and older, RX 5000 and older, Intel integrated graphics), about 4 % AMD integrated graphics, and 8.5 % are not detailed. Most of the cards without it are already below the performance target (a GTX 1650 or 1060 has about a third of an RTX 3060); what the requirement alone excludes is the old high end (GTX 1070 to 1080 Ti, RX 5700 XT), a share that shrinks before release. Two paths would double the lighting code nobody reviews and give players different pictures in dark interiors, which is a fairness problem. Indirect light that follows holes shot in walls is far simpler with it.
+
+## 2026-12-18 — Minimum of 8 GB of video memory and an SSD
+
+Textures and meshes are loaded on demand to fit in 8 GB of video memory, from an SSD.
+Reason: decided by the owner. 8 GB is what the Radeon RX 6600 of the target class has; 6 GB would constrain every map and 12 GB would exclude most mid-range cards. Loading during a raid with a single loading screen assumes a fast disk.
+
+## 2026-12-18 — Continuous detail stops at the cluster hierarchy
+
+Scenery is authored mid-poly and continuous detail is a hierarchy of clusters drawn through the GPU's ordinary rasteriser, without a special path for pixel-sized triangles. Levels of detail are always generated, never hand-made, and chosen by their error on screen. This makes the rendering entry on cluster-based geometry precise; it does not change it.
+Reason: decided by the owner. Raw sculpts would need the special path, far more disk and memory, and several more steps at a high technical risk, for a gain the owner's mid-poly models do not need.
+
+## 2026-12-18 — Occlusion is automatic; nothing is placed by hand
+
+The GPU finds what is hidden from the depth of the picture. Artists place no rooms or portals.
+Reason: decided by the owner. It costs artists nothing, works indoors and outdoors, and a hole shot in a wall is accounted for by itself, where portals would have to be redone. Portals come back only if measurements on real buildings ask for them.
+
+## 2026-12-18 — What affects visibility is the same for every player
+
+Small distant objects are left out by one rule for everybody, and never characters or what can hide a character; exposure adapts within a limited range that cannot be turned off; fog is identical for all. This extends the rule that competitive settings cannot be turned off.
+Reason: decided by the owner. A quality setting that removes cover or brightens a dark corner is an advantage for whoever lowers it.
+
+## 2026-12-18 — Reference images and a replayed flight guard the renderer
+
+Fixed views of the sample scenes are compared with validated images on every change, and a recorded camera flight produces a performance report compared from step to step. Performance on target hardware stays an estimate until beta testers measure it.
+Reason: decided by the owner. Nobody reviews the code, so a discreet regression (a shifted shadow, a level of detail chosen too early) would otherwise go unseen for weeks. The owner chose not to buy a reference card and to rely on beta testers.
