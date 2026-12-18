@@ -134,18 +134,30 @@ Built in the second branch of step 5a (2026-12-18), which replaced the step 1 re
 - Second report, `docs/reports/step-5a-district-cluster-renderer.txt`, same flight, card and resolution as the reference: mean 0.49 ms (0.89 before), worst 2.0 ms (2.3), 1.3 ms without the slowest 1 % (1.4), 1 draw call (5,078), 4.7 million triangles drawn on average and 12.2 million at most (13.67 million every frame), 26 MiB (24). On average 1,965 of the 5,078 objects are left after culling; of 170,303 clusters, 104,882 are out of view, 6,401 face away and 59,020 are drawn.
 - The three fixed views drawn by the new renderer were compared with those of the step 1 renderer, pixel by pixel: at most 5 pixels of 2 million differ visibly, on edges.
 
+Decided by the owner on 2026-12-18 while planning step 5b (`docs/plans/step-5b-occlusion-and-reference-images.md`). None of it is built yet.
+
+- Occlusion never leaves an object out: what was visible in the previous frame is drawn first, the rest is tested against the depth just obtained, and what has just come into sight is drawn in the same frame. It judges objects, then clusters, moving objects included.
+- F6 freezes the culling, on foot or from the free camera. The frozen field of view is drawn as a pyramid of lines and a mention on screen says the culling is frozen. What was left out stays absent; there is no ghost view.
+- The figures panel and the flight report gain the clusters culled because hidden.
+- Reference images are drawn by CI on Linux with software Vulkan, without a window, at 1280 by 720, and compared with PNG files committed in the repository. A difference fails a required job, which hands out the reference, the new image and their difference. The owner validates new images, which are always CI's. CI on Windows draws none.
+- Six views: the avenue, the overview, the street and a room of the district, the firing lane of the test ground, and the overview with coloured clusters.
+- A view fails when more than a few pixels differ visibly; the two thresholds are values of a data file.
+- The references are drawn by the renderer of step 5a and validated before occlusion is built, which must leave them unchanged.
+- The district is not made denser for this step. A second flight, entirely on foot, is replayed before and after occlusion beside the first one: `data/flights/district_on_foot.ron`, recorded by the owner on 2026-12-18, 6,189 views, up the avenue, into a street and a building, up to its second storey and through its rooms.
+- The step is built in two branches: reference images, then occlusion and the freeze.
+
 ## Open questions
 
 - The prototype that confirms probe-based indirect light on the target class of card, and how the probes are laid out across interiors and open terrain.
 - Shadow budget: how many lights, flashlights and muzzle flashes cast shadows.
 - Shader variants, and how long preparing them before a raid takes.
-- Whether the district should be made denser now that it is drawn in half a millisecond on the owner's card: the gain of each later step will be hard to read in frame time. The owner's decision; it is a matter of constants.
+- Whether the district should be made denser now that it is drawn in half a millisecond on the owner's card: the gain of each later step will be hard to read in frame time. Not for step 5b, the owner's decision of 2026-12-18; reconsidered at step 6a with the owner's models.
 - The new renderer was run on one card only, a GeForce RTX 4070 Ti. Nothing is known of Radeon or Intel cards, nor of the message a card without mesh shaders gets, which no machine at hand could show.
 - Facing-away culling removes few clusters in the district (6,401 of 170,303 on average): buildings are thin walls seen from both sides and small rounded objects have clusters that face everywhere. Occlusion (step 5b) is where the district will gain.
 - A change of the window's colour format while running (for instance moving to an HDR display) stops the client with an error instead of being handled.
 - Whether automatic occlusion is enough inside real buildings: to be measured once they exist.
 - How the engine is told that an object can hide a character, so that it is never left out at a distance.
-- How the reference images are drawn in CI, which has no graphics card, and whether software Vulkan there can run mesh shaders. To settle in the plan of step 5b.
+- Whether software Vulkan on CI (Mesa's lavapipe, which lists mesh shaders since Mesa 23.2) runs our shaders on GitHub's machines: not tried yet. The first branch of step 5b checks it first; if it does not, the owner decides again who draws the reference images.
 - How mesh shaders perform on Radeon, the RX 6600 being a target card: not measurable without a reference machine, left to beta testers.
 - Library for texture compression: to be approved when import is built.
 - Texture and mesh streaming: mandatory, since 4K textures on a large map exceed mid-range video memory.
