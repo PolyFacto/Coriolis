@@ -160,12 +160,18 @@ Built in the branch of step 5b (2026-12-18), on the cluster renderer of step 5a:
 - Reports, GeForce RTX 4070 Ti, 1920 by 1080, median of three replays. The supplied flight, `docs/reports/step-5b-district-occlusion.txt` against `step-5a-district-cluster-renderer.txt`: mean 0.31 ms (0.49 before), worst 1.5 ms (2.0), 0.90 ms without the slowest 1 % (1.3), 0.77 million triangles drawn on average and 4.6 million at most (4.7 and 12.2), 452 objects left on average (1,965), 54,199 clusters hidden and 10,102 drawn on average (59,020 drawn). The flight on foot, `docs/reports/step-5b-district-on-foot-occlusion.txt` against `step-5b-district-on-foot-before.txt`: mean 0.27 ms (0.45), worst 1.4 ms (2.1), 0.76 ms without the slowest 1 % (1.1), 0.45 million triangles drawn on average and 1.6 million at most (4.3 and 10.2), 300 objects left on average (1,774), 52,335 clusters hidden and 6,091 drawn on average (53,265 drawn).
 - Video memory: 29.1 MiB at most against 25.7, that is 3.4 MiB for the pyramid of depths at this resolution and what the scene remembers.
 
+Decided by the owner on 2026-12-18 while planning step 6a (`docs/plans/step-6a-minimal-gltf-import.md`). None of it is built yet.
+
+- An imported model is drawn as one object per material, each with its base colour texture; textures are PNG until step 8 and identical ones are held once in video memory.
+- A fourth view mode, "surface types", draws each surface in the colour of its type; the debug panel names the type at the centre of the screen.
+- Meshes and textures leave video memory when a reimport replaces them.
+
 ## Open questions
 
 - The prototype that confirms probe-based indirect light on the target class of card, and how the probes are laid out across interiors and open terrain.
 - Shadow budget: how many lights, flashlights and muzzle flashes cast shadows.
 - Shader variants, and how long preparing them before a raid takes.
-- Whether the district should be made denser now that it is drawn in half a millisecond on the owner's card: the gain of each later step will be hard to read in frame time. Not for step 5b, the owner's decision of 2026-12-18; reconsidered at step 6a with the owner's models.
+- Whether the district should be made denser now that it is drawn in half a millisecond on the owner's card: the gain of each later step will be hard to read in frame time. Not for step 5b nor for step 6a, the owner's decisions of 2026-12-18: the generated district stays as it is so that reports compare. Asked again at step 7, which needs a scene dense with the owner's models to judge levels of detail.
 - The new renderer was run on one card only, a GeForce RTX 4070 Ti. Nothing is known of Radeon or Intel cards, nor of the message a card without mesh shaders gets, which no machine at hand could show.
 - The occlusion rules of the shader and those tested on the CPU are two writings of the same formulas; only the captured views tie them together, and nothing automatic does until the reference images exist.
 - The firing lane cannot be compared pixel for pixel where its targets move; a view of the test ground without moving targets, or a way to stop them, would close that gap.

@@ -528,3 +528,48 @@ Reason: decided while coding step 5b. The frozen picture is then exactly what th
 
 A flight file has an optional `view` field (`"normal"`, `"clusters"`, `"objects"`); a recorded flight never writes it.
 Reason: added while coding step 5b, a departure from its plan reported to the owner: the sixth fixed view is the overview with coloured clusters, and a replay was the only way to capture a view without a hand on the keyboard.
+
+## 2026-12-18 — glTF is the only import format
+
+The engine imports glTF 2.0 and nothing else, as `.glb` or as `.gltf` with its files beside it; one file is one placeable object. FBX is given up and OBJ is not added; skeletons and animation will come through glTF. This replaces "import supports glTF and FBX".
+Reason: decided by the owner while planning step 6a, after first leaning towards FBX or OBJ. glTF is open, fixes units and axes, carries Blender's Principled material, vertex colours and skeletons, and has a mature reader in Rust. FBX is proprietary without a public specification and its Blender export needs the most care; OBJ carries neither the materials of step 8 nor animation. One format is one path to keep right.
+
+## 2026-12-18 — `gltf` and `serde_json` are approved; `png` enters the project
+
+glTF files are read with `gltf` 1.4 without its default features, so without its own image loading; `serde_json` comes with it and enters a shipped program for the first time (it was only there through `criterion`). Textures are PNG, read with `png` 0.18. None of them is compiled by the server.
+Reason: decided by the owner on the preparation's recommendation. Pure Rust, MIT or Apache-2.0, the reference of the field. A reader of our own would still need `serde_json` and add several hundred lines to keep right for a format others already read. Its image loading would bring the `image` crate and formats that are not wanted.
+
+## 2026-12-18 — Models live on the project's side, in a content folder
+
+A project has one content folder organised like Unreal's `Content`, where an asset is named by its path. Real models live in the game's repository; this one holds a few sample models made for the purpose, exported from Blender by the owner.
+Reason: decided by the owner while planning step 6a. The repository is public, and the engine must not assume that assets are its own.
+
+## 2026-12-18 — An asset is a source and a small settings file; converted data is a cache
+
+A model is its glTF export plus an optional text file of settings beside it; a material and a placed object are each a small text file. What import produces is a cache git ignores, rebuilt by itself when a source or the format changes. The settings files are final: the editor will read and write them, and its content browser shows one item per asset.
+Reason: decided by the owner while planning step 6a, after asking why there is no single asset file as in Unreal. One binary file per asset cannot be compared or merged by git, makes the repository grow at every reimport, and must be saved again when the engine's format changes. The count of files is the same as Unreal's.
+
+## 2026-12-18 — The dedicated server never converts assets
+
+The client imports by itself, at launch and while it runs; `coriolis_import` imports a content folder from the command line. The dedicated server only reads imported content, when it starts, and refuses to start when a model it needs is missing from the cache or changed since. A client says on screen when its content differs from its server's.
+Reason: decided by the owner while planning step 6a. The server stays light and compiles neither the glTF reader, nor PNG, nor clustering; in production it never receives source files. A server that imported collisions itself would never show the message, at the price of two import paths to keep identical. Reloading a server with players connected is left to the editor's collaboration work.
+
+## 2026-12-18 — Simple and complex collision, with two channels first
+
+An imported model keeps a simple collision, its convex `UCX_` volumes, and a complex one, its visible triangles. Movement reads the simple one and shots the complex one. A model's settings say per channel whether it blocks or is ignored; by default movement falls back on the visible triangles when there is no `UCX_` volume. More channels come with the step that needs them; a channel system defined by the game is not built now.
+Reason: decided by the owner while planning step 6a, correcting a simpler proposal: some models have no collision at all (grass), a staircase is walked on a ramp while feet and bullets need the real steps, and in a shooter a bullet must stop on what is seen. Unreal's model is the one the owner knows. Nothing would use more channels yet.
+
+## 2026-12-18 — A map is a folder with one file per placed object, on top of a generated scene for now
+
+A map is a folder of the content holding one file per placed object, read again when a file changes; the editor will read and write the same files. Provisional: the test ground and the district stay generated by code and the map of the same name is added on top.
+Reason: decided by the owner while planning step 6a. A single list per scene, first proposed, was a crutch unlike the format already decided for maps; using the final format now means nothing is thrown away when the editor arrives. The owner asked that the generated scenery under a map be written down as provisional.
+
+## 2026-12-18 — A surface type is set once per material, recognised by its Blender name
+
+The list of surface types is `data/surface_types.ron`. A material is recognised by its name in Blender and has one file in the content that names its type; a material without a file gets the default type and is listed in the debug panel. A view mode and the name of the type aimed at let the owner check before step 6b uses them.
+Reason: decided by the owner while planning step 6a. It is Unreal's physical material: set once, shared by every model that uses the material. The file is the seed of the material file of step 8.
+
+## 2026-12-18 — Step 6a is built in two branches; the district is not made denser
+
+First what is seen (import, textures, maps, reimport), then what is touched (collisions, channels, surface types, the dedicated server), each with its own conversation and owner check. The generated district keeps its constants; density is asked again at step 7.
+Reason: decided by the owner on the preparation's recommendation. The step grew while it was planned. A district left alone keeps the flight reports comparable with steps 5a and 5b, and step 7 is the one that needs a dense scene of real models.
