@@ -1,0 +1,26 @@
+Coriolis flight report
+
+Flight: data/flights/district.ron (6168 frames)
+Scene: district
+Engine build: Coriolis 0.1.0
+Renderer: clusters of triangles through mesh shaders, culled by the graphics card when out of view or facing away (step 5a)
+Graphics card: NVIDIA GeForce RTX 4070 Ti
+Driver: NVIDIA 616.92
+Resolution: 1920 x 1080
+Presentation: not waiting for the display
+
+Frame time, mean: 0.487 ms
+Frame time, worst: 1.961 ms
+Frame time, worst without the slowest 1 %: 1.281 ms
+Video memory, peak: 25.7 MiB
+Objects in the scene: 5078
+Clusters in the scene: 170303
+Triangles in the scene: 13670004
+Objects left after culling: mean 1965, peak 5035
+Clusters culled, out of view: mean 104882, peak 170235
+Clusters culled, facing away: mean 6401, peak 16003
+Clusters drawn: mean 59020, peak 152643
+Triangles drawn: mean 4716799, peak 12226361
+(Counted by the graphics card and read back a few frames late: the first view of
+the flight stands in for its last few.)
+Draw calls: mean 1, peak 1

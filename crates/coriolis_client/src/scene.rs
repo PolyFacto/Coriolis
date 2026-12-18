@@ -1,11 +1,13 @@
 //! The sample scenes as the renderer sees them: meshes, textures and light.
 
 use std::f32::consts::PI;
+use std::time::Instant;
 
 use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
+use coriolis_geometry::ClusteredMesh;
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_render::{DrawItem, Lighting, MeshHandle, Renderer, TextureHandle};
+use coriolis_render::{Instance, Lighting, MeshHandle, Renderer, TextureHandle};
 use coriolis_samples::{
     BlockKind, District, DistrictKind, ObjectModel, SampleScene, TestGround, prototype_grid_texture,
 };
@@ -114,9 +116,12 @@ const DARK_WOOD_TINT: Vec3 = Vec3::new(0.6, 0.42, 0.26);
 /// Tint of the beds, a faded red.
 const BED_TINT: Vec3 = Vec3::new(0.75, 0.4, 0.38);
 
-/// Radius and height of the round meshes as uploaded. Drawing scales them
+/// Radius and height of the round meshes as given to the renderer. Drawing scales them
 /// to the size of each character.
 const UNIT: f32 = 1.0;
+
+/// Milliseconds in a second, to log durations.
+const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
 /// How a kind of block is drawn.
 struct Appearance {
@@ -228,8 +233,8 @@ pub(crate) struct DrawnPlayer {
 }
 
 impl PlayerMeshes {
-    fn item(&self, mesh: MeshHandle, tint: Vec3, world_from_local: Mat4) -> DrawItem {
-        DrawItem {
+    fn instance(&self, mesh: MeshHandle, tint: Vec3, world_from_local: Mat4) -> Instance {
+        Instance {
             mesh,
             texture: Some(self.texture),
             tint,
@@ -237,24 +242,24 @@ impl PlayerMeshes {
         }
     }
 
-    /// Adds to `items` what draws an upright capsule.
-    fn draw_capsule(&self, placed: PlacedCapsule, tint: Vec3, items: &mut Vec<DrawItem>) {
+    /// Adds to `instances` what draws an upright capsule.
+    fn draw_capsule(&self, placed: PlacedCapsule, tint: Vec3, instances: &mut Vec<Instance>) {
         let Capsule { radius, height } = placed.capsule;
         let lower_center = placed.bottom + WORLD_UP * radius;
         let upper_center = placed.bottom + WORLD_UP * (height - radius);
         let side_height = (height - 2.0 * radius).max(0.0);
-        items.push(self.item(
+        instances.push(self.instance(
             self.tube,
             tint,
             Mat4::from_translation(lower_center)
                 * Mat4::from_scale(Vec3::new(radius, radius, side_height)),
         ));
-        items.push(self.item(
+        instances.push(self.instance(
             self.dome,
             tint,
             Mat4::from_translation(upper_center) * Mat4::from_scale(Vec3::splat(radius)),
         ));
-        items.push(self.item(
+        instances.push(self.instance(
             self.dome,
             tint,
             Mat4::from_translation(lower_center)
@@ -263,15 +268,15 @@ impl PlayerMeshes {
         ));
     }
 
-    /// Adds to `items` what draws a character: its body, and a mark at eye
-    /// height that sticks out of it towards where the character looks.
-    pub(crate) fn draw(&self, player: &DrawnPlayer, items: &mut Vec<DrawItem>) {
+    /// Adds to `instances` what draws a character: its body, and a mark at
+    /// eye height that sticks out of it towards where the character looks.
+    pub(crate) fn draw(&self, player: &DrawnPlayer, instances: &mut Vec<Instance>) {
         for (volume, tint) in &player.volumes {
-            self.draw_capsule(*volume, *tint, items);
+            self.draw_capsule(*volume, *tint, instances);
         }
         let (forward, right) = (player.view.forward(), player.view.right());
         let center = player.eye + forward * player.radius;
-        items.push(self.item(
+        instances.push(self.instance(
             self.view_mark,
             VIEW_MARK_TINT,
             Mat4::from_cols(
@@ -284,10 +289,11 @@ impl PlayerMeshes {
     }
 }
 
-/// A scene loaded for drawing and for prediction.
+/// A scene loaded for drawing and for prediction. What draws it is in the
+/// renderer.
 pub(crate) struct LoadedScene {
-    /// What draws it.
-    pub(crate) items: Vec<DrawItem>,
+    /// Number of instances that draw it.
+    pub(crate) instance_count: usize,
     /// What characters collide with in it.
     pub(crate) scenery: StaticCollisionWorld,
     /// Its first start point, where the scene is seen from while there is
@@ -295,13 +301,18 @@ pub(crate) struct LoadedScene {
     pub(crate) first_start: Vec3,
 }
 
-/// Uploads the prototype grid, which every sample scene and the players
-/// wear.
+/// Gives the renderer the prototype grid, which every sample scene and the
+/// players wear.
 pub(crate) fn upload_grid(renderer: &mut Renderer) -> Result<TextureHandle, ClientError> {
-    Ok(renderer.upload_texture(&prototype_grid_texture())?)
+    Ok(renderer.add_texture(&prototype_grid_texture())?)
 }
 
-/// Uploads the shapes of the players, textured with `grid`.
+/// Cuts a mesh into clusters and gives it to the renderer.
+fn add_mesh(renderer: &mut Renderer, mesh: &Mesh) -> Result<MeshHandle, ClientError> {
+    Ok(renderer.add_mesh(&ClusteredMesh::build(mesh)?)?)
+}
+
+/// Gives the renderer the shapes of the players, textured with `grid`.
 pub(crate) fn upload_players(
     renderer: &mut Renderer,
     grid: TextureHandle,
@@ -314,57 +325,70 @@ pub(crate) fn upload_players(
         VIEW_MARK_HALF_SIZE,
     ))?;
     Ok(PlayerMeshes {
-        dome: renderer.upload_mesh(&dome)?,
-        tube: renderer.upload_mesh(&tube)?,
-        view_mark: renderer.upload_mesh(&view_mark)?,
+        dome: add_mesh(renderer, &dome)?,
+        tube: add_mesh(renderer, &tube)?,
+        view_mark: add_mesh(renderer, &view_mark)?,
         texture: grid,
     })
 }
 
-/// Builds a sample scene and uploads it to the renderer, textured with
-/// `grid`.
+/// Builds a sample scene and gives it to the renderer, textured with
+/// `grid`. Its meshes are cut into clusters here, when the scene loads,
+/// until asset import does it once and for all.
 pub(crate) fn load(
     renderer: &mut Renderer,
     scene: SampleScene,
     grid: TextureHandle,
 ) -> Result<LoadedScene, ClientError> {
-    match scene {
-        SampleScene::TestGround => load_test_ground(renderer, grid),
-        SampleScene::District => load_district(renderer, grid),
-    }
+    let started = Instant::now();
+    let (instances, scenery, start_points) = match scene {
+        SampleScene::TestGround => test_ground(renderer, grid)?,
+        SampleScene::District => district(renderer, grid)?,
+    };
+    tracing::info!(
+        "the meshes of {scene} were built and cut into clusters in {:.0} ms",
+        started.elapsed().as_secs_f64() * MILLISECONDS_PER_SECOND
+    );
+    renderer.set_scene(&instances)?;
+    Ok(LoadedScene {
+        instance_count: instances.len(),
+        scenery,
+        first_start: first_position(&start_points),
+    })
 }
 
-fn load_test_ground(
-    renderer: &mut Renderer,
-    grid: TextureHandle,
-) -> Result<LoadedScene, ClientError> {
+/// What a scene is made of: what draws it, what characters collide with,
+/// and where they start.
+type SceneParts = (Vec<Instance>, StaticCollisionWorld, Vec<StartPoint>);
+
+/// The test ground: one mesh per kind of block.
+fn test_ground(renderer: &mut Renderer, grid: TextureHandle) -> Result<SceneParts, ClientError> {
     let ground = TestGround::generate();
-    let mut items = Vec::new();
+    let mut instances = Vec::new();
     for kind in BlockKind::ALL {
         let appearance = appearance_of(kind);
-        items.push(DrawItem {
-            mesh: renderer.upload_mesh(&ground.mesh_of(kind)?)?,
+        instances.push(Instance {
+            mesh: add_mesh(renderer, &ground.mesh_of(kind)?)?,
             texture: appearance.has_texture.then_some(grid),
             tint: appearance.tint,
             world_from_local: Mat4::IDENTITY,
         });
     }
-    Ok(LoadedScene {
-        items,
-        scenery: StaticCollisionWorld::new(ground.solids())?,
-        first_start: first_position(&ground.start_points()),
-    })
+    Ok((
+        instances,
+        StaticCollisionWorld::new(ground.solids())?,
+        ground.start_points(),
+    ))
 }
 
 /// The district: one mesh per kind of block, then each repeated object as
-/// an item of its own, which this renderer draws with a draw call of its
-/// own.
-fn load_district(renderer: &mut Renderer, grid: TextureHandle) -> Result<LoadedScene, ClientError> {
+/// an instance of the mesh of its model.
+fn district(renderer: &mut Renderer, grid: TextureHandle) -> Result<SceneParts, ClientError> {
     let district = District::generate();
-    let mut items = Vec::new();
+    let mut instances = Vec::new();
     for kind in DistrictKind::ALL {
-        items.push(DrawItem {
-            mesh: renderer.upload_mesh(&district.mesh_of(kind)?)?,
+        instances.push(Instance {
+            mesh: add_mesh(renderer, &district.mesh_of(kind)?)?,
             texture: Some(grid),
             tint: district_tint(kind),
             world_from_local: Mat4::IDENTITY,
@@ -372,11 +396,11 @@ fn load_district(renderer: &mut Renderer, grid: TextureHandle) -> Result<LoadedS
     }
     let mut models = Vec::new();
     for model in ObjectModel::ALL {
-        models.push(renderer.upload_mesh(&model.mesh()?)?);
+        models.push(add_mesh(renderer, &model.mesh()?)?);
     }
     for object in district.objects() {
         if let Some(mesh) = models.get(object.model.index()) {
-            items.push(DrawItem {
+            instances.push(Instance {
                 mesh: *mesh,
                 texture: Some(grid),
                 tint: model_tint(object.model),
@@ -384,11 +408,11 @@ fn load_district(renderer: &mut Renderer, grid: TextureHandle) -> Result<LoadedS
             });
         }
     }
-    Ok(LoadedScene {
-        items,
-        scenery: StaticCollisionWorld::new(district.solids())?,
-        first_start: first_position(&district.start_points()),
-    })
+    Ok((
+        instances,
+        StaticCollisionWorld::new(district.solids())?,
+        district.start_points(),
+    ))
 }
 
 /// Where the first start point of a scene is.

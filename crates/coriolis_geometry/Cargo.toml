@@ -1,0 +1,25 @@
+[package]
+name = "coriolis_geometry"
+description = "Geometry processing of the Coriolis engine: cutting meshes into clusters of triangles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+coriolis_core.workspace = true
+
+meshopt.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+coriolis_samples.workspace = true
+
+criterion.workspace = true
+
+[[bench]]
+name = "clustering"
+harness = false
+
+[lints]
+workspace = true

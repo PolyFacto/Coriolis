@@ -222,7 +222,9 @@ impl FlightRecorder {
 pub(crate) struct MeasuredFrame {
     /// Time from the start of the frame to the start of the next.
     pub(crate) time: Duration,
-    /// What drawing its meshes took.
+    /// What the renderer said drawing took when it was drawn. What the
+    /// graphics card counted comes back a few frames late: that part is of
+    /// a frame drawn shortly before.
     pub(crate) figures: FrameFigures,
     /// Graphics memory the renderer held once it was drawn, in bytes.
     pub(crate) memory: u64,
@@ -426,6 +428,7 @@ mod tests {
                 FrameFigures {
                     draw_calls: u64::from(frame_count),
                     triangles: 1000,
+                    ..FrameFigures::default()
                 },
                 u64::from(frame_count) * 10,
             );
