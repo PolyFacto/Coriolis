@@ -101,6 +101,16 @@ Budgets and checking:
 - Fixed views of the sample scenes are redrawn on every change and compared with validated reference images. A difference blocks the merge; when the change is wanted, the owner validates the new images.
 - A recorded flight through each sample scene is replayed identically and produces a report: mean and worst frame times, video memory, triangles drawn. Each step is compared with the one before.
 
+Decided by the owner on 2026-12-18 while planning step 5a (`docs/plans/step-5a-rendering-foundations.md`). Not built yet.
+
+- Mesh shaders are required, on the same cards as hardware ray tracing. Clusters are culled (out of view, facing away) and drawn through them. A card without them is refused at launch with a clear message. Culling by a compute pass with indirect drawing is the fallback, decided on the figures of the beta.
+- Meshes are cut into clusters by `meshopt`; the same library will decimate them in step 7.
+- The district is about 300 m by 300 m: an avenue of 300 m, about twenty buildings of 3 to 6 storeys with rooms and stairs, about 5,000 repeated objects of about ten models of a few thousand triangles. It is walked on foot and loaded by the server.
+- The step 1 renderer is measured on the district, then replaced entirely; the two do not coexist.
+- The figures panel shows frame time, video memory, objects, clusters (total, culled by cause, drawn), triangles and draw calls; the flight report holds the same figures. Counters read back from the GPU are only read while the panel is open or a flight is replayed.
+- View modes of step 5a: normal, clusters, objects.
+- The owner records flights with a key; a launch argument replays one identically, without waiting for the display, and writes a text report. Reference reports are committed under `docs/reports/`.
+
 ## Open questions
 
 - The prototype that confirms probe-based indirect light on the target class of card, and how the probes are laid out across interiors and open terrain.
@@ -110,8 +120,9 @@ Budgets and checking:
 - A change of the window's colour format while running (for instance moving to an HDR display) stops the client with an error instead of being handled.
 - Whether automatic occlusion is enough inside real buildings: to be measured once they exist.
 - How the engine is told that an object can hide a character, so that it is never left out at a distance.
-- How the reference images are drawn in CI, which has no graphics card.
-- Libraries for mesh simplification and clustering and for texture compression: to be approved when import is built.
+- How the reference images are drawn in CI, which has no graphics card, and whether software Vulkan there can run mesh shaders. To settle in the plan of step 5b.
+- How mesh shaders perform on Radeon, the RX 6600 being a target card: not measurable without a reference machine, left to beta testers.
+- Library for texture compression: to be approved when import is built.
 - Texture and mesh streaming: mandatory, since 4K textures on a large map exceed mid-range video memory.
 - Sky, atmosphere, clouds, volumetric fog, visual-only water.
 - Particles and effects, and their editor.
