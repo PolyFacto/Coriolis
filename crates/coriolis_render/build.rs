@@ -1,10 +1,13 @@
-//! Compiles the Slang shaders to SPIR-V with the `slangc` tool.
+//! Compiles the Slang shaders to SPIR-V with the `slangc` tool, after
+//! writing the Slang file that declares what they share with the Rust code.
 //!
 //! `slangc` is looked up in the `SLANGC` environment variable, then in the
 //! Vulkan SDK named by `VULKAN_SDK`, then on the `PATH`.
 
 use std::env;
 use std::error::Error;
+use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,6 +27,117 @@ const SLANGC_NAME: &str = "slangc";
 /// Directory of the shader sources, relative to this crate.
 const SHADER_DIRECTORY: &str = "shaders";
 
+/// Slang file written to the build output directory, which the shaders
+/// include: the constants and structures of `src/shader_interface.rs`.
+const INTERFACE_FILE: &str = "shader_interface.slang";
+
+/// Source of the interface, relative to this crate.
+const INTERFACE_SOURCE: &str = "src/shader_interface.rs";
+
+/// Alignment and size, in bytes, of a 32-bit value in a shader structure.
+const WORD_BYTES: usize = 4;
+
+/// Alignment and size, in bytes, of a vector of four floats.
+const VECTOR_BYTES: usize = 16;
+
+/// Size, in bytes, of a matrix of four vectors.
+const MATRIX_BYTES: usize = 64;
+
+/// One field of a structure shared with the shaders.
+struct Field {
+    name: &'static str,
+    /// Its type, as the interface spells it.
+    kind: &'static str,
+}
+
+/// How a field is declared in Slang, with its alignment and its size in
+/// bytes.
+fn slang_field(structure: &str, field: &Field) -> Result<(String, usize, usize), String> {
+    let Field { name, kind } = field;
+    match *kind {
+        "uint" => Ok((format!("uint {name}"), WORD_BYTES, WORD_BYTES)),
+        "float4" => Ok((format!("float4 {name}"), VECTOR_BYTES, VECTOR_BYTES)),
+        "float4x4" => Ok((format!("float4x4 {name}"), VECTOR_BYTES, MATRIX_BYTES)),
+        array => array
+            .strip_prefix("[float4;")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .map(|length| {
+                (
+                    format!("float4 {name}[{length}]"),
+                    VECTOR_BYTES,
+                    VECTOR_BYTES * length,
+                )
+            })
+            .ok_or_else(|| format!("{structure}.{name} has a type shaders cannot share: {kind}")),
+    }
+}
+
+/// Declares a structure in Slang, after checking that Slang lays it out as
+/// Rust does: every field on its alignment without padding before it, and
+/// none after the last.
+fn slang_structure(name: &str, fields: &[Field]) -> Result<String, String> {
+    let mut text = format!("struct {name}\n{{\n");
+    let (mut offset, mut widest) = (0, WORD_BYTES);
+    for field in fields {
+        let (declaration, alignment, size) = slang_field(name, field)?;
+        if offset % alignment != 0 {
+            return Err(format!(
+                "{name}.{} would be padded in the shaders: move it or add padding before it",
+                field.name
+            ));
+        }
+        let _ = writeln!(text, "    {declaration};");
+        offset += size;
+        widest = widest.max(alignment);
+    }
+    if offset % widest != 0 {
+        return Err(format!(
+            "{name} would be padded at its end in the shaders: add padding to it"
+        ));
+    }
+    text.push_str("};\n\n");
+    Ok(text)
+}
+
+/// Turns the interface into the function that writes it in Slang.
+macro_rules! shader_interface {
+    (
+        constants {
+            $($(#[$constant_meta:meta])* $constant:ident = $value:literal;)*
+        }
+        $(
+            $(#[$structure_meta:meta])*
+            struct $structure:ident {
+                $($(#[$field_meta:meta])* $field:ident: $kind:tt,)*
+            }
+        )*
+    ) => {
+        /// The interface between the Rust code and the shaders, in Slang.
+        fn interface_text() -> Result<String, String> {
+            let mut text = String::from(
+                "// Written by the build script from src/shader_interface.rs.\n\n",
+            );
+            $(
+                let _ = writeln!(text, "#define {} {}", stringify!($constant), $value);
+            )*
+            text.push('\n');
+            $(
+                text.push_str(&slang_structure(
+                    stringify!($structure),
+                    &[$(Field {
+                        name: stringify!($field),
+                        kind: stringify!($kind),
+                    },)*],
+                )?);
+            )*
+            Ok(text)
+        }
+    };
+}
+
+include!("src/shader_interface.rs");
+
 /// One shader stage to compile.
 struct ShaderStage {
     /// Source file inside [`SHADER_DIRECTORY`].
@@ -37,18 +151,24 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 4] = [
+const STAGES: [ShaderStage; 5] = [
     ShaderStage {
-        source: "mesh.slang",
-        entry_point: "vertex_main",
-        kind: "vertex",
-        output: "mesh.vert.spv",
+        source: "clusters.slang",
+        entry_point: "task_main",
+        kind: "amplification",
+        output: "clusters.task.spv",
     },
     ShaderStage {
-        source: "mesh.slang",
+        source: "clusters.slang",
+        entry_point: "mesh_main",
+        kind: "mesh",
+        output: "clusters.mesh.spv",
+    },
+    ShaderStage {
+        source: "clusters.slang",
         entry_point: "fragment_main",
         kind: "fragment",
-        output: "mesh.frag.spv",
+        output: "clusters.frag.spv",
     },
     ShaderStage {
         source: "lines.slang",
@@ -89,6 +209,8 @@ fn compile(
     let output = Command::new(slangc)
         .arg(&source)
         .args(["-target", "spirv", "-matrix-layout-column-major"])
+        .arg("-I")
+        .arg(output_directory)
         .args(["-entry", stage.entry_point, "-stage", stage.kind])
         .arg("-o")
         .arg(output_directory.join(stage.output))
@@ -115,10 +237,12 @@ fn compile(
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed={SHADER_DIRECTORY}");
+    println!("cargo::rerun-if-changed={INTERFACE_SOURCE}");
     println!("cargo::rerun-if-env-changed={SLANGC_VARIABLE}");
     println!("cargo::rerun-if-env-changed={VULKAN_SDK_VARIABLE}");
 
     let output_directory = PathBuf::from(env::var("OUT_DIR")?);
+    fs::write(output_directory.join(INTERFACE_FILE), interface_text()?)?;
     let slangc = slangc_path();
     for stage in &STAGES {
         compile(&slangc, stage, &output_directory)?;

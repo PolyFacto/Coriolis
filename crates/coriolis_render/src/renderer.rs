@@ -5,19 +5,29 @@ use std::sync::Arc;
 use ash::vk;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Mat4, Vec3};
-use coriolis_core::mesh::Mesh;
+use coriolis_geometry::ClusteredMesh;
 use egui_ash_renderer::allocator::GpuAllocator;
 use egui_ash_renderer::{DynamicRendering, Options, RenderMode};
+use gpu_allocator::MemoryLocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::buffer::Buffer;
+use crate::cluster_pipeline::{
+    ClusterPipeline, DRAW_CONSTANT_STAGES, GeometryTables, MAX_TEXTURES,
+};
+use crate::culling::Frustum;
 use crate::error::RenderError;
 use crate::gpu::{DEPTH_FORMAT, DeviceInfo, Gpu};
-use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
-use crate::pipeline::{
-    FAR_DEPTH, FRAME_SET, FrameUniforms, MeshPipeline, ObjectConstants, TEXTURE_SET,
+use crate::interface::{
+    BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_OUT_OF_VIEW,
+    COUNTER_COUNT, COUNTER_OBJECTS_LEFT, COUNTER_TRIANGLES_DRAWN, DrawConstants, FRAME_SET,
+    FrameUniforms, GEOMETRY_SET, InstanceRecord, RunRecord, VIEW_CLUSTERS, VIEW_NORMAL,
+    VIEW_OBJECTS,
 };
+use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
+use crate::pipeline::FAR_DEPTH;
 use crate::projection::{clip_from_view, view_from_camera_relative_world};
+use crate::scene::{Batch, Geometry, Instance, MeshHandle, TextureHandle, Totals, table_place};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{GpuImage, LayoutChange, change_layout, subresource_range, upload_texture};
 
@@ -30,6 +40,27 @@ const DEPTH_RANGE: (f32, f32) = (0.0, 1.0);
 
 /// Distance of the near clipping plane, in metres.
 const NEAR_PLANE: f32 = 0.05;
+
+/// Most instances that may move in one frame: the characters of a raid,
+/// each made of a few meshes.
+const MAX_MOVING_INSTANCES: usize = 1024;
+
+/// Most runs of clusters that draw the moving instances of one frame.
+const MAX_MOVING_RUNS: usize = 8192;
+
+/// Number of counters the shaders add to.
+const COUNTER_SLOTS: usize = COUNTER_COUNT as usize;
+
+/// Size of the counters, in bytes.
+const COUNTERS_BYTES: usize = size_of::<[u32; COUNTER_SLOTS]>();
+
+/// Stages that work with the counters outside the task shaders: clearing
+/// them and copying them.
+const TRANSFER: vk::PipelineStageFlags = vk::PipelineStageFlags::TRANSFER;
+
+/// How the renderer draws, in the words of a flight report.
+const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by the graphics \
+                           card when out of view or facing away (step 5a)";
 
 /// Swapchain image just acquired, about to be drawn to.
 const TARGET_TO_DRAWABLE: LayoutChange = LayoutChange {
@@ -87,23 +118,65 @@ pub enum Pacing {
     Unpaced,
 }
 
-/// What drawing the meshes of one frame took.
+/// What the scene is drawn as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FrameFigures {
-    /// Number of draw calls for the meshes of the scene. The debug lines
-    /// and the overlay are not counted.
-    pub draw_calls: u64,
-    /// Number of triangles sent to be drawn by those calls.
-    pub triangles: u64,
+pub enum DebugView {
+    /// As it is: textured and lit.
+    #[default]
+    Normal,
+    /// Each cluster of triangles in a colour of its own, the same from
+    /// frame to frame and for every copy of a mesh.
+    Clusters,
+    /// Each instance in a colour of its own.
+    Objects,
 }
 
-/// A mesh uploaded to a [`Renderer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeshHandle(usize);
+impl DebugView {
+    /// Every view, in the order a list shows them.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Clusters, Self::Objects];
 
-/// A texture uploaded to a [`Renderer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextureHandle(usize);
+    /// The view as the shaders name it.
+    fn mode(self) -> u32 {
+        match self {
+            Self::Normal => VIEW_NORMAL,
+            Self::Clusters => VIEW_CLUSTERS,
+            Self::Objects => VIEW_OBJECTS,
+        }
+    }
+}
+
+/// What the graphics card left out of a frame and what it drew, as its
+/// shaders counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CullingFigures {
+    /// Number of instances at least partly in view.
+    pub objects_left: u64,
+    /// Number of clusters left out because out of view.
+    pub clusters_out_of_view: u64,
+    /// Number of clusters left out because seen from behind.
+    pub clusters_facing_away: u64,
+    /// Number of clusters drawn.
+    pub clusters_drawn: u64,
+    /// Number of triangles of the clusters drawn.
+    pub triangles_drawn: u64,
+}
+
+/// What drawing the scene of one frame took. The debug lines and the
+/// overlay are not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameFigures {
+    /// Number of draw calls.
+    pub draw_calls: u64,
+    /// Number of instances in the scene, the moving ones included.
+    pub objects: u64,
+    /// Number of clusters of those instances.
+    pub clusters: u64,
+    /// Number of triangles of those clusters.
+    pub triangles: u64,
+    /// What the graphics card left out and drew, when it was asked to
+    /// count.
+    pub culling: Option<CullingFigures>,
+}
 
 /// Where the scene is seen from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,20 +202,6 @@ pub struct Lighting {
     pub sky_color: Vec3,
 }
 
-/// One mesh to draw in a frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DrawItem {
-    /// The mesh to draw.
-    pub mesh: MeshHandle,
-    /// Its texture. Without one, the engine's missing-texture pattern shows.
-    pub texture: Option<TextureHandle>,
-    /// Linear colour multiplied with the texture.
-    pub tint: Vec3,
-    /// Placement of the mesh in the world. It may move, rotate and scale the
-    /// mesh evenly, but not stretch or skew it.
-    pub world_from_local: Mat4,
-}
-
 /// One straight debug line to draw in a frame, hidden by what stands in
 /// front of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,32 +224,90 @@ pub struct DebugOverlay {
     pub pixels_per_point: f32,
 }
 
-/// Everything drawn in one frame.
+/// Everything drawn in one frame, besides the scene given to
+/// [`Renderer::set_scene`].
 pub struct Frame<'a> {
     /// Where the scene is seen from.
     pub camera: Camera,
     /// The light that reaches the scene.
     pub lighting: Lighting,
-    /// The meshes to draw.
-    pub items: &'a [DrawItem],
+    /// The instances that move: they are placed anew each frame.
+    pub moving: &'a [Instance],
     /// The debug lines to draw.
     pub lines: &'a [Line],
     /// The debug interface drawn on top, if any.
     pub overlay: Option<DebugOverlay>,
+    /// What the scene is drawn as.
+    pub view: DebugView,
+    /// Whether the graphics card counts what it leaves out and draws.
+    /// Counting has a cost: it is asked for while the figures are looked
+    /// at, not in normal play.
+    pub counts_culling: bool,
 }
 
-/// A mesh in graphics memory.
-struct GpuMesh {
+/// The geometry of every mesh in graphics memory.
+struct GeometryBuffers {
     vertices: Buffer,
-    indices: Buffer,
-    index_count: u32,
-    triangle_count: u64,
+    cluster_vertices: Buffer,
+    cluster_triangles: Buffer,
+    clusters: Buffer,
 }
 
-/// A texture in graphics memory, with the descriptor set that exposes it.
-struct GpuTexture {
+impl GeometryBuffers {
+    fn new(
+        gpu: &Arc<Gpu>,
+        upload_pool: vk::CommandPool,
+        geometry: &Geometry,
+    ) -> Result<Self, RenderError> {
+        let table = |name: &str, bytes: &[u8]| {
+            Buffer::device_local(
+                gpu,
+                upload_pool,
+                name,
+                bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
+        };
+        Ok(Self {
+            vertices: table("vertices", bytemuck::cast_slice(&geometry.vertices))?,
+            cluster_vertices: table(
+                "cluster vertices",
+                bytemuck::cast_slice(&geometry.cluster_vertices),
+            )?,
+            cluster_triangles: table(
+                "cluster triangles",
+                bytemuck::cast_slice(&geometry.cluster_triangles),
+            )?,
+            clusters: table("clusters", bytemuck::cast_slice(&geometry.clusters))?,
+        })
+    }
+
+    fn tables(&self) -> GeometryTables {
+        GeometryTables {
+            vertices: self.vertices.handle(),
+            cluster_vertices: self.cluster_vertices.handle(),
+            cluster_triangles: self.cluster_triangles.handle(),
+            clusters: self.clusters.handle(),
+        }
+    }
+}
+
+/// The instances of the scene in graphics memory.
+struct SceneBatch {
+    _instances: Buffer,
+    _runs: Buffer,
+    run_count: u32,
+    totals: Totals,
+}
+
+/// One batch to draw in a frame.
+#[derive(Clone, Copy)]
+struct BatchDraw {
     set: vk::DescriptorSet,
-    _image: GpuImage,
+    run_count: u32,
+    /// What tells its instances from those of the other batch when each is
+    /// given a colour of its own.
+    color_offset: u32,
 }
 
 /// A pool command buffers are allocated from.
@@ -221,7 +338,8 @@ impl Drop for CommandPool {
 }
 
 /// What one frame in flight needs: its commands, its synchronisation
-/// objects and its copy of the per-frame shader values.
+/// objects, its copy of the per-frame shader values and of the instances
+/// that move, and the counters its shaders add to.
 struct FrameSlot {
     gpu: Arc<Gpu>,
     pool: CommandPool,
@@ -231,23 +349,63 @@ struct FrameSlot {
     /// Signalled when the swapchain image for this slot can be drawn to.
     image_acquired: vk::Semaphore,
     uniforms: Buffer,
-    uniform_set: vk::DescriptorSet,
+    /// The counters the shaders add to, in the graphics card's own memory:
+    /// adding to memory the CPU reads would slow every frame down.
+    counters: Buffer,
+    /// Where the counters are copied once the frame is drawn, for the CPU
+    /// to read.
+    counted: Buffer,
+    frame_set: vk::DescriptorSet,
+    moving_instances: Buffer,
+    moving_runs: Buffer,
+    moving_set: vk::DescriptorSet,
     /// The ends of the debug lines of this slot's frame.
     line_vertices: Buffer,
+    /// What this slot's last frame took, when its counters are still to be
+    /// read back.
+    awaited: Option<FrameFigures>,
     /// Overlay textures to release once this slot's last frame is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
 }
 
 impl FrameSlot {
-    fn new(gpu: &Arc<Gpu>, pipeline: &MeshPipeline) -> Result<Self, RenderError> {
+    fn new(gpu: &Arc<Gpu>, pipeline: &ClusterPipeline) -> Result<Self, RenderError> {
         let pool = CommandPool::new(gpu)?;
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let uniforms = Buffer::cpu_writable(
             gpu,
             "frame uniforms",
             size_of::<FrameUniforms>(),
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
-        let uniform_set = pipeline.create_frame_set(uniforms.handle())?;
+        let counters = Buffer::new(
+            gpu,
+            "culling counters",
+            COUNTERS_BYTES,
+            storage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        let counted = Buffer::cpu_readable(
+            gpu,
+            "culling counters read back",
+            COUNTERS_BYTES,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let frame_set = pipeline.create_frame_set(uniforms.handle(), counters.handle())?;
+        let moving_instances = Buffer::cpu_writable(
+            gpu,
+            "moving instances",
+            MAX_MOVING_INSTANCES * size_of::<InstanceRecord>(),
+            storage,
+        )?;
+        let moving_runs = Buffer::cpu_writable(
+            gpu,
+            "moving runs",
+            MAX_MOVING_RUNS * size_of::<RunRecord>(),
+            storage,
+        )?;
+        let moving_set = pipeline.create_batch_set()?;
+        pipeline.write_batch(moving_set, moving_instances.handle(), moving_runs.handle());
         let line_vertices = Buffer::cpu_writable(
             gpu,
             "debug lines",
@@ -261,8 +419,14 @@ impl FrameSlot {
             drawn: vk::Fence::null(),
             image_acquired: vk::Semaphore::null(),
             uniforms,
-            uniform_set,
+            counters,
+            counted,
+            frame_set,
+            moving_instances,
+            moving_runs,
+            moving_set,
             line_vertices,
+            awaited: None,
             overlay_textures_to_free: Vec::new(),
         };
 
@@ -288,6 +452,30 @@ impl FrameSlot {
         }
         Ok(slot)
     }
+
+    /// Reads what the shaders of this slot's last frame counted, when they
+    /// were asked to. The GPU must be done with that frame.
+    fn take_counted(&mut self) -> Result<Option<FrameFigures>, RenderError> {
+        let Some(mut figures) = self.awaited.take() else {
+            return Ok(None);
+        };
+        let counted: [u32; COUNTER_SLOTS] =
+            bytemuck::pod_read_unaligned(self.counted.read(COUNTERS_BYTES)?);
+        let read = |place: u32| {
+            usize::try_from(place)
+                .ok()
+                .and_then(|place| counted.get(place))
+                .map_or(0, |count| u64::from(*count))
+        };
+        figures.culling = Some(CullingFigures {
+            objects_left: read(COUNTER_OBJECTS_LEFT),
+            clusters_out_of_view: read(COUNTER_CLUSTERS_OUT_OF_VIEW),
+            clusters_facing_away: read(COUNTER_CLUSTERS_FACING_AWAY),
+            clusters_drawn: read(COUNTER_CLUSTERS_DRAWN),
+            triangles_drawn: read(COUNTER_TRIANGLES_DRAWN),
+        });
+        Ok(Some(figures))
+    }
 }
 
 impl Drop for FrameSlot {
@@ -302,12 +490,35 @@ impl Drop for FrameSlot {
     }
 }
 
-/// What a frame draws with that belongs to its slot.
+/// What a frame draws with that belongs to its slot or to the scene.
 #[derive(Clone, Copy)]
-struct SlotResources {
-    uniform_set: vk::DescriptorSet,
+struct FrameResources {
+    frame_set: vk::DescriptorSet,
+    /// The counters of the frame and where they are copied for the CPU,
+    /// when the frame counts.
+    counters: Option<(vk::Buffer, vk::Buffer)>,
+    /// The batches to draw: the scene, then the moving instances.
+    batches: [Option<BatchDraw>; 2],
     line_vertices: vk::Buffer,
     line_vertex_count: u32,
+    clip_from_camera_relative: Mat4,
+}
+
+/// What a frame draws that is worked out before the frame is begun.
+struct FrameContent {
+    /// The instances that move, as the shaders read them.
+    moving: Batch,
+    line_vertices: Vec<LineVertex>,
+    clip_from_camera_relative: Mat4,
+}
+
+/// What a frame is drawn to, besides the image of the window.
+#[derive(Clone, Copy)]
+struct Surface {
+    swapchain: vk::SwapchainKHR,
+    extent: vk::Extent2D,
+    /// The depth buffer and its view.
+    depth: (vk::Image, vk::ImageView),
 }
 
 /// Draws a scene and a debug overlay into a window.
@@ -317,12 +528,23 @@ pub struct Renderer {
     overlay: egui_ash_renderer::Renderer<GpuAllocator>,
     frames: Vec<FrameSlot>,
     next_frame: usize,
-    meshes: Vec<GpuMesh>,
-    textures: Vec<GpuTexture>,
-    missing_texture: GpuTexture,
+    /// The geometry of every mesh, in main memory.
+    geometry: Geometry,
+    /// The same in graphics memory, once there is a mesh.
+    geometry_buffers: Option<GeometryBuffers>,
+    /// Whether meshes were added since the geometry was last copied.
+    geometry_is_stale: bool,
+    geometry_set: vk::DescriptorSet,
+    /// The instances of the scene, when it has any.
+    scene: Option<SceneBatch>,
+    scene_set: vk::DescriptorSet,
+    /// Every texture; the first is the missing-texture pattern.
+    textures: Vec<GpuImage>,
+    /// What the latest frame whose counters were read back took.
+    counted: FrameFigures,
     /// Overlay textures to release with the next frame that is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
-    pipeline: MeshPipeline,
+    pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     swapchain: Option<Swapchain>,
     swapchain_is_stale: bool,
@@ -341,7 +563,8 @@ impl Renderer {
     /// # Errors
     ///
     /// Fails when Vulkan is unavailable, when no graphics card supports what
-    /// the renderer needs, or when the graphics driver reports an error.
+    /// the renderer needs, mesh shaders among it, or when the graphics
+    /// driver reports an error.
     pub fn new<W>(window: Arc<W>, size: SurfaceSize) -> Result<Self, RenderError>
     where
         W: HasDisplayHandle + HasWindowHandle + Send + Sync + 'static,
@@ -351,10 +574,10 @@ impl Renderer {
         let color_format = surface_format(&gpu)?.format;
         let frame_count =
             u32::try_from(FRAMES_IN_FLIGHT).map_err(|_| RenderError::ResourceTooLarge)?;
-        let pipeline = MeshPipeline::new(&gpu, color_format, frame_count)?;
+        let pipeline = ClusterPipeline::new(&gpu, color_format, frame_count)?;
         let line_pipeline = LinePipeline::new(&gpu, color_format)?;
-        let missing_texture =
-            create_texture(&gpu, &upload_pool, &pipeline, &Image::missing_texture())?;
+        let geometry_set = pipeline.create_geometry_set()?;
+        let scene_set = pipeline.create_batch_set()?;
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
             frames.push(FrameSlot::new(&gpu, &pipeline)?);
@@ -374,13 +597,18 @@ impl Renderer {
             },
         )?;
 
-        Ok(Self {
+        let mut renderer = Self {
             overlay,
             frames,
             next_frame: 0,
-            meshes: Vec::new(),
+            geometry: Geometry::default(),
+            geometry_buffers: None,
+            geometry_is_stale: false,
+            geometry_set,
+            scene: None,
+            scene_set,
             textures: Vec::new(),
-            missing_texture,
+            counted: FrameFigures::default(),
             overlay_textures_to_free: Vec::new(),
             pipeline,
             line_pipeline,
@@ -391,7 +619,10 @@ impl Renderer {
             window_size: size.into(),
             upload_pool,
             gpu,
-        })
+        };
+        // The first texture is the one an instance without texture shows.
+        renderer.add_texture(&Image::missing_texture())?;
+        Ok(renderer)
     }
 
     /// Tells the renderer that the drawable area of the window changed.
@@ -414,6 +645,12 @@ impl Renderer {
         &self.gpu.info
     }
 
+    /// How this renderer draws, in a few words.
+    #[must_use]
+    pub fn description(&self) -> &'static str {
+        DESCRIPTION
+    }
+
     /// Graphics memory the renderer holds for its meshes, its textures, its
     /// depth buffer and the overlay, in bytes. The images of the window,
     /// which the driver allocates, are not counted.
@@ -429,37 +666,25 @@ impl Renderer {
             .total_allocated_bytes)
     }
 
-    /// Copies a mesh to graphics memory. Blocks until the copy is done.
+    /// How much of the graphics card's own memory the program may use, in
+    /// bytes: what the card says is left for it, or all of its memory when
+    /// the card does not say.
+    #[must_use]
+    pub fn memory_budget(&self) -> u64 {
+        self.gpu.memory_budget()
+    }
+
+    /// Adds a mesh to what the renderer can draw. It reaches graphics
+    /// memory with the next frame.
     ///
     /// # Errors
     ///
-    /// Fails when the mesh is empty or too large, or when the graphics driver
-    /// reports an error.
-    pub fn upload_mesh(&mut self, mesh: &Mesh) -> Result<MeshHandle, RenderError> {
-        let vertices = Buffer::device_local(
-            &self.gpu,
-            self.upload_pool.handle,
-            "mesh vertices",
-            bytemuck::cast_slice(mesh.vertices()),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        )?;
-        let indices = Buffer::device_local(
-            &self.gpu,
-            self.upload_pool.handle,
-            "mesh indices",
-            bytemuck::cast_slice(mesh.indices()),
-            vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
-        let index_count =
-            u32::try_from(mesh.indices().len()).map_err(|_| RenderError::ResourceTooLarge)?;
-        self.meshes.push(GpuMesh {
-            vertices,
-            indices,
-            index_count,
-            triangle_count: u64::try_from(mesh.triangle_count())
-                .map_err(|_| RenderError::ResourceTooLarge)?,
-        });
-        Ok(MeshHandle(self.meshes.len() - 1))
+    /// Fails when the mesh is empty or too large, or holds a cluster larger
+    /// than the renderer draws.
+    pub fn add_mesh(&mut self, mesh: &ClusteredMesh) -> Result<MeshHandle, RenderError> {
+        let handle = self.geometry.add(mesh)?;
+        self.geometry_is_stale = true;
+        Ok(handle)
     }
 
     /// Copies an image to graphics memory as a texture, with its smaller
@@ -469,14 +694,63 @@ impl Renderer {
     ///
     /// Fails when the image is empty or too large, when too many textures
     /// exist, or when the graphics driver reports an error.
-    pub fn upload_texture(&mut self, image: &Image) -> Result<TextureHandle, RenderError> {
-        let texture = create_texture(&self.gpu, &self.upload_pool, &self.pipeline, image)?;
+    pub fn add_texture(&mut self, image: &Image) -> Result<TextureHandle, RenderError> {
+        let place = self.texture_count()?;
+        if place >= MAX_TEXTURES {
+            return Err(RenderError::TooManyTextures);
+        }
+        let texture = upload_texture(&self.gpu, self.upload_pool.handle, image)?;
+        self.pipeline
+            .write_texture(self.geometry_set, place, texture.view());
         self.textures.push(texture);
-        Ok(TextureHandle(self.textures.len() - 1))
+        Ok(TextureHandle(place))
+    }
+
+    /// Replaces the scene: the instances that stay where they are, drawn
+    /// in every frame from now on. Blocks until they are in graphics
+    /// memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a handle does not belong to this renderer, when the scene
+    /// is too large, or when the graphics driver reports an error.
+    pub fn set_scene(&mut self, instances: &[Instance]) -> Result<(), RenderError> {
+        let batch = Batch::new(&self.geometry, instances, self.texture_count()?)?;
+        // SAFETY: the device is alive. Waiting makes it safe to replace the
+        // tables the frames in flight draw with.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        self.scene = None;
+        if batch.runs.is_empty() {
+            return Ok(());
+        }
+        let table = |name: &str, bytes: &[u8]| {
+            Buffer::device_local(
+                &self.gpu,
+                self.upload_pool.handle,
+                name,
+                bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
+        };
+        let instances = table("scene instances", bytemuck::cast_slice(&batch.instances))?;
+        let runs = table("scene runs", bytemuck::cast_slice(&batch.runs))?;
+        self.pipeline
+            .write_batch(self.scene_set, instances.handle(), runs.handle());
+        self.scene = Some(SceneBatch {
+            _instances: instances,
+            _runs: runs,
+            run_count: table_place(batch.runs.len())?,
+            totals: batch.totals,
+        });
+        Ok(())
     }
 
     /// Draws one frame and shows it in the window, and says what drawing
-    /// its meshes took.
+    /// its scene took.
+    ///
+    /// When the frame asks the graphics card to count, the figures are
+    /// those of the latest frame whose counters came back, a couple of
+    /// frames earlier: reading them back at once would stall the frame.
     ///
     /// Does nothing while the window has no drawable area, as when it is
     /// minimised: the figures are then zero.
@@ -484,9 +758,9 @@ impl Renderer {
     /// # Errors
     ///
     /// Fails when a handle in `frame` does not belong to this renderer, when
-    /// `frame` holds more debug lines than a frame can draw, when the
-    /// window's colour format changed since start-up, or when the graphics
-    /// driver reports an error.
+    /// `frame` holds more moving instances or debug lines than a frame can
+    /// draw, when the window's colour format changed since start-up, or
+    /// when the graphics driver reports an error.
     pub fn draw(&mut self, mut frame: Frame<'_>) -> Result<FrameFigures, RenderError> {
         // Texture changes are applied even when nothing ends up drawn, or the
         // overlay would lose them.
@@ -495,75 +769,204 @@ impl Renderer {
             self.apply_overlay_textures(textures_delta)?;
         }
         self.refresh_swapchain()?;
+        self.refresh_geometry()?;
         let Some(swapchain) = &self.swapchain else {
             return Ok(FrameFigures::default());
         };
-        let (swapchain_handle, extent) = (swapchain.handle(), swapchain.extent());
-        let depth = (swapchain.depth().handle(), swapchain.depth().view());
-        let device = &self.gpu.device;
+        let surface = Surface {
+            swapchain: swapchain.handle(),
+            extent: swapchain.extent(),
+            depth: (swapchain.depth().handle(), swapchain.depth().view()),
+        };
+
+        // Whatever may be refused is worked out before the frame is begun.
+        let moving = Batch::new(&self.geometry, frame.moving, self.texture_count()?)?;
+        if moving.instances.len() > MAX_MOVING_INSTANCES || moving.runs.len() > MAX_MOVING_RUNS {
+            return Err(RenderError::TooManyMovingInstances);
+        }
+        let content = FrameContent {
+            moving,
+            line_vertices: line_vertices(frame.lines, frame.camera.position)?,
+            clip_from_camera_relative: clip_from_camera_relative(&frame.camera, surface.extent),
+        };
 
         let slot_index = self.next_frame;
-        let slot = self
-            .frames
-            .get_mut(slot_index)
+        self.reclaim_slot(slot_index)?;
+        let Some(image_index) = self.acquire_image(slot_index, surface.swapchain)? else {
+            return Ok(FrameFigures::default());
+        };
+        let target = self
+            .swapchain
+            .as_ref()
+            .and_then(|swapchain| swapchain.target(image_index))
             .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
+        let (resources, figures) = self.fill_slot(slot_index, &frame, &content)?;
+        self.record_and_submit(
+            slot_index,
+            surface,
+            (image_index, target),
+            resources,
+            &frame,
+        )?;
+        self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
+        Ok(if frame.counts_culling {
+            self.counted
+        } else {
+            figures
+        })
+    }
+
+    /// The slot of one frame in flight.
+    fn slot(&mut self, index: usize) -> Result<&mut FrameSlot, RenderError> {
+        self.frames
+            .get_mut(index)
+            .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))
+    }
+
+    /// Waits for the GPU to be done with a slot's last frame, then takes
+    /// back what that frame left: what its shaders counted, and the overlay
+    /// textures it was the last to show.
+    fn reclaim_slot(&mut self, index: usize) -> Result<(), RenderError> {
+        let drawn = self.slot(index)?.drawn;
         // SAFETY: the fence belongs to this device.
-        unsafe { device.wait_for_fences(&[slot.drawn], true, u64::MAX)? };
-        for texture in slot.overlay_textures_to_free.drain(..) {
+        unsafe {
+            self.gpu.device.wait_for_fences(&[drawn], true, u64::MAX)?;
+        };
+        if let Some(counted) = self.slot(index)?.take_counted()? {
+            self.counted = counted;
+        }
+        let to_free = std::mem::take(&mut self.slot(index)?.overlay_textures_to_free);
+        for texture in to_free {
             self.overlay.free_texture(texture)?;
         }
-        slot.overlay_textures_to_free
-            .append(&mut self.overlay_textures_to_free);
+        let newly_unused = std::mem::take(&mut self.overlay_textures_to_free);
+        self.slot(index)?.overlay_textures_to_free = newly_unused;
+        Ok(())
+    }
 
+    /// Asks the window for the image a slot's frame is drawn to. Nothing
+    /// when the window changed too much to give one: its swapchain is then
+    /// replaced before the next frame.
+    fn acquire_image(
+        &mut self,
+        slot_index: usize,
+        swapchain: vk::SwapchainKHR,
+    ) -> Result<Option<u32>, RenderError> {
+        let image_acquired = self.slot(slot_index)?.image_acquired;
         // SAFETY: the swapchain and the semaphore belong to this device, and
         // the semaphore is unsignalled: its previous signal was consumed by
-        // this slot's last submission, which the fence above waited for.
+        // this slot's last submission, which was waited for.
         let acquired = unsafe {
             self.gpu.swapchain_loader.acquire_next_image(
-                swapchain_handle,
+                swapchain,
                 u64::MAX,
-                slot.image_acquired,
+                image_acquired,
                 vk::Fence::null(),
             )
         };
-        let image_index = match acquired {
+        match acquired {
             Ok((image_index, is_suboptimal)) => {
                 self.swapchain_is_stale |= is_suboptimal;
-                image_index
+                Ok(Some(image_index))
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.swapchain_is_stale = true;
-                return Ok(FrameFigures::default());
+                Ok(None)
             }
-            Err(error) => return Err(error.into()),
-        };
-        let target = swapchain
-            .target(image_index)
-            .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
+            Err(error) => Err(error.into()),
+        }
+    }
 
-        slot.uniforms
-            .write(bytemuck::bytes_of(&frame_uniforms(&frame.lighting)))?;
-        let line_vertices = line_vertices(frame.lines, frame.camera.position)?;
+    /// Copies what a frame draws to its slot, and says what drawing it
+    /// takes. The GPU must be done with the slot's last frame.
+    fn fill_slot(
+        &mut self,
+        index: usize,
+        frame: &Frame<'_>,
+        content: &FrameContent,
+    ) -> Result<(FrameResources, FrameFigures), RenderError> {
+        let scene_totals = self
+            .scene
+            .as_ref()
+            .map_or(Totals::default(), |scene| scene.totals);
+        let scene_batch = self.scene.as_ref().map(|scene| BatchDraw {
+            set: self.scene_set,
+            run_count: scene.run_count,
+            color_offset: 0,
+        });
+        let max_task_groups = self.gpu.max_task_groups;
+        let moving = &content.moving;
+        let slot = self.slot(index)?;
+        slot.uniforms.write(bytemuck::bytes_of(&frame_uniforms(
+            frame,
+            content.clip_from_camera_relative,
+        )))?;
+        slot.moving_instances
+            .write(bytemuck::cast_slice(&moving.instances))?;
+        slot.moving_runs.write(bytemuck::cast_slice(&moving.runs))?;
         slot.line_vertices
-            .write(bytemuck::cast_slice(&line_vertices))?;
-        let resources = SlotResources {
-            uniform_set: slot.uniform_set,
-            line_vertices: slot.line_vertices.handle(),
-            line_vertex_count: u32::try_from(line_vertices.len())
-                .map_err(|_| RenderError::TooManyLines)?,
+            .write(bytemuck::cast_slice(&content.line_vertices))?;
+        let moving_batch = if moving.runs.is_empty() {
+            None
+        } else {
+            Some(BatchDraw {
+                set: slot.moving_set,
+                run_count: table_place(moving.runs.len())?,
+                // The instances of the scene come first.
+                color_offset: u32::try_from(scene_totals.objects)
+                    .map_err(|_| RenderError::ResourceTooLarge)?,
+            })
         };
+        let resources = FrameResources {
+            frame_set: slot.frame_set,
+            counters: frame
+                .counts_culling
+                .then_some((slot.counters.handle(), slot.counted.handle())),
+            batches: [scene_batch, moving_batch],
+            line_vertices: slot.line_vertices.handle(),
+            line_vertex_count: u32::try_from(content.line_vertices.len())
+                .map_err(|_| RenderError::TooManyLines)?,
+            clip_from_camera_relative: content.clip_from_camera_relative,
+        };
+        let figures = FrameFigures {
+            draw_calls: resources
+                .batches
+                .iter()
+                .flatten()
+                .map(|batch| u64::from(batch.run_count.div_ceil(max_task_groups)))
+                .sum(),
+            objects: scene_totals.objects + moving.totals.objects,
+            clusters: scene_totals.clusters + moving.totals.clusters,
+            triangles: scene_totals.triangles + moving.totals.triangles,
+            culling: None,
+        };
+        slot.awaited = frame.counts_culling.then_some(figures);
+        Ok((resources, figures))
+    }
+
+    /// Records the commands of a slot's frame, hands them to the GPU and
+    /// asks the window to show the image once drawn.
+    fn record_and_submit(
+        &mut self,
+        slot_index: usize,
+        surface: Surface,
+        (image_index, target): (u32, Target),
+        resources: FrameResources,
+        frame: &Frame<'_>,
+    ) -> Result<(), RenderError> {
+        let slot = self.slot(slot_index)?;
         let (commands, drawn, image_acquired) = (slot.commands, slot.drawn, slot.image_acquired);
         let pool = slot.pool.handle;
-
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the fence above guarantees the GPU is done with this slot's
-        // command buffer, so its pool can be reset and recorded again.
+        // SAFETY: the GPU is done with this slot's command buffer, which was
+        // waited for, so its pool can be reset and recorded again.
         unsafe {
+            let device = &self.gpu.device;
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
-        self.record_frame(commands, target, depth, extent, resources, &frame)?;
+        self.record_frame(commands, target, surface, resources, frame)?;
 
         let wait_semaphores = [image_acquired];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -574,7 +977,7 @@ impl Renderer {
             .wait_dst_stage_mask(&wait_stages)
             .command_buffers(&command_buffers)
             .signal_semaphores(&signal_semaphores);
-        let swapchains = [swapchain_handle];
+        let swapchains = [surface.swapchain];
         let image_indices = [image_index];
         let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&signal_semaphores)
@@ -597,20 +1000,29 @@ impl Renderer {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.swapchain_is_stale = true,
             Err(error) => return Err(error.into()),
         }
-        self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
-        self.figures_of(frame.items)
+        Ok(())
     }
 
-    /// What drawing these meshes takes: one draw call each.
-    fn figures_of(&self, items: &[DrawItem]) -> Result<FrameFigures, RenderError> {
-        Ok(FrameFigures {
-            draw_calls: u64::try_from(items.len()).map_err(|_| RenderError::ResourceTooLarge)?,
-            triangles: items
-                .iter()
-                .filter_map(|item| self.meshes.get(item.mesh.0))
-                .map(|mesh| mesh.triangle_count)
-                .sum(),
-        })
+    /// Number of textures the renderer holds.
+    fn texture_count(&self) -> Result<u32, RenderError> {
+        table_place(self.textures.len())
+    }
+
+    /// Copies the geometry to graphics memory when meshes were added since
+    /// it was last copied.
+    fn refresh_geometry(&mut self) -> Result<(), RenderError> {
+        if !self.geometry_is_stale || self.geometry.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the device is alive. Waiting makes it safe to replace the
+        // tables the frames in flight draw with.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        let buffers = GeometryBuffers::new(&self.gpu, self.upload_pool.handle, &self.geometry)?;
+        self.pipeline
+            .write_geometry(self.geometry_set, buffers.tables());
+        self.geometry_buffers = Some(buffers);
+        self.geometry_is_stale = false;
+        Ok(())
     }
 
     /// Creates or updates the overlay textures `egui` asked for, and notes the
@@ -666,12 +1078,12 @@ impl Renderer {
         &mut self,
         commands: vk::CommandBuffer,
         target: Target,
-        (depth_image, depth_view): (vk::Image, vk::ImageView),
-        extent: vk::Extent2D,
-        resources: SlotResources,
+        surface: Surface,
+        resources: FrameResources,
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
+        let (extent, (depth_image, depth_view)) = (surface.extent, surface.depth);
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let depth_range = subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1);
         change_layout(
@@ -717,12 +1129,13 @@ impl Renderer {
             .color_attachments(&color_attachments)
             .depth_attachment(&depth_attachment);
 
+        self.record_counter_clear(commands, resources);
         // SAFETY: the command buffer is being recorded and both attachments
         // were just put in the layouts given here.
         unsafe { device.cmd_begin_rendering(commands, &rendering_info) };
-        let scene = self.record_scene(commands, extent, resources, frame);
-        let overlay = match (&scene, &frame.overlay) {
-            (Ok(()), Some(overlay)) => self
+        self.record_scene(commands, extent, resources);
+        let overlay = match &frame.overlay {
+            Some(overlay) => self
                 .overlay
                 .cmd_draw(
                     commands,
@@ -731,11 +1144,12 @@ impl Renderer {
                     &overlay.primitives,
                 )
                 .map_err(RenderError::from),
-            _ => Ok(()),
+            None => Ok(()),
         };
         let device = &self.gpu.device;
         // SAFETY: rendering was begun above on this command buffer.
         unsafe { device.cmd_end_rendering(commands) };
+        self.record_counter_copy(commands, resources)?;
         change_layout(
             device,
             commands,
@@ -743,108 +1157,175 @@ impl Renderer {
             color_range,
             TARGET_TO_PRESENTABLE,
         );
-        scene.and(overlay)
+        overlay
     }
 
-    /// Records the drawing of every mesh of the frame, then of its lines.
+    /// Records the clearing of the counters of the frame, when it counts.
+    /// The command buffer must be outside a rendering scope.
+    fn record_counter_clear(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+        let device = &self.gpu.device;
+        if let Some((counters, _)) = resources.counters {
+            // SAFETY: the command buffer is being recorded outside a
+            // rendering scope, and the buffer may be the target of a
+            // transfer. The barrier makes the task shaders wait for the
+            // counters to be cleared.
+            unsafe {
+                device.cmd_fill_buffer(commands, counters, 0, vk::WHOLE_SIZE, 0);
+                device.cmd_pipeline_barrier(
+                    commands,
+                    TRANSFER,
+                    vk::PipelineStageFlags::TASK_SHADER_EXT,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )],
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
+
+    /// Records the copy of the counters of the frame to where the CPU reads
+    /// them, when it counts. The command buffer must be outside a rendering
+    /// scope.
+    fn record_counter_copy(
+        &self,
+        commands: vk::CommandBuffer,
+        resources: FrameResources,
+    ) -> Result<(), RenderError> {
+        let device = &self.gpu.device;
+        if let Some((counters, counted)) = resources.counters {
+            let whole = vk::BufferCopy::default().size(
+                vk::DeviceSize::try_from(COUNTERS_BYTES)
+                    .map_err(|_| RenderError::ResourceTooLarge)?,
+            );
+            // SAFETY: the command buffer is being recorded outside a
+            // rendering scope, both buffers are that long and were created
+            // for these transfers. The barrier makes the copy wait for the
+            // task shaders to be done counting.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TASK_SHADER_EXT,
+                    TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                    &[],
+                    &[],
+                );
+                device.cmd_copy_buffer(commands, counters, counted, &[whole]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the drawing of the batches of the frame, then of its lines.
     fn record_scene(
         &self,
         commands: vk::CommandBuffer,
         extent: vk::Extent2D,
-        resources: SlotResources,
-        frame: &Frame<'_>,
-    ) -> Result<(), RenderError> {
+        resources: FrameResources,
+    ) {
         let device = &self.gpu.device;
-        let (width, height) = (pixels_as_f32(extent.width), pixels_as_f32(extent.height));
         let viewport = vk::Viewport::default()
-            .width(width)
-            .height(height)
+            .width(pixels_as_f32(extent.width))
+            .height(pixels_as_f32(extent.height))
             .min_depth(DEPTH_RANGE.0)
             .max_depth(DEPTH_RANGE.1);
-        let clip_from_world = clip_from_view(frame.camera.vertical_fov, width / height, NEAR_PLANE)
-            * view_from_camera_relative_world(frame.camera.forward);
-
-        // SAFETY: the command buffer is recording inside a rendering scope
-        // whose attachments match the pipeline, and the descriptor set
-        // belongs to the pipeline's layout.
+        // SAFETY: the command buffer is recording inside a rendering scope.
         unsafe {
-            device.cmd_bind_pipeline(
-                commands,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.handle(),
-            );
             device.cmd_set_viewport(commands, 0, &[viewport]);
             device.cmd_set_scissor(commands, 0, &[extent.into()]);
+        }
+        if resources.batches.iter().any(Option::is_some) {
+            // SAFETY: the command buffer is recording inside a rendering
+            // scope whose attachments match the pipeline, and both sets
+            // belong to the pipeline's layout. A batch only exists once the
+            // geometry it names is in graphics memory and in its set.
+            unsafe {
+                device.cmd_bind_pipeline(
+                    commands,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.handle(),
+                );
+                for (set, descriptors) in [
+                    (FRAME_SET, resources.frame_set),
+                    (GEOMETRY_SET, self.geometry_set),
+                ] {
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.layout(),
+                        set,
+                        &[descriptors],
+                        &[],
+                    );
+                }
+            }
+        }
+        for batch in resources.batches.into_iter().flatten() {
+            self.record_batch(commands, batch);
+        }
+        self.record_lines(commands, resources);
+    }
+
+    /// Records the drawing of one batch: as few draw calls as the graphics
+    /// card allows, each starting one task shader per run of clusters.
+    fn record_batch(&self, commands: vk::CommandBuffer, batch: BatchDraw) {
+        let device = &self.gpu.device;
+        // SAFETY: the command buffer is recording with the cluster pipeline
+        // bound, and the set belongs to the pipeline's layout and names the
+        // tables of this batch.
+        unsafe {
             device.cmd_bind_descriptor_sets(
                 commands,
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline.layout(),
-                FRAME_SET,
-                &[resources.uniform_set],
+                BATCH_SET,
+                &[batch.set],
                 &[],
             );
         }
-
-        for item in frame.items {
-            let mesh = self
-                .meshes
-                .get(item.mesh.0)
-                .ok_or(RenderError::UnknownHandle)?;
-            let texture = match item.texture {
-                Some(handle) => self
-                    .textures
-                    .get(handle.0)
-                    .ok_or(RenderError::UnknownHandle)?,
-                None => &self.missing_texture,
+        let mut first_run = 0;
+        while first_run < batch.run_count {
+            let run_count = (batch.run_count - first_run).min(self.gpu.max_task_groups);
+            let constants = DrawConstants {
+                first_run,
+                color_offset: batch.color_offset,
             };
-            let constants = object_constants(item, &frame.camera, clip_from_world);
-            // SAFETY: the buffers and the descriptor set are alive and belong
-            // to this device, the push constants match the pipeline layout,
-            // and the index count is the number of indices in the buffer.
+            // SAFETY: the push constants match the pipeline layout, the runs
+            // drawn are within the batch, and their number is within what
+            // the device allows in one call.
             unsafe {
-                device.cmd_bind_descriptor_sets(
-                    commands,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline.layout(),
-                    TEXTURE_SET,
-                    &[texture.set],
-                    &[],
-                );
                 device.cmd_push_constants(
                     commands,
                     self.pipeline.layout(),
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    DRAW_CONSTANT_STAGES,
                     0,
                     bytemuck::bytes_of(&constants),
                 );
-                device.cmd_bind_vertex_buffers(commands, 0, &[mesh.vertices.handle()], &[0]);
-                device.cmd_bind_index_buffer(
-                    commands,
-                    mesh.indices.handle(),
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                device.cmd_draw_indexed(commands, mesh.index_count, 1, 0, 0, 0);
+                self.gpu
+                    .mesh_shader_loader
+                    .cmd_draw_mesh_tasks(commands, run_count, 1, 1);
             }
+            first_run += run_count;
         }
-        self.record_lines(commands, resources, clip_from_world);
-        Ok(())
     }
 
     /// Records the drawing of the debug lines of the frame. The viewport set
-    /// for the meshes still applies.
-    fn record_lines(
-        &self,
-        commands: vk::CommandBuffer,
-        resources: SlotResources,
-        clip_from_camera_relative: Mat4,
-    ) {
+    /// for the scene still applies.
+    fn record_lines(&self, commands: vk::CommandBuffer, resources: FrameResources) {
         if resources.line_vertex_count == 0 {
             return;
         }
         let device = &self.gpu.device;
         let constants = LineConstants {
-            clip_from_camera_relative: clip_from_camera_relative.to_cols_array(),
+            clip_from_camera_relative: resources.clip_from_camera_relative.to_cols_array(),
         };
         // SAFETY: the command buffer is recording inside a rendering scope
         // whose attachments match the pipeline, the push constants match its
@@ -888,19 +1369,6 @@ impl From<SurfaceSize> for vk::Extent2D {
     }
 }
 
-fn create_texture(
-    gpu: &Arc<Gpu>,
-    upload_pool: &CommandPool,
-    pipeline: &MeshPipeline,
-    image: &Image,
-) -> Result<GpuTexture, RenderError> {
-    let image = upload_texture(gpu, upload_pool.handle, image)?;
-    Ok(GpuTexture {
-        set: pipeline.create_texture_set(image.view())?,
-        _image: image,
-    })
-}
-
 /// A pixel count as a float, for viewports and aspect ratios.
 fn pixels_as_f32(pixels: u32) -> f32 {
     #[expect(
@@ -911,8 +1379,21 @@ fn pixels_as_f32(pixels: u32) -> f32 {
     pixels
 }
 
-fn frame_uniforms(lighting: &Lighting) -> FrameUniforms {
+/// The matrix that takes positions relative to a camera, in the axes of the
+/// world, to the clip space of an image of the given size.
+fn clip_from_camera_relative(camera: &Camera, extent: vk::Extent2D) -> Mat4 {
+    let aspect_ratio = pixels_as_f32(extent.width) / pixels_as_f32(extent.height);
+    clip_from_view(camera.vertical_fov, aspect_ratio, NEAR_PLANE)
+        * view_from_camera_relative_world(camera.forward)
+}
+
+/// The shader values of a frame.
+fn frame_uniforms(frame: &Frame<'_>, clip_from_camera_relative: Mat4) -> FrameUniforms {
+    let lighting = &frame.lighting;
     FrameUniforms {
+        clip_from_camera_relative: clip_from_camera_relative.to_cols_array(),
+        camera_position: frame.camera.position.extend(0.0).to_array(),
+        frustum_planes: Frustum::new(clip_from_camera_relative).planes(),
         direction_to_sun: lighting
             .direction_to_sun
             .normalize_or_zero()
@@ -920,6 +1401,10 @@ fn frame_uniforms(lighting: &Lighting) -> FrameUniforms {
             .to_array(),
         sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
         ambient_radiance: lighting.ambient_radiance.extend(0.0).to_array(),
+        view_mode: frame.view.mode(),
+        counts_culling: u32::from(frame.counts_culling),
+        padding_0: 0,
+        padding_1: 0,
     }
 }
 
@@ -940,24 +1425,6 @@ fn line_vertices(lines: &[Line], camera_position: Vec3) -> Result<Vec<LineVertex
         .collect())
 }
 
-/// Computes the shader values of one mesh. The mesh is placed relative to
-/// the camera before projecting, so precision does not degrade far from the
-/// world origin.
-fn object_constants(item: &DrawItem, camera: &Camera, clip_from_world: Mat4) -> ObjectConstants {
-    let mut camera_relative = item.world_from_local;
-    camera_relative.w_axis -= camera.position.extend(0.0);
-    let world = item.world_from_local;
-    ObjectConstants {
-        clip_from_local: (clip_from_world * camera_relative).to_cols_array(),
-        world_axes: [
-            world.x_axis.to_array(),
-            world.y_axis.to_array(),
-            world.z_axis.to_array(),
-        ],
-        tint: item.tint.extend(1.0).to_array(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use coriolis_core::math::{Vec4, WORLD_FORWARD};
@@ -966,28 +1433,65 @@ mod tests {
 
     const TOLERANCE: f32 = 1e-3;
 
+    fn frame(camera: Camera) -> Frame<'static> {
+        Frame {
+            camera,
+            lighting: Lighting {
+                direction_to_sun: Vec3::new(0.0, 0.0, 5.0),
+                sun_radiance: Vec3::ONE,
+                ambient_radiance: Vec3::ZERO,
+                sky_color: Vec3::ZERO,
+            },
+            moving: &[],
+            lines: &[],
+            overlay: None,
+            view: DebugView::Clusters,
+            counts_culling: true,
+        }
+    }
+
     #[test]
-    fn a_mesh_far_from_the_origin_is_projected_relative_to_the_camera() {
+    fn the_shaders_project_relative_to_the_camera() {
         let far_away = Vec3::new(4000.0, -4000.0, 100.0);
-        let item = DrawItem {
-            mesh: MeshHandle(0),
-            texture: None,
-            tint: Vec3::ONE,
-            world_from_local: Mat4::from_translation(far_away + WORLD_FORWARD * 10.0),
-        };
         let camera = Camera {
             position: far_away,
             forward: WORLD_FORWARD,
             vertical_fov: 1.0,
         };
-        let clip_from_world = clip_from_view(camera.vertical_fov, 1.0, NEAR_PLANE)
-            * view_from_camera_relative_world(camera.forward);
-
-        let constants = object_constants(&item, &camera, clip_from_world);
-        let clip = Mat4::from_cols_array(&constants.clip_from_local) * Vec4::W;
+        let extent = vk::Extent2D {
+            width: 800,
+            height: 800,
+        };
+        let uniforms = frame_uniforms(&frame(camera), clip_from_camera_relative(&camera, extent));
+        assert_eq!(uniforms.camera_position[..3], far_away.to_array());
+        // A point ten metres ahead of the camera, once the camera is
+        // subtracted, lands in the middle of the screen ten metres deep.
+        let relative = (far_away + WORLD_FORWARD * 10.0) - far_away;
+        let clip =
+            Mat4::from_cols_array(&uniforms.clip_from_camera_relative) * relative.extend(1.0);
         assert!((clip.x / clip.w).abs() < TOLERANCE);
         assert!((clip.y / clip.w).abs() < TOLERANCE);
         assert!((clip.w - 10.0).abs() < TOLERANCE);
+        // The planes are those of that matrix: the point is inside them all.
+        for plane in uniforms.frustum_planes {
+            assert!(Vec4::from_array(plane).dot(relative.extend(1.0)) > 0.0);
+        }
+    }
+
+    #[test]
+    fn the_frame_tells_the_shaders_how_to_draw_and_whether_to_count() {
+        let camera = Camera {
+            position: Vec3::ZERO,
+            forward: WORLD_FORWARD,
+            vertical_fov: 1.0,
+        };
+        let uniforms = frame_uniforms(&frame(camera), Mat4::IDENTITY);
+        assert_eq!(uniforms.view_mode, VIEW_CLUSTERS);
+        assert_eq!(uniforms.counts_culling, 1);
+        // The sun direction reaches the shader normalised.
+        assert!((uniforms.direction_to_sun[2] - 1.0).abs() < TOLERANCE);
+        let modes = DebugView::ALL.map(DebugView::mode);
+        assert_eq!(modes, [VIEW_NORMAL, VIEW_CLUSTERS, VIEW_OBJECTS]);
     }
 
     #[test]
@@ -1016,16 +1520,5 @@ mod tests {
             line_vertices(&lines, Vec3::ZERO),
             Err(RenderError::TooManyLines)
         ));
-    }
-
-    #[test]
-    fn the_sun_direction_reaches_the_shader_normalised() {
-        let uniforms = frame_uniforms(&Lighting {
-            direction_to_sun: Vec3::new(0.0, 0.0, 5.0),
-            sun_radiance: Vec3::ONE,
-            ambient_radiance: Vec3::ZERO,
-            sky_color: Vec3::ZERO,
-        });
-        assert!((uniforms.direction_to_sun[2] - 1.0).abs() < TOLERANCE);
     }
 }

@@ -71,6 +71,17 @@ impl Buffer {
         Self::new(gpu, name, size, usage, MemoryLocation::CpuToGpu)
     }
 
+    /// Creates a buffer the graphics card writes to and the CPU reads back,
+    /// and may also write.
+    pub(crate) fn cpu_readable(
+        gpu: &Arc<Gpu>,
+        name: &str,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, RenderError> {
+        Self::new(gpu, name, size, usage, MemoryLocation::GpuToCpu)
+    }
+
     /// Creates a buffer in the graphics card's own memory, filled with
     /// `bytes`. Blocks until the copy is done.
     pub(crate) fn device_local(
@@ -113,6 +124,15 @@ impl Buffer {
             .ok_or(RenderError::ResourceTooLarge)?
             .copy_from_slice(bytes);
         Ok(())
+    }
+
+    /// The first `length` bytes of a buffer the CPU can read.
+    pub(crate) fn read(&self, length: usize) -> Result<&[u8], RenderError> {
+        self.allocation
+            .mapped_slice()
+            .ok_or(RenderError::MemoryNotMapped)?
+            .get(..length)
+            .ok_or(RenderError::ResourceTooLarge)
     }
 
     /// The Vulkan handle of the buffer.

@@ -6,13 +6,14 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ash::ext::debug_utils;
+use ash::ext::{debug_utils, memory_budget, mesh_shader};
 use ash::khr::{surface, swapchain};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::error::RenderError;
+use crate::interface::{CLUSTERS_PER_RUN, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES};
 
 /// Layer that checks every Vulkan call in development builds.
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -28,6 +29,10 @@ pub(crate) const TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 
 /// Priority of the single queue the renderer uses.
 const QUEUE_PRIORITY: f32 = 1.0;
+
+/// Size, in bytes, of what a task shader hands to its mesh shaders: the
+/// place of an instance and the places of the clusters of a run.
+const RUN_PAYLOAD_BYTES: u32 = (1 + CLUSTERS_PER_RUN) * (u32::BITS / u8::BITS);
 
 /// Log target of messages that come from the graphics driver and its
 /// validation layer.
@@ -75,6 +80,20 @@ struct PhysicalDeviceChoice {
     is_discrete: bool,
     /// Highest anisotropic filtering level, when the card supports it.
     max_sampler_anisotropy: Option<f32>,
+    /// Most task shaders one draw call may start.
+    max_task_groups: u32,
+    /// Whether the card says how much of its memory the program may use.
+    has_memory_budget: bool,
+}
+
+/// What became of looking at one graphics card.
+enum Evaluation {
+    /// It can run the renderer.
+    Suitable(PhysicalDeviceChoice),
+    /// It could, had it mesh shaders: this is its name.
+    LacksMeshShaders(String),
+    /// It cannot.
+    Unsuitable,
 }
 
 /// The graphics card a renderer draws with, as its driver names it.
@@ -93,13 +112,17 @@ pub(crate) struct Gpu {
     allocator: ManuallyDrop<Arc<Mutex<Allocator>>>,
     pub(crate) device: ash::Device,
     pub(crate) swapchain_loader: swapchain::Device,
+    pub(crate) mesh_shader_loader: mesh_shader::Device,
     pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) queue_family: u32,
     pub(crate) queue: vk::Queue,
     pub(crate) max_sampler_anisotropy: Option<f32>,
+    /// Most task shaders one draw call may start.
+    pub(crate) max_task_groups: u32,
+    has_memory_budget: bool,
     surface: SurfaceGuard,
     /// Destroyed after the device and the surface, which were created from it.
-    _instance: InstanceGuard,
+    instance: InstanceGuard,
     /// Keeps the window alive for as long as its surface.
     _window: Arc<dyn Any + Send + Sync>,
 }
@@ -163,13 +186,16 @@ impl Gpu {
             info,
             allocator: ManuallyDrop::new(Arc::new(Mutex::new(allocator))),
             swapchain_loader: swapchain::Device::new(&instance.instance, &device),
+            mesh_shader_loader: mesh_shader::Device::new(&instance.instance, &device),
             device,
             physical_device: choice.handle,
             queue_family: choice.queue_family,
             queue,
             max_sampler_anisotropy: choice.max_sampler_anisotropy,
+            max_task_groups: choice.max_task_groups,
+            has_memory_budget: choice.has_memory_budget,
             surface,
-            _instance: instance,
+            instance,
             _window: window,
         })
     }
@@ -189,6 +215,39 @@ impl Gpu {
         self.allocator
             .lock()
             .map_err(|_| RenderError::AllocatorPoisoned)
+    }
+
+    /// How much of the graphics card's own memory the program may use, in
+    /// bytes: what the card says is left for it when it says so, all of it
+    /// otherwise.
+    pub(crate) fn memory_budget(&self) -> u64 {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.has_memory_budget {
+            properties = properties.push_next(&mut budget);
+        }
+        // SAFETY: the physical device comes from this instance, which offers
+        // Vulkan 1.3 and so this query; the budget structure is only chained
+        // when the device has its extension.
+        unsafe {
+            self.instance
+                .instance
+                .get_physical_device_memory_properties2(self.physical_device, &mut properties);
+        };
+        let memory = properties.memory_properties;
+        memory
+            .memory_heaps_as_slice()
+            .iter()
+            .zip(budget.heap_budget)
+            .filter(|(heap, _)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|(heap, budget)| {
+                if self.has_memory_budget {
+                    budget
+                } else {
+                    heap.size
+                }
+            })
+            .sum()
     }
 
     /// Records commands with `record`, runs them and waits for them to finish.
@@ -358,18 +417,28 @@ fn pick_physical_device(
     // SAFETY: the instance is alive.
     let devices = unsafe { instance.enumerate_physical_devices()? };
     let mut best: Option<PhysicalDeviceChoice> = None;
+    let mut lacks_mesh_shaders = None;
     for device in devices {
-        let Some(choice) = evaluate_physical_device(instance, surface, device)? else {
-            continue;
-        };
-        if best
-            .as_ref()
-            .is_none_or(|best| choice.is_discrete && !best.is_discrete)
-        {
-            best = Some(choice);
+        match evaluate_physical_device(instance, surface, device)? {
+            Evaluation::Suitable(choice) => {
+                if best
+                    .as_ref()
+                    .is_none_or(|best| choice.is_discrete && !best.is_discrete)
+                {
+                    best = Some(choice);
+                }
+            }
+            Evaluation::LacksMeshShaders(card) => {
+                lacks_mesh_shaders.get_or_insert(card);
+            }
+            Evaluation::Unsuitable => {}
         }
     }
-    best.ok_or(RenderError::NoSuitableDevice)
+    best.ok_or_else(|| {
+        lacks_mesh_shaders.map_or(RenderError::NoSuitableDevice, |card| {
+            RenderError::MeshShadersMissing { card }
+        })
+    })
 }
 
 /// A name the driver gave, or `fallback` when it is not a readable text.
@@ -403,9 +472,12 @@ fn evaluate_physical_device(
     instance: &ash::Instance,
     surface: &SurfaceGuard,
     device: vk::PhysicalDevice,
-) -> Result<Option<PhysicalDeviceChoice>, RenderError> {
+) -> Result<Evaluation, RenderError> {
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
-    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut features13);
+    let mut features = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut features12)
+        .push_next(&mut features13);
     // SAFETY: `device` was enumerated from this instance, and the queried
     // structures live until the calls return.
     let (properties, extensions, queue_families, depth_format, texture_format) = unsafe {
@@ -420,6 +492,14 @@ fn evaluate_physical_device(
     };
     let has_anisotropy = features.features.sampler_anisotropy == vk::TRUE;
     let has_dynamic_rendering = features13.dynamic_rendering == vk::TRUE;
+    let has_texture_arrays = [
+        features12.runtime_descriptor_array,
+        features12.shader_sampled_image_array_non_uniform_indexing,
+        features12.descriptor_binding_partially_bound,
+        features12.descriptor_binding_sampled_image_update_after_bind,
+    ]
+    .into_iter()
+    .all(|feature| feature == vk::TRUE);
 
     let has_swapchain = extensions
         .iter()
@@ -433,10 +513,28 @@ fn evaluate_physical_device(
             | vk::FormatFeatureFlags::BLIT_DST,
     );
     if properties.api_version < REQUIRED_API_VERSION
-        || !(has_dynamic_rendering && has_swapchain && has_depth && has_textures)
+        || !(has_dynamic_rendering
+            && has_texture_arrays
+            && has_swapchain
+            && has_depth
+            && has_textures)
     {
-        return Ok(None);
+        return Ok(Evaluation::Unsuitable);
     }
+    let has_extension = |name: &CStr| {
+        extensions
+            .iter()
+            .any(|extension| name_matches(extension.extension_name_as_c_str(), name))
+    };
+    let max_task_groups = has_extension(mesh_shader::NAME)
+        .then(|| max_task_groups(instance, device))
+        .flatten();
+    let Some(max_task_groups) = max_task_groups else {
+        return Ok(Evaluation::LacksMeshShaders(driver_text(
+            properties.device_name_as_c_str(),
+            "an unnamed graphics card",
+        )));
+    };
 
     for (index, family) in (0u32..).zip(&queue_families) {
         // SAFETY: `index` is a valid queue family of `device` and the surface
@@ -447,16 +545,46 @@ fn evaluate_physical_device(
                 .get_physical_device_surface_support(device, index, surface.handle)?
         };
         if can_present && family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-            return Ok(Some(PhysicalDeviceChoice {
+            return Ok(Evaluation::Suitable(PhysicalDeviceChoice {
                 handle: device,
                 queue_family: index,
                 is_discrete: properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
                 max_sampler_anisotropy: has_anisotropy
                     .then_some(properties.limits.max_sampler_anisotropy),
+                max_task_groups,
+                has_memory_budget: has_extension(memory_budget::NAME),
             }));
         }
     }
-    Ok(None)
+    Ok(Evaluation::Unsuitable)
+}
+
+/// Most task shaders one draw call may start on a card that has the mesh
+/// shader extension; nothing when its mesh shaders cannot draw the
+/// renderer's clusters.
+fn max_task_groups(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<u32> {
+    let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh_features);
+    let mut limits = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
+    // SAFETY: the device was enumerated from this instance and has the mesh
+    // shader extension, so both of its structures may be queried; they live
+    // until the calls return.
+    unsafe {
+        instance.get_physical_device_features2(device, &mut features);
+        instance.get_physical_device_properties2(device, &mut properties);
+    }
+    let has_stages = mesh_features.task_shader == vk::TRUE && mesh_features.mesh_shader == vk::TRUE;
+    let [max_groups_in_a_row, ..] = limits.max_task_work_group_count;
+    let [max_mesh_groups_in_a_row, ..] = limits.max_mesh_work_group_count;
+    let fits = limits.max_mesh_output_vertices >= MAX_CLUSTER_VERTICES
+        && limits.max_mesh_output_primitives >= MAX_CLUSTER_TRIANGLES
+        && limits.max_mesh_work_group_invocations >= MAX_CLUSTER_VERTICES
+        && limits.max_task_payload_size >= RUN_PAYLOAD_BYTES
+        && max_mesh_groups_in_a_row >= CLUSTERS_PER_RUN
+        && limits.max_mesh_work_group_total_count >= CLUSTERS_PER_RUN;
+    let max_groups = max_groups_in_a_row.min(limits.max_task_work_group_total_count);
+    (has_stages && fits && max_groups > 0).then_some(max_groups)
 }
 
 fn create_device(
@@ -467,15 +595,28 @@ fn create_device(
     let queue_infos = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(choice.queue_family)
         .queue_priorities(&queue_priorities)];
-    let extensions = [swapchain::NAME.as_ptr()];
+    let mut extensions = vec![swapchain::NAME.as_ptr(), mesh_shader::NAME.as_ptr()];
+    if choice.has_memory_budget {
+        extensions.push(memory_budget::NAME.as_ptr());
+    }
     let features = vk::PhysicalDeviceFeatures::default()
         .sampler_anisotropy(choice.max_sampler_anisotropy.is_some());
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+        .runtime_descriptor_array(true)
+        .shader_sampled_image_array_non_uniform_indexing(true)
+        .descriptor_binding_partially_bound(true)
+        .descriptor_binding_sampled_image_update_after_bind(true);
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+    let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+        .task_shader(true)
+        .mesh_shader(true);
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions)
         .enabled_features(&features)
-        .push_next(&mut features13);
+        .push_next(&mut features12)
+        .push_next(&mut features13)
+        .push_next(&mut mesh_features);
     // SAFETY: the physical device comes from this instance, was checked to
     // support every requested feature, and `create_info` only points to data
     // that lives until the call returns.

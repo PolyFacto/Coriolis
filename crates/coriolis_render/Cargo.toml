@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 coriolis_core.workspace = true
+coriolis_geometry.workspace = true
 
 ash.workspace = true
 ash-window.workspace = true
@@ -19,6 +20,9 @@ gpu-allocator.workspace = true
 raw-window-handle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+coriolis_samples.workspace = true
 
 [lints]
 workspace = true

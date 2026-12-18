@@ -18,9 +18,19 @@ pub enum RenderError {
     /// No graphics card offers what the renderer relies on.
     #[error(
         "no graphics card on this machine supports Vulkan 1.3 with dynamic rendering, \
-         32-bit depth and filtered sRGB textures"
+         32-bit depth, filtered sRGB textures and arrays of textures indexed by shaders"
     )]
     NoSuitableDevice,
+    /// The graphics card cannot run mesh shaders, which draw the scene.
+    #[error(
+        "the graphics card {card} does not support mesh shaders (the Vulkan extension \
+         VK_EXT_mesh_shader), which the engine draws everything with: a GeForce RTX 2000, \
+         a Radeon RX 6000, an Intel Arc or a newer card is needed, with an up-to-date driver"
+    )]
+    MeshShadersMissing {
+        /// Name of the card.
+        card: String,
+    },
     /// Graphics memory could not be reserved or released.
     #[error("graphics memory allocation failed: {0}")]
     Allocation(#[from] gpu_allocator::AllocationError),
@@ -48,6 +58,15 @@ pub enum RenderError {
     /// A frame asked for more debug lines than the renderer can draw.
     #[error("a frame holds more debug lines than the renderer can draw")]
     TooManyLines,
+    /// A frame asked for more moving instances than the renderer can draw.
+    #[error("a frame holds more moving instances than the renderer can draw")]
+    TooManyMovingInstances,
+    /// A mesh holds a cluster larger than the shaders are compiled for.
+    #[error("a mesh holds a cluster of triangles larger than the renderer draws")]
+    ClusterTooLarge,
+    /// More textures were added than the renderer can hold.
+    #[error("more textures were added than the renderer can hold")]
+    TooManyTextures,
     /// A handle does not belong to this renderer.
     #[error("a mesh or texture handle does not belong to this renderer")]
     UnknownHandle,

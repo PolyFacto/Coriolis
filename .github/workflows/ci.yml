@@ -72,6 +72,7 @@ jobs:
         coriolis_sim/rewind
         coriolis_core/ecs
         coriolis_server/server_step
+        coriolis_geometry/clustering
     steps:
       - uses: actions/checkout@v7
         with:

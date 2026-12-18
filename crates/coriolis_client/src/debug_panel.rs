@@ -1,5 +1,6 @@
-//! On-screen debug panel: frame statistics, the connection, the character,
-//! the data files in use and a reminder of the controls.
+//! On-screen debug panel: frame statistics, what drawing takes, the view
+//! modes, the connection, the character, the data files in use and a
+//! reminder of the controls.
 //!
 //! The panel is a development tool, so its text is in English in the code
 //! rather than in translation files.
@@ -11,6 +12,7 @@ use std::time::Duration;
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
 use coriolis_net::{Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats};
+use coriolis_render::{DebugView, FrameFigures};
 use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
@@ -18,8 +20,11 @@ use crate::app::ViewMode;
 use crate::game::NetcodeStats;
 use crate::shots::HitTally;
 
-/// Number of recent frames the statistics cover.
-const SAMPLE_COUNT: usize = 120;
+/// How far back the frame statistics go.
+const STATISTICS_SPAN: Duration = Duration::from_secs(1);
+
+/// Bytes in a mebibyte, to display graphics memory.
+const BYTES_PER_MEBIBYTE: f64 = 1_048_576.0;
 
 /// Where the panel first appears, in points from the top-left corner.
 const INITIAL_POSITION: [f32; 2] = [12.0, 12.0];
@@ -39,19 +44,25 @@ const PERCENT: f32 = 100.0;
 /// Centimetres in a metre, to display the size of corrections.
 const CENTIMETRES_PER_METRE: f32 = 100.0;
 
-/// Durations of the most recent frames.
+/// Durations of the frames of the last second.
 #[derive(Debug, Default)]
 pub(crate) struct FrameStats {
     recent: VecDeque<Duration>,
+    /// What the durations in `recent` add up to.
+    span: Duration,
 }
 
 impl FrameStats {
-    /// Adds the duration of the frame that just ended.
+    /// Adds the duration of the frame that just ended, and forgets the
+    /// frames that ended more than a second before it did.
     pub(crate) fn record(&mut self, frame_time: Duration) {
-        if self.recent.len() == SAMPLE_COUNT {
-            self.recent.pop_front();
-        }
         self.recent.push_back(frame_time);
+        self.span += frame_time;
+        while self.span > STATISTICS_SPAN && self.recent.len() > 1 {
+            if let Some(oldest) = self.recent.pop_front() {
+                self.span -= oldest;
+            }
+        }
     }
 
     /// Mean duration of the recent frames; `None` before the first frame.
@@ -59,7 +70,7 @@ impl FrameStats {
         let count = u32::try_from(self.recent.len())
             .ok()
             .filter(|count| *count > 0)?;
-        Some(self.recent.iter().sum::<Duration>() / count)
+        Some(self.span / count)
     }
 
     /// Longest of the recent frames; `None` before the first frame.
@@ -139,6 +150,17 @@ pub(crate) struct NetcodeInfo {
     pub(crate) shows_ghosts: bool,
 }
 
+/// What drawing a frame took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawnFigures {
+    /// What the renderer said of the frame.
+    pub(crate) frame: FrameFigures,
+    /// Graphics memory the renderer holds, in bytes.
+    pub(crate) memory_in_use: u64,
+    /// Graphics memory the card offers the program, in bytes.
+    pub(crate) memory_budget: u64,
+}
+
 /// What the panel displays besides the frame statistics.
 pub(crate) struct PanelInfo<'a> {
     /// Simulation steps run each second.
@@ -149,6 +171,9 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) resolution: (u32, u32),
     /// The scene the server simulates, once it is loaded.
     pub(crate) scene: Option<SampleScene>,
+    /// What drawing the latest frame took, once a frame was drawn with the
+    /// panel open.
+    pub(crate) figures: Option<DrawnFigures>,
     /// The flight being recorded, or what became of the latest one.
     pub(crate) flight: Option<String>,
     /// What the keys and the mouse drive.
@@ -427,8 +452,91 @@ fn milliseconds(duration: Duration) -> f32 {
     duration.as_secs_f32() * MILLISECONDS_PER_SECOND
 }
 
-/// Draws the debug panel.
-pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
+/// How the panel names a way of drawing the scene.
+fn view_name(view: DebugView) -> &'static str {
+    match view {
+        DebugView::Normal => "normal",
+        DebugView::Clusters => "clusters",
+        DebugView::Objects => "objects",
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "amounts of graphics memory stay far below what an f64 holds exactly"
+)]
+fn mebibytes(bytes: u64) -> f64 {
+    bytes as f64 / BYTES_PER_MEBIBYTE
+}
+
+/// What the panel says of graphics memory.
+fn memory_text(figures: &DrawnFigures) -> String {
+    format!(
+        "Video memory: {:.0} MiB used by the engine, {:.0} MiB offered by the card",
+        mebibytes(figures.memory_in_use),
+        mebibytes(figures.memory_budget)
+    )
+}
+
+/// What the panel says of what a frame drew, one line per figure. What the
+/// graphics card counted is missing from the first frames drawn with the
+/// panel open.
+fn figures_text(frame: &FrameFigures) -> Vec<String> {
+    let Some(culling) = &frame.culling else {
+        return vec![
+            format!("Objects: {} in the scene", frame.objects),
+            format!("Clusters: {} in the scene", frame.clusters),
+            format!("Triangles: {} in the scene", frame.triangles),
+            format!("Draw calls: {}", frame.draw_calls),
+        ];
+    };
+    vec![
+        format!(
+            "Objects: {} in the scene, {} left after culling",
+            frame.objects, culling.objects_left
+        ),
+        format!(
+            "Clusters: {} in the scene, {} out of view, {} facing away, {} drawn",
+            frame.clusters,
+            culling.clusters_out_of_view,
+            culling.clusters_facing_away,
+            culling.clusters_drawn
+        ),
+        format!(
+            "Triangles: {} in the scene, {} drawn",
+            frame.triangles, culling.triangles_drawn
+        ),
+        format!("Draw calls: {}", frame.draw_calls),
+    ]
+}
+
+/// Shows what drawing takes and lets the user choose what the scene is
+/// drawn as.
+fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut DebugView) {
+    ui.horizontal(|ui| {
+        ui.label("Scene drawn as:");
+        for candidate in DebugView::ALL {
+            ui.radio_value(view, candidate, view_name(candidate));
+        }
+    });
+    let Some(figures) = figures else {
+        return;
+    };
+    ui.label(memory_text(figures));
+    for line in figures_text(&figures.frame) {
+        ui.label(line);
+    }
+}
+
+/// Draws the debug panel, which may change what the scene is drawn as, and
+/// says whether its content is shown: the figures of drawing are only
+/// worked out while it is.
+pub(crate) fn show(
+    ui: &egui::Ui,
+    stats: &FrameStats,
+    info: &PanelInfo<'_>,
+    view: &mut DebugView,
+) -> bool {
     egui::Window::new("Debug")
         .default_pos(INITIAL_POSITION)
         .resizable(false)
@@ -438,11 +546,12 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             {
                 ui.label(format!("{rate:.0} frames per second"));
                 ui.label(format!(
-                    "Frame time: {:.2} ms (worst {:.2} ms)",
+                    "Frame time over the last second: mean {:.2} ms, worst {:.2} ms",
                     milliseconds(average),
                     milliseconds(worst)
                 ));
             }
+            show_rendering(ui, info.figures.as_ref(), view);
             ui.label(format!(
                 "Simulation: {} steps per second",
                 info.steps_per_second
@@ -490,7 +599,8 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             ui.label("Left mouse button: fire    B: fire mode");
             ui.label("Page Up / Page Down: zero the weapon farther / nearer");
             ui.label("Free camera: Space / left Ctrl go up / down, left Shift flies faster");
-        });
+        })
+        .is_some_and(|shown| shown.inner.is_some())
 }
 
 #[cfg(test)]
@@ -520,13 +630,64 @@ mod tests {
     }
 
     #[test]
-    fn old_frames_are_forgotten() {
+    fn frames_older_than_a_second_are_forgotten() {
         let mut stats = FrameStats::default();
-        stats.record(Duration::from_secs(1));
-        for _ in 0..SAMPLE_COUNT {
+        stats.record(Duration::from_millis(500));
+        for _ in 0..49 {
             stats.record(Duration::from_millis(10));
         }
+        // The slow frame ended less than a second before the latest did.
+        assert_eq!(stats.worst(), Some(Duration::from_millis(500)));
+        stats.record(Duration::from_millis(10));
+        stats.record(Duration::from_millis(10));
         assert_eq!(stats.worst(), Some(Duration::from_millis(10)));
+        assert_eq!(stats.average(), Some(Duration::from_millis(10)));
+        // A frame longer than a second is still reported.
+        stats.record(Duration::from_secs(3));
+        assert_eq!(stats.worst(), Some(Duration::from_secs(3)));
+        assert_eq!(stats.average(), Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn what_drawing_takes_is_shown_in_figures() {
+        let mut frame = FrameFigures {
+            draw_calls: 2,
+            objects: 5078,
+            clusters: 180_000,
+            triangles: 13_670_004,
+            culling: None,
+        };
+        let lines = figures_text(&frame);
+        assert_eq!(lines[0], "Objects: 5078 in the scene");
+        assert_eq!(lines[3], "Draw calls: 2");
+
+        frame.culling = Some(coriolis_render::CullingFigures {
+            objects_left: 900,
+            clusters_out_of_view: 150_000,
+            clusters_facing_away: 10_000,
+            clusters_drawn: 20_000,
+            triangles_drawn: 1_500_000,
+        });
+        assert_eq!(
+            figures_text(&frame),
+            [
+                "Objects: 5078 in the scene, 900 left after culling",
+                "Clusters: 180000 in the scene, 150000 out of view, 10000 facing away, 20000 drawn",
+                "Triangles: 13670004 in the scene, 1500000 drawn",
+                "Draw calls: 2",
+            ]
+        );
+        let memory = memory_text(&DrawnFigures {
+            frame,
+            memory_in_use: 64 * 1_048_576,
+            memory_budget: 11_000 * 1_048_576,
+        });
+        assert_eq!(
+            memory,
+            "Video memory: 64 MiB used by the engine, 11000 MiB offered by the card"
+        );
+        let names = DebugView::ALL.map(view_name);
+        assert_eq!(names, ["normal", "clusters", "objects"]);
     }
 
     #[test]

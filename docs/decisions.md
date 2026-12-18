@@ -438,3 +438,33 @@ Reason: accepted by the owner on the assistant's recommendation. A flight that w
 
 The GPU culls and draws clusters with mesh shaders. A card without them is refused at launch with a message that names what is missing. Culling by a compute pass with ordinary indirect drawing is kept as a fallback, to be decided on the figures of the beta.
 Reason: decided by the owner on the preparation's recommendation. One shorter path, on the cards hardware ray tracing already requires, and the natural way to continuous detail. Accepted risk: mesh shaders are reputed slower on Radeon, the RX 6600 is a target card, and it cannot be measured without a reference machine.
+
+## 2026-12-18 — The graphics card judges clusters in runs of 32 of one object
+
+The scene is handed to the graphics card as a list of runs: up to 32 consecutive clusters of one placed object. One task shader judges a run: the object's sphere against the view first, then each cluster (out of view, facing away), and starts one mesh shader per cluster that is left. A batch of objects is one draw call, more only beyond what the card accepts in one call.
+Reason: decided while coding. An object out of view costs one test per run instead of one per cluster, and a task shader that starts up to 32 mesh shaders is what cards handle well. The size of a run is a constant shared by the shaders and the renderer.
+
+## 2026-12-18 — An object stretched unevenly is not culled by facing
+
+An object whose placement scales its axes differently (the tubes that draw the hit zones of characters) is still culled when out of view, never because it faces away.
+Reason: decided while coding. The cone that says a cluster faces away is computed on the mesh as modelled and stays right under any rotation, move or even scaling, not under an uneven one. Skipping the test on those few objects is exact; correcting the cone for each would be approximate.
+
+## 2026-12-18 — What Rust and the shaders share is written once
+
+Constants, binding numbers and the layout of every record the renderer hands to the shaders are declared in one file of `coriolis_render`, from which the build generates both the Rust types and the Slang source. The build fails when a record would not have the same layout on both sides.
+Reason: decided while coding, to keep the rule against duplication: a field added on one side only would otherwise draw garbage without any error.
+
+## 2026-12-18 — The same culling rules run on the CPU, in tests
+
+`coriolis_render::culling` holds in Rust the rules the task shader applies (frustum, sphere, cone). A headless test draws the clusters of real meshes from many points of view and checks that nothing the rules leave out has a triangle that would be seen.
+Reason: the plan asks for culling proven without a graphics card, which CI does not have. The shader is a transcription of that module, sharing its constants; the pictures compared on the owner's PC cover the transcription.
+
+## 2026-12-18 — The counters of culling stay in the card's memory and are copied out
+
+The shaders add to counters held in the graphics card's own memory; after the frame these are copied to memory the CPU reads, two frames later. They are counted only while the debug panel is open or a flight is replayed.
+Reason: measured while coding. With counters written directly in memory the CPU reads, the replay of the district took 1.2 ms per frame instead of 0.45 ms. Copied out, counting costs 0.01 ms: 0.46 ms with, 0.45 ms without.
+
+## 2026-12-18 — At most 1,024 moving objects
+
+Objects that move (the characters of other players) are sent again each frame, up to 1,024 of them and 8,192 runs; beyond, drawing stops with an error. The scene itself is sent once.
+Reason: decided while coding. A fixed size keeps per-frame memory allocated once; 1,024 is far above the hit zones of fifteen players. Animated characters of later steps get their own path.

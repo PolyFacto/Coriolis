@@ -1,0 +1,55 @@
+//! The constants and the data layouts the Rust code shares with the
+//! shaders, from their one definition in `shader_interface.rs`. The build
+//! script writes the same definition in Slang for the shaders to include.
+
+use bytemuck::{Pod, Zeroable};
+
+/// The Rust type of a field of a structure shared with the shaders.
+macro_rules! shader_type {
+    (uint) => {
+        u32
+    };
+    (float4) => {
+        [f32; 4]
+    };
+    (float4x4) => {
+        [f32; 16]
+    };
+    ([float4; $length:literal]) => {
+        [[f32; 4]; $length]
+    };
+}
+
+/// Turns the interface into Rust constants and structures.
+macro_rules! shader_interface {
+    (
+        constants {
+            $($(#[$constant_meta:meta])* $constant:ident = $value:literal;)*
+        }
+        $(
+            $(#[$structure_meta:meta])*
+            struct $structure:ident {
+                $($(#[$field_meta:meta])* $field:ident: $kind:tt,)*
+            }
+        )*
+    ) => {
+        $(
+            $(#[$constant_meta])*
+            pub(crate) const $constant: u32 = $value;
+        )*
+        $(
+            $(#[$structure_meta])*
+            #[repr(C)]
+            #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+            pub(crate) struct $structure {
+                $($(#[$field_meta])* pub(crate) $field: shader_type!($kind),)*
+            }
+        )*
+    };
+}
+
+include!("shader_interface.rs");
+
+// The shaders are compiled for clusters of the size the geometry crate cuts.
+const _: () = assert!(MAX_CLUSTER_VERTICES as usize == coriolis_geometry::MAX_CLUSTER_VERTICES);
+const _: () = assert!(MAX_CLUSTER_TRIANGLES as usize == coriolis_geometry::MAX_CLUSTER_TRIANGLES);

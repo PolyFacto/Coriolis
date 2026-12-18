@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
+use coriolis_geometry::GeometryError;
 use coriolis_net::{LinkStats, PeerAddress, RandomnessError, Transport, UdpTransport};
 use coriolis_physics::PhysicsError;
 use coriolis_render::{
-    Camera, DebugOverlay, DrawItem, Frame, Line, Pacing, RenderError, Renderer, SurfaceSize,
-    TextureHandle,
+    Camera, DebugOverlay, DebugView, Frame, Instance, Line, Pacing, RenderError, Renderer,
+    SurfaceSize, TextureHandle,
 };
 use coriolis_samples::SampleScene;
 use coriolis_server::{MOVEMENT_FILE, SHOOTING_FILE, TestGroundNotice, TestGroundStatus};
@@ -31,7 +32,8 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::arguments::ServerChoice;
 use crate::debug_draw::capsule_lines;
 use crate::debug_panel::{
-    self, ConnectionInfo, DataFile, FrameStats, NetcodeInfo, PanelInfo, ServerValues, ShootingInfo,
+    self, ConnectionInfo, DataFile, DrawnFigures, FrameStats, NetcodeInfo, PanelInfo, ServerValues,
+    ShootingInfo,
 };
 use crate::flight::{Flight, FlightRecorder, FlightSample, Replay, ReplayStep};
 use crate::free_camera::FreeCamera;
@@ -122,6 +124,9 @@ pub(crate) enum ClientError {
     /// The scene could not be turned into meshes.
     #[error("the scene could not be built: {0}")]
     Mesh(#[from] MeshTooLarge),
+    /// A mesh of the scene could not be cut into clusters.
+    #[error("the scene could not be prepared for drawing: {0}")]
+    Geometry(#[from] GeometryError),
     /// The scene could not be turned into collision volumes.
     #[error("the collisions of the scene could not be built: {0}")]
     Scenery(#[from] PhysicsError),
@@ -304,10 +309,16 @@ enum Flow {
 struct Session {
     renderer: Renderer,
     overlay_input: egui_winit::State,
-    /// What is drawn: the scene first, then the other players.
-    items: Vec<DrawItem>,
-    /// Number of items that draw the scene.
-    scene_item_count: usize,
+    /// What draws the other players, placed anew each frame. The scene
+    /// itself is in the renderer.
+    moving: Vec<Instance>,
+    /// What the scene is drawn as, chosen in the debug panel.
+    debug_view: DebugView,
+    /// Whether the debug panel was open in the latest frame: the renderer
+    /// only counts what it culls while somebody reads the figures.
+    panel_is_open: bool,
+    /// What drawing the latest frame took, while the panel is open.
+    figures: Option<DrawnFigures>,
     /// The scene the server simulates, once it named it and it is loaded.
     scene: Option<SampleScene>,
     /// The prototype grid, which the scene wears.
@@ -414,8 +425,10 @@ impl Session {
         Ok(Self {
             renderer,
             overlay_input,
-            items: Vec::new(),
-            scene_item_count: 0,
+            moving: Vec::new(),
+            debug_view: DebugView::default(),
+            panel_is_open: false,
+            figures: None,
             scene: None,
             grid,
             player_meshes,
@@ -613,10 +626,8 @@ impl Session {
         let scene = SampleScene::from_name(name)
             .ok_or_else(|| ClientError::UnknownScene(name.to_owned()))?;
         let loaded = scene::load(&mut self.renderer, scene, self.grid)?;
-        tracing::info!("{scene} loaded: {} objects to draw", loaded.items.len());
+        tracing::info!("{scene} loaded: {} objects to draw", loaded.instance_count);
         self.game.set_scenery(Box::new(loaded.scenery));
-        self.scene_item_count = loaded.items.len();
-        self.items = loaded.items;
         self.waiting_eye = loaded.first_start + WORLD_UP * WAITING_EYE_HEIGHT;
         self.camera_position = self.waiting_eye;
         self.camera = FreeCamera::new(self.waiting_eye, self.game.view());
@@ -679,10 +690,10 @@ impl Session {
             })
     }
 
-    /// Lists what draws the other characters after what draws the scene:
-    /// their hit zones, once the server said where these are.
+    /// Lists what draws the other characters: their hit zones, once the
+    /// server said where these are.
     fn list_other_characters(&mut self, now: Instant) {
-        self.items.truncate(self.scene_item_count);
+        self.moving.clear();
         let zones = self
             .game
             .shooting()
@@ -700,7 +711,7 @@ impl Session {
                     eye: other.eye,
                     view: other.view,
                 },
-                &mut self.items,
+                &mut self.moving,
             );
         }
     }
@@ -847,6 +858,7 @@ impl Session {
             camera_position,
             resolution: (size.width, size.height),
             scene: self.scene,
+            figures: self.figures,
             flight: self.flight_status(),
             view_mode: self.view_mode,
             connection: ConnectionInfo {
@@ -901,12 +913,14 @@ impl Session {
     }
 
     /// Draws one view of the flight being replayed: the scene alone, so
-    /// that nothing but the renderer is measured.
+    /// that nothing but the renderer is measured, and counted by the
+    /// graphics card, so that the report says what was culled.
     fn draw_replayed(&mut self, view: FlightSample) -> Result<(), ClientError> {
         self.camera_position = view.position;
-        let figures =
-            self.renderer
-                .draw(frame_of(&self.items, view.position, view.view, &[], None))?;
+        let figures = self.renderer.draw(Frame {
+            counts_culling: true,
+            ..frame_of(&self.moving, view.position, view.view, &[], None)
+        })?;
         let memory = self.renderer.memory_in_use()?;
         if let Some(run) = &mut self.replay {
             run.replay.note_drawn(figures, memory);
@@ -926,6 +940,7 @@ impl Session {
         let setting = Setting {
             flight: run.path.clone(),
             scene: run.replay.flight().scene(),
+            renderer: self.renderer.description(),
             device: self.renderer.device_info().clone(),
             resolution: surface_size(self.window.inner_size()),
         };
@@ -997,11 +1012,12 @@ impl Session {
         let connection_notice =
             notice::notice(self.game.state(), &self.server_name, drawn.is_some());
         let overlay_context = self.overlay_input.egui_ctx().clone();
+        let (mut debug_view, mut panel_is_open) = (self.debug_view, false);
         let overlay_output = overlay_context.run_ui(overlay_events, |ui| {
             if let Some(hud) = &hud {
                 hud::show(ui, hud);
             }
-            debug_panel::show(ui, &self.stats, &info);
+            panel_is_open = debug_panel::show(ui, &self.stats, &info, &mut debug_view);
             if let Some(connection_notice) = &connection_notice {
                 notice::show(ui, connection_notice);
             }
@@ -1015,20 +1031,31 @@ impl Session {
             textures_delta: overlay_output.textures_delta,
             pixels_per_point: overlay_output.pixels_per_point,
         };
-        self.renderer.draw(frame_of(
-            &self.items,
-            camera_position,
-            view,
-            &lines,
-            Some(overlay),
-        ))?;
+        let frame = self.renderer.draw(Frame {
+            view: debug_view,
+            // The figures shown are those the panel asked for a frame ago.
+            counts_culling: self.panel_is_open,
+            ..frame_of(&self.moving, camera_position, view, &lines, Some(overlay))
+        })?;
+        self.figures = if panel_is_open {
+            Some(DrawnFigures {
+                frame,
+                memory_in_use: self.renderer.memory_in_use()?,
+                memory_budget: self.renderer.memory_budget(),
+            })
+        } else {
+            None
+        };
+        self.debug_view = debug_view;
+        self.panel_is_open = panel_is_open;
         Ok(Flow::Continue)
     }
 }
 
-/// A frame that shows `items` from `position` along `view`.
+/// A frame that shows the scene and `moving` from `position` along `view`,
+/// as they are and without counting what is culled.
 fn frame_of<'a>(
-    items: &'a [DrawItem],
+    moving: &'a [Instance],
     position: Vec3,
     view: ViewAngles,
     lines: &'a [Line],
@@ -1041,9 +1068,11 @@ fn frame_of<'a>(
             vertical_fov: VERTICAL_FOV,
         },
         lighting: LIGHTING,
-        items,
+        moving,
         lines,
         overlay,
+        view: DebugView::Normal,
+        counts_culling: false,
     }
 }
 

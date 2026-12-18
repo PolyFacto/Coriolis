@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::error::RenderError;
 use crate::gpu::Gpu;
 use crate::pipeline::{
-    PipelineDescription, create_graphics_pipeline, size_as_u32, vertex_attribute,
+    PipelineDescription, Shape, create_graphics_pipeline, size_as_u32, vertex_attribute,
 };
 
 /// Compiled vertex stage of `shaders/lines.slang`.
@@ -82,11 +82,13 @@ impl LinePipeline {
         pipeline.pipeline = create_graphics_pipeline(
             gpu,
             &PipelineDescription {
-                vertex_shader: VERTEX_SHADER,
+                shape: Shape::Vertices {
+                    vertex_shader: VERTEX_SHADER,
+                    vertex_stride: size_as_u32::<LineVertex>()?,
+                    vertex_attributes: &vertex_attributes,
+                    topology: vk::PrimitiveTopology::LINE_LIST,
+                },
                 fragment_shader: FRAGMENT_SHADER,
-                vertex_stride: size_as_u32::<LineVertex>()?,
-                vertex_attributes: &vertex_attributes,
-                topology: vk::PrimitiveTopology::LINE_LIST,
                 cull_mode: vk::CullModeFlags::NONE,
                 layout,
                 color_format,

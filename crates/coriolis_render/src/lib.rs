@@ -1,8 +1,11 @@
 //! Vulkan renderer of the Coriolis engine.
 //!
-//! The renderer draws meshes lit by one sun and an ambient light, debug lines
-//! and an optional debug overlay, into a window. It knows nothing about windowing
-//! libraries beyond the raw handles of the window it draws to.
+//! The renderer holds the whole scene in graphics memory, as meshes cut
+//! into clusters of triangles, and lets the graphics card decide which
+//! clusters are worth drawing. It draws them lit by one sun and an ambient
+//! light, with debug lines and an optional debug overlay, into a window. It
+//! knows nothing about windowing libraries beyond the raw handles of the
+//! window it draws to.
 
 #![expect(
     unsafe_code,
@@ -10,18 +13,23 @@
 )]
 
 mod buffer;
+mod cluster_pipeline;
+pub mod culling;
 mod error;
 mod gpu;
+mod interface;
 mod line_pipeline;
 mod pipeline;
 mod projection;
 mod renderer;
+mod scene;
 mod swapchain;
 mod texture;
 
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
 pub use renderer::{
-    Camera, DebugOverlay, DrawItem, Frame, FrameFigures, Lighting, Line, MeshHandle, Pacing,
-    Renderer, SurfaceSize, TextureHandle,
+    Camera, CullingFigures, DebugOverlay, DebugView, Frame, FrameFigures, Lighting, Line, Pacing,
+    Renderer, SurfaceSize,
 };
+pub use scene::{Instance, MeshHandle, TextureHandle};

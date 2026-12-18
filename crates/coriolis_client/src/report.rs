@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
-use coriolis_render::{DeviceInfo, SurfaceSize};
+use coriolis_render::{CullingFigures, DeviceInfo, SurfaceSize};
 use coriolis_samples::SampleScene;
 
 use crate::flight::MeasuredFrame;
@@ -50,6 +50,11 @@ impl Count {
             peak: values.max().unwrap_or(0),
         }
     }
+
+    /// The count as a report words it.
+    fn text(self) -> String {
+        format!("mean {:.0}, peak {}", self.mean, self.peak)
+    }
 }
 
 #[expect(
@@ -73,10 +78,49 @@ pub(crate) struct Figures {
     pub(crate) worst_time_without_slowest: Duration,
     /// Most graphics memory the renderer held, in bytes.
     pub(crate) peak_memory: u64,
-    /// Triangles sent to be drawn per frame.
-    pub(crate) triangles: Count,
+    /// Most instances the scene held.
+    pub(crate) objects: u64,
+    /// Most clusters those instances had.
+    pub(crate) clusters: u64,
+    /// Most triangles those clusters had.
+    pub(crate) triangles: u64,
+    /// What the graphics card left out and drew per frame; nothing when
+    /// no frame was counted.
+    pub(crate) culling: Option<CullingCounts>,
     /// Draw calls per frame.
     pub(crate) draw_calls: Count,
+}
+
+/// What the graphics card left out and drew, over the frames of a flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CullingCounts {
+    /// Instances at least partly in view.
+    pub(crate) objects_left: Count,
+    /// Clusters left out because out of view.
+    pub(crate) clusters_out_of_view: Count,
+    /// Clusters left out because seen from behind.
+    pub(crate) clusters_facing_away: Count,
+    /// Clusters drawn.
+    pub(crate) clusters_drawn: Count,
+    /// Triangles of the clusters drawn.
+    pub(crate) triangles_drawn: Count,
+}
+
+impl CullingCounts {
+    /// Works the counts out from the frames the graphics card counted;
+    /// nothing when it counted none.
+    fn of(frames: &[MeasuredFrame]) -> Option<Self> {
+        let counted = || frames.iter().filter_map(|frame| frame.figures.culling);
+        counted().next()?;
+        let count = |read: fn(CullingFigures) -> u64| Count::of(counted().map(read));
+        Some(Self {
+            objects_left: count(|culling| culling.objects_left),
+            clusters_out_of_view: count(|culling| culling.clusters_out_of_view),
+            clusters_facing_away: count(|culling| culling.clusters_facing_away),
+            clusters_drawn: count(|culling| culling.clusters_drawn),
+            triangles_drawn: count(|culling| culling.triangles_drawn),
+        })
+    }
 }
 
 impl Figures {
@@ -94,7 +138,10 @@ impl Figures {
             worst_time: *times.last()?,
             worst_time_without_slowest: *times.get(times.len() - 1 - left_out(times.len()))?,
             peak_memory: frames.iter().map(|frame| frame.memory).max()?,
-            triangles: Count::of(frames.iter().map(|frame| frame.figures.triangles)),
+            objects: frames.iter().map(|frame| frame.figures.objects).max()?,
+            clusters: frames.iter().map(|frame| frame.figures.clusters).max()?,
+            triangles: frames.iter().map(|frame| frame.figures.triangles).max()?,
+            culling: CullingCounts::of(frames),
             draw_calls: Count::of(frames.iter().map(|frame| frame.figures.draw_calls)),
         })
     }
@@ -120,6 +167,8 @@ pub(crate) struct Setting {
     pub(crate) flight: PathBuf,
     /// The scene it goes through.
     pub(crate) scene: SampleScene,
+    /// How the renderer draws, in a few words.
+    pub(crate) renderer: &'static str,
     /// The graphics card and its driver.
     pub(crate) device: DeviceInfo,
     /// Size of the drawn image, in pixels.
@@ -142,7 +191,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Flight: {flight} ({frames} frames)\n\
          Scene: {scene}\n\
          Engine build: {ENGINE_BUILD}\n\
-         Renderer: one draw call per object, nothing culled (phase 1)\n\
+         Renderer: {renderer}\n\
          Graphics card: {card}\n\
          Driver: {driver}\n\
          Resolution: {width} x {height}\n\
@@ -152,10 +201,18 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Frame time, worst: {worst:.3} ms\n\
          Frame time, worst without the slowest 1 %: {worst_without:.3} ms\n\
          Video memory, peak: {memory:.1} MiB\n\
-         Triangles drawn: mean {triangles_mean:.0}, peak {triangles_peak}\n\
-         Clusters drawn: none, this renderer does not cut meshes into clusters\n\
-         Draw calls: mean {calls_mean:.0}, peak {calls_peak}\n",
+         Objects in the scene: {objects}\n\
+         Clusters in the scene: {clusters}\n\
+         Triangles in the scene: {triangles}\n\
+         {culling}\
+         Draw calls: {draw_calls}\n",
         flight = setting.flight.display(),
+        renderer = setting.renderer,
+        objects = figures.objects,
+        clusters = figures.clusters,
+        triangles = figures.triangles,
+        culling = culling_text(figures.culling.as_ref()),
+        draw_calls = figures.draw_calls.text(),
         frames = figures.frame_count,
         scene = setting.scene,
         card = setting.device.name,
@@ -164,12 +221,29 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
         worst = milliseconds(figures.worst_time),
         worst_without = milliseconds(figures.worst_time_without_slowest),
         memory = as_f64(figures.peak_memory) / BYTES_PER_MEBIBYTE,
-        triangles_mean = figures.triangles.mean,
-        triangles_peak = figures.triangles.peak,
-        calls_mean = figures.draw_calls.mean,
-        calls_peak = figures.draw_calls.peak,
     );
     text
+}
+
+/// The lines of a report that say what the graphics card left out and drew.
+fn culling_text(culling: Option<&CullingCounts>) -> String {
+    let Some(culling) = culling else {
+        return "Culling: not counted\n".to_owned();
+    };
+    format!(
+        "Objects left after culling: {}\n\
+         Clusters culled, out of view: {}\n\
+         Clusters culled, facing away: {}\n\
+         Clusters drawn: {}\n\
+         Triangles drawn: {}\n\
+         (Counted by the graphics card and read back a few frames late: the first view of\n\
+         the flight stands in for its last few.)\n",
+        culling.objects_left.text(),
+        culling.clusters_out_of_view.text(),
+        culling.clusters_facing_away.text(),
+        culling.clusters_drawn.text(),
+        culling.triangles_drawn.text(),
+    )
 }
 
 /// Where the report of a flight is written: under the directory of the
@@ -199,8 +273,8 @@ mod tests {
     use super::*;
 
     /// Two hundred frames: number n lasts n tenths of a millisecond, draws
-    /// n triangles a thousand times over in n draw calls, and holds n
-    /// mebibytes. They are measured out of order.
+    /// n triangles a thousand times over in n draw calls, out of a scene of
+    /// a million, and holds n mebibytes. They are measured out of order.
     fn frames() -> Vec<MeasuredFrame> {
         (1..=200_u32)
             .map(|number| (number * 77) % 200 + 1)
@@ -208,7 +282,16 @@ mod tests {
                 time: Duration::from_micros(100) * number,
                 figures: FrameFigures {
                     draw_calls: u64::from(number),
-                    triangles: u64::from(number) * 1000,
+                    objects: 5000,
+                    clusters: 20_000,
+                    triangles: 1_000_000,
+                    culling: Some(CullingFigures {
+                        objects_left: u64::from(number) * 2,
+                        clusters_out_of_view: 20_000 - u64::from(number) * 15,
+                        clusters_facing_away: u64::from(number) * 5,
+                        clusters_drawn: u64::from(number) * 10,
+                        triangles_drawn: u64::from(number) * 1000,
+                    }),
                 },
                 memory: u64::from(number) * 1_048_576,
             })
@@ -228,8 +311,17 @@ mod tests {
             Duration::from_micros(19_800)
         );
         assert_eq!(figures.peak_memory, 200 * 1_048_576);
-        assert_eq!(figures.triangles.peak, 200_000);
-        assert!((figures.triangles.mean - 100_500.0).abs() < 1e-6);
+        assert_eq!(
+            (figures.objects, figures.clusters, figures.triangles),
+            (5000, 20_000, 1_000_000)
+        );
+        let culling = figures.culling.unwrap();
+        assert_eq!(culling.triangles_drawn.peak, 200_000);
+        assert!((culling.triangles_drawn.mean - 100_500.0).abs() < 1e-6);
+        assert_eq!(culling.objects_left.peak, 400);
+        assert_eq!(culling.clusters_drawn.peak, 2000);
+        assert_eq!(culling.clusters_facing_away.peak, 1000);
+        assert_eq!(culling.clusters_out_of_view.peak, 20_000 - 15);
         assert_eq!(figures.draw_calls.peak, 200);
         assert!((figures.draw_calls.mean - 100.5).abs() < 1e-9);
     }
@@ -245,10 +337,32 @@ mod tests {
     }
 
     #[test]
-    fn the_text_of_a_report_holds_every_field() {
-        let setting = Setting {
+    fn frames_the_graphics_card_did_not_count_are_left_out_of_its_counts() {
+        let mut frames = frames();
+        // The first frames of a flight come back without counts.
+        for frame in &mut frames[..2] {
+            frame.figures.culling = None;
+        }
+        let counted: u64 = frames[2..]
+            .iter()
+            .map(|frame| frame.figures.draw_calls * 10)
+            .sum();
+        let culling = Figures::of(&frames).unwrap().culling.unwrap();
+        assert!((culling.clusters_drawn.mean - as_f64(counted) / 198.0).abs() < 1e-9);
+
+        for frame in &mut frames {
+            frame.figures.culling = None;
+        }
+        let figures = Figures::of(&frames).unwrap();
+        assert_eq!(figures.culling, None);
+        assert!(report_text(&setting(), &figures).contains("Culling: not counted"));
+    }
+
+    fn setting() -> Setting {
+        Setting {
             flight: PathBuf::from("data/flights/district.ron"),
             scene: SampleScene::District,
+            renderer: "some way of drawing",
             device: DeviceInfo {
                 name: "Some Card 4070".to_owned(),
                 driver: "Some Driver 566.14".to_owned(),
@@ -257,12 +371,18 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_report_holds_every_field() {
+        let setting = setting();
         let text = report_text(&setting, &Figures::of(&frames()).unwrap());
         for line in [
             "Flight: data/flights/district.ron (200 frames)",
             "Scene: district",
             &format!("Engine build: {ENGINE_BUILD}"),
+            "Renderer: some way of drawing",
             "Graphics card: Some Card 4070",
             "Driver: Some Driver 566.14",
             "Resolution: 1920 x 1080",
@@ -271,8 +391,14 @@ mod tests {
             "Frame time, worst: 20.000 ms",
             "Frame time, worst without the slowest 1 %: 19.800 ms",
             "Video memory, peak: 200.0 MiB",
+            "Objects in the scene: 5000",
+            "Clusters in the scene: 20000",
+            "Triangles in the scene: 1000000",
+            "Objects left after culling: mean 201, peak 400",
+            "Clusters culled, out of view: mean 18492, peak 19985",
+            "Clusters culled, facing away: mean 502, peak 1000",
+            "Clusters drawn: mean 1005, peak 2000",
             "Triangles drawn: mean 100500, peak 200000",
-            "Clusters drawn: none",
             "Draw calls: mean 100, peak 200",
         ] {
             assert!(
