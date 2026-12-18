@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 coriolis_core = { path = "crates/coriolis_core" }
 coriolis_geometry = { path = "crates/coriolis_geometry" }
+coriolis_import = { path = "crates/coriolis_import" }
 coriolis_net = { path = "crates/coriolis_net" }
 coriolis_physics = { path = "crates/coriolis_physics" }
 coriolis_render = { path = "crates/coriolis_render" }
@@ -26,10 +27,12 @@ egui = { version = "0.36", features = ["default_fonts"] }
 egui-ash-renderer = { version = "0.13", features = ["gpu-allocator"] }
 egui-winit = { version = "0.36", default-features = false, features = ["wayland", "x11"] }
 getrandom = "0.4"
+gltf = { version = "1.4", default-features = false, features = ["KHR_texture_transform", "names"] }
 meshopt = "0.7"
 glam = { version = "0.34", features = ["bytemuck"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 notify = { version = "9.0", default-features = false }
+png = "0.18"
 rapier3d = "0.36"
 raw-window-handle = { version = "0.6", features = ["std"] }
 ron = "0.12"

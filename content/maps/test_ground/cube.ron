@@ -1,0 +1,7 @@
+// A cube north of the walls to climb, resting on the ground.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/SM_Cube",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (10.0, 10.0, 1.0),
+)

@@ -1,0 +1,26 @@
+[package]
+name = "coriolis_import"
+description = "Asset import of the Coriolis engine: a library that turns glTF files into what the engine draws, and the command-line program that imports a whole content folder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+coriolis_core.workspace = true
+coriolis_geometry.workspace = true
+
+gltf.workspace = true
+png.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "import"
+harness = false
+
+[lints]
+workspace = true

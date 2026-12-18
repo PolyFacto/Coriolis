@@ -29,7 +29,9 @@ use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, V
 use crate::occlusion::{GridSize, ScreenProjection};
 use crate::pipeline::FAR_DEPTH;
 use crate::projection::{clip_from_view, pixels_as_f32, view_from_camera_relative_world};
-use crate::scene::{Batch, Geometry, Instance, MeshHandle, TextureHandle, Totals, table_place};
+use crate::scene::{
+    Batch, Geometry, Instance, MISSING_TEXTURE, MeshHandle, TextureHandle, Totals, table_place,
+};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, LayoutChange, change_layout, subresource_range, upload_texture,
@@ -630,9 +632,14 @@ pub struct Renderer {
     geometry_set: vk::DescriptorSet,
     /// The instances of the scene, when it has any.
     scene: Option<SceneBatch>,
+    /// The instances the scene was last set to, kept to list again what
+    /// draws them when a mesh leaves the tables of the geometry.
+    scene_instances: Vec<Instance>,
     scene_set: vk::DescriptorSet,
-    /// Every texture; the first is the missing-texture pattern.
-    textures: Vec<GpuImage>,
+    /// Every texture, each at the place its handle names; the first is
+    /// the missing-texture pattern. A texture that was removed leaves an
+    /// empty place for the next one.
+    textures: Vec<Option<GpuImage>>,
     /// What the latest frame whose counters were read back took.
     counted: FrameFigures,
     /// Overlay textures to release with the next frame that is drawn.
@@ -710,6 +717,7 @@ impl Renderer {
             geometry_is_stale: false,
             geometry_set,
             scene: None,
+            scene_instances: Vec::new(),
             scene_set,
             textures: Vec::new(),
             counted: FrameFigures::default(),
@@ -804,15 +812,83 @@ impl Renderer {
     /// Fails when the image is empty or too large, when too many textures
     /// exist, or when the graphics driver reports an error.
     pub fn add_texture(&mut self, image: &Image) -> Result<TextureHandle, RenderError> {
-        let place = self.texture_count()?;
+        let free = self.textures.iter().position(Option::is_none);
+        let place = table_place(free.unwrap_or(self.textures.len()))?;
         if place >= MAX_TEXTURES {
             return Err(RenderError::TooManyTextures);
         }
         let texture = upload_texture(&self.gpu, self.upload_pool.handle, image)?;
         self.pipeline
             .write_texture(self.geometry_set, place, texture.view());
-        self.textures.push(texture);
+        match free {
+            Some(free) => self.textures[free] = Some(texture),
+            None => self.textures.push(Some(texture)),
+        }
         Ok(TextureHandle(place))
+    }
+
+    /// Takes meshes out of what the renderer can draw and frees the
+    /// graphics memory they took. Their handles draw nothing any more.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the scene still draws one of the meshes, when a handle
+    /// does not belong to this renderer, or when the graphics driver
+    /// reports an error. Nothing is removed when a mesh is still drawn.
+    pub fn remove_meshes(&mut self, meshes: &[MeshHandle]) -> Result<(), RenderError> {
+        if meshes.is_empty() {
+            return Ok(());
+        }
+        if self
+            .scene_instances
+            .iter()
+            .any(|instance| meshes.contains(&instance.mesh))
+        {
+            return Err(RenderError::StillDrawn);
+        }
+        if !meshes.iter().all(|mesh| self.geometry.holds(*mesh)) {
+            return Err(RenderError::UnknownHandle);
+        }
+        for mesh in meshes {
+            self.geometry.remove(*mesh)?;
+        }
+        self.geometry_is_stale = true;
+        // The meshes that stay moved up in the tables: what draws the
+        // scene names their places and is listed again.
+        self.upload_scene()
+    }
+
+    /// Takes a texture out of the renderer and frees the graphics memory
+    /// it took. Its handle may later name another texture.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the scene still draws with the texture, when the handle
+    /// does not belong to this renderer, or when the graphics driver
+    /// reports an error.
+    pub fn remove_texture(&mut self, texture: TextureHandle) -> Result<(), RenderError> {
+        if texture.0 == MISSING_TEXTURE || !self.holds_texture(texture.0) {
+            return Err(RenderError::UnknownHandle);
+        }
+        if self
+            .scene_instances
+            .iter()
+            .any(|instance| instance.texture == Some(texture))
+        {
+            return Err(RenderError::StillDrawn);
+        }
+        // SAFETY: the device is alive. Waiting makes it safe to free an
+        // image the frames in flight may still sample.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        if let Some(missing) = self.textures.first().and_then(Option::as_ref) {
+            // The place keeps something valid to sample until it is reused.
+            self.pipeline
+                .write_texture(self.geometry_set, texture.0, missing.view());
+        }
+        if let Some(place) = self.textures.get_mut(texture.0 as usize) {
+            *place = None;
+        }
+        Ok(())
     }
 
     /// Replaces the scene: the instances that stay where they are, drawn
@@ -824,7 +900,18 @@ impl Renderer {
     /// Fails when a handle does not belong to this renderer, when the scene
     /// is too large, or when the graphics driver reports an error.
     pub fn set_scene(&mut self, instances: &[Instance]) -> Result<(), RenderError> {
-        let batch = Batch::new(&self.geometry, instances, self.texture_count()?)?;
+        // Checked before anything is replaced.
+        Batch::new(&self.geometry, instances, |place| self.holds_texture(place))?;
+        self.scene_instances = instances.to_vec();
+        self.upload_scene()
+    }
+
+    /// Lists what draws the instances of the scene and copies it to
+    /// graphics memory.
+    fn upload_scene(&mut self) -> Result<(), RenderError> {
+        let batch = Batch::new(&self.geometry, &self.scene_instances, |place| {
+            self.holds_texture(place)
+        })?;
         // SAFETY: the device is alive. Waiting makes it safe to replace the
         // tables the frames in flight draw with.
         unsafe { self.gpu.device.device_wait_idle()? };
@@ -898,7 +985,9 @@ impl Renderer {
         };
 
         // Whatever may be refused is worked out before the frame is begun.
-        let moving = Batch::new(&self.geometry, frame.moving, self.texture_count()?)?;
+        let moving = Batch::new(&self.geometry, frame.moving, |place| {
+            self.holds_texture(place)
+        })?;
         if moving.instances.len() > MAX_MOVING_INSTANCES || moving.runs.len() > MAX_MOVING_RUNS {
             return Err(RenderError::TooManyMovingInstances);
         }
@@ -1150,9 +1239,11 @@ impl Renderer {
         Ok(())
     }
 
-    /// Number of textures the renderer holds.
-    fn texture_count(&self) -> Result<u32, RenderError> {
-        table_place(self.textures.len())
+    /// Whether the renderer holds a texture at a place.
+    fn holds_texture(&self, place: u32) -> bool {
+        self.textures
+            .get(place as usize)
+            .is_some_and(Option::is_some)
     }
 
     /// Copies the geometry to graphics memory when meshes were added since

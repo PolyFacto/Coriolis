@@ -134,6 +134,25 @@ impl Mesh {
         self.indices.len() / TRIANGLE_CORNERS
     }
 
+    /// Builds a mesh from its corners and its triangles, given as triplets
+    /// of indices into the corners.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the indices do not make whole triangles, when one names
+    /// a corner the mesh does not have, or when there are more corners
+    /// than an index can address.
+    pub fn from_parts(vertices: Vec<Vertex>, indices: Vec<u32>) -> Result<Self, InvalidMesh> {
+        let vertex_count = u32::try_from(vertices.len()).map_err(|_| InvalidMesh::TooLarge)?;
+        if !indices.len().is_multiple_of(TRIANGLE_CORNERS) {
+            return Err(InvalidMesh::PartialTriangle);
+        }
+        if indices.iter().any(|index| *index >= vertex_count) {
+            return Err(InvalidMesh::UnknownVertex);
+        }
+        Ok(Self { vertices, indices })
+    }
+
     /// Builds one mesh out of the faces of several solids, textured as
     /// [`Mesh::push_solid`] describes.
     ///
@@ -483,10 +502,43 @@ impl Mesh {
 #[error("mesh holds more vertices than a 32-bit index can address")]
 pub struct MeshTooLarge;
 
+/// Reason corners and indices do not make a mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidMesh {
+    /// There are more corners than a 32-bit index can address.
+    #[error("the mesh holds more vertices than a 32-bit index can address")]
+    TooLarge,
+    /// The number of indices is not a multiple of three.
+    #[error("the indices of the mesh do not make whole triangles")]
+    PartialTriangle,
+    /// An index names a corner the mesh does not have.
+    #[error("a triangle of the mesh names a vertex the mesh does not have")]
+    UnknownVertex,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::solid::Heading;
+
+    #[test]
+    fn a_mesh_is_built_from_parts_only_when_they_fit_together() {
+        let corner = Vertex {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+        };
+        let mesh = Mesh::from_parts(vec![corner; 3], vec![0, 1, 2]).unwrap();
+        assert_eq!(mesh.triangle_count(), 1);
+        assert_eq!(
+            Mesh::from_parts(vec![corner; 3], vec![0, 1]),
+            Err(InvalidMesh::PartialTriangle)
+        );
+        assert_eq!(
+            Mesh::from_parts(vec![corner; 3], vec![0, 1, 3]),
+            Err(InvalidMesh::UnknownVertex)
+        );
+    }
 
     const TOLERANCE: f32 = 1e-6;
     const BOX_VERTEX_COUNT: usize = 24;

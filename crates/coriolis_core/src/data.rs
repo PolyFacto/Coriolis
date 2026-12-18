@@ -8,13 +8,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
+
+use crate::watch::ChangeWatcher;
 
 /// How long a file must stay untouched before it is read again. Editors
 /// often save in several writes; reading between two of them would report an
@@ -247,12 +247,8 @@ pub struct WatchedRecord<T> {
     path: PathBuf,
     value: T,
     status: ReloadStatus,
-    /// Receives a message each time the file changes.
-    changes: Receiver<()>,
-    /// When the file last changed, while that change is still to be read.
-    changed_at: Option<Instant>,
-    /// Kept alive for as long as the file is watched.
-    _watcher: Option<RecommendedWatcher>,
+    /// Says when the file changed, unless watching it failed.
+    watcher: Option<ChangeWatcher>,
 }
 
 impl<T: Record> WatchedRecord<T> {
@@ -275,21 +271,18 @@ impl<T: Record> WatchedRecord<T> {
                 fallback
             }
         };
-        let (watcher, changes) = match watch(&path) {
-            Ok((watcher, changes)) => (Some(watcher), changes),
+        let watcher = match ChangeWatcher::file(&path, SETTLE_TIME) {
+            Ok(watcher) => Some(watcher),
             Err(error) => {
                 status.watch_error = Some(error.to_string());
-                // A channel whose sender is gone: it never reports a change.
-                (None, mpsc::channel().1)
+                None
             }
         };
         Self {
             path,
             value,
             status,
-            changes,
-            changed_at: None,
-            _watcher: watcher,
+            watcher,
         }
     }
 
@@ -297,16 +290,7 @@ impl<T: Record> WatchedRecord<T> {
     ///
     /// Returns whether the values in use were replaced.
     pub fn poll(&mut self) -> bool {
-        if self.changes.try_iter().count() > 0 {
-            self.changed_at = Some(Instant::now());
-        }
-        match self.changed_at {
-            Some(changed_at) if changed_at.elapsed() >= SETTLE_TIME => {
-                self.changed_at = None;
-                self.reload()
-            }
-            _ => false,
-        }
+        self.watcher.as_mut().is_some_and(ChangeWatcher::poll) && self.reload()
     }
 
     /// Reads the file now. Returns whether the values in use were replaced.
@@ -364,34 +348,6 @@ pub fn watch_with_built_in<T: Record>(
         tracing::warn!("changes to {file} will not be noticed: {error}");
     }
     Ok(record)
-}
-
-/// Starts reporting the changes of one file.
-///
-/// The directory is watched rather than the file, because many editors save
-/// by writing a new file and renaming it over the old one.
-fn watch(path: &Path) -> notify::Result<(RecommendedWatcher, Receiver<()>)> {
-    let (sender, changes) = mpsc::channel();
-    let file_name = path.file_name().map(ToOwned::to_owned);
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let Ok(event) = event else {
-            return;
-        };
-        let concerns_file = event
-            .paths
-            .iter()
-            .any(|changed| changed.file_name() == file_name.as_deref());
-        if concerns_file && !matches!(event.kind, EventKind::Access(_)) {
-            // The receiver only goes away with the record being dropped.
-            let _ = sender.send(());
-        }
-    })?;
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    watcher.watch(directory, RecursiveMode::NonRecursive)?;
-    Ok((watcher, changes))
 }
 
 #[cfg(test)]

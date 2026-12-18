@@ -1,0 +1,279 @@
+//! A model as the engine draws it, and the file of the cache it is kept
+//! in.
+
+use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
+use coriolis_core::content::CacheKind;
+use coriolis_core::fingerprint::Fingerprint;
+use coriolis_core::math::Vec3;
+use coriolis_core::mesh::Vertex;
+use coriolis_geometry::{
+    Cluster, ClusteredMesh, ClusteredMeshParts, GeometryError, NormalCone, Sphere,
+};
+use thiserror::Error;
+
+use crate::source::{PartTexture, SourcePart};
+
+/// The drawing file of a model in the cache. The version changes whenever
+/// what import produces does, which makes every model import again.
+pub const DRAWING_KIND: CacheKind = CacheKind {
+    magic: *b"CORIDRAW",
+    version: 1,
+};
+
+/// Bytes a vertex takes in a drawing file: position, normal and texture
+/// coordinates as 32-bit numbers.
+const VERTEX_BYTES: usize = 8 * size_of::<f32>();
+
+/// Bytes a triangle of a cluster takes in a drawing file.
+const TRIANGLE_BYTES: usize = 3;
+
+/// Bytes a cluster takes in a drawing file: four counts, a ball and a cone.
+const CLUSTER_BYTES: usize = 4 * size_of::<u32>() + 11 * size_of::<f32>();
+
+/// Fewest bytes a part takes in a drawing file.
+const PART_MIN_BYTES: usize = size_of::<u64>();
+
+/// Fewest bytes a warning takes in a drawing file: its length.
+const WARNING_MIN_BYTES: usize = size_of::<u64>();
+
+/// How a drawing file says that a part has no texture.
+const TEXTURE_PLAIN: u8 = 0;
+
+/// How a drawing file says that a part has a texture.
+const TEXTURE_IMAGE: u8 = 1;
+
+/// How a drawing file says that the texture of a part could not be used.
+const TEXTURE_UNUSABLE: u8 = 2;
+
+/// Reason the body of a drawing file cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DrawingError {
+    /// The bytes are cut short or hold what a drawing file cannot.
+    #[error("{0}")]
+    Bytes(#[from] ByteError),
+    /// A mesh no longer fits together.
+    #[error("{0}")]
+    Mesh(#[from] GeometryError),
+}
+
+/// The triangles of a model that share a material, cut into clusters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPart {
+    /// The name of the material, as in Blender.
+    pub material: String,
+    /// The triangles, in the model's own space.
+    pub mesh: ClusteredMesh,
+    /// Linear colour multiplied with the texture.
+    pub tint: Vec3,
+    /// What the part is textured with.
+    pub texture: PartTexture,
+}
+
+/// A model as the engine draws it: one part per material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedModel {
+    /// The parts, each drawn as one object.
+    pub parts: Vec<ModelPart>,
+    /// What did not prevent the import but will look wrong.
+    pub warnings: Vec<String>,
+}
+
+impl ImportedModel {
+    /// Cuts the parts of a model into clusters.
+    pub(crate) fn build(
+        parts: Vec<SourcePart>,
+        warnings: Vec<String>,
+    ) -> Result<Self, (String, GeometryError)> {
+        let parts = parts
+            .into_iter()
+            .map(|part| match ClusteredMesh::build(&part.mesh) {
+                Ok(mesh) => Ok(ModelPart {
+                    material: part.material,
+                    mesh,
+                    tint: part.tint,
+                    texture: part.texture,
+                }),
+                Err(error) => Err((part.material, error)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { parts, warnings })
+    }
+
+    /// The fingerprints of the textures the model wears, each once.
+    #[must_use]
+    pub fn textures(&self) -> Vec<Fingerprint> {
+        let mut textures: Vec<Fingerprint> = self
+            .parts
+            .iter()
+            .filter_map(|part| match part.texture {
+                PartTexture::Image(fingerprint) => Some(fingerprint),
+                PartTexture::Plain | PartTexture::Unusable => None,
+            })
+            .collect();
+        textures.sort_unstable();
+        textures.dedup();
+        textures
+    }
+
+    /// Number of triangles of the model.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|part| part.mesh.triangle_count())
+            .sum()
+    }
+
+    /// The body of the drawing file of the model.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut writer = ByteWriter::new();
+        writer.count(self.parts.len());
+        for part in &self.parts {
+            writer.text(&part.material);
+            writer.vec3(part.tint);
+            let (kind, fingerprint) = match part.texture {
+                PartTexture::Plain => (TEXTURE_PLAIN, 0),
+                PartTexture::Image(fingerprint) => (TEXTURE_IMAGE, fingerprint.number()),
+                PartTexture::Unusable => (TEXTURE_UNUSABLE, 0),
+            };
+            writer.u8(kind);
+            writer.u64(fingerprint);
+            write_mesh(&mut writer, &part.mesh);
+        }
+        writer.count(self.warnings.len());
+        for warning in &self.warnings {
+            writer.text(warning);
+        }
+        writer.into_bytes()
+    }
+
+    /// Reads a model back from the body of a drawing file, checking that
+    /// everything in it still fits together.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bytes are cut short, hold a number that is not
+    /// finite, or describe a mesh whose parts do not fit together.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DrawingError> {
+        let mut reader = ByteReader::new(bytes);
+        let part_count = reader.count(PART_MIN_BYTES)?;
+        let mut parts = Vec::with_capacity(part_count);
+        for _ in 0..part_count {
+            let material = reader.text()?.to_owned();
+            let tint = reader.vec3()?;
+            let (kind, fingerprint) = (reader.u8()?, reader.u64()?);
+            let texture = match kind {
+                TEXTURE_PLAIN => PartTexture::Plain,
+                TEXTURE_IMAGE => PartTexture::Image(Fingerprint::from_number(fingerprint)),
+                TEXTURE_UNUSABLE => PartTexture::Unusable,
+                _ => return Err(ByteError::Invalid("kind of texture").into()),
+            };
+            parts.push(ModelPart {
+                material,
+                mesh: read_mesh(&mut reader)?,
+                tint,
+                texture,
+            });
+        }
+        let warning_count = reader.count(WARNING_MIN_BYTES)?;
+        let mut warnings = Vec::with_capacity(warning_count);
+        for _ in 0..warning_count {
+            warnings.push(reader.text()?.to_owned());
+        }
+        reader.finish()?;
+        Ok(Self { parts, warnings })
+    }
+}
+
+fn write_sphere(writer: &mut ByteWriter, sphere: Sphere) {
+    writer.vec3(sphere.center);
+    writer.f32(sphere.radius);
+}
+
+fn read_sphere(reader: &mut ByteReader<'_>) -> Result<Sphere, ByteError> {
+    Ok(Sphere {
+        center: reader.vec3()?,
+        radius: reader.f32()?,
+    })
+}
+
+fn write_mesh(writer: &mut ByteWriter, mesh: &ClusteredMesh) {
+    writer.count(mesh.vertices().len());
+    for vertex in mesh.vertices() {
+        for value in vertex
+            .position
+            .iter()
+            .chain(&vertex.normal)
+            .chain(&vertex.uv)
+        {
+            writer.f32(*value);
+        }
+    }
+    writer.count(mesh.cluster_vertices().len());
+    for vertex in mesh.cluster_vertices() {
+        writer.u32(*vertex);
+    }
+    writer.count(mesh.cluster_triangles().len());
+    for triangle in mesh.cluster_triangles() {
+        writer.raw(triangle);
+    }
+    writer.count(mesh.clusters().len());
+    for cluster in mesh.clusters() {
+        writer.u32(cluster.first_vertex);
+        writer.u32(cluster.vertex_count);
+        writer.u32(cluster.first_triangle);
+        writer.u32(cluster.triangle_count);
+        write_sphere(writer, cluster.bounds);
+        writer.vec3(cluster.cone.apex);
+        writer.vec3(cluster.cone.axis);
+        writer.f32(cluster.cone.cutoff);
+    }
+    write_sphere(writer, mesh.bounds());
+}
+
+fn read_mesh(reader: &mut ByteReader<'_>) -> Result<ClusteredMesh, DrawingError> {
+    let vertex_count = reader.count(VERTEX_BYTES)?;
+    let mut vertices = Vec::with_capacity(vertex_count);
+    for _ in 0..vertex_count {
+        vertices.push(Vertex {
+            position: reader.vec3()?.to_array(),
+            normal: reader.vec3()?.to_array(),
+            uv: [reader.f32()?, reader.f32()?],
+        });
+    }
+    let cluster_vertex_count = reader.count(size_of::<u32>())?;
+    let mut cluster_vertices = Vec::with_capacity(cluster_vertex_count);
+    for _ in 0..cluster_vertex_count {
+        cluster_vertices.push(reader.u32()?);
+    }
+    let triangle_count = reader.count(TRIANGLE_BYTES)?;
+    let mut cluster_triangles = Vec::with_capacity(triangle_count);
+    for _ in 0..triangle_count {
+        cluster_triangles.push([reader.u8()?, reader.u8()?, reader.u8()?]);
+    }
+    let cluster_count = reader.count(CLUSTER_BYTES)?;
+    let mut clusters = Vec::with_capacity(cluster_count);
+    for _ in 0..cluster_count {
+        clusters.push(Cluster {
+            first_vertex: reader.u32()?,
+            vertex_count: reader.u32()?,
+            first_triangle: reader.u32()?,
+            triangle_count: reader.u32()?,
+            bounds: read_sphere(reader)?,
+            cone: NormalCone {
+                apex: reader.vec3()?,
+                axis: reader.vec3()?,
+                cutoff: reader.f32()?,
+            },
+        });
+    }
+    let bounds = read_sphere(reader)?;
+    Ok(ClusteredMesh::from_parts(ClusteredMeshParts {
+        vertices,
+        cluster_vertices,
+        cluster_triangles,
+        clusters,
+        bounds,
+    })?)
+}

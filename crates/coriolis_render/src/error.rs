@@ -67,6 +67,9 @@ pub enum RenderError {
     /// More textures were added than the renderer can hold.
     #[error("more textures were added than the renderer can hold")]
     TooManyTextures,
+    /// A mesh or a texture the scene still draws was to be removed.
+    #[error("a mesh or a texture that the scene still draws cannot be removed")]
+    StillDrawn,
     /// A handle does not belong to this renderer.
     #[error("a mesh or texture handle does not belong to this renderer")]
     UnknownHandle,

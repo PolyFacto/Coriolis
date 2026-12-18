@@ -108,6 +108,18 @@ impl ByteWriter {
         self.bytes.extend_from_slice(bytes);
     }
 
+    /// Writes how many values follow, on eight bytes.
+    pub fn count(&mut self, count: usize) {
+        // A count always fits 64 bits on the platforms the engine targets.
+        self.u64(count as u64);
+    }
+
+    /// Writes a text as its length in bytes, then its bytes in UTF-8.
+    pub fn text(&mut self, text: &str) {
+        self.count(text.len());
+        self.raw(text.as_bytes());
+    }
+
     /// Writes zero bytes until `length` bytes are written in total. Does
     /// nothing when that many already are.
     pub fn pad_to(&mut self, length: usize) {
@@ -221,6 +233,33 @@ impl<'a> ByteReader<'a> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
+    /// Reads how many values follow, each taking at least `value_size`
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when fewer than eight bytes are left, or when the bytes left
+    /// cannot hold that many values: a damaged count never makes a reader
+    /// set aside more memory than the data it reads.
+    pub fn count(&mut self, value_size: usize) -> Result<usize, ByteError> {
+        let count = usize::try_from(self.u64()?).map_err(|_| ByteError::Truncated)?;
+        match count.checked_mul(value_size) {
+            Some(needed) if needed <= self.rest.len() => Ok(count),
+            _ => Err(ByteError::Truncated),
+        }
+    }
+
+    /// Reads a text written by [`ByteWriter::text`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bytes end before the text does, or when they are not
+    /// UTF-8.
+    pub fn text(&mut self) -> Result<&'a str, ByteError> {
+        let length = self.count(1)?;
+        std::str::from_utf8(self.raw(length)?).map_err(|_| ByteError::Invalid("text"))
+    }
+
     /// Reads a finite number.
     ///
     /// # Errors
@@ -259,6 +298,33 @@ impl<'a> ByteReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_read_back_and_a_damaged_one_is_refused() {
+        let mut writer = ByteWriter::new();
+        writer.text("crate é");
+        writer.count(3);
+        let bytes = writer.into_bytes();
+        let mut reader = ByteReader::new(&bytes);
+        assert_eq!(reader.text(), Ok("crate é"));
+        // Three values of one byte each do not fit in what is left.
+        assert_eq!(reader.count(1), Err(ByteError::Truncated));
+
+        let mut writer = ByteWriter::new();
+        writer.count(2);
+        writer.raw(&[0xff, 0xfe]);
+        let bytes = writer.into_bytes();
+        assert_eq!(
+            ByteReader::new(&bytes).text(),
+            Err(ByteError::Invalid("text"))
+        );
+        // A count that claims more than the data holds is refused before
+        // anything is set aside for it.
+        let mut writer = ByteWriter::new();
+        writer.u64(u64::MAX);
+        let bytes = writer.into_bytes();
+        assert_eq!(ByteReader::new(&bytes).count(4), Err(ByteError::Truncated));
+    }
 
     #[test]
     fn values_are_read_back_as_they_were_written() {

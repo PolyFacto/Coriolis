@@ -44,6 +44,34 @@ impl Image {
         }
     }
 
+    /// Builds an image from its pixel bytes, [`BYTES_PER_PIXEL`] per pixel,
+    /// row by row from the top.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the image has no pixel or when `pixels` does not hold
+    /// exactly what `width` and `height` call for.
+    pub fn from_pixels(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, InvalidImage> {
+        let expected = usize::try_from(width)
+            .ok()
+            .zip(usize::try_from(height).ok())
+            .and_then(|(width, height)| width.checked_mul(height)?.checked_mul(BYTES_PER_PIXEL));
+        if width == 0 || height == 0 || expected != Some(pixels.len()) {
+            return Err(InvalidImage);
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// An image of one colour.
+    #[must_use]
+    pub fn plain(width: u32, height: u32, color: Rgba8) -> Self {
+        Self::from_fn(width, height, |_, _| color)
+    }
+
     /// The texture drawn on any mesh that has no texture of its own.
     ///
     /// It is deliberately loud, so that a forgotten texture cannot be mistaken
@@ -79,9 +107,25 @@ impl Image {
     }
 }
 
+/// Pixel bytes that do not make an image of the size they are given for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the pixels do not make an image of the given size")]
+pub struct InvalidImage;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixels_make_an_image_only_at_the_right_size() {
+        let image = Image::from_pixels(2, 1, vec![0; 2 * BYTES_PER_PIXEL]).unwrap();
+        assert_eq!(image, Image::plain(2, 1, [0; BYTES_PER_PIXEL]));
+        assert_eq!(
+            Image::from_pixels(2, 2, vec![0; 2 * BYTES_PER_PIXEL]),
+            Err(InvalidImage)
+        );
+        assert_eq!(Image::from_pixels(0, 1, Vec::new()), Err(InvalidImage));
+    }
 
     const RED: Rgba8 = [255, 0, 0, 255];
     const BLUE: Rgba8 = [0, 0, 255, 255];

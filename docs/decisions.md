@@ -573,3 +573,18 @@ Reason: decided by the owner while planning step 6a. It is Unreal's physical mat
 
 First what is seen (import, textures, maps, reimport), then what is touched (collisions, channels, surface types, the dedicated server), each with its own conversation and owner check. The generated district keeps its constants; density is asked again at step 7.
 Reason: decided by the owner on the preparation's recommendation. The step grew while it was planned. A district left alone keeps the flight reports comparable with steps 5a and 5b, and step 7 is the one that needs a dense scene of real models.
+
+## 2026-12-19 — The importer reads glTF buffers itself
+
+`gltf` is used to parse and validate the document; the importer reads positions, normals, UVs and indices from the buffers with its own bounds-checked code, without the library's `utils` feature. It also checks the accessor indices of every mesh before the library validates the file.
+Reason: found while building the first branch of step 6a. A content file may be half written or damaged, and import must answer with a reason, never a crash. The library's readers assume a valid file, and `gltf-json` 1.4.1 panics in its own validation on a mesh that names a missing accessor. Departs from the plan, which named the `utils` feature; the `KHR_texture_transform` feature was added so that an ignored texture transform is reported.
+
+## 2026-12-19 — The cache is one file per model, textures apart under the fingerprint of their pixels
+
+`imported/models/<asset>.drawing` holds a model's parts ready to draw and the fingerprints of every file it was made from; `imported/textures/<fingerprint>.png` holds each texture once, whatever number of models wear it. Cache files of deleted assets are not removed yet.
+Reason: chosen while building the first branch of step 6a, the plan leaving the layout open. A model checks by itself whether it is current, a retouched texture reaches every model that wears it, and graphics memory holds a shared texture once. Pruning is left out because deleting the cache is always safe; it is listed in the open questions of `editor.md`.
+
+## 2026-12-19 — The renderer removes what the content no longer uses
+
+Meshes and textures of models that are replaced or no longer placed leave graphics memory as soon as the scene stops drawing them. The tables the shaders read are closed up and sent again.
+Reason: required by the plan of step 6a: an artist exports the same model dozens of times in a session, and memory that only grows would end the session. Closing the tables up keeps the shaders and the culling unchanged, which the unchanged flight reports confirm; the price is a short hitch at each reimport.

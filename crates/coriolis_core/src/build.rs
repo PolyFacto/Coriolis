@@ -41,6 +41,8 @@ pub enum ProgramRole {
     Client,
     /// The authoritative dedicated server that runs a raid.
     DedicatedServer,
+    /// The command-line program that imports a content folder.
+    Importer,
 }
 
 impl fmt::Display for ProgramRole {
@@ -48,6 +50,7 @@ impl fmt::Display for ProgramRole {
         f.write_str(match self {
             Self::Client => "client",
             Self::DedicatedServer => "dedicated server",
+            Self::Importer => "content import",
         })
     }
 }

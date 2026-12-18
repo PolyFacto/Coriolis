@@ -5,14 +5,17 @@
 
 mod build;
 pub mod bytes;
+pub mod content;
 pub mod counter;
 pub mod data;
 pub mod ecs;
+pub mod fingerprint;
 pub mod image;
 pub mod logging;
 pub mod math;
 pub mod mesh;
 pub mod random;
 pub mod solid;
+pub mod watch;
 
 pub use build::{BuildInfo, ENGINE_BUILD, ProgramRole};

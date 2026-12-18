@@ -1,0 +1,7 @@
+// The object with two materials, east of the cube.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/SM_2_Mat_Object",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (16.0, 10.0, 1.0),
+)

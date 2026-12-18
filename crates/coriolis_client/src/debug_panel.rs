@@ -1,6 +1,6 @@
 //! On-screen debug panel: frame statistics, what drawing takes, the view
-//! modes, the connection, the character, the data files in use and a
-//! reminder of the controls.
+//! modes, the connection, the character, the data files in use, the
+//! imported content and a reminder of the controls.
 //!
 //! The panel is a development tool, so its text is in English in the code
 //! rather than in translation files.
@@ -17,6 +17,7 @@ use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
 use crate::app::ViewMode;
+use crate::content::ContentStatus;
 use crate::game::NetcodeStats;
 use crate::shots::HitTally;
 
@@ -31,6 +32,9 @@ const INITIAL_POSITION: [f32; 2] = [12.0, 12.0];
 
 /// Colour of the errors the panel reports.
 const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 110, 90);
+
+/// Most problems of the content the panel lists; the console lists all.
+const MAX_SHOWN_PROBLEMS: usize = 12;
 
 /// Milliseconds in a second, to display durations.
 const MILLISECONDS_PER_SECOND: f32 = 1000.0;
@@ -190,6 +194,8 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) movement: Option<ServerValues<'a>>,
     /// The shooting values, once the server sent them.
     pub(crate) shooting_values: Option<ServerValues<'a>>,
+    /// Where the imported content of the scene stands, once it is read.
+    pub(crate) content: Option<&'a ContentStatus>,
     /// The file the client settings come from.
     pub(crate) settings_file: DataFile<'a>,
 }
@@ -246,6 +252,50 @@ fn show_data_file(ui: &mut egui::Ui, file: &DataFile<'_>) {
         ui.colored_label(
             ERROR_COLOR,
             format!("Saving it will not be noticed: {error}"),
+        );
+    }
+}
+
+/// What the panel says of the imported content of the scene.
+fn content_text(status: &ContentStatus) -> String {
+    let read = match status.last_read {
+        Some((when, duration)) => format!(
+            "read {:.0} s ago in {:.0} ms",
+            when.elapsed().as_secs_f32(),
+            milliseconds(duration)
+        ),
+        None => "being read".to_owned(),
+    };
+    format!(
+        "Content: {} objects placed, {} models in {} parts, {} textures; {read}",
+        status.placed, status.models, status.parts, status.textures
+    )
+}
+
+/// Shows the imported content of the scene: what the map places, whether
+/// it follows its files, and everything that is wrong with it.
+fn show_content(ui: &mut egui::Ui, status: Option<&ContentStatus>) {
+    let Some(status) = status else {
+        return;
+    };
+    ui.label(content_text(status));
+    if !status.reimports {
+        ui.label("Automatic reimport is off (content.auto_reimport in the client settings)");
+    }
+    if let Some(error) = &status.watch_error {
+        ui.colored_label(
+            ERROR_COLOR,
+            format!("Changes of the content will not be noticed: {error}"),
+        );
+    }
+    for problem in status.problems.iter().take(MAX_SHOWN_PROBLEMS) {
+        ui.colored_label(ERROR_COLOR, format!("{}: {}", problem.file, problem.reason));
+    }
+    let hidden = status.problems.len().saturating_sub(MAX_SHOWN_PROBLEMS);
+    if hidden > 0 {
+        ui.colored_label(
+            ERROR_COLOR,
+            format!("and {hidden} more problems, listed in the console"),
         );
     }
 }
@@ -573,6 +623,7 @@ pub(crate) fn show(
             show_values(ui, "Movement", info.movement.as_ref());
             show_values(ui, "Shooting", info.shooting_values.as_ref());
             show_data_file(ui, &info.settings_file);
+            show_content(ui, info.content);
             ui.separator();
             ui.label(
                 "Character: the mouse looks around; Escape frees the cursor, a click takes it back",
