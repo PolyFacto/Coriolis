@@ -33,6 +33,9 @@ pub enum GeometryError {
     /// The clustering library refused the mesh.
     #[error("the mesh could not be cut into clusters: {0}")]
     Clustering(String),
+    /// The parts of a stored mesh do not fit together.
+    #[error("the stored mesh is damaged: {0}")]
+    Stored(&'static str),
 }
 
 /// A ball that contains a piece of geometry.
@@ -85,6 +88,22 @@ pub struct Cluster {
     pub bounds: Sphere,
     /// The directions from which it is seen from behind.
     pub cone: NormalCone,
+}
+
+/// What a [`ClusteredMesh`] is made of, to store it and to put it back
+/// together with [`ClusteredMesh::from_parts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusteredMeshParts {
+    /// See [`ClusteredMesh::vertices`].
+    pub vertices: Vec<Vertex>,
+    /// See [`ClusteredMesh::cluster_vertices`].
+    pub cluster_vertices: Vec<u32>,
+    /// See [`ClusteredMesh::cluster_triangles`].
+    pub cluster_triangles: Vec<[u8; TRIANGLE_CORNERS]>,
+    /// See [`ClusteredMesh::clusters`].
+    pub clusters: Vec<Cluster>,
+    /// See [`ClusteredMesh::bounds`].
+    pub bounds: Sphere,
 }
 
 /// A mesh cut into clusters. Every triangle of the mesh is in exactly one
@@ -162,6 +181,68 @@ impl ClusteredMesh {
         Ok(clustered)
     }
 
+    /// Puts back together a mesh that was cut into clusters earlier and
+    /// stored, checking that the parts still fit together: stored data is
+    /// never trusted.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no cluster, when a cluster is larger than
+    /// clusters are cut, or when a cluster, a vertex of a cluster or a
+    /// corner of a triangle names something the mesh does not have.
+    pub fn from_parts(parts: ClusteredMeshParts) -> Result<Self, GeometryError> {
+        let ClusteredMeshParts {
+            vertices,
+            cluster_vertices,
+            cluster_triangles,
+            clusters,
+            bounds,
+        } = parts;
+        if clusters.is_empty() {
+            return Err(GeometryError::EmptyMesh);
+        }
+        if cluster_vertices
+            .iter()
+            .any(|vertex| as_usize(*vertex) >= vertices.len())
+        {
+            return Err(GeometryError::UnknownVertex);
+        }
+        for cluster in &clusters {
+            let (vertex_count, triangle_count) = (
+                as_usize(cluster.vertex_count),
+                as_usize(cluster.triangle_count),
+            );
+            if vertex_count > MAX_CLUSTER_VERTICES || triangle_count > MAX_CLUSTER_TRIANGLES {
+                return Err(GeometryError::Stored("a cluster is too large"));
+            }
+            let vertices_fit = as_usize(cluster.first_vertex)
+                .checked_add(vertex_count)
+                .is_some_and(|end| end <= cluster_vertices.len());
+            let triangles = as_usize(cluster.first_triangle)
+                .checked_add(triangle_count)
+                .and_then(|end| cluster_triangles.get(as_usize(cluster.first_triangle)..end));
+            let Some(triangles) = triangles.filter(|_| vertices_fit) else {
+                return Err(GeometryError::Stored(
+                    "a cluster names vertices or triangles the mesh does not have",
+                ));
+            };
+            if triangles
+                .iter()
+                .flatten()
+                .any(|corner| usize::from(*corner) >= vertex_count)
+            {
+                return Err(GeometryError::UnknownVertex);
+            }
+        }
+        Ok(Self {
+            vertices,
+            cluster_vertices,
+            cluster_triangles,
+            clusters,
+            bounds,
+        })
+    }
+
     /// The vertices of the mesh.
     #[must_use]
     pub fn vertices(&self) -> &[Vertex] {
@@ -192,6 +273,18 @@ impl ClusteredMesh {
     #[must_use]
     pub fn bounds(&self) -> Sphere {
         self.bounds
+    }
+
+    /// What the mesh is made of, to store it.
+    #[must_use]
+    pub fn into_parts(self) -> ClusteredMeshParts {
+        ClusteredMeshParts {
+            vertices: self.vertices,
+            cluster_vertices: self.cluster_vertices,
+            cluster_triangles: self.cluster_triangles,
+            clusters: self.clusters,
+            bounds: self.bounds,
+        }
     }
 
     /// Number of triangles of the mesh.
@@ -393,6 +486,47 @@ mod tests {
         let cone = clustered.clusters()[0].cone;
         assert!(!cone.faces_away_from(Vec3::splat(10.0)));
         assert!(!cone.faces_away_from(Vec3::splat(-10.0)));
+    }
+
+    #[test]
+    fn a_stored_mesh_is_put_back_together_only_when_its_parts_fit() {
+        let clustered = ClusteredMesh::build(&ObjectModel::Barrel.mesh().unwrap()).unwrap();
+        let parts = clustered.clone().into_parts();
+        assert_eq!(ClusteredMesh::from_parts(parts.clone()), Ok(clustered));
+
+        let damaged = |change: fn(&mut ClusteredMeshParts)| {
+            let mut parts = parts.clone();
+            change(&mut parts);
+            ClusteredMesh::from_parts(parts)
+        };
+        assert_eq!(
+            damaged(|parts| parts.clusters.clear()),
+            Err(GeometryError::EmptyMesh)
+        );
+        assert_eq!(
+            damaged(|parts| parts.cluster_vertices[0] = u32::MAX),
+            Err(GeometryError::UnknownVertex)
+        );
+        assert_eq!(
+            damaged(|parts| parts.cluster_triangles[0] = [u8::MAX; 3]),
+            Err(GeometryError::UnknownVertex)
+        );
+        assert!(matches!(
+            damaged(|parts| parts.clusters[0].triangle_count = 1000),
+            Err(GeometryError::Stored(_))
+        ));
+        assert!(matches!(
+            damaged(|parts| parts.clusters[0].first_vertex = u32::MAX),
+            Err(GeometryError::Stored(_))
+        ));
+        assert!(matches!(
+            damaged(|parts| parts.clusters[1].first_triangle = u32::MAX - 1),
+            Err(GeometryError::Stored(_))
+        ));
+        assert!(matches!(
+            damaged(|parts| parts.vertices.truncate(1)),
+            Err(GeometryError::UnknownVertex)
+        ));
     }
 
     #[test]

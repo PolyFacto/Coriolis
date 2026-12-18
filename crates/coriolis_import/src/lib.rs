@@ -1,0 +1,20 @@
+//! Asset import of the Coriolis engine.
+//!
+//! Turns the glTF files of a content folder into what the engine draws,
+//! once, and keeps the result in a cache that later launches reuse. The
+//! client uses this library to import by itself, at launch and while it
+//! runs; the program of the same name imports a whole content folder from
+//! the command line. The dedicated server never compiles any of it: it
+//! only reads the cache, through `coriolis_core::content`.
+
+mod import;
+mod map;
+mod model;
+mod source;
+mod texture;
+
+pub use import::{ImportError, ImportOutcome, ImportProblem, ImportReport, Imported, Importer};
+pub use map::{MapReader, MapUpdate, PlacedModel};
+pub use model::{DRAWING_KIND, DrawingError, ImportedModel, ModelPart};
+pub use source::{COLLISION_PREFIX, DEFAULT_MATERIAL, PartTexture, SourceProblem};
+pub use texture::{MAX_TEXTURE_SIDE, TextureError, decode_png};

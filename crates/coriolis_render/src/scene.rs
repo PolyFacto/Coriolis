@@ -42,9 +42,14 @@ pub struct Instance {
 /// Where a mesh is in the tables of the geometry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MeshEntry {
+    first_vertex: u32,
+    vertex_count: u32,
+    first_cluster_vertex: u32,
+    cluster_vertex_count: u32,
+    first_triangle: u32,
     first_cluster: u32,
     cluster_count: u32,
-    triangle_count: u64,
+    triangle_count: u32,
     bounds: Sphere,
 }
 
@@ -57,7 +62,10 @@ pub(crate) struct Geometry {
     /// The triangles of each cluster, three corners packed in one word.
     pub(crate) cluster_triangles: Vec<u32>,
     pub(crate) clusters: Vec<ClusterRecord>,
-    meshes: Vec<MeshEntry>,
+    /// Every mesh ever added, in the order they follow one another in the
+    /// tables; a mesh that was removed leaves an empty place, so that the
+    /// handles of the others stay what they were.
+    meshes: Vec<Option<MeshEntry>>,
 }
 
 impl Geometry {
@@ -77,10 +85,14 @@ impl Geometry {
         let first_cluster_vertex = table_place(self.cluster_vertices.len())?;
         let first_triangle = table_place(self.cluster_triangles.len())?;
         let entry = MeshEntry {
+            first_vertex,
+            vertex_count: table_place(mesh.vertices().len())?,
+            first_cluster_vertex,
+            cluster_vertex_count: table_place(mesh.cluster_vertices().len())?,
+            first_triangle,
             first_cluster: table_place(self.clusters.len())?,
             cluster_count: table_place(mesh.clusters().len())?,
-            triangle_count: u64::try_from(mesh.triangle_count())
-                .map_err(|_| RenderError::ResourceTooLarge)?,
+            triangle_count: table_place(mesh.triangle_count())?,
             bounds: mesh.bounds(),
         };
         // The tables must stay addressable once the mesh is in them.
@@ -123,13 +135,56 @@ impl Geometry {
                 triangle_count: cluster.triangle_count,
             }
         }));
-        self.meshes.push(entry);
+        self.meshes.push(Some(entry));
         Ok(MeshHandle(self.meshes.len() - 1))
     }
 
-    /// Whether no mesh was added yet.
+    /// Takes a mesh out of the tables. What follows it moves up to close
+    /// the gap, so every batch built before must be built again.
+    pub(crate) fn remove(&mut self, mesh: MeshHandle) -> Result<(), RenderError> {
+        let removed = self
+            .meshes
+            .get_mut(mesh.0)
+            .and_then(Option::take)
+            .ok_or(RenderError::UnknownHandle)?;
+        let range = |first: u32, count: u32| first as usize..(first + count) as usize;
+        self.vertices
+            .drain(range(removed.first_vertex, removed.vertex_count));
+        self.cluster_vertices.drain(range(
+            removed.first_cluster_vertex,
+            removed.cluster_vertex_count,
+        ));
+        self.cluster_triangles
+            .drain(range(removed.first_triangle, removed.triangle_count));
+        self.clusters
+            .drain(range(removed.first_cluster, removed.cluster_count));
+        // Meshes follow one another in the tables in the order they were
+        // added: everything after the gap belongs to the meshes added
+        // later, and names places that just moved up.
+        for vertex in &mut self.cluster_vertices[removed.first_cluster_vertex as usize..] {
+            *vertex -= removed.vertex_count;
+        }
+        for cluster in &mut self.clusters[removed.first_cluster as usize..] {
+            cluster.first_vertex -= removed.cluster_vertex_count;
+            cluster.first_triangle -= removed.triangle_count;
+        }
+        for later in self.meshes[mesh.0..].iter_mut().flatten() {
+            later.first_vertex -= removed.vertex_count;
+            later.first_cluster_vertex -= removed.cluster_vertex_count;
+            later.first_triangle -= removed.triangle_count;
+            later.first_cluster -= removed.cluster_count;
+        }
+        Ok(())
+    }
+
+    /// Whether a handle names a mesh the tables hold.
+    pub(crate) fn holds(&self, mesh: MeshHandle) -> bool {
+        self.meshes.get(mesh.0).is_some_and(Option::is_some)
+    }
+
+    /// Whether the tables hold no mesh.
     pub(crate) fn is_empty(&self) -> bool {
-        self.meshes.is_empty()
+        self.clusters.is_empty()
     }
 }
 
@@ -155,23 +210,24 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    /// Lists what draws `instances`. `texture_count` is the number of
-    /// textures the renderer holds, the missing-texture pattern included.
+    /// Lists what draws `instances`. `holds_texture` says whether the
+    /// renderer holds a texture at a place.
     pub(crate) fn new(
         geometry: &Geometry,
         instances: &[Instance],
-        texture_count: u32,
+        holds_texture: impl Fn(u32) -> bool,
     ) -> Result<Self, RenderError> {
         let mut batch = Self::default();
         for instance in instances {
             let mesh = geometry
                 .meshes
                 .get(instance.mesh.0)
+                .and_then(Option::as_ref)
                 .ok_or(RenderError::UnknownHandle)?;
             let texture = instance
                 .texture
                 .map_or(MISSING_TEXTURE, |texture| texture.0);
-            if texture >= texture_count {
+            if !holds_texture(texture) {
                 return Err(RenderError::UnknownHandle);
             }
             let place = table_place(batch.instances.len())?;
@@ -206,7 +262,7 @@ impl Batch {
             }
             batch.totals.objects += 1;
             batch.totals.clusters += u64::from(mesh.cluster_count);
-            batch.totals.triangles += mesh.triangle_count;
+            batch.totals.triangles += u64::from(mesh.triangle_count);
         }
         table_place(batch.runs.len())?;
         Ok(batch)
@@ -295,7 +351,7 @@ mod tests {
             instance(cube_handle, Mat4::from_translation(Vec3::X)),
             instance(skip_handle, Mat4::from_scale(Vec3::new(1.0, 1.0, 2.0))),
         ];
-        let batch = Batch::new(&geometry, &instances, 1).unwrap();
+        let batch = Batch::new(&geometry, &instances, |place| place < 1).unwrap();
 
         let skip_clusters = u32::try_from(skip.clusters().len()).unwrap();
         assert!(skip_clusters > CLUSTERS_PER_RUN);
@@ -339,12 +395,66 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_mesh_leaves_the_tables_as_if_it_had_never_been_added() {
+        let (barrel, skip, bench) = (
+            clustered(ObjectModel::Barrel),
+            clustered(ObjectModel::Skip),
+            clustered(ObjectModel::Bench),
+        );
+        let mut geometry = Geometry::default();
+        let first = geometry.add(&barrel).unwrap();
+        let removed = geometry.add(&skip).unwrap();
+        let last = geometry.add(&bench).unwrap();
+        geometry.remove(removed).unwrap();
+
+        let mut expected = Geometry::default();
+        let (expected_first, expected_last) = (
+            expected.add(&barrel).unwrap(),
+            expected.add(&bench).unwrap(),
+        );
+        assert_eq!(geometry.vertices, expected.vertices);
+        assert_eq!(geometry.cluster_vertices, expected.cluster_vertices);
+        assert_eq!(geometry.cluster_triangles, expected.cluster_triangles);
+        assert_eq!(geometry.clusters, expected.clusters);
+        // The handles of the meshes that stay still draw them.
+        let runs = |geometry: &Geometry, meshes: [MeshHandle; 2]| {
+            let instances = meshes.map(|mesh| instance(mesh, Mat4::IDENTITY));
+            Batch::new(geometry, &instances, |_| true).unwrap().runs
+        };
+        assert_eq!(
+            runs(&geometry, [first, last]),
+            runs(&expected, [expected_first, expected_last])
+        );
+        // The handle of the removed mesh draws nothing any more.
+        assert!(matches!(
+            Batch::new(&geometry, &[instance(removed, Mat4::IDENTITY)], |_| true),
+            Err(RenderError::UnknownHandle)
+        ));
+        assert!(matches!(
+            geometry.remove(removed),
+            Err(RenderError::UnknownHandle)
+        ));
+
+        // A mesh added afterwards goes at the end, as always.
+        let added = geometry.add(&skip).unwrap();
+        assert_ne!(added, removed);
+        geometry.remove(first).unwrap();
+        geometry.remove(last).unwrap();
+        let mut only_skip = Geometry::default();
+        only_skip.add(&skip).unwrap();
+        assert_eq!(geometry.clusters, only_skip.clusters);
+        assert_eq!(geometry.cluster_vertices, only_skip.cluster_vertices);
+        geometry.remove(added).unwrap();
+        assert!(geometry.is_empty());
+    }
+
+    #[test]
     fn a_batch_refuses_what_the_renderer_does_not_hold() {
         let mut geometry = Geometry::default();
         let barrel = geometry.add(&clustered(ObjectModel::Barrel)).unwrap();
         let unknown_mesh = instance(MeshHandle(5), Mat4::IDENTITY);
         assert!(matches!(
-            Batch::new(&geometry, &[unknown_mesh], 1),
+            Batch::new(&geometry, &[unknown_mesh], |place| place < 1),
             Err(RenderError::UnknownHandle)
         ));
         let unknown_texture = Instance {
@@ -352,10 +462,15 @@ mod tests {
             ..instance(barrel, Mat4::IDENTITY)
         };
         assert!(matches!(
-            Batch::new(&geometry, &[unknown_texture], 3),
+            Batch::new(&geometry, &[unknown_texture], |place| place < 3),
             Err(RenderError::UnknownHandle)
         ));
-        assert!(Batch::new(&geometry, &[unknown_texture], 4).is_ok());
-        assert!(Batch::new(&geometry, &[], 1).unwrap().runs.is_empty());
+        assert!(Batch::new(&geometry, &[unknown_texture], |place| place < 4).is_ok());
+        assert!(
+            Batch::new(&geometry, &[], |place| place < 1)
+                .unwrap()
+                .runs
+                .is_empty()
+        );
     }
 }

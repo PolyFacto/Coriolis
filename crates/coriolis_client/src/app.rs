@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use coriolis_core::content::ContentFolders;
 use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
@@ -30,6 +31,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::arguments::ServerChoice;
+use crate::content::SceneContent;
 use crate::debug_draw::{ViewPyramid, capsule_lines, view_pyramid_lines};
 use crate::debug_panel::{
     self, ConnectionInfo, DataFile, DrawnFigures, FrameStats, NetcodeInfo, PanelInfo, ServerValues,
@@ -166,6 +168,9 @@ pub(crate) enum ClientError {
     /// The connection could not be started.
     #[error(transparent)]
     Connection(#[from] RandomnessError),
+    /// The thread that reads the content folder could not be started.
+    #[error("the thread that reads the content could not be started: {0}")]
+    ContentThread(#[source] io::Error),
 }
 
 /// A server to talk to, as chosen on the command line.
@@ -329,8 +334,15 @@ struct Session {
     figures: Option<DrawnFigures>,
     /// The scene the server simulates, once it named it and it is loaded.
     scene: Option<SampleScene>,
+    /// What draws the scene besides what its map places.
+    scene_instances: Vec<Instance>,
+    /// What the map of the scene places, once the scene is loaded. A
+    /// replayed flight has none: it measures the generated scene alone.
+    content: Option<SceneContent>,
     /// The prototype grid, which the scene wears.
     grid: TextureHandle,
+    /// A plain white texture, for imported models that have none.
+    white: TextureHandle,
     player_meshes: PlayerMeshes,
     /// The flight to replay, when the client was started for that.
     replay: Option<ReplayRun>,
@@ -403,6 +415,7 @@ impl Session {
             renderer.set_pacing(Pacing::Unpaced);
         }
         let grid = scene::upload_grid(&mut renderer)?;
+        let white = scene::upload_white(&mut renderer)?;
         let player_meshes = scene::upload_players(&mut renderer, grid)?;
         let settings: WatchedRecord<ClientSettings> =
             watch_with_built_in(SETTINGS_FILE, BUILT_IN_SETTINGS).map_err(|error| {
@@ -443,7 +456,10 @@ impl Session {
             panel_is_open: false,
             figures: None,
             scene: None,
+            scene_instances: Vec::new(),
+            content: None,
             grid,
+            white,
             player_meshes,
             replay,
             recorder: None,
@@ -648,6 +664,17 @@ impl Session {
         }
     }
 
+    /// Loads the scene once the server named it, then gives the renderer
+    /// whatever was read of its content since the last frame.
+    fn follow_scene(&mut self) -> Result<(), ClientError> {
+        self.load_scene_once_named()?;
+        if let Some(content) = &mut self.content {
+            content.set_reimports(self.settings.value().content.auto_reimport);
+            content.apply_updates(&mut self.renderer, &self.scene_instances)?;
+        }
+        Ok(())
+    }
+
     /// Loads the scene the server simulates, once the server named it:
     /// what draws it, and what the character collides with in it.
     fn load_scene_once_named(&mut self) -> Result<(), ClientError> {
@@ -659,8 +686,21 @@ impl Session {
         };
         let scene = SampleScene::from_name(name)
             .ok_or_else(|| ClientError::UnknownScene(name.to_owned()))?;
+        // The map of a scene is the folder of its name.
+        let map = name.to_owned();
         let loaded = scene::load(&mut self.renderer, scene, self.grid)?;
-        tracing::info!("{scene} loaded: {} objects to draw", loaded.instance_count);
+        tracing::info!("{scene} loaded: {} objects to draw", loaded.instances.len());
+        self.scene_instances = loaded.instances;
+        if self.replay.is_none() {
+            let content = SceneContent::start(
+                ContentFolders::beside_program(),
+                &map,
+                self.white,
+                self.settings.value().content.auto_reimport,
+            )
+            .map_err(ClientError::ContentThread)?;
+            self.content = Some(content);
+        }
         self.game.set_scenery(Box::new(loaded.scenery));
         self.waiting_eye = loaded.first_start + WORLD_UP * WAITING_EYE_HEIGHT;
         self.camera_position = self.waiting_eye;
@@ -938,6 +978,7 @@ impl Session {
                     status: &status.shooting,
                 }),
             }),
+            content: self.content.as_ref().map(SceneContent::status),
             settings_file: DataFile {
                 title: "Client settings",
                 path: SETTINGS_FILE,
@@ -1002,7 +1043,7 @@ impl Session {
         self.stats.record(frame_time);
 
         let advance = self.exchange_with_server(frame_time, now);
-        self.load_scene_once_named()?;
+        self.follow_scene()?;
         self.list_other_characters(now);
 
         // A replay starts once there is a scene to fly through.

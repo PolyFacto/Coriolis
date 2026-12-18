@@ -5,5 +5,11 @@
 /data/flights/*_recorded.ron
 /reports/
 
+# The cache of converted assets: the importer rebuilds it from content/.
+/imported/
+
+# Private models kept beside the engine's sample assets.
+/content/**/local/
+
 # Game design material is private and must never be published with the engine.
 /design/

@@ -8,6 +8,6 @@
 mod clusters;
 
 pub use clusters::{
-    Cluster, ClusteredMesh, GeometryError, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES, NormalCone,
-    Sphere,
+    Cluster, ClusteredMesh, ClusteredMeshParts, GeometryError, MAX_CLUSTER_TRIANGLES,
+    MAX_CLUSTER_VERTICES, NormalCone, Sphere,
 };

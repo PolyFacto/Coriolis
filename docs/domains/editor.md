@@ -25,7 +25,7 @@ The editor application, asset import and collaboration between artists.
 - A game builds its own editor executable: the engine editor plus the game's types. Adding a type means rebuilding; editing values or placing objects does not.
 - Game UI is described in files first; a visual UI editor comes later.
 
-Decided by the owner on 2026-12-18 while planning step 6a (`docs/plans/step-6a-minimal-gltf-import.md`). None of it is built yet.
+Decided by the owner on 2026-12-18 while planning step 6a (`docs/plans/step-6a-minimal-gltf-import.md`). The first branch built what concerns seeing; collisions, material files and the dedicated server are the second.
 
 - A project has one content folder, organised in sub-folders like Unreal's `Content`; an asset is named by its path in it. Real models live in the game's repository; this one holds a few sample models made for the purpose.
 - An asset is its source as exported from Blender plus its settings in a small text file beside it; the converted data is a cache git ignores, rebuilt by itself. There is no single binary asset file: git could neither show nor merge its changes, and a change of format would mean saving everything again.
@@ -36,8 +36,26 @@ Decided by the owner on 2026-12-18 while planning step 6a (`docs/plans/step-6a-m
 - A map is a folder of the content with one file per placed object, read again when a file changes. Zones are its sub-folders, later.
 - The client imports by itself, at launch and while running; `coriolis_import` imports a whole content folder from the command line; the dedicated server never converts anything.
 
+Built by the first branch of step 6a (2026-12-19), where the plan left the detail open:
+
+- Crates: `coriolis_core::content` holds what every program may read without converting anything (content paths, listing, fingerprints, the cache file envelope, placed objects, maps); `coriolis_import` is the importer, as a library the client uses and as the command-line program.
+- Blender export, checked against Blender 4.5 (glTF exporter 4.5.48): File > Export > glTF 2.0; format "glTF Binary (.glb)" or "glTF Separate (.gltf + .bin + textures)"; Include > Selected Objects, since one file is one placeable object; Transform > +Y Up on; Mesh > Apply Modifiers, UVs and Normals on; Material > Materials "Export", Images "Automatic" so that textures stay PNG; Compression off. The `UCX_` objects are selected and exported with their model.
+- A file name of the content is checked the same way on every platform: lowercase `.glb` or `.gltf` extension, no character Windows refuses, and the exact upper and lower case when another file refers to it, so that what works on Windows works on Linux.
+- A model that exists both as `.glb` and as `.gltf` under the same name is an error naming both, not a silent choice.
+- Coordinates: Coriolis (x, y, z) is glTF (x, -z, y). The transforms of the objects in the file are applied, mirrored objects included; normals are computed flat when the file has none. Each material of a model becomes one part; triangles without material form a last part named `default`.
+- Read today of a material: its name, its base colour and its base colour texture (first UV set only). Double-sided, the other maps, a second UV set and texture transforms are ignored, the last two with a warning; all of it waits for step 8.
+- A texture is PNG, at most 4096 texels a side, stored in the cache under the fingerprint of its pixels, so two models that wear the same picture share it. A texture that is missing, not PNG or damaged does not stop the model: that part shows the missing-texture pattern and a warning says why.
+- The cache: `imported/models/<path of the asset>.drawing`, with the list of files the model was made from and their fingerprints, and `imported/textures/<fingerprint>.png`. A model is imported again when one of those files changed, appeared or disappeared, or when the format version changed. Files are written under a temporary name then renamed, so a reader never sees half a file. Cache files of assets that were deleted are not removed yet; deleting `imported/` is always safe.
+- A file that cannot be imported never crashes anything: the reason names the file, and the previous version stays in the cache and on screen. The importer is tested against files cut at every length and with flipped bits.
+- `gltf-json` 1.4.1 panics while validating a file whose mesh names an accessor that does not exist. The importer checks those indices itself before handing the file over; to remove when the library is fixed.
+- A placed object file: `(model: "samples/SM_Cube", position: (x, y, z), rotation: (x, y, z), scale: (x, y, z))`, position in metres, rotation in degrees in Blender's default XYZ Euler order, rotation and scale optional. A file that cannot be read keeps the object where it was; one that names an unknown model places nothing; both are listed in the panel.
+- The client reads the map named after its scene on a thread of its own, at load and again 0.3 s after the last change under `content/`; the frame loop only receives finished models between two frames. `content.auto_reimport` in `data/client.ron` turns the automatic part off; changes then wait until it is turned back on. A replayed flight does not read the content, so its report stays comparable.
+- Only the models the map places are loaded in the client, though the whole content is kept imported.
+- The debug panel shows the number of placed objects, of imported models, of their parts and of their textures, when the content was last read and how long it took, and every problem with its file and its reason.
+
 ## Open questions
 
+- Removing from `imported/` the cache files of assets that no longer exist.
 - Asset database: stable identifiers, renaming or moving an asset without breaking what refers to it, cooking.
 - Generating simple collision when a model has no `UCX_` volume.
 - Integration of `egui` with the Vulkan renderer.
@@ -46,4 +64,6 @@ Decided by the owner on 2026-12-18 while planning step 6a (`docs/plans/step-6a-m
 
 ## Status
 
-Not started. Requirements and decisions above were gathered on 2026-12-17 and completed on 2026-12-18; a detailed plan is validated with the owner before any code. Import, step 6a, was planned with the owner on 2026-12-18 and is not built.
+Not started. Requirements and decisions above were gathered on 2026-12-17 and completed on 2026-12-18; a detailed plan is validated with the owner before any code. Import, step 6a, was planned with the owner on 2026-12-18.
+
+First branch of step 6a built on 2026-12-19: the content folder and its cache, glTF import with several materials and their base texture, `coriolis_import`, maps of placed objects drawn on top of the generated scene, automatic reimport and its switch, the panel lines. Three sample models exported by the owner (`content/samples/`) are placed on the test ground (`content/maps/test_ground/`); none of them has a texture, so textures were only exercised with generated files. Tests without a window: paths and exact case; fingerprints; the cache envelope; reading `.glb` and `.gltf`, axes, transforms, mirrored objects, materials, missing normals; files cut at every length and with flipped bits; the cache reused, invalidated by each kind of change and kept on failure; textures shared, missing, damaged, too large; the three sample models; the command-line program run twice; a map read again and again (a bad file keeps the placement, an unknown model, a model exported again, half an export, a retouched texture, an object removed). Checked on the owner's PC by the assistant, on a GeForce RTX 4070 Ti: the three models read in 3 ms at launch; forty simulated exports in a row of a model, a 1024 texture and a placed object, with graphics memory flat (14.72 to 14.79 MB throughout, back to 9.13 MB once the textured model is removed); a broken model and a broken placed object keeping what was shown; validation layers on and silent in a debug build; both flights of the district identical to step 5b apart from timing noise. Benchmark: a model of a hundred thousand triangles imports in 0.12 s, a 4096 texture decodes in 0.05 s. Not checked: the look of the models on screen (the owner's check), real textured exports from Blender, Linux outside CI. Models are drawn but nothing collides with them until the second branch.

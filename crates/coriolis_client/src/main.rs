@@ -8,6 +8,7 @@
 
 mod app;
 mod arguments;
+mod content;
 mod debug_draw;
 mod debug_panel;
 mod flight;

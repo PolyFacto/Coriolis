@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 coriolis_core.workspace = true
 coriolis_geometry.workspace = true
+coriolis_import.workspace = true
 coriolis_net.workspace = true
 coriolis_physics.workspace = true
 coriolis_render.workspace = true

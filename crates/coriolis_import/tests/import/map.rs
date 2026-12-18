@@ -1,0 +1,268 @@
+//! Reading a map again and again while its content changes.
+
+use std::fs;
+
+use coriolis_core::math::Vec3;
+use coriolis_import::{MapReader, MapUpdate};
+
+use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_model};
+
+/// Slack on positions, in metres, for the rounding of 32-bit floats.
+const TOLERANCE: f32 = 1e-5;
+
+fn reader(project: &Project) -> MapReader {
+    MapReader::new(project.folders(), "yard")
+}
+
+/// Where each placed model has its origin, with its name.
+fn origins(update: &MapUpdate) -> Vec<(&str, Vec3)> {
+    update
+        .placed
+        .iter()
+        .map(|placed| {
+            (
+                placed.model.as_str(),
+                placed.world_from_local.transform_point3(Vec3::ZERO),
+            )
+        })
+        .collect()
+}
+
+fn model_names(update: &MapUpdate) -> Vec<&str> {
+    update
+        .models
+        .iter()
+        .map(|(model, _)| model.as_str())
+        .collect()
+}
+
+/// A square wearing the texture file `paint.png` beside it.
+fn painted() -> GltfBuilder {
+    let mut gltf = GltfBuilder::default();
+    let texture = gltf.texture_file("paint.png");
+    let material = gltf.material("paint", [1.0; 3], Some(texture));
+    let primitive = square(&mut gltf, Some(material));
+    let mesh = gltf.mesh("Mesh", &[primitive]);
+    gltf.node("Object", mesh, "");
+    gltf
+}
+
+#[test]
+fn a_map_hands_over_each_model_and_texture_once() {
+    let project = Project::new("map_once");
+    project.write("props/crate.glb", &two_material_model().glb());
+    project.write_separate("props/wall", &painted());
+    project.write_separate("props/fence", &painted());
+    project.write("props/paint.png", &png_of(2, 2, [255, 0, 0, 255]));
+    project.write("props/unused.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/a.ron",
+        r#"(model: "props/crate", position: (1, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/b.ron",
+        r#"(model: "props/crate", position: (2, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/deep/c.ron",
+        r#"(model: "props/wall", position: (3, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/deep/d.ron",
+        r#"(model: "props/fence", position: (4, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/elsewhere/e.ron",
+        r#"(model: "props/unused", position: (9, 0, 0))"#.as_bytes(),
+    );
+
+    let mut reader = reader(&project);
+    let first = reader.read();
+    assert!(first.problems.is_empty(), "{:?}", first.problems);
+    let mut names = model_names(&first);
+    names.sort_unstable();
+    // Placed twice, handed over once; what only another map places is not.
+    assert_eq!(names, ["props/crate", "props/fence", "props/wall"]);
+    // The two models wear the same file: one texture.
+    assert_eq!(first.textures.len(), 1);
+    assert_eq!(first.placed.len(), 4);
+    assert_eq!(
+        origins(&first)[3],
+        ("props/fence", Vec3::new(4.0, 0.0, 0.0))
+    );
+
+    // Nothing changed: the same objects, and nothing to hand over again.
+    let second = reader.read();
+    assert!(second.models.is_empty() && second.textures.is_empty());
+    assert_eq!(second.placed, first.placed);
+}
+
+#[test]
+fn a_bad_placed_object_file_keeps_the_previous_placement() {
+    let project = Project::new("map_keeps_placement");
+    project.write("crate.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (1, 2, 3))"#.as_bytes(),
+    );
+    let mut reader = reader(&project);
+    assert_eq!(
+        origins(&reader.read()),
+        [("crate", Vec3::new(1.0, 2.0, 3.0))]
+    );
+
+    for broken in [
+        r#"(model: "crate", position: (1, 2"#,
+        r#"(model: "crate", position: (5, 5, 5), scale: (0, 1, 1))"#,
+        r#"(model: "crate", position: (5, inf, 5))"#,
+    ] {
+        project.write("maps/yard/crate.ron", broken.as_bytes());
+        let update = reader.read();
+        assert_eq!(
+            origins(&update),
+            [("crate", Vec3::new(1.0, 2.0, 3.0))],
+            "{broken}"
+        );
+        assert_eq!(update.problems.len(), 1, "{:?}", update.problems);
+        assert_eq!(update.problems[0].file, "maps/yard/crate.ron");
+        assert!(update.problems[0].reason.contains("stays where it was"));
+    }
+
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (5, 5, 5), rotation: (0, 0, 90), scale: (2, 1, 1))"#
+            .as_bytes(),
+    );
+    let moved = reader.read();
+    assert!(moved.problems.is_empty());
+    let corner = moved.placed[0].world_from_local.transform_point3(Vec3::X);
+    assert!(
+        corner.abs_diff_eq(Vec3::new(5.0, 7.0, 5.0), TOLERANCE),
+        "{corner}"
+    );
+
+    // A file that was never readable places nothing, and says so.
+    project.write("maps/yard/other.ron", b"(model: 3)");
+    let update = reader.read();
+    assert_eq!(update.placed.len(), 1);
+    assert!(update.problems[0].reason.contains("it places nothing"));
+}
+
+#[test]
+fn an_unknown_model_is_reported_with_the_file_that_places_it() {
+    let project = Project::new("map_unknown_model");
+    project.write("crate.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/good.ron",
+        r#"(model: "crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/bad.ron",
+        r#"(model: "barrel", position: (0, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/case.ron",
+        r#"(model: "Crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    let update = reader(&project).read();
+    assert_eq!(origins(&update).len(), 1);
+    let files: Vec<&str> = update
+        .problems
+        .iter()
+        .map(|problem| problem.file.as_str())
+        .collect();
+    assert_eq!(files, ["maps/yard/bad.ron", "maps/yard/case.ron"]);
+    assert!(update.problems[0].reason.contains("\"barrel\""));
+}
+
+#[test]
+fn a_model_exported_again_is_handed_over_again() {
+    let project = Project::new("map_reimport");
+    let mut gltf = two_material_model();
+    project.write("crate.glb", &gltf.glb());
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    let mut reader = reader(&project);
+    assert_eq!(reader.read().models[0].1.triangle_count(), 3);
+
+    let extra = [square(&mut gltf, None)];
+    let mesh = gltf.mesh("Extra", &extra);
+    gltf.node("Extra", mesh, "");
+    let glb = gltf.glb();
+    project.write("crate.glb", &glb);
+    let update = reader.read();
+    assert_eq!(model_names(&update), ["crate"]);
+    assert_eq!(update.models[0].1.triangle_count(), 5);
+
+    // Half an export: the model stays placed as it was, with the reason.
+    project.write("crate.glb", &glb[..glb.len() / 2]);
+    let broken = reader.read();
+    assert!(broken.models.is_empty());
+    assert_eq!(broken.placed.len(), 1);
+    assert_eq!(broken.problems.len(), 1, "{:?}", broken.problems);
+    assert_eq!(broken.problems[0].file, "crate.glb");
+
+    // The export ends: nothing to redo, the cache still holds that version.
+    project.write("crate.glb", &glb);
+    let whole = reader.read();
+    assert!(whole.problems.is_empty() && whole.models.is_empty());
+    assert_eq!(whole.placed.len(), 1);
+
+    // Its source deleted, the model stays as it last worked, and the file
+    // that places it says what is wrong.
+    fs::remove_file(path("crate.glb").under(&project.folders().content)).unwrap();
+    let gone = reader.read();
+    assert_eq!(gone.placed.len(), 1);
+    assert_eq!(gone.problems[0].file, "maps/yard/crate.ron");
+}
+
+#[test]
+fn a_retouched_texture_reaches_the_models_that_wear_it() {
+    let project = Project::new("map_texture");
+    project.write_separate("wall", &painted());
+    project.write("paint.png", &png_of(2, 2, [255, 0, 0, 255]));
+    project.write(
+        "maps/yard/wall.ron",
+        r#"(model: "wall", position: (0, 0, 0))"#.as_bytes(),
+    );
+    let mut reader = reader(&project);
+    let first = reader.read();
+    project.write("paint.png", &png_of(2, 2, [0, 0, 255, 255]));
+    let second = reader.read();
+    assert_eq!(model_names(&second), ["wall"]);
+    assert_eq!(second.textures.len(), 1);
+    assert_ne!(second.textures[0].0, first.textures[0].0);
+    // Back to the first picture: its texture was let go of, so it comes
+    // again.
+    project.write("paint.png", &png_of(2, 2, [255, 0, 0, 255]));
+    let third = reader.read();
+    assert_eq!(third.textures[0].0, first.textures[0].0);
+}
+
+#[test]
+fn an_object_taken_off_the_map_is_let_go_of() {
+    let project = Project::new("map_removed");
+    project.write("crate.glb", &two_material_model().glb());
+    let placed = path("maps/yard/crate.ron").under(&project.folders().content);
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    let mut reader = reader(&project);
+    assert_eq!(reader.read().models.len(), 1);
+    fs::remove_file(&placed).unwrap();
+    let emptied = reader.read();
+    assert!(emptied.placed.is_empty() && emptied.problems.is_empty());
+    // Placed again, it is handed over again: whoever draws it let go of it.
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    assert_eq!(reader.read().models.len(), 1);
+
+    // A map without a folder places nothing and is no problem.
+    let update = MapReader::new(project.folders(), "nowhere").read();
+    assert!(update.placed.is_empty() && update.problems.is_empty());
+}

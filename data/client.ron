@@ -106,4 +106,12 @@
         // Share of the packets lost in each direction: 0.02 is 2 %.
         loss: 0.02,
     ),
+    // The content folder (content/): models exported from Blender, their
+    // textures, and the maps that place them.
+    content: (
+        // Whether a model exported again, a retouched texture or a changed
+        // placed object shows in the running client by itself. With false,
+        // changes wait until this is set back to true.
+        auto_reimport: true,
+    ),
 )

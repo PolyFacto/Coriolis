@@ -1,5 +1,6 @@
 //! Client settings read from a data file: mouse, free camera, view, other
-//! players, how shots are shown, network and the bad-connection simulator.
+//! players, how shots are shown, network, the bad-connection simulator and
+//! the content folder.
 
 use std::time::Duration;
 
@@ -38,6 +39,17 @@ pub(crate) struct ClientSettings {
     pub(crate) network: NetworkSettings,
     /// The bad-connection simulator.
     pub(crate) simulator: SimulatorSettings,
+    /// How the content folder is followed.
+    pub(crate) content: ContentSettings,
+}
+
+/// How the content folder is followed while the client runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContentSettings {
+    /// Whether models, textures and placed objects are read again by
+    /// themselves when their files change.
+    pub(crate) auto_reimport: bool,
 }
 
 /// How the free camera flies.

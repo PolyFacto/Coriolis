@@ -1,0 +1,204 @@
+//! The content folder against the real file system: finding files with
+//! their exact case, listing them, reading a map and telling when a file
+//! changed.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "a helper that cannot prepare its test should fail it"
+)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use coriolis_core::content::{
+    ContentPath, Dependency, FileFingerprints, LocateError, find_model_source, list_files,
+    list_model_sources, read_map,
+};
+use coriolis_core::data::DataError;
+use coriolis_core::fingerprint::Fingerprint;
+
+/// A content folder of its own for each test, in Cargo's directory for
+/// test files, holding `files`.
+fn content_for(test: &str, files: &[(&str, &str)]) -> PathBuf {
+    let content = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("content")
+        .join(test);
+    if content.exists() {
+        fs::remove_dir_all(&content).unwrap();
+    }
+    fs::create_dir_all(&content).unwrap();
+    for (file, text) in files {
+        let path = path(file).under(&content);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    content
+}
+
+fn path(text: &str) -> ContentPath {
+    ContentPath::new(text).unwrap()
+}
+
+#[test]
+fn a_file_is_found_only_with_its_exact_case() {
+    let content = content_for("exact_case", &[("Samples/crate.glb", "model")]);
+    let found = path("Samples/crate.glb").locate(&content).unwrap();
+    assert_eq!(fs::read_to_string(found).unwrap(), "model");
+    assert_eq!(
+        path("Samples/barrel.glb").locate(&content),
+        Err(LocateError::Missing)
+    );
+    assert_eq!(
+        path("Props/crate.glb").locate(&content),
+        Err(LocateError::Missing)
+    );
+    // Windows would open both of these; Linux would not. Neither is used.
+    assert_eq!(
+        path("Samples/Crate.glb").locate(&content),
+        Err(LocateError::CaseDiffers {
+            written: "Crate.glb".to_owned(),
+            found: "crate.glb".to_owned(),
+        })
+    );
+    assert!(matches!(
+        path("samples/crate.glb").locate(&content),
+        Err(LocateError::CaseDiffers { .. })
+    ));
+}
+
+#[test]
+fn the_source_of_a_model_is_its_file_in_either_variant() {
+    let content = content_for(
+        "model_source",
+        &[
+            ("kit/crate.glb", ""),
+            ("kit/wall.gltf", ""),
+            ("kit/both.glb", ""),
+            ("kit/both.gltf", ""),
+        ],
+    );
+    assert_eq!(
+        find_model_source(&content, &path("kit/crate")),
+        Ok(path("kit/crate.glb"))
+    );
+    assert_eq!(
+        find_model_source(&content, &path("kit/wall")),
+        Ok(path("kit/wall.gltf"))
+    );
+    assert_eq!(
+        find_model_source(&content, &path("kit/both")),
+        Err(LocateError::TwoSources)
+    );
+    assert_eq!(
+        find_model_source(&content, &path("kit/none")),
+        Err(LocateError::Missing)
+    );
+    assert!(matches!(
+        find_model_source(&content, &path("kit/Crate")),
+        Err(LocateError::CaseDiffers { .. })
+    ));
+}
+
+#[test]
+fn files_are_listed_however_deep_in_the_order_of_their_paths() {
+    let content = content_for(
+        "listing",
+        &[
+            ("props/crate.glb", ""),
+            ("props/kit/wall.gltf", ""),
+            ("props/kit/wall.bin", ""),
+            ("a.glb", ""),
+            ("maps/test_ground/crate.ron", ""),
+        ],
+    );
+    let models = list_model_sources(&content);
+    assert_eq!(
+        models.files,
+        [
+            path("a.glb"),
+            path("props/crate.glb"),
+            path("props/kit/wall.gltf")
+        ]
+    );
+    assert!(models.problems.is_empty());
+    let under = list_files(&content, Some(&path("props/kit")), &["bin"]);
+    assert_eq!(under.files, [path("props/kit/wall.bin")]);
+    // A folder that does not exist holds nothing, and that is no problem.
+    let absent = list_files(&content, Some(&path("nowhere")), &["glb"]);
+    assert!(absent.files.is_empty() && absent.problems.is_empty());
+}
+
+#[test]
+fn a_map_is_a_folder_with_one_file_per_placed_object() {
+    let content = content_for(
+        "map",
+        &[
+            (
+                "maps/test_ground/crate.ron",
+                r#"(model: "samples/crate", position: (1.0, 2.0, 0.0))"#,
+            ),
+            (
+                "maps/test_ground/yard/stairs.ron",
+                r#"(model: "samples/stairs", position: (0, 0, 0), rotation: (0, 0, 90), scale: (2, 2, 2))"#,
+            ),
+            ("maps/test_ground/broken.ron", r#"(model: "samples/crate")"#),
+            ("maps/test_ground/notes.txt", "not a placed object"),
+            (
+                "maps/district/lamp.ron",
+                r#"(model: "samples/lamp", position: (0, 0, 0))"#,
+            ),
+        ],
+    );
+    let map = read_map(&content, "test_ground");
+    assert!(map.problems.is_empty());
+    let files: Vec<&str> = map.files.iter().map(|file| file.file.as_str()).collect();
+    assert_eq!(
+        files,
+        [
+            "maps/test_ground/broken.ron",
+            "maps/test_ground/crate.ron",
+            "maps/test_ground/yard/stairs.ron"
+        ]
+    );
+    assert!(matches!(map.files[0].object, Err(DataError::Syntax { .. })));
+    assert_eq!(map.files[1].object.as_ref().unwrap().model, "samples/crate");
+    assert_eq!(map.files[2].object.as_ref().unwrap().scale, (2.0, 2.0, 2.0));
+
+    // A scene without a folder has no placed object.
+    assert!(read_map(&content, "nowhere").files.is_empty());
+    assert_eq!(read_map(&content, "../outside").problems.len(), 1);
+}
+
+#[test]
+fn a_fingerprint_follows_the_content_of_its_file() {
+    let content = content_for("fingerprints", &[("crate.glb", "first")]);
+    let file = path("crate.glb");
+    let settings = path("crate.ron");
+    let mut fingerprints = FileFingerprints::default();
+    let first = fingerprints.of_content(&content, &file).unwrap();
+    assert_eq!(first, Some(Fingerprint::of(b"first")));
+    assert_eq!(fingerprints.of_content(&content, &settings), Ok(None));
+    let dependencies = [
+        Dependency {
+            file: file.clone(),
+            fingerprint: first,
+        },
+        Dependency {
+            file: settings.clone(),
+            fingerprint: None,
+        },
+    ];
+    assert!(fingerprints.are_current(&content, &dependencies));
+
+    // Another content of another length: noticed whatever the date says.
+    fs::write(file.under(&content), "second version").unwrap();
+    assert!(!fingerprints.are_current(&content, &dependencies));
+    fs::write(file.under(&content), "first").unwrap();
+    assert!(fingerprints.are_current(&content, &dependencies));
+    // An optional file that appears is a change too.
+    fs::write(settings.under(&content), "()").unwrap();
+    assert!(!fingerprints.are_current(&content, &dependencies));
+    fs::remove_file(settings.under(&content)).unwrap();
+    fs::remove_file(file.under(&content)).unwrap();
+    assert!(!fingerprints.are_current(&content, &dependencies));
+}
