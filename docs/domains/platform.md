@@ -22,6 +22,7 @@ Platforms, input, text, crash reporting and distribution.
 - Development tools such as the debug panel keep their English text in code; the translation-file rule applies to what players see.
 - The text system handles every script from the start, through `cosmic-text`; all strings live in translation files, never in code.
 - Launch languages: French, English, Spanish, German, Russian. Right-to-left languages are out of scope.
+- Minimum configuration, decided by the owner on 2026-12-18: a graphics card with hardware ray tracing (GeForce RTX 2000, Radeon RX 6000, Intel Arc, or newer), 8 GB of video memory and an SSD. Details and reasons are in `docs/domains/rendering.md` and `docs/decisions.md`.
 - On a crash the client writes a local report that the bug report form attaches. Later, reports and metrics go to our own backend, with the player's consent.
 
 ## Open questions
