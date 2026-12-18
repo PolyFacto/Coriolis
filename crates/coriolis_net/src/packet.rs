@@ -14,14 +14,15 @@ use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
 use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
-use coriolis_core::math::ViewAngles;
+use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::hit_zones::HitZone;
 
 /// First bytes of every packet: "CORI" in ASCII.
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 2;
+const PROTOCOL_VERSION: u16 = 3;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -37,8 +38,28 @@ const MAX_BUILD_LENGTH: usize = 32;
 /// A snapshot of that many players fits in one datagram whatever they do.
 pub const MAX_PLAYERS: usize = 16;
 
+/// Most characters that are not players a server can describe: as many as
+/// players, so that they fit in one datagram whatever they do.
+pub const MAX_OTHER_CHARACTERS: usize = MAX_PLAYERS;
+
 /// Most intents one packet can carry.
 pub const MAX_INTENTS_PER_PACKET: usize = 8;
+
+/// Longest status a game attaches to the snapshot of a client, in bytes.
+pub const MAX_STATUS_LENGTH: usize = 16;
+
+/// Longest notice a game sends to clients as an event, in bytes.
+pub const MAX_NOTICE_LENGTH: usize = 32;
+
+/// Most events one packet can carry.
+pub(crate) const MAX_EVENTS_PER_PACKET: usize = 255;
+
+/// Room taken in a datagram by what surrounds the events of a packet: the
+/// start of every packet from the server, then what the list starts with.
+const EVENTS_ENVELOPE_SIZE: usize = 32;
+
+/// Most bytes the events of one packet take, each with its number.
+pub(crate) const EVENTS_BUDGET: usize = MAX_DATAGRAM_SIZE - EVENTS_ENVELOPE_SIZE;
 
 /// Room kept in a datagram for what surrounds the text of tuning values.
 const TUNING_ENVELOPE_SIZE: usize = 64;
@@ -65,6 +86,16 @@ const CLIENT_DISCONNECT: u8 = 2;
 
 const SERVER_SNAPSHOT: u8 = 1;
 const SERVER_TUNING: u8 = 2;
+const SERVER_CHARACTERS: u8 = 3;
+const SERVER_EVENTS: u8 = 4;
+
+const EVENT_SHOT: u8 = 1;
+const EVENT_SHOT_END: u8 = 2;
+const EVENT_NOTICE: u8 = 3;
+
+const OUTCOME_EXPIRED: u8 = 0;
+const OUTCOME_SCENERY: u8 = 1;
+const OUTCOME_HIT: u8 = 2;
 
 /// What a program must share with another to talk to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +153,92 @@ impl fmt::Display for PlayerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "player {}", self.0)
     }
+}
+
+/// Number of a character of a raid. The character of a player has the
+/// number of its player; the others, which a game adds, are numbered from
+/// [`MAX_PLAYERS`] up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CharacterId(pub u8);
+
+impl CharacterId {
+    /// The player whose character it is, when it is one.
+    #[must_use]
+    pub fn player(self) -> Option<PlayerId> {
+        (usize::from(self.0) < MAX_PLAYERS).then_some(PlayerId(self.0))
+    }
+}
+
+impl From<PlayerId> for CharacterId {
+    fn from(player: PlayerId) -> Self {
+        Self(player.0)
+    }
+}
+
+impl fmt::Display for CharacterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.player() {
+            Some(player) => player.fmt(f),
+            None => write!(f, "character {}", self.0),
+        }
+    }
+}
+
+/// A set of tuning values a server hands to its clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TuningRecord {
+    /// The movement values.
+    Movement,
+    /// The shooting values.
+    Shooting,
+}
+
+impl TuningRecord {
+    /// Every set of values, in the order clients acknowledge them.
+    pub const ALL: [Self; 2] = [Self::Movement, Self::Shooting];
+
+    /// Where the set is in [`TuningRecord::ALL`], which is also the byte
+    /// that stands for it in a packet.
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::Movement => 0,
+            Self::Shooting => 1,
+        }
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let code = usize::from(reader.u8()?);
+        Self::ALL
+            .get(code)
+            .copied()
+            .ok_or(ByteError::Invalid("tuning record"))
+    }
+}
+
+impl fmt::Display for TuningRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Movement => "movement",
+            Self::Shooting => "shooting",
+        })
+    }
+}
+
+/// What a client tells the server about itself with every packet of
+/// intents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientReport {
+    /// Revision of the latest values the client received of each set of
+    /// tuning values, in the order of [`TuningRecord::ALL`]; zero before
+    /// it received any.
+    pub tuning_revisions: [u32; TuningRecord::ALL.len()],
+    /// How many times the player asked to be put back at a start point
+    /// since connecting. The count wraps around.
+    pub return_requests: u16,
+    /// Number of the last event the client received with every event
+    /// before it; zero before the first.
+    pub events_received: u32,
 }
 
 /// Why a server does not admit a client.
@@ -211,12 +328,8 @@ pub enum ClientMessage {
         /// The latest intents, oldest first. Recent ones are repeated from
         /// packet to packet so that a lost packet loses no key press.
         intents: Vec<MovementIntent>,
-        /// Revision of the latest tuning values the client received; zero
-        /// before it received any.
-        tuning_revision: u32,
-        /// How many times the player asked to be put back at a start point
-        /// since connecting. The count wraps around.
-        return_requests: u16,
+        /// What the client says of itself.
+        report: ClientReport,
     },
     /// The client is closing.
     Disconnect,
@@ -228,15 +341,17 @@ impl ClientMessage {
             Self::Intents {
                 newest,
                 intents,
-                tuning_revision,
-                return_requests,
+                report,
             } => {
                 let first = intents.len().saturating_sub(MAX_INTENTS_PER_PACKET);
                 let intents = intents.get(first..).unwrap_or(intents);
                 writer.u8(CLIENT_INTENTS);
                 writer.u32(*newest);
-                writer.u32(*tuning_revision);
-                writer.u16(*return_requests);
+                for revision in report.tuning_revisions {
+                    writer.u32(revision);
+                }
+                writer.u16(report.return_requests);
+                writer.u32(report.events_received);
                 writer.u8(u8::try_from(intents.len()).unwrap_or(u8::MAX));
                 for intent in intents {
                     intent.encode(writer);
@@ -250,8 +365,12 @@ impl ClientMessage {
         match reader.u8()? {
             CLIENT_INTENTS => {
                 let newest = reader.u32()?;
-                let tuning_revision = reader.u32()?;
-                let return_requests = reader.u16()?;
+                let mut report = ClientReport::default();
+                for revision in &mut report.tuning_revisions {
+                    *revision = reader.u32()?;
+                }
+                report.return_requests = reader.u16()?;
+                report.events_received = reader.u32()?;
                 let count = usize::from(reader.u8()?);
                 if count == 0 || count > MAX_INTENTS_PER_PACKET {
                     return Err(ByteError::Invalid("number of intents"));
@@ -262,8 +381,7 @@ impl ClientMessage {
                 Ok(Self::Intents {
                     newest,
                     intents,
-                    tuning_revision,
-                    return_requests,
+                    report,
                 })
             }
             CLIENT_DISCONNECT => Ok(Self::Disconnect),
@@ -281,6 +399,210 @@ pub struct PlayerSnapshot {
     pub state: CharacterState,
     /// Where they look.
     pub view: ViewAngles,
+}
+
+/// A character that is not a player's, as a server describes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterSnapshot {
+    /// Which one it is.
+    pub character: CharacterId,
+    /// The character.
+    pub state: CharacterState,
+    /// Where it looks.
+    pub view: ViewAngles,
+}
+
+/// Writes a character of a snapshot, under its number.
+fn encode_character(writer: &mut ByteWriter, number: u8, state: &CharacterState, view: ViewAngles) {
+    writer.u8(number);
+    state.encode(writer);
+    writer.view_angles(view);
+}
+
+/// Reads a character of a snapshot, with its number.
+fn decode_character(
+    reader: &mut ByteReader<'_>,
+) -> Result<(u8, CharacterState, ViewAngles), ByteError> {
+    Ok((
+        reader.u8()?,
+        CharacterState::decode(reader)?,
+        reader.view_angles()?,
+    ))
+}
+
+/// The settings of the weapon a client's character holds: where the fire
+/// mode and the zeroing distance in use are in the lists of the weapon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WeaponStatus {
+    /// The fire mode.
+    pub fire_mode: u8,
+    /// The zeroing distance.
+    pub zeroing: u8,
+}
+
+/// A round that was fired.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotEvent {
+    /// Whose weapon fired.
+    pub shooter: CharacterId,
+    /// Number of the round for that weapon.
+    pub shot: u32,
+    /// The simulation step it left in.
+    pub step: u32,
+    /// When it left, as a share of that step, from 0 to 1 excluded.
+    pub moment: f32,
+    /// Where it left from.
+    pub origin: Vec3,
+    /// Its velocity as it left, in metres per second.
+    pub velocity: Vec3,
+}
+
+/// A character hit by a round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    /// Who was hit.
+    pub target: CharacterId,
+    /// Where.
+    pub zone: HitZone,
+    /// Distance from where the round was fired, in metres.
+    pub distance: f32,
+    /// Seconds the round flew.
+    pub flight_time: f32,
+    /// Speed at which it arrived, in metres per second.
+    pub speed: f32,
+    /// Damage: that of the munition times the multiplier of the zone.
+    pub damage: f32,
+}
+
+/// How the flight of a round ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShotOutcome {
+    /// It met nothing and was removed.
+    Expired,
+    /// It stopped on the scenery.
+    Scenery,
+    /// It hit a character.
+    Hit(Hit),
+}
+
+/// The end of the flight of a round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotEnd {
+    /// Whose weapon fired it.
+    pub shooter: CharacterId,
+    /// Number of the round for that weapon.
+    pub shot: u32,
+    /// Where it ended.
+    pub point: Vec3,
+    /// How.
+    pub outcome: ShotOutcome,
+}
+
+/// Something that happened in a raid and that every client must learn
+/// exactly once, whatever packets are lost.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RaidEvent {
+    /// A round was fired.
+    Shot(ShotEvent),
+    /// The flight of a round ended.
+    ShotEnded(ShotEnd),
+    /// Something the game says, which the engine carries without reading
+    /// it; at most [`MAX_NOTICE_LENGTH`] bytes.
+    Notice(Vec<u8>),
+}
+
+impl RaidEvent {
+    fn encode(&self, writer: &mut ByteWriter) {
+        match self {
+            Self::Shot(shot) => {
+                writer.u8(EVENT_SHOT);
+                writer.u8(shot.shooter.0);
+                writer.u32(shot.shot);
+                writer.u32(shot.step);
+                writer.f32(shot.moment);
+                writer.vec3(shot.origin);
+                writer.vec3(shot.velocity);
+            }
+            Self::ShotEnded(end) => {
+                writer.u8(EVENT_SHOT_END);
+                writer.u8(end.shooter.0);
+                writer.u32(end.shot);
+                writer.vec3(end.point);
+                match end.outcome {
+                    ShotOutcome::Expired => writer.u8(OUTCOME_EXPIRED),
+                    ShotOutcome::Scenery => writer.u8(OUTCOME_SCENERY),
+                    ShotOutcome::Hit(hit) => {
+                        writer.u8(OUTCOME_HIT);
+                        writer.u8(hit.target.0);
+                        hit.zone.encode(writer);
+                        writer.f32(hit.distance);
+                        writer.f32(hit.flight_time);
+                        writer.f32(hit.speed);
+                        writer.f32(hit.damage);
+                    }
+                }
+            }
+            Self::Notice(notice) => {
+                let notice = notice.get(..MAX_NOTICE_LENGTH).unwrap_or(notice);
+                writer.u8(EVENT_NOTICE);
+                writer.u8(u8::try_from(notice.len()).unwrap_or(u8::MAX));
+                writer.raw(notice);
+            }
+        }
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        match reader.u8()? {
+            EVENT_SHOT => {
+                let shot = ShotEvent {
+                    shooter: CharacterId(reader.u8()?),
+                    shot: reader.u32()?,
+                    step: reader.u32()?,
+                    moment: reader.f32()?,
+                    origin: reader.vec3()?,
+                    velocity: reader.vec3()?,
+                };
+                if (0.0..1.0).contains(&shot.moment) {
+                    Ok(Self::Shot(shot))
+                } else {
+                    Err(ByteError::Invalid("moment of a shot"))
+                }
+            }
+            EVENT_SHOT_END => Ok(Self::ShotEnded(ShotEnd {
+                shooter: CharacterId(reader.u8()?),
+                shot: reader.u32()?,
+                point: reader.vec3()?,
+                outcome: match reader.u8()? {
+                    OUTCOME_EXPIRED => ShotOutcome::Expired,
+                    OUTCOME_SCENERY => ShotOutcome::Scenery,
+                    OUTCOME_HIT => ShotOutcome::Hit(Hit {
+                        target: CharacterId(reader.u8()?),
+                        zone: HitZone::decode(reader)?,
+                        distance: reader.f32()?,
+                        flight_time: reader.f32()?,
+                        speed: reader.f32()?,
+                        damage: reader.f32()?,
+                    }),
+                    _ => return Err(ByteError::Invalid("outcome of a shot")),
+                },
+            })),
+            EVENT_NOTICE => {
+                let length = usize::from(reader.u8()?);
+                if length > MAX_NOTICE_LENGTH {
+                    return Err(ByteError::Invalid("notice"));
+                }
+                Ok(Self::Notice(reader.raw(length)?.to_vec()))
+            }
+            _ => Err(ByteError::Invalid("event")),
+        }
+    }
+
+    /// Number of bytes the event takes in a packet, with its number.
+    pub(crate) fn size_in_packet(&self) -> usize {
+        let mut writer = ByteWriter::new();
+        self.encode(&mut writer);
+        size_of::<u32>() + writer.len()
+    }
 }
 
 /// What a server says of its own health.
@@ -333,6 +655,13 @@ pub struct Snapshot {
     pub placement: Placement,
     /// What the server did with the receiver's intents.
     pub intents: IntentAck,
+    /// The settings of the weapon the receiver's own character holds.
+    pub weapon: WeaponStatus,
+    /// Number of projectiles in flight on the server.
+    pub projectiles: u16,
+    /// What the game says to the receiver, which the engine carries without
+    /// reading it; at most [`MAX_STATUS_LENGTH`] bytes.
+    pub status: Vec<u8>,
     /// The players, at most [`MAX_PLAYERS`].
     pub players: Vec<PlayerSnapshot>,
 }
@@ -342,13 +671,33 @@ pub struct Snapshot {
 pub enum ServerMessage {
     /// Every player after a step.
     Snapshot(Snapshot),
-    /// The tuning values in use, as the text of a data file of at most
-    /// [`MAX_TUNING_TEXT_LENGTH`] bytes.
+    /// One set of the tuning values in use, as the text of a data file of
+    /// at most [`MAX_TUNING_TEXT_LENGTH`] bytes.
     Tuning {
+        /// Which set of values.
+        record: TuningRecord,
         /// Number of this version of the values; never zero.
         revision: u32,
         /// The values.
         text: String,
+    },
+    /// The characters that are not players, after a step.
+    Characters {
+        /// Number of the step, as in [`Snapshot::step`].
+        step: u32,
+        /// The characters, at most [`MAX_OTHER_CHARACTERS`].
+        characters: Vec<CharacterSnapshot>,
+    },
+    /// Events, each with its number: every event sent to a client is
+    /// numbered one more than the one before, from 1. An event is sent
+    /// again until the client reports it, so the same one may arrive more
+    /// than once.
+    Events {
+        /// Number of the oldest event the server still holds for the
+        /// client: none before it will be sent again.
+        oldest: u32,
+        /// The events, in order.
+        events: Vec<(u32, RaidEvent)>,
     },
 }
 
@@ -368,17 +717,51 @@ impl ServerMessage {
                 writer.bool(snapshot.intents.applied.is_some());
                 writer.u32(snapshot.intents.applied.unwrap_or(0));
                 writer.u8(snapshot.intents.waiting);
+                writer.u8(snapshot.weapon.fire_mode);
+                writer.u8(snapshot.weapon.zeroing);
+                writer.u16(snapshot.projectiles);
+                let status = &snapshot.status;
+                let status = status.get(..MAX_STATUS_LENGTH).unwrap_or(status);
+                writer.u8(u8::try_from(status.len()).unwrap_or(u8::MAX));
+                writer.raw(status);
                 writer.u8(u8::try_from(players.len()).unwrap_or(u8::MAX));
                 for player in players {
-                    writer.u8(player.player.0);
-                    player.state.encode(writer);
-                    writer.view_angles(player.view);
+                    encode_character(writer, player.player.0, &player.state, player.view);
                 }
             }
-            Self::Tuning { revision, text } => {
+            Self::Characters { step, characters } => {
+                let characters = characters.get(..MAX_OTHER_CHARACTERS).unwrap_or(characters);
+                writer.u8(SERVER_CHARACTERS);
+                writer.u32(*step);
+                writer.u8(u8::try_from(characters.len()).unwrap_or(u8::MAX));
+                for character in characters {
+                    encode_character(
+                        writer,
+                        character.character.0,
+                        &character.state,
+                        character.view,
+                    );
+                }
+            }
+            Self::Events { oldest, events } => {
+                let events = events.get(..MAX_EVENTS_PER_PACKET).unwrap_or(events);
+                writer.u8(SERVER_EVENTS);
+                writer.u32(*oldest);
+                writer.u8(u8::try_from(events.len()).unwrap_or(u8::MAX));
+                for (number, event) in events {
+                    writer.u32(*number);
+                    event.encode(writer);
+                }
+            }
+            Self::Tuning {
+                record,
+                revision,
+                text,
+            } => {
                 let text = text.as_bytes();
                 let text = text.get(..MAX_TUNING_TEXT_LENGTH).unwrap_or(text);
                 writer.u8(SERVER_TUNING);
+                writer.u8(u8::try_from(record.index()).unwrap_or(u8::MAX));
                 writer.u32(*revision);
                 writer.u16(u16::try_from(text.len()).unwrap_or(u16::MAX));
                 writer.raw(text);
@@ -390,7 +773,7 @@ impl ServerMessage {
         match reader.u8()? {
             SERVER_SNAPSHOT => {
                 let step = reader.u32()?;
-                let stats = ServerStats {
+                let health = ServerStats {
                     step_time: Duration::from_micros(u64::from(reader.u32()?)),
                     steps_per_second: reader.f32()?,
                 };
@@ -404,28 +787,69 @@ impl ServerMessage {
                     applied: has_applied.then_some(applied),
                     waiting: reader.u8()?,
                 };
+                let weapon = WeaponStatus {
+                    fire_mode: reader.u8()?,
+                    zeroing: reader.u8()?,
+                };
+                let projectiles = reader.u16()?;
+                let status_length = usize::from(reader.u8()?);
+                if status_length > MAX_STATUS_LENGTH {
+                    return Err(ByteError::Invalid("status"));
+                }
+                let status = reader.raw(status_length)?.to_vec();
                 let count = usize::from(reader.u8()?);
                 if count > MAX_PLAYERS {
                     return Err(ByteError::Invalid("number of players"));
                 }
                 let players = (0..count)
                     .map(|_| {
+                        let (number, state, view) = decode_character(reader)?;
                         Ok(PlayerSnapshot {
-                            player: PlayerId(reader.u8()?),
-                            state: CharacterState::decode(reader)?,
-                            view: reader.view_angles()?,
+                            player: PlayerId(number),
+                            state,
+                            view,
                         })
                     })
                     .collect::<Result<_, ByteError>>()?;
                 Ok(Self::Snapshot(Snapshot {
                     step,
-                    stats,
+                    stats: health,
                     placement,
                     intents,
+                    weapon,
+                    projectiles,
+                    status,
                     players,
                 }))
             }
+            SERVER_CHARACTERS => {
+                let step = reader.u32()?;
+                let count = usize::from(reader.u8()?);
+                if count > MAX_OTHER_CHARACTERS {
+                    return Err(ByteError::Invalid("number of characters"));
+                }
+                let characters = (0..count)
+                    .map(|_| {
+                        let (number, state, view) = decode_character(reader)?;
+                        Ok(CharacterSnapshot {
+                            character: CharacterId(number),
+                            state,
+                            view,
+                        })
+                    })
+                    .collect::<Result<_, ByteError>>()?;
+                Ok(Self::Characters { step, characters })
+            }
+            SERVER_EVENTS => {
+                let oldest = reader.u32()?;
+                let count = usize::from(reader.u8()?);
+                let events = (0..count)
+                    .map(|_| Ok((reader.u32()?, RaidEvent::decode(reader)?)))
+                    .collect::<Result<_, ByteError>>()?;
+                Ok(Self::Events { oldest, events })
+            }
             SERVER_TUNING => {
+                let record = TuningRecord::decode(reader)?;
                 let revision = reader.u32()?;
                 let length = usize::from(reader.u16()?);
                 if revision == 0 || length > MAX_TUNING_TEXT_LENGTH {
@@ -434,6 +858,7 @@ impl ServerMessage {
                 let text = std::str::from_utf8(reader.raw(length)?)
                     .map_err(|_| ByteError::Invalid("tuning values"))?;
                 Ok(Self::Tuning {
+                    record,
                     revision,
                     text: text.to_owned(),
                 })
@@ -652,18 +1077,74 @@ mod tests {
                 };
                 count
             ],
-            tuning_revision: 3,
-            return_requests: 2,
+            report: ClientReport {
+                tuning_revisions: [3, 8],
+                return_requests: 2,
+                events_received: 1_000,
+            },
         }
     }
 
-    fn snapshot(player_count: u8) -> ServerMessage {
-        let state = CharacterState {
+    fn character() -> CharacterState {
+        CharacterState {
             position: Vec3::new(1.0, 2.0, 3.0),
             velocity: Vec3::new(-1.0, 0.5, 0.0),
             stance: StanceState::settled(Stance::Crouched),
             locomotion: Locomotion::Airborne,
-        };
+        }
+    }
+
+    fn shot() -> ShotEvent {
+        ShotEvent {
+            shooter: CharacterId(3),
+            shot: 4_000_000_000,
+            step: 9_000,
+            moment: 0.75,
+            origin: Vec3::new(1.0, 2.0, 1.6),
+            velocity: Vec3::new(0.0, 900.0, 1.5),
+        }
+    }
+
+    fn hit() -> Hit {
+        Hit {
+            target: CharacterId(17),
+            zone: HitZone::Head,
+            distance: 299.5,
+            flight_time: 0.41,
+            speed: 600.0,
+            damage: 140.0,
+        }
+    }
+
+    fn shot_end(outcome: ShotOutcome) -> ShotEnd {
+        ShotEnd {
+            shooter: CharacterId(3),
+            shot: 4_000_000_000,
+            point: Vec3::new(1.0, 300.0, 1.2),
+            outcome,
+        }
+    }
+
+    /// A character that vaults, the longest to describe. It is taken from
+    /// a real packet, since a vault cannot be built by hand.
+    fn vaulting_character() -> CharacterState {
+        let mut writer = ByteWriter::new();
+        writer.vec3(Vec3::ZERO);
+        writer.vec3(Vec3::ZERO);
+        writer.raw(&[2, 2, 0, 0, 0x80, 0x3F, 2]);
+        writer.vec3(Vec3::ZERO);
+        writer.vec3(Vec3::ONE);
+        for value in [1.0, 0.5, 1.0] {
+            writer.f32(value);
+        }
+        let bytes = writer.into_bytes();
+        let vaulting = CharacterState::decode(&mut ByteReader::new(&bytes)).unwrap();
+        assert!(matches!(vaulting.locomotion, Locomotion::Vaulting(_)));
+        vaulting
+    }
+
+    fn snapshot(player_count: u8) -> ServerMessage {
+        let state = character();
         ServerMessage::Snapshot(Snapshot {
             step: 9_000,
             stats: ServerStats {
@@ -678,6 +1159,12 @@ mod tests {
                 applied: Some(4_000_000_000),
                 waiting: 3,
             },
+            weapon: WeaponStatus {
+                fire_mode: 2,
+                zeroing: 3,
+            },
+            projectiles: 700,
+            status: vec![0xAB; MAX_STATUS_LENGTH],
             players: (0..player_count)
                 .map(|index| PlayerSnapshot {
                     player: PlayerId(index),
@@ -739,8 +1226,35 @@ mod tests {
                 token: 3,
                 header: HEADER,
                 message: ServerMessage::Tuning {
+                    record: TuningRecord::Shooting,
                     revision: 4,
                     text: "(speed: 4.0)".to_owned(),
+                },
+            },
+            Packet::FromServer {
+                token: 3,
+                header: HEADER,
+                message: ServerMessage::Characters {
+                    step: 9_000,
+                    characters: vec![CharacterSnapshot {
+                        character: CharacterId(16),
+                        state: character(),
+                        view: ViewAngles::new(1.0, -0.5),
+                    }],
+                },
+            },
+            Packet::FromServer {
+                token: 3,
+                header: HEADER,
+                message: ServerMessage::Events {
+                    oldest: 40,
+                    events: vec![
+                        (41, RaidEvent::Shot(shot())),
+                        (42, RaidEvent::ShotEnded(shot_end(ShotOutcome::Hit(hit())))),
+                        (43, RaidEvent::ShotEnded(shot_end(ShotOutcome::Scenery))),
+                        (44, RaidEvent::ShotEnded(shot_end(ShotOutcome::Expired))),
+                        (45, RaidEvent::Notice(vec![7; MAX_NOTICE_LENGTH])),
+                    ],
                 },
             },
         ]
@@ -795,20 +1309,7 @@ mod tests {
         else {
             unreachable!("the helper builds a snapshot");
         };
-        // A character that vaults is the longest to describe. One is taken
-        // from a real packet, since a vault cannot be built by hand.
-        let mut writer = ByteWriter::new();
-        writer.vec3(Vec3::ZERO);
-        writer.vec3(Vec3::ZERO);
-        writer.raw(&[2, 2, 0, 0, 0x80, 0x3F, 2]);
-        writer.vec3(Vec3::ZERO);
-        writer.vec3(Vec3::ONE);
-        for value in [1.0, 0.5, 1.0] {
-            writer.f32(value);
-        }
-        let bytes = writer.into_bytes();
-        let vaulting = CharacterState::decode(&mut ByteReader::new(&bytes)).unwrap();
-        assert!(matches!(vaulting.locomotion, Locomotion::Vaulting(_)));
+        let vaulting = vaulting_character();
         for player in &mut snapshot.players {
             player.state = vaulting;
         }
@@ -828,6 +1329,7 @@ mod tests {
             token: 1,
             header: HEADER,
             message: ServerMessage::Tuning {
+                record: TuningRecord::Movement,
                 revision: 1,
                 text: "x".repeat(MAX_TUNING_TEXT_LENGTH),
             },
@@ -923,10 +1425,89 @@ mod tests {
                     forward: 50.0,
                     ..MovementIntent::default()
                 }],
-                tuning_revision: 0,
-                return_requests: 0,
+                report: ClientReport::default(),
             },
         };
         assert!(Packet::decode(&packet.encode()).is_err());
+    }
+
+    #[test]
+    fn the_most_characters_that_are_not_players_fit_in_one_datagram() {
+        let vaulting = vaulting_character();
+        let packet = Packet::FromServer {
+            token: 1,
+            header: HEADER,
+            message: ServerMessage::Characters {
+                step: u32::MAX,
+                characters: (0..MAX_OTHER_CHARACTERS)
+                    .map(|index| CharacterSnapshot {
+                        character: CharacterId(u8::try_from(MAX_PLAYERS + index).unwrap()),
+                        state: vaulting,
+                        view: ViewAngles::new(1.0, -0.5),
+                    })
+                    .collect(),
+            },
+        };
+        let datagram = packet.encode();
+        assert!(datagram.len() <= MAX_DATAGRAM_SIZE, "{}", datagram.len());
+        assert_eq!(Packet::decode(&datagram), Ok(packet));
+    }
+
+    #[test]
+    fn events_within_their_budget_fit_in_one_datagram() {
+        // The longest event, as many times as the budget allows.
+        let longest = RaidEvent::Shot(shot());
+        for other in [
+            RaidEvent::ShotEnded(shot_end(ShotOutcome::Hit(hit()))),
+            RaidEvent::Notice(vec![0; MAX_NOTICE_LENGTH]),
+        ] {
+            assert!(other.size_in_packet() <= longest.size_in_packet());
+        }
+        let count = EVENTS_BUDGET / longest.size_in_packet();
+        assert!(count <= MAX_EVENTS_PER_PACKET);
+        let packet = Packet::FromServer {
+            token: 1,
+            header: HEADER,
+            message: ServerMessage::Events {
+                oldest: u32::MAX,
+                events: (0..count)
+                    .map(|index| (u32::try_from(index).unwrap(), longest.clone()))
+                    .collect(),
+            },
+        };
+        let datagram = packet.encode();
+        assert!(datagram.len() <= MAX_DATAGRAM_SIZE, "{}", datagram.len());
+        assert!(datagram.len() + longest.size_in_packet() > MAX_DATAGRAM_SIZE);
+        assert_eq!(Packet::decode(&datagram), Ok(packet));
+    }
+
+    #[test]
+    fn a_character_number_tells_a_player_from_another_character() {
+        let player = CharacterId::from(PlayerId(15));
+        assert_eq!(player.player(), Some(PlayerId(15)));
+        assert_eq!(player.to_string(), "player 15");
+        let other = CharacterId(16);
+        assert_eq!(other.player(), None);
+        assert_eq!(other.to_string(), "character 16");
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_is_refused() {
+        let encoded = |event: RaidEvent| {
+            let mut writer = ByteWriter::new();
+            event.encode(&mut writer);
+            writer.into_bytes()
+        };
+        let late = encoded(RaidEvent::Shot(ShotEvent {
+            moment: 1.0,
+            ..shot()
+        }));
+        assert!(RaidEvent::decode(&mut ByteReader::new(&late)).is_err());
+        let mut unknown_zone = encoded(RaidEvent::ShotEnded(shot_end(ShotOutcome::Hit(hit()))));
+        unknown_zone[20] = 9;
+        assert!(RaidEvent::decode(&mut ByteReader::new(&unknown_zone)).is_err());
+        let mut long_notice = encoded(RaidEvent::Notice(vec![1; MAX_NOTICE_LENGTH]));
+        long_notice[1] = u8::MAX;
+        assert!(RaidEvent::decode(&mut ByteReader::new(&long_notice)).is_err());
     }
 }

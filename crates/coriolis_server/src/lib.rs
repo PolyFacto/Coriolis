@@ -10,22 +10,33 @@
 //! and sends every client the state of every player after each step, with
 //! the number of the last intent it applied to that client's character.
 //!
+//! The server also simulates weapons and the projectiles they fire, and
+//! says who was hit; what a hit means belongs to the game, which plugs its
+//! [`Rules`] in. The rules of the engine's test ground are an example.
+//!
 //! Step 3a limit, accepted by the owner: every client receives every
 //! player, instead of only those it can perceive. The filtering rules do
 //! not exist yet; see `docs/domains/networking.md`.
 
+mod rules;
 mod runner;
 mod scene;
 mod server;
 mod settings;
 mod simulation;
 mod start;
+mod test_ground;
 
+pub use rules::{HitEvent, NoRules, RaidControl, Rules};
 pub use runner::run;
 pub use scene::{Scene, SceneError};
 pub use server::{Server, ServerConfig, ServerError, TuningError};
 pub use settings::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BuiltInDataError, MOVEMENT_FILE, SETTINGS_FILE,
-    ServerSettings, watch_movement_file,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BuiltInDataError, MOVEMENT_FILE,
+    SETTINGS_FILE, SHOOTING_FILE, ServerSettings, read_data_file, watch_data_file,
 };
 pub use start::{StartError, start_on_test_ground};
+pub use test_ground::{
+    BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundNotice, TestGroundRules, TestGroundStatus,
+    TestGroundTuning,
+};

@@ -68,6 +68,7 @@ jobs:
       BENCHMARKS: >-
         coriolis_sim/character_step
         coriolis_sim/prediction_replay
+        coriolis_sim/projectile_step
         coriolis_core/ecs
         coriolis_server/server_step
     steps:
@@ -77,7 +78,8 @@ jobs:
       - name: Install toolchain
         run: rustup toolchain install
       # A benchmark the base branch does not have yet has nothing to be
-      # compared with: it is only run.
+      # compared with: it is only run. The same goes for a measurement added
+      # to a benchmark the base branch has, hence the lenient comparison.
       - name: Measure the base branch
         shell: bash
         run: |
@@ -100,7 +102,7 @@ jobs:
             name="${benchmark##*/}"
             if grep --quiet --line-regexp "$benchmark" "$RUNNER_TEMP/measured"; then
               cargo bench --locked -p "$package" --bench "$name" -- \
-                --baseline base --noise-threshold "$NOISE_THRESHOLD" | tee --append benchmark.txt
+                --baseline-lenient base --noise-threshold "$NOISE_THRESHOLD" | tee --append benchmark.txt
             else
               echo "The base branch has no $name benchmark yet: nothing to compare with."
               cargo bench --locked -p "$package" --bench "$name"

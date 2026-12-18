@@ -13,6 +13,7 @@ coriolis_physics.workspace = true
 coriolis_samples.workspace = true
 coriolis_sim.workspace = true
 
+getrandom.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

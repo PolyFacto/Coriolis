@@ -10,8 +10,10 @@ mod debug_draw;
 mod debug_panel;
 mod free_camera;
 mod game;
+mod hud;
 mod input;
 mod internal_server;
+mod look;
 mod notice;
 mod pace;
 mod predicted;
@@ -20,6 +22,7 @@ mod raid_tests;
 mod remote;
 mod scene;
 mod settings;
+mod shots;
 mod smoothing;
 
 use std::process::ExitCode;

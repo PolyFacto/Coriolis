@@ -17,21 +17,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use coriolis_core::random::SeededRandom;
+
 use crate::packet::MAX_DATAGRAM_SIZE;
 use crate::transport::{PeerAddress, Transport};
-
-/// What the generator adds to its state at each draw: the odd number
-/// closest to 2 to the power 64 divided by the golden ratio, as the
-/// `SplitMix64` generator uses.
-const RANDOM_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
-/// First multiplier of the `SplitMix64` output mixing.
-const RANDOM_FIRST_MULTIPLIER: u64 = 0xBF58_476D_1CE4_E5B9;
-/// Second multiplier of the `SplitMix64` output mixing.
-const RANDOM_SECOND_MULTIPLIER: u64 = 0x94D0_49BB_1331_11EB;
-/// The three shifts of the `SplitMix64` output mixing.
-const RANDOM_SHIFTS: [u32; 3] = [30, 27, 31];
-/// Number of values a draw between 0 and 1 can take.
-const RANDOM_UNIT_STEPS: f32 = 65_536.0;
 
 /// How bad a simulated connection is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,33 +31,6 @@ pub struct LinkConditions {
     pub irregularity: Duration,
     /// Share of the datagrams dropped in each direction, from 0 to 1.
     pub loss: f32,
-}
-
-/// Numbers that look random and are the same for the same seed
-/// (`SplitMix64`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SeededRandom {
-    state: u64,
-}
-
-impl SeededRandom {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(RANDOM_INCREMENT);
-        let mut mixed = self.state;
-        mixed = (mixed ^ (mixed >> RANDOM_SHIFTS[0])).wrapping_mul(RANDOM_FIRST_MULTIPLIER);
-        mixed = (mixed ^ (mixed >> RANDOM_SHIFTS[1])).wrapping_mul(RANDOM_SECOND_MULTIPLIER);
-        mixed ^ (mixed >> RANDOM_SHIFTS[2])
-    }
-
-    /// A number from 0 included to 1 excluded.
-    fn unit(&mut self) -> f32 {
-        let [.., high, highest] = self.next().to_le_bytes();
-        f32::from(u16::from_le_bytes([high, highest])) / RANDOM_UNIT_STEPS
-    }
 }
 
 /// What the owner of a simulator tells it.

@@ -25,5 +25,9 @@ harness = false
 name = "prediction_replay"
 harness = false
 
+[[bench]]
+name = "projectile_step"
+harness = false
+
 [lints]
 workspace = true

@@ -1,10 +1,11 @@
 //! The client's side of a raid: its connection to the server, what it sends
-//! and what it knows of the players.
+//! and what it knows of the characters and of the shots.
 //!
 //! The server decides everything, and its answers take time to arrive. So
 //! the client moves its own character at once, ahead of the server, and
 //! corrects itself when the server disagrees; and it draws the other
-//! players slightly in the past, gliding between the states received.
+//! characters slightly in the past, gliding between the states received.
+//! Shots are not predicted: the client shows what the server says of them.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -14,19 +15,23 @@ use coriolis_core::counter::is_later;
 use coriolis_core::data::parse_record;
 use coriolis_core::math::ViewAngles;
 use coriolis_net::{
-    ClientConnection, ConnectionSettings, ConnectionState, IntentSender, LinkConditions, LinkStats,
-    PeerAddress, PlayerId, PlayerSnapshot, RandomnessError, ServerMessage, ServerStats,
-    SimulatedTransport, SimulatorControl, Snapshot, Transport,
+    CharacterId, CharacterSnapshot, ClientConnection, ClientReport, ConnectionSettings,
+    ConnectionState, EventInbox, IntentSender, LinkConditions, LinkStats, PeerAddress, PlayerId,
+    PlayerSnapshot, RandomnessError, ServerMessage, ServerStats, SimulatedTransport,
+    SimulatorControl, Snapshot, Transport, TuningRecord, WeaponStatus,
 };
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning};
+use coriolis_sim::{
+    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, ShootingTuning,
+};
 
 use crate::input::turned_by_mouse;
 use crate::pace::Pacer;
 use crate::predicted::{CorrectionStats, Drawn, Predicted, StepContext};
 use crate::remote::{DrawnOther, Playback, RemotePlayer, Sight};
 use crate::settings::ClientSettings;
+use crate::shots::Shots;
 
 /// Most intents remembered between the moment the client is admitted and
 /// the moment the server first describes its character.
@@ -43,6 +48,34 @@ pub(crate) struct ServerTuning {
     pub(crate) revision: u32,
     /// The values.
     pub(crate) values: MovementTuning,
+}
+
+/// The shooting values the server uses.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServerShooting {
+    /// Number the server gave these values; it changes when they do.
+    pub(crate) revision: u32,
+    /// The values.
+    pub(crate) values: ShootingTuning,
+}
+
+/// What the server says of the client's own character besides where it is.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OwnStatus {
+    /// The settings of its weapon.
+    pub(crate) weapon: WeaponStatus,
+    /// Number of projectiles in flight on the server.
+    pub(crate) projectiles: u16,
+    /// What the game says of it, as bytes only the game reads.
+    pub(crate) game: Vec<u8>,
+}
+
+/// Another character as a server describes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Seen {
+    character: CharacterId,
+    state: CharacterState,
+    view: ViewAngles,
 }
 
 /// Figures that show how the client holds its connection.
@@ -77,10 +110,15 @@ struct Raid {
     server_stats: ServerStats,
     /// The client's own character.
     own: Predicted,
-    /// Which moment of the server's time the other players are drawn at.
+    /// What the server last said of it besides where it is.
+    status: OwnStatus,
+    /// Which moment of the server's time the other characters are drawn at.
     playback: Playback,
-    /// The other players.
-    others: Vec<(PlayerId, RemotePlayer)>,
+    /// The other characters: the other players, and those that are not
+    /// players.
+    others: Vec<(CharacterId, RemotePlayer)>,
+    /// Step of the newest list of characters that are not players.
+    characters_step: Option<u32>,
     /// Share of the recent time during which a player had to be carried on
     /// for lack of states.
     carried_on_share: f32,
@@ -104,17 +142,18 @@ impl Raid {
         })
     }
 
-    /// Takes into account what a snapshot says of the other players. One
-    /// that arrives after a newer one still fills holes in what is known of
-    /// them; only the newest says who is there.
+    /// Takes into account a list the server sent of the other characters:
+    /// the other players when `are_players`, else those that are not
+    /// players. A list that arrives after a newer one still fills holes in
+    /// what is known of them; only the newest says who is there.
     #[expect(
         clippy::too_many_arguments,
-        reason = "what a snapshot is read with: who reads it, when, and the values and settings in use"
+        reason = "what a list is read with: which one it is, when, and the values and settings in use"
     )]
     fn see_others(
         &mut self,
-        snapshot: &Snapshot,
-        own_id: PlayerId,
+        seen: &[Seen],
+        are_players: bool,
         step: u32,
         is_newest: bool,
         tuning: &MovementTuning,
@@ -124,33 +163,32 @@ impl Raid {
     ) {
         let glide_time = settings.view.correction_time;
         let sight = self.sight(tuning, seconds, settings);
-        let seen = || {
-            snapshot
-                .players
-                .iter()
-                .filter(move |player| player.player != own_id)
-        };
-        for player in seen() {
-            let known = self.others.iter_mut().find(|(id, _)| *id == player.player);
+        for other in seen {
+            let known = self
+                .others
+                .iter_mut()
+                .find(|(id, _)| *id == other.character);
             match known {
-                Some((_, other)) => other.see(
+                Some((_, known)) => known.see(
                     step,
-                    player.state,
-                    player.view,
+                    other.state,
+                    other.view,
                     sight.as_ref(),
                     glide_time,
                     now,
                 ),
                 None if is_newest => self.others.push((
-                    player.player,
-                    RemotePlayer::new(step, player.state, player.view, now),
+                    other.character,
+                    RemotePlayer::new(step, other.state, other.view, now),
                 )),
                 None => {}
             }
         }
         if is_newest {
-            self.others
-                .retain(|(id, _)| seen().any(|player| player.player == *id));
+            self.others.retain(|(id, _)| {
+                id.player().is_some() != are_players
+                    || seen.iter().any(|other| other.character == *id)
+            });
         }
     }
 
@@ -185,8 +223,13 @@ pub(crate) struct Game {
     /// What the local character collides with: the server's scenery.
     scenery: Box<dyn CollisionWorld>,
     tuning: Option<ServerTuning>,
-    /// Revision of the latest movement values that could not be read.
-    unreadable_tuning: Option<u32>,
+    shooting: Option<ServerShooting>,
+    /// Revision of the latest values of each set that could not be read.
+    unreadable_tuning: [Option<u32>; TuningRecord::ALL.len()],
+    /// The events of the server, each taken once.
+    inbox: EventInbox,
+    /// What is shown of shooting.
+    shots: Shots,
     /// Number of times the user asked to return to a start point.
     return_requests: u16,
     /// Direction the user looks in.
@@ -225,7 +268,10 @@ impl Game {
             simulator,
             scenery,
             tuning: None,
-            unreadable_tuning: None,
+            shooting: None,
+            unreadable_tuning: [None; TuningRecord::ALL.len()],
+            inbox: EventInbox::new(),
+            shots: Shots::default(),
             return_requests: 0,
             view: ViewAngles::default(),
             clock: FixedStepClock::new(DEFAULT_STEPS_PER_SECOND),
@@ -264,6 +310,22 @@ impl Game {
     /// The movement values the server uses, once received.
     pub(crate) fn tuning(&self) -> Option<&ServerTuning> {
         self.tuning.as_ref()
+    }
+
+    /// The shooting values the server uses, once received.
+    pub(crate) fn shooting(&self) -> Option<&ServerShooting> {
+        self.shooting.as_ref()
+    }
+
+    /// What is shown of shooting.
+    pub(crate) fn shots(&self) -> &Shots {
+        &self.shots
+    }
+
+    /// What the server last said of the client's own character besides
+    /// where it is.
+    pub(crate) fn own_status(&self) -> Option<&OwnStatus> {
+        self.raid.as_ref().map(|raid| &raid.status)
     }
 
     /// Simulation steps run each second, at the nominal pace.
@@ -328,7 +390,9 @@ impl Game {
     /// Number of players connected, this one included, once the server
     /// described them.
     pub(crate) fn player_count(&self) -> Option<usize> {
-        self.raid.as_ref().map(|raid| raid.others.len() + 1)
+        let raid = self.raid.as_ref()?;
+        let other_players = raid.others.iter().filter(|(id, _)| id.player().is_some());
+        Some(other_players.count() + 1)
     }
 
     /// What the server last said of its own health.
@@ -336,12 +400,12 @@ impl Game {
         self.raid.as_ref().map(|raid| raid.server_stats)
     }
 
-    /// The other players as drawn at `now`, each with its number.
+    /// The other characters as drawn at `now`, each with its number.
     pub(crate) fn others_drawn(
         &self,
         settings: &ClientSettings,
         now: Instant,
-    ) -> Vec<(PlayerId, DrawnOther)> {
+    ) -> Vec<(CharacterId, DrawnOther)> {
         let (Some(raid), Some(tuning)) = (&self.raid, &self.tuning) else {
             return Vec::new();
         };
@@ -356,8 +420,8 @@ impl Game {
             .collect()
     }
 
-    /// The newest state the server gave for each of the other players.
-    pub(crate) fn others_confirmed(&self) -> impl Iterator<Item = (PlayerId, &CharacterState)> {
+    /// The newest state the server gave for each of the other characters.
+    pub(crate) fn others_confirmed(&self) -> impl Iterator<Item = (CharacterId, &CharacterState)> {
         self.raid
             .iter()
             .flat_map(|raid| &raid.others)
@@ -393,6 +457,14 @@ impl Game {
     ) -> FrameAdvance {
         self.simulator.set_time(now);
         self.receive(settings, now);
+        if let Some(shooting) = &self.shooting {
+            self.shots.advance(
+                &shooting.values,
+                self.scenery.as_ref(),
+                &settings.shooting,
+                now,
+            );
+        }
         if let Some((_, rate)) = self.admission()
             && rate != self.steps_per_second
         {
@@ -434,13 +506,19 @@ impl Game {
         } else {
             intent
         };
-        let tuning_revision = self.tuning.as_ref().map_or(0, |tuning| tuning.revision);
-        let message = self.sender.message(
-            intent,
-            settings.network.intent_repeats,
-            tuning_revision,
-            self.return_requests,
-        );
+        let report = ClientReport {
+            tuning_revisions: [
+                self.tuning.as_ref().map_or(0, |tuning| tuning.revision),
+                self.shooting
+                    .as_ref()
+                    .map_or(0, |shooting| shooting.revision),
+            ],
+            return_requests: self.return_requests,
+            events_received: self.inbox.received(),
+        };
+        let message = self
+            .sender
+            .message(intent, settings.network.intent_repeats, report);
         let number = self.sender.newest();
         self.connection.send(message, now);
         self.pacer.note_sent(number, self.pace);
@@ -467,9 +545,23 @@ impl Game {
     fn receive(&mut self, settings: &ClientSettings, now: Instant) {
         for message in self.connection.poll(now) {
             match message {
-                ServerMessage::Tuning { revision, text } => self.receive_tuning(revision, &text),
+                ServerMessage::Tuning {
+                    record,
+                    revision,
+                    text,
+                } => self.receive_tuning(record, revision, &text),
                 ServerMessage::Snapshot(snapshot) => {
                     self.receive_snapshot(&snapshot, settings, now);
+                }
+                ServerMessage::Characters { step, characters } => {
+                    self.receive_characters(step, &characters, settings, now);
+                }
+                ServerMessage::Events { oldest, events } => {
+                    let own = self.admission().map(|(player, _)| player.into());
+                    let shooting = self.shooting.as_ref().map(|shooting| &shooting.values);
+                    for event in self.inbox.take(oldest, events) {
+                        self.shots.take(event, own, shooting, now);
+                    }
                 }
             }
         }
@@ -495,17 +587,62 @@ impl Game {
         raid.judged_at = now;
     }
 
-    fn receive_tuning(&mut self, revision: u32, text: &str) {
-        match parse_record(text) {
-            Ok(values) => self.tuning = Some(ServerTuning { revision, values }),
-            Err(error) => {
-                // The server sends them again until they are acknowledged:
-                // one line is enough.
-                if self.unreadable_tuning.replace(revision) != Some(revision) {
-                    tracing::error!("the server's movement values cannot be read: {error}");
-                }
+    fn receive_tuning(&mut self, record: TuningRecord, revision: u32, text: &str) {
+        let outcome = match record {
+            TuningRecord::Movement => parse_record(text)
+                .map(|values| self.tuning = Some(ServerTuning { revision, values })),
+            TuningRecord::Shooting => parse_record(text)
+                .map(|values| self.shooting = Some(ServerShooting { revision, values })),
+        };
+        if let Err(error) = outcome {
+            // The server sends them again until they are acknowledged: one
+            // line is enough.
+            let unreadable = &mut self.unreadable_tuning[record.index()];
+            if unreadable.replace(revision) != Some(revision) {
+                tracing::error!("the server's {record} values cannot be read: {error}");
             }
         }
+    }
+
+    /// Takes into account what the server says of the characters that are
+    /// not players, once it described the players.
+    fn receive_characters(
+        &mut self,
+        step: u32,
+        characters: &[CharacterSnapshot],
+        settings: &ClientSettings,
+        now: Instant,
+    ) {
+        let seconds = self.step_seconds();
+        let (Some(tuning), Some(raid)) = (&self.tuning, &mut self.raid) else {
+            return;
+        };
+        if is_later(raid.first_step, step) {
+            return;
+        }
+        let step = step.wrapping_sub(raid.first_step);
+        let is_newest = raid.characters_step.is_none_or(|known| step > known);
+        if is_newest {
+            raid.characters_step = Some(step);
+        }
+        let seen: Vec<Seen> = characters
+            .iter()
+            .map(|character| Seen {
+                character: character.character,
+                state: character.state,
+                view: character.view,
+            })
+            .collect();
+        raid.see_others(
+            &seen,
+            false,
+            step,
+            is_newest,
+            &tuning.values,
+            seconds,
+            settings,
+            now,
+        );
     }
 
     fn receive_snapshot(&mut self, snapshot: &Snapshot, settings: &ClientSettings, now: Instant) {
@@ -546,8 +683,10 @@ impl Game {
                 placement_count: snapshot.placement.count,
                 server_stats: snapshot.stats,
                 own,
+                status: own_status(snapshot),
                 playback: Playback::new(seconds, now),
                 others: Vec::new(),
+                characters_step: None,
                 carried_on_share: 0.0,
                 judged_at: now,
             }
@@ -558,9 +697,19 @@ impl Game {
         let step = snapshot.step.wrapping_sub(raid.first_step);
         raid.playback.note_arrival(step, now);
         let is_newest = is_first || step > raid.step;
+        let seen: Vec<Seen> = snapshot
+            .players
+            .iter()
+            .filter(|player| player.player != own_id)
+            .map(|player| Seen {
+                character: player.player.into(),
+                state: player.state,
+                view: player.view,
+            })
+            .collect();
         raid.see_others(
-            snapshot,
-            own_id,
+            &seen,
+            true,
             step,
             is_newest,
             &tuning.values,
@@ -573,6 +722,7 @@ impl Game {
         }
         raid.step = step;
         raid.server_stats = snapshot.stats;
+        raid.status = own_status(snapshot);
         let is_placed = snapshot.placement.count != raid.placement_count;
         raid.placement_count = snapshot.placement.count;
         if is_placed {
@@ -596,6 +746,15 @@ impl Game {
                 now,
             );
         }
+    }
+}
+
+/// What a snapshot says of the client's own character besides where it is.
+fn own_status(snapshot: &Snapshot) -> OwnStatus {
+    OwnStatus {
+        weapon: snapshot.weapon,
+        projectiles: snapshot.projectiles,
+        game: snapshot.status.clone(),
     }
 }
 

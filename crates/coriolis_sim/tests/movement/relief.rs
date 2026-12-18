@@ -64,11 +64,11 @@ fn a_low_kerb_is_stepped_over_and_a_half_metre_wall_is_not() {
     assert!(run.state.position.y > 16.0);
     assert_near(run.state.position.z, SKIN, HEIGHT_TOLERANCE);
 
-    // The lane's side wall is 0.5 m high; its inner face is at X = 4.
-    let mut run = Run::on_the_ground_at(3.0, 20.0);
+    // The lane's side wall is 0.5 m high; its inner face is at X = 8.
+    let mut run = Run::on_the_ground_at(7.0, 20.0);
     run.run(&walking(EAST), 1.5);
     let radius = run.tuning.stances.radius;
-    assert_near(run.state.position.x, 4.0 - radius - SKIN, HEIGHT_TOLERANCE);
+    assert_near(run.state.position.x, 8.0 - radius - SKIN, HEIGHT_TOLERANCE);
     assert_near(run.state.position.z, SKIN, HEIGHT_TOLERANCE);
 }
 

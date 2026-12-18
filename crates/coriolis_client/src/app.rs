@@ -8,16 +8,15 @@ use std::time::{Duration, Instant};
 use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
 use coriolis_core::math::{Vec3, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
-use coriolis_net::{PeerAddress, RandomnessError, Transport, UdpTransport};
+use coriolis_net::{LinkStats, PeerAddress, RandomnessError, Transport, UdpTransport};
 use coriolis_physics::{PhysicsError, StaticCollisionWorld};
 use coriolis_render::{
     Camera, DebugOverlay, DrawItem, Frame, Line, RenderError, Renderer, SurfaceSize,
 };
 use coriolis_samples::TestGround;
-use coriolis_server::MOVEMENT_FILE;
+use coriolis_server::{MOVEMENT_FILE, SHOOTING_FILE, TestGroundNotice, TestGroundStatus};
 use coriolis_sim::FrameAdvance;
 use coriolis_sim::character::MovementIntent;
-use coriolis_sim::collision::Capsule;
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -29,12 +28,14 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::arguments::ServerChoice;
 use crate::debug_draw::capsule_lines;
 use crate::debug_panel::{
-    self, ConnectionInfo, DataFile, FrameStats, MovementValues, NetcodeInfo, PanelInfo,
+    self, ConnectionInfo, DataFile, FrameStats, NetcodeInfo, PanelInfo, ServerValues, ShootingInfo,
 };
 use crate::free_camera::FreeCamera;
 use crate::game::Game;
+use crate::hud::{self, Hud};
 use crate::input::InputState;
-use crate::internal_server::{InternalServer, InternalServerError};
+use crate::internal_server::{DataStatus, InternalServer, InternalServerError};
+use crate::look::{LeftPress, LookControl};
 use crate::notice;
 use crate::predicted::Predicted;
 use crate::scene::{self, DrawnPlayer, LIGHTING, PlayerMeshes};
@@ -67,6 +68,18 @@ const CONFIRMED_GHOST_COLOR: Vec3 = Vec3::new(1.0, 0.2, 0.9);
 /// Colour of the ghosts that show the newest state received for each of the
 /// other players, without smoothing: a bright yellow.
 const RECEIVED_GHOST_COLOR: Vec3 = Vec3::new(1.0, 0.95, 0.2);
+
+/// Colour of the lines that show the rounds in flight, a pale yellow.
+const TRACER_COLOR: Vec3 = Vec3::new(1.0, 0.95, 0.6);
+
+/// Colour of the line that shows the whole path of a round, an orange.
+const TRAJECTORY_COLOR: Vec3 = Vec3::new(1.0, 0.45, 0.1);
+
+/// Colour of the cross left where a round ended on the scenery: white.
+const SCENERY_MARK_COLOR: Vec3 = Vec3::ONE;
+
+/// Colour of the cross left where a round hit a character, a bright red.
+const HIT_MARK_COLOR: Vec3 = Vec3::new(1.0, 0.1, 0.1);
 
 /// Seed of the randomness of the bad-connection simulator. It is fixed:
 /// the simulator is a development tool and need not surprise anyone.
@@ -271,7 +284,10 @@ struct Session {
     camera_position: Vec3,
     view_mode: ViewMode,
     input: InputState,
-    /// Whether the mouse currently turns the view.
+    /// Who has the mouse, the view or the cursor.
+    look: LookControl,
+    /// Whether the mouse currently turns the view: what `look` asked for
+    /// the last time the cursor was captured or released.
     is_looking: bool,
     /// Whether the ghosts of what the server last said are drawn.
     shows_ghosts: bool,
@@ -347,6 +363,7 @@ impl Session {
             camera_position: waiting_eye,
             view_mode: ViewMode::Character,
             input: InputState::default(),
+            look: LookControl::default(),
             is_looking: false,
             shows_ghosts: false,
             last_frame: Instant::now(),
@@ -356,23 +373,42 @@ impl Session {
     }
 
     fn handle_window_event(&mut self, event: &WindowEvent) -> Result<Flow, ClientError> {
-        let overlay_response = self.overlay_input.on_window_event(&self.window, event);
+        let flow = self.apply_window_event(event)?;
+        self.set_looking(self.look.is_looking(self.view_mode));
+        Ok(flow)
+    }
+
+    fn apply_window_event(&mut self, event: &WindowEvent) -> Result<Flow, ClientError> {
+        // While the mouse turns the view its hidden cursor still moves
+        // inside the window: the overlay must not take what it does there.
+        let is_pointer_event = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+        );
+        let is_on_overlay = !(self.is_looking && is_pointer_event)
+            && self
+                .overlay_input
+                .on_window_event(&self.window, event)
+                .consumed;
         match event {
             WindowEvent::CloseRequested => return Ok(Flow::Quit),
             WindowEvent::Resized(size) => self.renderer.resize(surface_size(*size)),
             WindowEvent::RedrawRequested => self.draw_frame()?,
             WindowEvent::Focused(false) => {
                 self.input.release_all();
-                self.set_looking(false);
+                self.look.focus_lost();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let is_pressed = event.state == ElementState::Pressed;
-                    if key == KeyCode::Escape && is_pressed {
-                        return Ok(Flow::Quit);
-                    }
-                    if is_pressed && !event.repeat && !overlay_response.consumed {
+                    if is_pressed && !event.repeat && !is_on_overlay {
                         match key {
+                            KeyCode::Escape => {
+                                self.look.toggle_capture(self.view_mode);
+                                self.input.set_trigger(false);
+                            }
                             KeyCode::F1 => self.toggle_view_mode(),
                             KeyCode::F2 => self.game.request_return_to_start(),
                             KeyCode::F3 => self.toggle_simulator(),
@@ -382,7 +418,7 @@ impl Session {
                     }
                     // Releases always go through, so a key cannot stay held
                     // because the overlay took the keyboard meanwhile.
-                    if !(is_pressed && overlay_response.consumed) {
+                    if !(is_pressed && is_on_overlay) {
                         self.input.set_key(key, is_pressed);
                     }
                 }
@@ -391,11 +427,26 @@ impl Session {
                 state,
                 button: MouseButton::Right,
                 ..
-            } => match state {
-                ElementState::Pressed if !overlay_response.consumed => self.set_looking(true),
-                ElementState::Pressed => {}
-                ElementState::Released => self.set_looking(false),
-            },
+            } => {
+                // As for keys, a release always goes through.
+                let is_pressed = *state == ElementState::Pressed;
+                if !(is_pressed && is_on_overlay) {
+                    self.look.set_right_button(is_pressed);
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let fires = match state {
+                    ElementState::Pressed => {
+                        self.look.left_pressed(self.view_mode, is_on_overlay) == LeftPress::Fire
+                    }
+                    ElementState::Released => false,
+                };
+                self.input.set_trigger(fires);
+            }
             _ => {}
         }
         Ok(Flow::Continue)
@@ -428,6 +479,7 @@ impl Session {
             ViewMode::FreeCamera => ViewMode::Character,
         };
         self.input.forget_presses();
+        self.input.set_trigger(false);
     }
 
     /// Switches the bad-connection simulator on, with the values of the
@@ -485,17 +537,24 @@ impl Session {
             })
     }
 
-    /// Lists what draws the other players after what draws the test ground.
-    fn list_other_players(&mut self, now: Instant) {
+    /// Lists what draws the other characters after what draws the test
+    /// ground: their hit zones, once the server said where these are.
+    fn list_other_characters(&mut self, now: Instant) {
         self.items.truncate(self.ground_item_count);
+        let zones = self
+            .game
+            .shooting()
+            .map(|shooting| &shooting.values.hit_zones);
         for (_, other) in self.game.others_drawn(self.settings.value(), now) {
             self.player_meshes.draw(
                 &DrawnPlayer {
-                    capsule: Capsule {
-                        radius: other.collision.radius,
-                        height: other.body_height,
-                    },
-                    bottom: other.bottom,
+                    volumes: scene::body_volumes(
+                        other.collision,
+                        other.bottom,
+                        other.body_height,
+                        zones,
+                    ),
+                    radius: other.collision.radius,
                     eye: other.eye,
                     view: other.view,
                 },
@@ -504,11 +563,75 @@ impl Session {
         }
     }
 
-    /// The debug lines of a frame: the volume of the local character seen
-    /// from the free camera and, when asked for, the ghosts of what the
-    /// server last said.
+    /// The lines that show shooting: the rounds in flight, and a cross
+    /// where each round ended lately.
+    fn shot_lines(&self) -> Vec<Line> {
+        let settings = &self.settings.value().shooting;
+        let shots = self.game.shots();
+        let mut lines: Vec<Line> = shots
+            .tracers(settings.tracer_length)
+            .map(|tracer| Line {
+                from: tracer.tail,
+                to: tracer.head,
+                color: TRACER_COLOR,
+            })
+            .collect();
+        if settings.trajectory_time > 0.0 {
+            lines.extend(shots.trajectories().map(|(from, to)| Line {
+                from,
+                to,
+                color: TRAJECTORY_COLOR,
+            }));
+        }
+        for mark in shots.marks() {
+            let color = if mark.is_hit {
+                HIT_MARK_COLOR
+            } else {
+                SCENERY_MARK_COLOR
+            };
+            lines.extend(Vec3::AXES.map(|axis| Line {
+                from: mark.point - axis * settings.impact_mark_size,
+                to: mark.point + axis * settings.impact_mark_size,
+                color,
+            }));
+        }
+        lines
+    }
+
+    /// What is shown over the scene: the dot, the mark of a hit, the weapon
+    /// and what the test ground announces.
+    fn hud(&self, now: Instant) -> Hud {
+        let settings = &self.settings.value().shooting;
+        let shots = self.game.shots();
+        let own = self.game.admission().map(|(player, _)| player.into());
+        Hud {
+            dot_radius: settings.dot_radius,
+            shows_hit: shots.has_hit_within(settings.hit_mark_time, now),
+            weapon: self.weapon_text(),
+            announcement: shots
+                .notice_within(settings.notice_time, now)
+                .and_then(TestGroundNotice::decode)
+                .map(|notice| hud::announcement_text(notice, own)),
+        }
+    }
+
+    /// The settings of the weapon and the life the test ground gives the
+    /// character, in words, once the server told them.
+    fn weapon_text(&self) -> Option<String> {
+        let (status, shooting) = self.game.own_status().zip(self.game.shooting())?;
+        let life = TestGroundStatus::decode(&status.game).map(|status| status.life);
+        Some(hud::weapon_text(
+            status.weapon,
+            &shooting.values.weapon,
+            life,
+        ))
+    }
+
+    /// The lines of a frame: what shows shooting, the volume of the local
+    /// character seen from the free camera and, when asked for, the ghosts
+    /// of what the server last said.
     fn debug_lines(&self, drawn_bottom: Option<Vec3>) -> Vec<Line> {
-        let mut lines = Vec::new();
+        let mut lines = self.shot_lines();
         let Some(tuning) = self.game.tuning() else {
             return lines;
         };
@@ -540,40 +663,19 @@ impl Session {
         lines
     }
 
-    /// Talks to the server, then draws what it described.
-    fn draw_frame(&mut self) -> Result<(), ClientError> {
-        let now = Instant::now();
-        let frame_time = now.duration_since(self.last_frame);
-        self.last_frame = now;
-        self.stats.record(frame_time);
-
-        let advance = self.exchange_with_server(frame_time, now);
-        self.list_other_players(now);
-
-        let link = self.game.link_stats(now);
-        let drawn = self
-            .game
-            .own_drawn(advance.interpolation, self.settings.value(), now);
-        let (camera_position, view) = match self.view_mode {
-            ViewMode::Character => (
-                drawn.map_or(self.waiting_eye, |drawn| drawn.eye),
-                self.game.view(),
-            ),
-            ViewMode::FreeCamera => (
-                self.camera.position_at(advance.interpolation),
-                self.camera.angles(),
-            ),
-        };
-        let lines = self.debug_lines(drawn.map(|drawn| drawn.bottom));
-        self.camera_position = camera_position;
-        let tuning = self.game.tuning();
-
+    /// What the debug panel shows of a frame seen from `camera_position`.
+    /// `data_status` says where the data files of the internal server
+    /// stand, when there is one.
+    fn panel_info<'a>(
+        &'a self,
+        camera_position: Vec3,
+        link: Option<LinkStats>,
+        data_status: Option<&'a DataStatus>,
+        now: Instant,
+    ) -> PanelInfo<'a> {
         let size = self.window.inner_size();
-        let movement_status = self
-            .internal_server
-            .as_ref()
-            .map(InternalServer::movement_status);
-        let info = PanelInfo {
+        let (tuning, shooting) = (self.game.tuning(), self.game.shooting());
+        PanelInfo {
             steps_per_second: self.game.steps_per_second().get(),
             camera_position,
             resolution: (size.width, size.height),
@@ -592,13 +694,31 @@ impl Session {
                 shows_ghosts: self.shows_ghosts,
             },
             character: self.game.own().map(Predicted::state),
-            movement: tuning.map(|tuning| MovementValues {
-                tuning: &tuning.values,
+            shooting: self
+                .game
+                .own_status()
+                .zip(self.weapon_text())
+                .map(|(status, weapon)| ShootingInfo {
+                    weapon,
+                    projectiles: status.projectiles,
+                    last_hit: self.game.shots().own_hit(),
+                }),
+            movement: tuning.map(|tuning| ServerValues {
+                values: &tuning.values,
                 revision: tuning.revision,
-                file: movement_status.as_ref().map(|status| DataFile {
+                file: data_status.map(|status| DataFile {
                     title: "Movement values",
                     path: MOVEMENT_FILE,
-                    status,
+                    status: &status.movement,
+                }),
+            }),
+            shooting_values: shooting.map(|shooting| ServerValues {
+                values: &shooting.values,
+                revision: shooting.revision,
+                file: data_status.map(|status| DataFile {
+                    title: "Shooting values",
+                    path: SHOOTING_FILE,
+                    status: &status.shooting,
                 }),
             }),
             settings_file: DataFile {
@@ -606,17 +726,55 @@ impl Session {
                 path: SETTINGS_FILE,
                 status: self.settings.status(),
             },
+        }
+    }
+
+    /// Talks to the server, then draws what it described.
+    fn draw_frame(&mut self) -> Result<(), ClientError> {
+        let now = Instant::now();
+        let frame_time = now.duration_since(self.last_frame);
+        self.last_frame = now;
+        self.stats.record(frame_time);
+
+        let advance = self.exchange_with_server(frame_time, now);
+        self.list_other_characters(now);
+
+        let link = self.game.link_stats(now);
+        let drawn = self
+            .game
+            .own_drawn(advance.interpolation, self.settings.value(), now);
+        let (camera_position, view) = match self.view_mode {
+            ViewMode::Character => (
+                drawn.map_or(self.waiting_eye, |drawn| drawn.eye),
+                self.game.view(),
+            ),
+            ViewMode::FreeCamera => (
+                self.camera.position_at(advance.interpolation),
+                self.camera.angles(),
+            ),
         };
+        let lines = self.debug_lines(drawn.map(|drawn| drawn.bottom));
+        self.camera_position = camera_position;
+        let hud = (self.view_mode == ViewMode::Character && drawn.is_some()).then(|| self.hud(now));
+
+        let data_status = self
+            .internal_server
+            .as_ref()
+            .map(InternalServer::data_status);
+        let overlay_events = self.overlay_input.take_egui_input(&self.window);
+        let info = self.panel_info(camera_position, link, data_status.as_ref(), now);
         let connection_notice =
             notice::notice(self.game.state(), &self.server_name, drawn.is_some());
         let overlay_context = self.overlay_input.egui_ctx().clone();
-        let overlay_output =
-            overlay_context.run_ui(self.overlay_input.take_egui_input(&self.window), |ui| {
-                debug_panel::show(ui, &self.stats, &info);
-                if let Some(connection_notice) = &connection_notice {
-                    notice::show(ui, connection_notice);
-                }
-            });
+        let overlay_output = overlay_context.run_ui(overlay_events, |ui| {
+            if let Some(hud) = &hud {
+                hud::show(ui, hud);
+            }
+            debug_panel::show(ui, &self.stats, &info);
+            if let Some(connection_notice) = &connection_notice {
+                notice::show(ui, connection_notice);
+            }
+        });
         self.overlay_input
             .handle_platform_output(&self.window, overlay_output.platform_output);
 

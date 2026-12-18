@@ -6,7 +6,9 @@ use coriolis_core::math::{Aabb, Mat4, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
 use coriolis_render::{DrawItem, Lighting, MeshHandle, Renderer, TextureHandle};
 use coriolis_samples::{BlockKind, TestGround, prototype_grid_texture};
-use coriolis_sim::collision::Capsule;
+use coriolis_sim::HitZonesTuning;
+use coriolis_sim::collision::{Capsule, PlacedCapsule};
+use coriolis_sim::hit_zones::{HitZone, HitZones};
 
 use crate::app::ClientError;
 
@@ -55,9 +57,18 @@ const MARKER_TINT: Vec3 = Vec3::new(1.0, 0.75, 0.15);
 /// Tint of the person-sized silhouettes, a red that stands out at range.
 const SILHOUETTE_TINT: Vec3 = Vec3::new(0.9, 0.25, 0.2);
 
-/// Tint of the other players' volume, an orange no part of the test ground
-/// has.
+/// Tint of the other characters' volume while nothing says where their hit
+/// zones are, an orange no part of the test ground has.
 const PLAYER_TINT: Vec3 = Vec3::new(1.0, 0.45, 0.1);
+
+/// Tint of the head of the other characters, a bright red.
+const HEAD_TINT: Vec3 = Vec3::new(1.0, 0.15, 0.1);
+
+/// Tint of the torso of the other characters: the orange of their volume.
+const TORSO_TINT: Vec3 = PLAYER_TINT;
+
+/// Tint of the legs of the other characters, a yellow.
+const LEGS_TINT: Vec3 = Vec3::new(1.0, 0.8, 0.15);
 
 /// Tint of the mark that shows where another player looks, a light blue
 /// that stands out against the volume it sticks out of.
@@ -107,13 +118,48 @@ pub(crate) struct PlayerMeshes {
     texture: TextureHandle,
 }
 
-/// Another player to draw.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How a hit zone is tinted.
+fn zone_tint(zone: HitZone) -> Vec3 {
+    match zone {
+        HitZone::Head => HEAD_TINT,
+        HitZone::Torso => TORSO_TINT,
+        HitZone::Legs => LEGS_TINT,
+    }
+}
+
+/// The volumes that draw a character whose collision volume is `collision`
+/// with its lowest point at `bottom`, each with its tint: its hit zones as
+/// the server judges them, `body_height` tall, once `zones` says where
+/// they are, and its collision volume until then.
+pub(crate) fn body_volumes(
+    collision: Capsule,
+    bottom: Vec3,
+    body_height: f32,
+    zones: Option<&HitZonesTuning>,
+) -> Vec<(PlacedCapsule, Vec3)> {
+    let Some(zones) = zones else {
+        let whole = PlacedCapsule {
+            capsule: Capsule {
+                radius: collision.radius,
+                height: body_height,
+            },
+            bottom,
+        };
+        return vec![(whole, PLAYER_TINT)];
+    };
+    let placed = HitZones::placed(bottom, body_height, collision.radius, zones);
+    HitZone::ALL
+        .map(|zone| (placed.zone(zone), zone_tint(zone)))
+        .to_vec()
+}
+
+/// Another character to draw.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DrawnPlayer {
-    /// The character's volume.
-    pub(crate) capsule: Capsule,
-    /// Lowest point of the volume.
-    pub(crate) bottom: Vec3,
+    /// The volumes that make its body, each with its tint.
+    pub(crate) volumes: Vec<(PlacedCapsule, Vec3)>,
+    /// Radius of the character's collision volume.
+    pub(crate) radius: f32,
     /// Where the character sees from.
     pub(crate) eye: Vec3,
     /// Direction the character looks in.
@@ -121,40 +167,50 @@ pub(crate) struct DrawnPlayer {
 }
 
 impl PlayerMeshes {
-    /// Adds to `items` what draws a player: its volume, and a mark at eye
-    /// height that sticks out of it towards where the player looks.
-    pub(crate) fn draw(&self, player: &DrawnPlayer, items: &mut Vec<DrawItem>) {
-        let Capsule { radius, height } = player.capsule;
-        let lower_center = player.bottom + WORLD_UP * radius;
-        let upper_center = player.bottom + WORLD_UP * (height - radius);
-        let side_height = (height - 2.0 * radius).max(0.0);
-        let item = |mesh, tint, world_from_local| DrawItem {
+    fn item(&self, mesh: MeshHandle, tint: Vec3, world_from_local: Mat4) -> DrawItem {
+        DrawItem {
             mesh,
             texture: Some(self.texture),
             tint,
             world_from_local,
-        };
-        items.push(item(
+        }
+    }
+
+    /// Adds to `items` what draws an upright capsule.
+    fn draw_capsule(&self, placed: PlacedCapsule, tint: Vec3, items: &mut Vec<DrawItem>) {
+        let Capsule { radius, height } = placed.capsule;
+        let lower_center = placed.bottom + WORLD_UP * radius;
+        let upper_center = placed.bottom + WORLD_UP * (height - radius);
+        let side_height = (height - 2.0 * radius).max(0.0);
+        items.push(self.item(
             self.tube,
-            PLAYER_TINT,
+            tint,
             Mat4::from_translation(lower_center)
                 * Mat4::from_scale(Vec3::new(radius, radius, side_height)),
         ));
-        items.push(item(
+        items.push(self.item(
             self.dome,
-            PLAYER_TINT,
+            tint,
             Mat4::from_translation(upper_center) * Mat4::from_scale(Vec3::splat(radius)),
         ));
-        items.push(item(
+        items.push(self.item(
             self.dome,
-            PLAYER_TINT,
+            tint,
             Mat4::from_translation(lower_center)
                 * Mat4::from_rotation_x(PI)
                 * Mat4::from_scale(Vec3::splat(radius)),
         ));
+    }
+
+    /// Adds to `items` what draws a character: its body, and a mark at eye
+    /// height that sticks out of it towards where the character looks.
+    pub(crate) fn draw(&self, player: &DrawnPlayer, items: &mut Vec<DrawItem>) {
+        for (volume, tint) in &player.volumes {
+            self.draw_capsule(*volume, *tint, items);
+        }
         let (forward, right) = (player.view.forward(), player.view.right());
-        let center = player.eye + forward * radius;
-        items.push(item(
+        let center = player.eye + forward * player.radius;
+        items.push(self.item(
             self.view_mark,
             VIEW_MARK_TINT,
             Mat4::from_cols(
@@ -221,6 +277,35 @@ mod tests {
                 kind != BlockKind::UntexturedCrate
             );
         }
+    }
+
+    #[test]
+    fn a_character_is_drawn_whole_until_its_hit_zones_are_known() {
+        let collision = Capsule {
+            radius: 0.3,
+            height: 1.8,
+        };
+        let bottom = Vec3::new(2.0, 3.0, 0.5);
+        let whole = body_volumes(collision, bottom, 1.8, None);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].0.capsule, collision);
+        assert_eq!(whole[0].1, PLAYER_TINT);
+
+        let shooting: coriolis_sim::ShootingTuning =
+            coriolis_core::data::parse_record(coriolis_server::BUILT_IN_SHOOTING).unwrap();
+        let zones = body_volumes(collision, bottom, 1.8, Some(&shooting.hit_zones));
+        let tints: Vec<Vec3> = zones.iter().map(|(_, tint)| *tint).collect();
+        assert_eq!(tints, [HEAD_TINT, TORSO_TINT, LEGS_TINT]);
+        // The zones stand on each other from the feet to the top of the head.
+        let lowest = zones
+            .iter()
+            .map(|(zone, _)| zone.bottom.z)
+            .fold(f32::INFINITY, f32::min);
+        let highest = zones
+            .iter()
+            .map(|(zone, _)| zone.bottom.z + zone.capsule.height)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((lowest - bottom.z).abs() < 1e-4 && (highest - bottom.z - 1.8).abs() < 1e-4);
     }
 
     #[test]

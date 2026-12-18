@@ -92,4 +92,15 @@ pub trait CollisionWorld {
     /// Follows a ray from `origin` along the unit vector `direction` and
     /// reports the first surface within `max_distance`.
     fn cast_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<RayHit>;
+
+    /// The same question as [`CollisionWorld::cast_ray`], asked about one
+    /// capsule instead of the scenery. A ray that starts inside the capsule
+    /// touches it at once.
+    fn cast_ray_against(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        obstacle: PlacedCapsule,
+    ) -> Option<RayHit>;
 }

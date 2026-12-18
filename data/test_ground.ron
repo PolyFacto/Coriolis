@@ -1,0 +1,16 @@
+// Rules of the engine's test ground: what makes shooting worth judging
+// there. They belong to the test ground, not to the engine; a game brings
+// its own rules.
+// Read by the server and applied while it runs when this file is saved.
+(
+    // Life of every player and of every target of the firing lane. Each hit
+    // takes the damage of the munition times the multiplier of the zone
+    // (see shooting.ron). At zero the character goes back to where it
+    // starts, with its life full again.
+    life: 100.0,
+    // A moving target that goes slower than this, in metres per second,
+    // for longer than blocked_patience, in seconds, turns around: something
+    // stands in its way.
+    blocked_speed: 0.5,
+    blocked_patience: 0.75,
+)

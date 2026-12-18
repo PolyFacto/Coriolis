@@ -4,7 +4,7 @@ use coriolis_core::math::{Vec3, WORLD_UP};
 use coriolis_core::solid::Solid;
 use coriolis_sim::collision::{Capsule, CollisionWorld, PlacedCapsule, RayHit, SweepHit};
 use rapier3d::parry::math::{Pose, Vector};
-use rapier3d::parry::query::{self, Ray, RayCast, ShapeCastOptions};
+use rapier3d::parry::query::{self, Ray, RayCast, RayIntersection, ShapeCastOptions};
 use rapier3d::parry::shape::{Capsule as CapsuleShape, Compound, Shape, SharedShape};
 use thiserror::Error;
 
@@ -151,6 +151,14 @@ fn from_physics(vector: Vector) -> Vec3 {
     Vec3::from_array(vector.to_array())
 }
 
+/// What the simulation is told of where a ray touches a shape.
+fn ray_hit(hit: RayIntersection) -> RayHit {
+    RayHit {
+        distance: hit.time_of_impact,
+        normal: from_physics(hit.normal),
+    }
+}
+
 impl CollisionWorld for StaticCollisionWorld {
     fn sweep_capsule(
         &self,
@@ -259,10 +267,21 @@ impl CollisionWorld for StaticCollisionWorld {
         let ray = Ray::new(to_physics(origin), to_physics(direction));
         self.solids
             .cast_ray_and_get_normal(&Pose::identity(), &ray, max_distance, true)
-            .map(|hit| RayHit {
-                distance: hit.time_of_impact,
-                normal: from_physics(hit.normal),
-            })
+            .map(ray_hit)
+    }
+
+    fn cast_ray_against(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        obstacle: PlacedCapsule,
+    ) -> Option<RayHit> {
+        let ray = Ray::new(to_physics(origin), to_physics(direction));
+        let (pose, shape) = placed_capsule(obstacle.capsule, obstacle.bottom);
+        shape
+            .cast_ray_and_get_normal(&pose, &ray, max_distance, true)
+            .map(ray_hit)
     }
 }
 
@@ -401,6 +420,43 @@ mod tests {
         assert!(world.capsule_overlaps(CAPSULE, Vec3::new(0.0, 1.9, 0.5)));
         assert!(!world.capsule_overlaps(CAPSULE, Vec3::new(0.0, 1.0, 0.5)));
         assert!(world.capsule_overlaps(CAPSULE, Vec3::new(5.0, 5.0, -0.1)));
+    }
+
+    #[test]
+    fn a_ray_meets_a_capsule_on_its_surface_and_at_once_from_inside() {
+        let world = world();
+        let obstacle = PlacedCapsule {
+            capsule: CAPSULE,
+            bottom: Vec3::new(0.0, 0.0, 0.0),
+        };
+        let from_the_south = Vec3::new(0.0, -5.0, 0.9);
+        let hit = world
+            .cast_ray_against(from_the_south, Vec3::Y, 10.0, obstacle)
+            .unwrap();
+        assert!((hit.distance - (5.0 - CAPSULE.radius)).abs() < TOLERANCE);
+        assert!(hit.normal.abs_diff_eq(Vec3::NEG_Y, TOLERANCE));
+        // Too short, beside it and over its rounded top: nothing.
+        assert!(
+            world
+                .cast_ray_against(from_the_south, Vec3::Y, 4.0, obstacle)
+                .is_none()
+        );
+        let beside = from_the_south + Vec3::X * (CAPSULE.radius + 0.01);
+        assert!(
+            world
+                .cast_ray_against(beside, Vec3::Y, 10.0, obstacle)
+                .is_none()
+        );
+        let over_the_shoulder = Vec3::new(CAPSULE.radius - 0.02, -5.0, CAPSULE.height - 0.02);
+        assert!(
+            world
+                .cast_ray_against(over_the_shoulder, Vec3::Y, 10.0, obstacle)
+                .is_none()
+        );
+        let inside = world
+            .cast_ray_against(Vec3::new(0.0, 0.0, 0.9), Vec3::Y, 10.0, obstacle)
+            .unwrap();
+        assert!(inside.distance.abs() < TOLERANCE);
     }
 
     #[test]

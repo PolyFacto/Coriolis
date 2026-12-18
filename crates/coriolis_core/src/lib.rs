@@ -12,6 +12,7 @@ pub mod image;
 pub mod logging;
 pub mod math;
 pub mod mesh;
+pub mod random;
 pub mod solid;
 
 pub use build::{BuildInfo, ENGINE_BUILD, ProgramRole};

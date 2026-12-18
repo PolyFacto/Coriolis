@@ -2,26 +2,46 @@
 //! at a fixed rate and tells every client what happened.
 
 use std::collections::HashMap;
+use std::mem;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use coriolis_core::data::{DataError, ReloadStatus, WatchedRecord, record_text};
+use coriolis_core::data::{
+    DataError, InvalidValue, Record, ReloadStatus, WatchedRecord, record_text,
+};
 use coriolis_core::ecs::{Entity, Schedule, World};
 use coriolis_net::{
-    ClientMessage, EndpointSettings, LeaveReason, MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot,
-    ServerEndpoint, ServerEvent, ServerMessage, ServerStats, Snapshot, Transport, Version,
+    CharacterId, CharacterSnapshot, ClientMessage, EndpointSettings, EventOutbox, LeaveReason,
+    MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot, ServerEndpoint, ServerEvent, ServerMessage,
+    ServerStats, Snapshot, Transport, TuningRecord, Version, WeaponStatus,
 };
 use coriolis_sim::character::CharacterState;
-use coriolis_sim::{FixedStepClock, MovementTuning};
+use coriolis_sim::weapon::WeaponState;
+use coriolis_sim::{FixedStepClock, MovementTuning, Shooting, ShootingTuning};
+use serde::Serialize;
 use thiserror::Error;
 
+use crate::rules::Rules;
 use crate::scene::Scene;
 use crate::settings::ServerSettings;
-use crate::simulation::{self, IntentQueue, Placed, Simulation, View};
+use crate::simulation::{self, IntentQueue, Placed, Simulation, SimulationParts, View};
 
-/// Time between two sendings of the movement values to a client that has
-/// not said it received them.
-const TUNING_RESEND_INTERVAL: Duration = Duration::from_millis(250);
+/// Time between two sendings of tuning values to a client that has not said
+/// it received them. Events wait as long before the time an answer takes to
+/// come back from the client is known.
+const RESEND_INTERVAL: Duration = Duration::from_millis(250);
+
+/// An event the client has not reported is sent again after this many
+/// times the time an answer takes to come back from it.
+const EVENT_RESEND_PINGS: u32 = 2;
+
+/// Shortest time before an event is sent again, so that the few steps a
+/// report takes to leave the client do not count as a loss.
+const EVENT_RESEND_MINIMUM: Duration = Duration::from_millis(100);
+
+/// Most packets of events sent to one client in one step. What does not
+/// fit waits for the next step.
+const MAX_EVENT_PACKETS_PER_STEP: usize = 4;
 
 /// Time over which the server measures its own health for the clients.
 const STATS_WINDOW: Duration = Duration::from_secs(1);
@@ -29,17 +49,30 @@ const STATS_WINDOW: Duration = Duration::from_secs(1);
 /// Reason a server could not be started.
 #[derive(Debug, Error)]
 pub enum ServerError {
-    /// The movement values cannot be handed to clients.
-    #[error("the movement values cannot be sent to clients: {0}")]
-    Tuning(#[from] TuningError),
+    /// Tuning values cannot be used or handed to clients.
+    #[error("the {record} values cannot be used: {error}")]
+    Tuning {
+        /// Which values.
+        record: TuningRecord,
+        /// What is wrong with them.
+        error: TuningError,
+    },
     /// The simulation rate does not fit what a packet can tell a client.
     #[error("{0} steps per second is more than a client can be told")]
     StepRate(NonZeroU32),
 }
 
-/// Reason movement values cannot be handed to clients.
+/// Reason tuning values cannot be used or handed to clients.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TuningError {
+    /// A value cannot be used.
+    #[error("{field} must {requirement}")]
+    Invalid {
+        /// Name of the field.
+        field: &'static str,
+        /// What the value must satisfy.
+        requirement: String,
+    },
     /// They could not be written as text.
     #[error(transparent)]
     Unwritable(#[from] DataError),
@@ -48,26 +81,63 @@ pub enum TuningError {
     TooLong(usize),
 }
 
+impl From<InvalidValue> for TuningError {
+    fn from(invalid: InvalidValue) -> Self {
+        Self::Invalid {
+            field: invalid.field,
+            requirement: invalid.requirement,
+        }
+    }
+}
+
 /// What a server is built from.
 pub struct ServerConfig {
     /// The settings read from the server's data file.
     pub settings: ServerSettings,
     /// The movement values and the file they are kept in step with.
     pub movement: WatchedRecord<MovementTuning>,
+    /// The shooting values and the file they are kept in step with.
+    pub shooting: WatchedRecord<ShootingTuning>,
     /// The place to simulate.
     pub scene: Scene,
     /// Simulation rate.
     pub steps_per_second: NonZeroU32,
+    /// What the game adds to the simulation.
+    pub rules: Box<dyn Rules>,
+    /// What the spread of shots is drawn from: the same seed gives the same
+    /// shots.
+    pub random_seed: u64,
+}
+
+/// One set of tuning values as clients are sent it.
+#[derive(Debug)]
+struct SharedValues {
+    text: String,
+    /// Number of this version of the values; never zero.
+    revision: u32,
+}
+
+impl SharedValues {
+    fn new(text: String) -> Self {
+        Self { text, revision: 1 }
+    }
+
+    fn replace(&mut self, text: String) {
+        self.text = text;
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
 }
 
 /// What the server remembers of a player besides its character.
 #[derive(Debug)]
 struct Seat {
     entity: Entity,
-    /// Revision of the movement values the client said it received.
-    tuning_acked: u32,
-    /// Revision of the movement values last sent to it, and when.
-    tuning_sent: Option<(u32, Instant)>,
+    /// Revision of each set of tuning values the client said it received.
+    tuning_acked: [u32; TuningRecord::ALL.len()],
+    /// Revision of each set of tuning values last sent to it, and when.
+    tuning_sent: [Option<(u32, Instant)>; TuningRecord::ALL.len()],
+    /// The events it has not reported yet.
+    events: EventOutbox,
     /// Number of return-to-start requests the client had made when the
     /// server last looked.
     return_requests: Option<u16>,
@@ -124,9 +194,13 @@ pub struct Server {
     seats: HashMap<PlayerId, Seat>,
     settings: ServerSettings,
     movement: WatchedRecord<MovementTuning>,
-    /// The movement values in use, as sent to clients, and their revision.
-    tuning_text: String,
-    tuning_revision: u32,
+    shooting: WatchedRecord<ShootingTuning>,
+    /// The tuning values in use as sent to clients, in the order of
+    /// [`TuningRecord::ALL`].
+    shared: [SharedValues; TuningRecord::ALL.len()],
+    /// Whether the latest step told clients of characters that are not
+    /// players.
+    had_other_characters: bool,
     step_duration: Duration,
     step: u32,
     /// The health told to clients, and the tally it will next come from.
@@ -141,14 +215,19 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Fails when the movement values cannot be sent to clients or when the
-    /// simulation rate is beyond what the protocol can express.
+    /// Fails when tuning values cannot be used or sent to clients, or when
+    /// the simulation rate is beyond what the protocol can express.
     pub fn new(transport: Box<dyn Transport>, config: ServerConfig) -> Result<Self, ServerError> {
         let steps_per_second = u16::try_from(config.steps_per_second.get())
             .map_err(|_| ServerError::StepRate(config.steps_per_second))?;
         let step_duration = FixedStepClock::new(config.steps_per_second).step();
-        let tuning = config.movement.value().clone();
-        let tuning_text = tuning_text(&tuning)?;
+        let unusable = |record| move |error| ServerError::Tuning { record, error };
+        let movement = config.movement.value().clone();
+        let movement_text = tuning_text(&movement).map_err(unusable(TuningRecord::Movement))?;
+        let shooting_text =
+            tuning_text(config.shooting.value()).map_err(unusable(TuningRecord::Shooting))?;
+        let shooting = Shooting::new(config.shooting.value().clone())
+            .map_err(|error| unusable(TuningRecord::Shooting)(error.into()))?;
         let endpoint = ServerEndpoint::new(
             transport,
             EndpointSettings {
@@ -162,17 +241,24 @@ impl Server {
             endpoint,
             world: World::new(),
             schedule: simulation::schedule(),
-            simulation: Simulation::new(
-                tuning,
-                config.scene,
-                step_duration.as_secs_f32(),
-                config.settings.intent_repeat_limit,
-            ),
+            simulation: Simulation::new(SimulationParts {
+                movement,
+                shooting,
+                scene: config.scene,
+                seconds: step_duration.as_secs_f32(),
+                intent_repeat_limit: config.settings.intent_repeat_limit,
+                rules: config.rules,
+                random_seed: config.random_seed,
+            }),
             seats: HashMap::new(),
             settings: config.settings,
             movement: config.movement,
-            tuning_text,
-            tuning_revision: 1,
+            shooting: config.shooting,
+            shared: [
+                SharedValues::new(movement_text),
+                SharedValues::new(shooting_text),
+            ],
+            had_other_characters: false,
             step_duration,
             step: 0,
             stats: ServerStats::default(),
@@ -211,6 +297,31 @@ impl Server {
         self.movement.status()
     }
 
+    /// The shooting values in use.
+    #[must_use]
+    pub fn shooting(&self) -> &ShootingTuning {
+        self.simulation.shooting.tuning()
+    }
+
+    /// Outcome of the latest attempts to read the shooting file.
+    #[must_use]
+    pub fn shooting_status(&self) -> &ReloadStatus {
+        self.shooting.status()
+    }
+
+    /// Number of projectiles in flight.
+    #[must_use]
+    pub fn projectile_count(&self) -> usize {
+        simulation::projectile_count(&self.world)
+    }
+
+    /// Any character of the raid, a player's or not.
+    #[must_use]
+    pub fn character_of(&self, character: CharacterId) -> Option<&CharacterState> {
+        self.world
+            .get(simulation::entity_of(&self.world, character)?)
+    }
+
     /// Tells the server how late it was woken up for the step it is about
     /// to run, for the summary line.
     pub fn note_lateness(&mut self, lateness: Duration) {
@@ -219,63 +330,65 @@ impl Server {
         }
     }
 
-    /// Runs one simulation step: applies the data file if it changed, reads
-    /// what clients sent, advances every character by exactly one step and
-    /// sends the outcome to every client.
+    /// Runs one simulation step: applies the data files that changed, reads
+    /// what clients sent, advances every character, weapon and projectile
+    /// by exactly one step and sends the outcome to every client.
     ///
     /// `now` is the time of the step. Arrivals, silences and resendings are
     /// judged against it, so that tests can run a server on a clock of their
     /// own; only the cost of the step itself is measured on the real clock.
     pub fn step(&mut self, now: Instant) {
         let started = Instant::now();
-        self.apply_movement_file();
+        self.apply_data_files();
         for event in self.endpoint.poll(now) {
             self.handle(event);
         }
-        self.schedule.run(&mut self.world, &mut self.simulation);
         self.step = self.step.wrapping_add(1);
+        self.simulation.step = self.step;
+        self.schedule.run(&mut self.world, &mut self.simulation);
         self.send_to_everyone(now);
         self.measure(started.elapsed(), now);
     }
 
-    /// Takes the movement values from their file when it changed. Values
+    /// Takes the tuning values from their files when these changed. Values
     /// that cannot be sent to clients are not used by the server either.
-    fn apply_movement_file(&mut self) {
-        let error_before = self.movement.status().last_error.clone();
-        if !self.movement.poll() {
-            let error = &self.movement.status().last_error;
-            if let (Some(error), true) = (error, *error != error_before) {
-                tracing::warn!("{} is not applied: {error}", self.movement.path().display());
-            }
-            return;
+    fn apply_data_files(&mut self) {
+        if let Some(text) = reloaded(&mut self.movement, TuningRecord::Movement) {
+            self.simulation.tuning = self.movement.value().clone();
+            self.shared[TuningRecord::Movement.index()].replace(text);
         }
-        match tuning_text(self.movement.value()) {
-            Ok(text) => {
-                self.simulation.tuning = self.movement.value().clone();
-                self.tuning_text = text;
-                self.tuning_revision = self.tuning_revision.wrapping_add(1).max(1);
-                tracing::info!(
-                    "movement values reloaded from {}",
-                    self.movement.path().display()
-                );
+        if let Some(text) = reloaded(&mut self.shooting, TuningRecord::Shooting) {
+            match Shooting::new(self.shooting.value().clone()) {
+                Ok(shooting) => {
+                    self.simulation.shooting = shooting;
+                    self.shared[TuningRecord::Shooting.index()].replace(text);
+                }
+                Err(error) => tracing::error!(
+                    "the new shooting values are not used: {}",
+                    TuningError::from(error)
+                ),
             }
-            Err(error) => tracing::error!("the new movement values are not used: {error}"),
         }
     }
 
     fn handle(&mut self, event: ServerEvent) {
         match event {
             ServerEvent::Joined { player, address } => {
-                let entity = simulation::spawn_character(&mut self.world, &mut self.simulation);
+                let entity =
+                    simulation::spawn_character(&mut self.world, &mut self.simulation, player);
                 self.seats.insert(
                     player,
                     Seat {
                         entity,
-                        tuning_acked: 0,
-                        tuning_sent: None,
+                        tuning_acked: [0; TuningRecord::ALL.len()],
+                        tuning_sent: [None; TuningRecord::ALL.len()],
+                        events: EventOutbox::new(),
                         return_requests: None,
                     },
                 );
+                self.simulation.with_rules(&mut self.world, |rules, raid| {
+                    rules.player_joined(player.into(), raid);
+                });
                 tracing::info!(
                     "{player} arrived from {address} ({} connected)",
                     self.seats.len()
@@ -288,6 +401,9 @@ impl Server {
             } => {
                 if let Some(seat) = self.seats.remove(&player) {
                     self.world.despawn(seat.entity);
+                    self.simulation.with_rules(&mut self.world, |rules, raid| {
+                        rules.player_left(player.into(), raid);
+                    });
                 }
                 let reason = match reason {
                     LeaveReason::Closed => "it closed",
@@ -310,8 +426,7 @@ impl Server {
         let ClientMessage::Intents {
             newest,
             intents,
-            tuning_revision,
-            return_requests,
+            report,
         } = message
         else {
             return;
@@ -319,11 +434,12 @@ impl Server {
         let Some(seat) = self.seats.get_mut(&player) else {
             return;
         };
-        seat.tuning_acked = *tuning_revision;
+        seat.tuning_acked = report.tuning_revisions;
+        seat.events.acknowledge(report.events_received);
         let asked_to_return = seat
             .return_requests
-            .replace(*return_requests)
-            .is_some_and(|seen| seen != *return_requests);
+            .replace(report.return_requests)
+            .is_some_and(|seen| seen != report.return_requests);
         let entity = seat.entity;
         if let Some(queue) = self.world.get_mut::<IntentQueue>(entity) {
             queue.receive(*newest, intents, self.settings.intent_queue_length);
@@ -333,33 +449,81 @@ impl Server {
         }
     }
 
-    /// Sends every client the state of every player, and the movement
-    /// values to those that do not have the current ones yet.
+    /// Sends every client what the step did: the events, the characters,
+    /// and the tuning values to those that do not have the current ones.
     fn send_to_everyone(&mut self, now: Instant) {
-        let players: Vec<PlayerSnapshot> = self
-            .seats
-            .iter()
-            .filter_map(|(player, seat)| {
-                Some(PlayerSnapshot {
-                    player: *player,
-                    state: *self.world.get::<CharacterState>(seat.entity)?,
-                    view: self.world.get::<View>(seat.entity)?.0,
-                })
-            })
-            .collect();
+        let events = mem::take(&mut self.simulation.events);
+        let mut players = Vec::new();
+        let mut others = Vec::new();
+        for (entity, character) in simulation::characters(&self.world) {
+            let (Some(state), Some(view)) = (
+                self.world.get::<CharacterState>(entity).copied(),
+                self.world.get::<View>(entity).map(|view| view.0),
+            ) else {
+                continue;
+            };
+            match character.player() {
+                Some(player) => players.push(PlayerSnapshot {
+                    player,
+                    state,
+                    view,
+                }),
+                None => others.push(CharacterSnapshot {
+                    character,
+                    state,
+                    view,
+                }),
+            }
+        }
+        // Clients are told once more when the last of them is gone.
+        let sends_others = !others.is_empty() || self.had_other_characters;
+        self.had_other_characters = !others.is_empty();
+        let projectiles =
+            u16::try_from(simulation::projectile_count(&self.world)).unwrap_or(u16::MAX);
+
         for (player, seat) in &mut self.seats {
-            let needs_tuning = seat.tuning_acked != self.tuning_revision
-                && seat.tuning_sent.is_none_or(|(revision, sent_at)| {
-                    revision != self.tuning_revision
-                        || now.saturating_duration_since(sent_at) >= TUNING_RESEND_INTERVAL
+            for record in TuningRecord::ALL {
+                let index = record.index();
+                let shared = &self.shared[index];
+                let needs_tuning = seat.tuning_acked[index] != shared.revision
+                    && seat.tuning_sent[index].is_none_or(|(revision, sent_at)| {
+                        revision != shared.revision
+                            || now.saturating_duration_since(sent_at) >= RESEND_INTERVAL
+                    });
+                if needs_tuning {
+                    seat.tuning_sent[index] = Some((shared.revision, now));
+                    let tuning = ServerMessage::Tuning {
+                        record,
+                        revision: shared.revision,
+                        text: shared.text.clone(),
+                    };
+                    self.endpoint.send(*player, tuning, now);
+                }
+            }
+
+            for event in &events {
+                seat.events.push(event.clone());
+            }
+            let resend_after = self
+                .endpoint
+                .stats(*player, now)
+                .and_then(|stats| stats.ping)
+                .map_or(RESEND_INTERVAL, |ping| {
+                    (ping * EVENT_RESEND_PINGS).max(EVENT_RESEND_MINIMUM)
                 });
-            if needs_tuning {
-                seat.tuning_sent = Some((self.tuning_revision, now));
-                let tuning = ServerMessage::Tuning {
-                    revision: self.tuning_revision,
-                    text: self.tuning_text.clone(),
+            for _ in 0..MAX_EVENT_PACKETS_PER_STEP {
+                let Some(message) = seat.events.message(resend_after, now) else {
+                    break;
                 };
-                self.endpoint.send(*player, tuning, now);
+                self.endpoint.send(*player, message, now);
+            }
+
+            if sends_others {
+                let characters = ServerMessage::Characters {
+                    step: self.step,
+                    characters: others.clone(),
+                };
+                self.endpoint.send(*player, characters, now);
             }
             let (Some(placed), Some(queue)) = (
                 self.world.get::<Placed>(seat.entity),
@@ -367,11 +531,21 @@ impl Server {
             ) else {
                 continue;
             };
+            let weapon = self.world.get::<WeaponState>(seat.entity).map_or_else(
+                WeaponStatus::default,
+                |weapon| WeaponStatus {
+                    fire_mode: weapon.fire_mode_index(),
+                    zeroing: weapon.zeroing_index(),
+                },
+            );
             let snapshot = ServerMessage::Snapshot(Snapshot {
                 step: self.step,
                 stats: self.stats,
                 placement: placed.0,
                 intents: queue.ack(),
+                weapon,
+                projectiles,
+                status: self.simulation.rules.status((*player).into()),
                 players: players.clone(),
             });
             self.endpoint.send(*player, snapshot, now);
@@ -406,8 +580,34 @@ impl Server {
     }
 }
 
-/// The text that hands movement values to clients.
-fn tuning_text(tuning: &MovementTuning) -> Result<String, TuningError> {
+/// Polls the data file of tuning values. Returns the text that hands them
+/// to clients when the file changed and its values can be sent.
+fn reloaded<T: Record + Serialize>(
+    watched: &mut WatchedRecord<T>,
+    record: TuningRecord,
+) -> Option<String> {
+    let error_before = watched.status().last_error.clone();
+    if !watched.poll() {
+        let error = &watched.status().last_error;
+        if let (Some(error), true) = (error, *error != error_before) {
+            tracing::warn!("{} is not applied: {error}", watched.path().display());
+        }
+        return None;
+    }
+    match tuning_text(watched.value()) {
+        Ok(text) => {
+            tracing::info!("{record} values reloaded from {}", watched.path().display());
+            Some(text)
+        }
+        Err(error) => {
+            tracing::error!("the new {record} values are not used: {error}");
+            None
+        }
+    }
+}
+
+/// The text that hands tuning values to clients.
+fn tuning_text<T: Serialize>(tuning: &T) -> Result<String, TuningError> {
     let text = record_text(tuning)?;
     if text.len() > MAX_TUNING_TEXT_LENGTH {
         return Err(TuningError::TooLong(text.len()));

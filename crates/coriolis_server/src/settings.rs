@@ -7,7 +7,6 @@ use coriolis_core::data::{
     require_positive, watch_with_built_in,
 };
 use coriolis_net::MAX_PLAYERS;
-use coriolis_sim::MovementTuning;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -25,6 +24,13 @@ pub const MOVEMENT_FILE: &str = "data/movement.ron";
 /// the file cannot be.
 pub const BUILT_IN_MOVEMENT: &str = include_str!("../../../data/movement.ron");
 
+/// The shooting values, relative to the directory a server is started in.
+pub const SHOOTING_FILE: &str = "data/shooting.ron";
+
+/// The shooting values as they were when the program was built, used when
+/// the file cannot be.
+pub const BUILT_IN_SHOOTING: &str = include_str!("../../../data/shooting.ron");
+
 /// The copy of a data file built into the program is unusable.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("the built-in copy of {file} is unusable: {error}")]
@@ -35,16 +41,33 @@ pub struct BuiltInDataError {
     pub error: DataError,
 }
 
-/// Reads the movement values from their file and keeps in step with it.
-/// The built-in values are used for as long as the file cannot be.
+/// Reads values from their data file and keeps in step with it. The values
+/// of `built_in`, the text of the file as it was when the program was
+/// built, are used for as long as the file cannot be.
 ///
 /// # Errors
 ///
 /// Fails when the built-in values themselves are unusable.
-pub fn watch_movement_file() -> Result<WatchedRecord<MovementTuning>, BuiltInDataError> {
-    watch_with_built_in(MOVEMENT_FILE, BUILT_IN_MOVEMENT).map_err(|error| BuiltInDataError {
-        file: MOVEMENT_FILE,
-        error,
+pub fn watch_data_file<T: Record>(
+    file: &'static str,
+    built_in: &str,
+) -> Result<WatchedRecord<T>, BuiltInDataError> {
+    watch_with_built_in(file, built_in).map_err(|error| BuiltInDataError { file, error })
+}
+
+/// Reads values from their data file, once. The values of `built_in` are
+/// used when the file cannot be, and what is wrong with it is logged.
+///
+/// # Errors
+///
+/// Fails when the built-in values themselves are unusable.
+pub fn read_data_file<T: Record>(
+    file: &'static str,
+    built_in: &str,
+) -> Result<T, BuiltInDataError> {
+    load_record(file.as_ref()).or_else(|error| {
+        tracing::warn!("{file} is not in use, built-in values are: {error}");
+        parse_record(built_in).map_err(|error| BuiltInDataError { file, error })
     })
 }
 
@@ -78,13 +101,7 @@ impl ServerSettings {
     ///
     /// Fails when the built-in settings themselves are unusable.
     pub fn read() -> Result<Self, BuiltInDataError> {
-        load_record(SETTINGS_FILE.as_ref()).or_else(|error| {
-            tracing::warn!("{SETTINGS_FILE} is not in use, built-in values are: {error}");
-            parse_record(BUILT_IN_SETTINGS).map_err(|error| BuiltInDataError {
-                file: SETTINGS_FILE,
-                error,
-            })
-        })
+        read_data_file(SETTINGS_FILE, BUILT_IN_SETTINGS)
     }
 
     /// How long a client may stay silent before it is removed.
@@ -119,12 +136,15 @@ impl Record for ServerSettings {
 
 #[cfg(test)]
 mod tests {
+    use coriolis_sim::{MovementTuning, ShootingTuning};
+
     use super::*;
 
     #[test]
     fn the_shipped_files_are_valid() {
         assert!(parse_record::<ServerSettings>(BUILT_IN_SETTINGS).is_ok());
         assert!(parse_record::<MovementTuning>(BUILT_IN_MOVEMENT).is_ok());
+        assert!(parse_record::<ShootingTuning>(BUILT_IN_SHOOTING).is_ok());
     }
 
     #[test]

@@ -17,6 +17,7 @@
 
 mod channel;
 mod client;
+mod events;
 mod intents;
 mod packet;
 mod server;
@@ -27,11 +28,14 @@ pub use channel::LinkStats;
 pub use client::{
     ClientConnection, ConnectionFailure, ConnectionSettings, ConnectionState, RandomnessError,
 };
+pub use events::{EventInbox, EventOutbox};
 pub use intents::IntentSender;
 pub use packet::{
-    ClientMessage, IntentAck, MAX_INTENTS_PER_PACKET, MAX_PLAYERS, MAX_TUNING_TEXT_LENGTH,
-    Placement, PlayerId, PlayerSnapshot, RefusalReason, ServerMessage, ServerStats, Snapshot,
-    Version,
+    CharacterId, CharacterSnapshot, ClientMessage, ClientReport, Hit, IntentAck,
+    MAX_INTENTS_PER_PACKET, MAX_NOTICE_LENGTH, MAX_OTHER_CHARACTERS, MAX_PLAYERS,
+    MAX_STATUS_LENGTH, MAX_TUNING_TEXT_LENGTH, Placement, PlayerId, PlayerSnapshot, RaidEvent,
+    RefusalReason, ServerMessage, ServerStats, ShotEnd, ShotEvent, ShotOutcome, Snapshot,
+    TuningRecord, Version, WeaponStatus,
 };
 pub use server::{EndpointSettings, LeaveReason, ServerEndpoint, ServerEvent};
 pub use simulator::{LinkConditions, SimulatedTransport, SimulatorControl};

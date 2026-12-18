@@ -4,16 +4,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_net::{
     ClientConnection, ConnectionFailure, ConnectionSettings, ConnectionState, PeerAddress,
     RefusalReason, ServerMessage, UdpTransport, Version,
 };
-use coriolis_server::{BUILT_IN_MOVEMENT, Server, ServerConfig, ServerSettings};
-use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
+use coriolis_server::{BUILT_IN_SHOOTING, NoRules, Server, ServerSettings};
 
 use crate::common::{
-    NORTH, Raid, STEP, connection_settings, facing, movement_file, shipped_settings, test_ground,
+    NORTH, Raid, STEP, connection_settings, facing, server_config, shipped_settings, test_ground,
     walking,
 };
 
@@ -178,25 +176,28 @@ fn a_client_of_another_version_is_refused_and_told_so() {
 }
 
 #[test]
-fn a_client_of_step_3a_is_refused() {
-    /// Version of the packet formats before snapshots acknowledged intents.
-    const STEP_3A_PROTOCOL: u16 = 1;
-    let mut raid = Raid::new("version_3a");
-    let mut old = raid.connection(ConnectionSettings {
-        version: Version {
-            protocol: STEP_3A_PROTOCOL,
-            ..Version::current()
-        },
-        ..connection_settings()
-    });
-    raid.settle(&mut old);
-    assert!(matches!(
-        old.state(),
-        ConnectionState::Failed(ConnectionFailure::Refused(
-            RefusalReason::VersionMismatch { .. }
-        ))
-    ));
-    assert_eq!(raid.server.player_count(), 0);
+fn a_client_of_an_earlier_step_is_refused() {
+    /// Versions of the packet formats before snapshots acknowledged
+    /// intents (step 3a), then before shooting (step 3b).
+    const EARLIER_PROTOCOLS: [u16; 2] = [1, 2];
+    let mut raid = Raid::new("version_earlier");
+    for protocol in EARLIER_PROTOCOLS {
+        let mut old = raid.connection(ConnectionSettings {
+            version: Version {
+                protocol,
+                ..Version::current()
+            },
+            ..connection_settings()
+        });
+        raid.settle(&mut old);
+        assert!(matches!(
+            old.state(),
+            ConnectionState::Failed(ConnectionFailure::Refused(
+                RefusalReason::VersionMismatch { .. }
+            ))
+        ));
+        assert_eq!(raid.server.player_count(), 0);
+    }
 }
 
 #[test]
@@ -217,17 +218,14 @@ fn a_server_and_a_client_talk_over_real_udp_on_the_loopback_address() {
     const PATIENCE: Duration = Duration::from_secs(20);
     let transport = UdpTransport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
     let server_address = transport.local_address().unwrap();
-    let fallback = parse_record(BUILT_IN_MOVEMENT).unwrap();
-    let mut server = Server::new(
-        Box::new(transport),
-        ServerConfig {
-            settings: shipped_settings(),
-            movement: WatchedRecord::open(movement_file("udp"), fallback),
-            scene: test_ground(),
-            steps_per_second: DEFAULT_STEPS_PER_SECOND,
-        },
-    )
-    .unwrap();
+    let (config, ..) = server_config(
+        "udp",
+        shipped_settings(),
+        test_ground(),
+        Box::new(NoRules),
+        BUILT_IN_SHOOTING,
+    );
+    let mut server = Server::new(Box::new(transport), config).unwrap();
     let mut connection = ClientConnection::connect(
         Box::new(UdpTransport::bind_to_reach(server_address).unwrap()),
         PeerAddress::Udp(server_address),
@@ -253,7 +251,7 @@ fn a_server_and_a_client_talk_over_real_udp_on_the_loopback_address() {
                 (ServerMessage::Snapshot(snapshot), ConnectionState::Connected { player, .. }) => {
                     has_itself |= snapshot.players.iter().any(|seen| seen.player == *player);
                 }
-                (ServerMessage::Snapshot(_), _) => {}
+                _ => {}
             }
         }
         thread::sleep(Duration::from_millis(2));

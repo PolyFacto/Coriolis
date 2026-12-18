@@ -288,7 +288,7 @@ impl ClientConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{IntentAck, Placement, ServerStats, Snapshot};
+    use crate::packet::{ClientReport, IntentAck, Placement, ServerStats, Snapshot, WeaponStatus};
     use crate::server::{EndpointSettings, LeaveReason, ServerEndpoint, ServerEvent};
     use crate::transport::{MemoryNetwork, MemoryTransport};
 
@@ -379,6 +379,9 @@ mod tests {
             stats: ServerStats::default(),
             placement: Placement::default(),
             intents: IntentAck::default(),
+            weapon: WeaponStatus::default(),
+            projectiles: 0,
+            status: Vec::new(),
             players: Vec::new(),
         })
     }
@@ -387,8 +390,7 @@ mod tests {
         ClientMessage::Intents {
             newest,
             intents: vec![coriolis_sim::character::MovementIntent::default()],
-            tuning_revision: 0,
-            return_requests: 0,
+            report: ClientReport::default(),
         }
     }
 

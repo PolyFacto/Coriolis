@@ -1,5 +1,5 @@
 //! Client settings read from a data file: mouse, free camera, view, other
-//! players, network and the bad-connection simulator.
+//! players, how shots are shown, network and the bad-connection simulator.
 
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ pub(crate) struct ClientSettings {
     pub(crate) view: ViewSettings,
     /// How the other players are drawn.
     pub(crate) other_players: OtherPlayersSettings,
+    /// How shots are shown.
+    pub(crate) shooting: ShotDisplaySettings,
     /// How the client talks to its server.
     pub(crate) network: NetworkSettings,
     /// The bad-connection simulator.
@@ -88,6 +90,29 @@ pub(crate) struct OtherPlayersSettings {
     /// Distance, in metres, beyond which a player that turns out to be
     /// elsewhere is moved there at once.
     pub(crate) teleport_distance: f32,
+}
+
+/// How shots are shown: the rounds in flight, where they end and what
+/// they hit.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShotDisplaySettings {
+    /// Length of the line that shows a round in flight, in metres.
+    pub(crate) tracer_length: f32,
+    /// Half the size of the cross left where a round ended, in metres.
+    pub(crate) impact_mark_size: f32,
+    /// Time, in seconds, that cross stays.
+    pub(crate) impact_mark_time: f32,
+    /// Time, in seconds, the whole path of a round stays drawn after the
+    /// round ended. Zero draws no path.
+    pub(crate) trajectory_time: f32,
+    /// Radius of the dot in the middle of the screen, in points.
+    pub(crate) dot_radius: f32,
+    /// Time, in seconds, the mark that tells of a hit stays around the dot.
+    pub(crate) hit_mark_time: f32,
+    /// Time, in seconds, the line that tells who was sent back to a start
+    /// point stays on screen.
+    pub(crate) notice_time: f32,
 }
 
 /// How the client talks to its server.
@@ -178,6 +203,15 @@ impl Record for ClientSettings {
         )?;
         require_positive(others.teleport_distance, "other_players.teleport_distance")?;
 
+        let shooting = &self.shooting;
+        require_positive(shooting.tracer_length, "shooting.tracer_length")?;
+        require_positive(shooting.impact_mark_size, "shooting.impact_mark_size")?;
+        require_not_negative(shooting.impact_mark_time, "shooting.impact_mark_time")?;
+        require_not_negative(shooting.trajectory_time, "shooting.trajectory_time")?;
+        require_positive(shooting.dot_radius, "shooting.dot_radius")?;
+        require_not_negative(shooting.hit_mark_time, "shooting.hit_mark_time")?;
+        require_not_negative(shooting.notice_time, "shooting.notice_time")?;
+
         let network = &self.network;
         require_positive(network.connect_timeout, "network.connect_timeout")?;
         require_positive(network.retry_interval, "network.retry_interval")?;
@@ -243,6 +277,14 @@ mod tests {
             refused_field(&text),
             Some("other_players.max_display_delay")
         );
+    }
+
+    #[test]
+    fn a_tracer_with_no_length_is_refused() {
+        let text = BUILT_IN_SETTINGS.replace("tracer_length: 12.0", "tracer_length: 0.0");
+        assert_eq!(refused_field(&text), Some("shooting.tracer_length"));
+        let text = BUILT_IN_SETTINGS.replace("hit_mark_time: 0.25", "hit_mark_time: -1.0");
+        assert_eq!(refused_field(&text), Some("shooting.hit_mark_time"));
     }
 
     #[test]
