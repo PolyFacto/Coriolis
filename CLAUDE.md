@@ -41,6 +41,7 @@ Anything that matters to the project is written in this repository's Markdown, i
   - `networking.md`: server model, protocol, replays, anti-cheat, security.
   - `editor.md`: editor, asset import, collaboration.
   - `platform.md`: platforms, input, UI, text, crash reports, distribution.
+- `docs/reports/`: the reference flight report of each rendering step, with the card that produced it. Reports of everyday replays go to `reports/`, which git ignores.
 - `design/` (git-ignored, French): private game design material. Never committed here.
 
 ## Code rules

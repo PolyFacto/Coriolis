@@ -4,8 +4,15 @@
 //! that every engine system is tried at a realistic scale. They are headless:
 //! the client draws them and the dedicated server will collide against them.
 
+mod district;
 mod prototype_texture;
+mod scene;
 mod test_ground;
 
+pub use district::{
+    Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel,
+    PlacedObject,
+};
 pub use prototype_texture::prototype_grid_texture;
+pub use scene::SampleScene;
 pub use test_ground::{Block, BlockKind, START_POINT_COUNT, TargetPace, TargetTrack, TestGround};

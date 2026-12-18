@@ -10,7 +10,7 @@ use coriolis_server::{Scene, ServerSettings};
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::hit_zones::HitZone;
 
-use crate::common::{EAST, NORTH, Player, Raid, STEP, facing, shipped_settings};
+use crate::common::{EAST, HAND_MADE_SCENE, NORTH, Player, Raid, STEP, facing, shipped_settings};
 
 /// Number of steps the target runs before the shot.
 const RUN_UP_STEPS: usize = 90;
@@ -36,6 +36,7 @@ fn open_ground(target_start: StartPoint) -> Scene {
         angles: ViewAngles::default(),
     };
     Scene::new(
+        HAND_MADE_SCENE,
         [Solid::Box(ground)],
         vec![shooter_start, target_start],
         -5.0,

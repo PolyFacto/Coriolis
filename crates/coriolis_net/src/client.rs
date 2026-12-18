@@ -53,6 +53,8 @@ pub enum ConnectionState {
         player: PlayerId,
         /// The server's simulation rate.
         steps_per_second: u16,
+        /// The name of the scene the server simulates.
+        scene: String,
     },
     /// Never established.
     Failed(ConnectionFailure),
@@ -253,11 +255,13 @@ impl ClientConnection {
                 token,
                 player,
                 steps_per_second,
+                scene,
             } if is_connecting && self.handshake == (Handshake::Proving { token }) => {
                 self.session = Some((token, Channel::new(now)));
                 self.state = ConnectionState::Connected {
                     player,
                     steps_per_second,
+                    scene,
                 };
             }
             Packet::Refused {
@@ -295,6 +299,7 @@ mod tests {
     const STEP: Duration = Duration::from_millis(16);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
     const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
+    const SCENE: &str = "somewhere";
 
     fn connection_settings() -> ConnectionSettings {
         ConnectionSettings {
@@ -326,6 +331,7 @@ mod tests {
                         silence_timeout: SILENCE_TIMEOUT,
                         steps_per_second: 60,
                         version: Version::current(),
+                        scene: SCENE.to_owned(),
                     },
                 ),
                 network,
@@ -395,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_is_admitted_and_told_its_number_and_the_step_rate() {
+    fn a_client_is_admitted_and_told_its_number_the_step_rate_and_the_scene() {
         let mut bench = Bench::with_places(4);
         let mut client = bench.client();
         assert_eq!(*client.state(), ConnectionState::Connecting);
@@ -404,7 +410,8 @@ mod tests {
             *client.state(),
             ConnectionState::Connected {
                 player: PlayerId(0),
-                steps_per_second: 60
+                steps_per_second: 60,
+                scene: SCENE.to_owned(),
             }
         );
         assert!(matches!(

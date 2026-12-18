@@ -2,6 +2,12 @@
 // the one the client runs inside itself to play alone.
 // Durations are in seconds.
 (
+    // The sample scene the server simulates; its clients load the same one.
+    // "test_ground": the grey room, the firing lane and the movement course.
+    // "district": an avenue, streets, buildings and thousands of objects.
+    // The client's --scene argument replaces it for the server the client
+    // runs inside itself.
+    scene: "test_ground",
     // UDP port the dedicated server listens on. The server inside a client
     // opens no port.
     port: 27015,

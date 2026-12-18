@@ -9,6 +9,7 @@
 mod common;
 mod compensation;
 mod connections;
+mod district;
 mod integrity;
 mod movement;
 mod shooting;

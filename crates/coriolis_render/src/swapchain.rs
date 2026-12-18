@@ -6,6 +6,7 @@ use ash::vk;
 
 use crate::error::RenderError;
 use crate::gpu::{DEPTH_FORMAT, Gpu};
+use crate::renderer::Pacing;
 use crate::texture::{GpuImage, ImageDescription};
 
 /// Colour formats the renderer prefers to present in, best first. Both store
@@ -48,13 +49,19 @@ impl Swapchain {
     pub(crate) fn new(
         gpu: &Arc<Gpu>,
         requested_extent: vk::Extent2D,
+        pacing: Pacing,
         previous: Option<&Self>,
     ) -> Result<Option<Self>, RenderError> {
         let (surface_loader, surface) = gpu.surface();
         // SAFETY: the surface and the physical device belong to the same
         // live instance.
-        let capabilities = unsafe {
-            surface_loader.get_physical_device_surface_capabilities(gpu.physical_device, surface)?
+        let (capabilities, present_modes) = unsafe {
+            (
+                surface_loader
+                    .get_physical_device_surface_capabilities(gpu.physical_device, surface)?,
+                surface_loader
+                    .get_physical_device_surface_present_modes(gpu.physical_device, surface)?,
+            )
         };
         let extent = choose_extent(&capabilities, requested_extent);
         if extent.width == 0 || extent.height == 0 {
@@ -85,7 +92,7 @@ impl Swapchain {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(capabilities.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(choose_present_mode(&present_modes, pacing))
             .clipped(true)
             .old_swapchain(previous.map_or(vk::SwapchainKHR::null(), |previous| previous.handle));
         // SAFETY: the surface is alive, supports presentation from the chosen
@@ -227,6 +234,20 @@ fn choose_format(available: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormat
 
 /// Asks for a little more than the minimum number of images, within the
 /// surface's limit; a limit of zero means there is none.
+/// How images reach the window: in step with the display, which every
+/// surface offers, or as soon as they are drawn when the surface can.
+fn choose_present_mode(available: &[vk::PresentModeKHR], pacing: Pacing) -> vk::PresentModeKHR {
+    let preferred: &[vk::PresentModeKHR] = match pacing {
+        Pacing::Display => &[],
+        Pacing::Unpaced => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
+    };
+    preferred
+        .iter()
+        .copied()
+        .find(|mode| available.contains(mode))
+        .unwrap_or(vk::PresentModeKHR::FIFO)
+}
+
 fn choose_image_count(capabilities: &vk::SurfaceCapabilitiesKHR) -> u32 {
     let wanted = capabilities.min_image_count + EXTRA_IMAGE_COUNT;
     if capabilities.max_image_count == 0 {
@@ -300,6 +321,25 @@ mod tests {
         assert_eq!(chosen.format, vk::Format::R8G8B8A8_UNORM);
         assert!(!is_srgb(chosen.format));
         assert!(choose_format(&[]).is_none());
+    }
+
+    #[test]
+    fn frames_wait_for_the_display_unless_asked_not_to_and_the_surface_can() {
+        use vk::PresentModeKHR as Mode;
+        let every = [Mode::FIFO, Mode::MAILBOX, Mode::IMMEDIATE];
+        assert_eq!(choose_present_mode(&every, Pacing::Display), Mode::FIFO);
+        assert_eq!(
+            choose_present_mode(&every, Pacing::Unpaced),
+            Mode::IMMEDIATE
+        );
+        assert_eq!(
+            choose_present_mode(&[Mode::FIFO, Mode::MAILBOX], Pacing::Unpaced),
+            Mode::MAILBOX
+        );
+        assert_eq!(
+            choose_present_mode(&[Mode::FIFO], Pacing::Unpaced),
+            Mode::FIFO
+        );
     }
 
     #[test]

@@ -64,15 +64,16 @@ mod tests {
     use super::*;
 
     const SERVER: &str = "192.168.1.20:27015";
-    const CONNECTED: ConnectionState = ConnectionState::Connected {
-        player: PlayerId(0),
-        steps_per_second: 60,
-    };
 
     #[test]
     fn nothing_is_said_once_the_players_are_known() {
-        assert_eq!(notice(&CONNECTED, SERVER, true), None);
-        assert!(!notice(&CONNECTED, SERVER, false).unwrap().is_failure);
+        let connected = ConnectionState::Connected {
+            player: PlayerId(0),
+            steps_per_second: 60,
+            scene: "test_ground".to_owned(),
+        };
+        assert_eq!(notice(&connected, SERVER, true), None);
+        assert!(!notice(&connected, SERVER, false).unwrap().is_failure);
     }
 
     #[test]

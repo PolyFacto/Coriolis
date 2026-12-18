@@ -2,12 +2,15 @@
 //!
 //! Started with `--connect <address>:<port>` it joins a dedicated server.
 //! Started without argument it plays alone, on a server it runs inside
-//! itself.
+//! itself; `--scene <name>` chooses the scene of that server. Started with
+//! `--replay <file>` it replays a recorded camera flight, writes the report
+//! of what drawing it took and closes.
 
 mod app;
 mod arguments;
 mod debug_draw;
 mod debug_panel;
+mod flight;
 mod free_camera;
 mod game;
 mod hud;
@@ -20,6 +23,7 @@ mod predicted;
 #[cfg(test)]
 mod raid_tests;
 mod remote;
+mod report;
 mod scene;
 mod settings;
 mod shots;
@@ -29,6 +33,10 @@ use std::process::ExitCode;
 
 use coriolis_core::{ENGINE_BUILD, ProgramRole, logging};
 
+use crate::app::Purpose;
+use crate::arguments::Launch;
+use crate::flight::Flight;
+
 fn main() -> ExitCode {
     if let Err(error) = logging::init_console_logging() {
         eprintln!("{error}");
@@ -36,14 +44,21 @@ fn main() -> ExitCode {
     }
     tracing::info!("{}", ENGINE_BUILD.startup_banner(ProgramRole::Client));
 
-    let server = match arguments::server_choice(std::env::args().skip(1)) {
-        Ok(server) => server,
+    let purpose = match arguments::launch(std::env::args().skip(1)) {
+        Ok(Launch::Play(server)) => Purpose::Play(server),
+        Ok(Launch::Replay(path)) => match Flight::load(&path) {
+            Ok(flight) => Purpose::Replay { path, flight },
+            Err(error) => {
+                tracing::error!("{error}");
+                return ExitCode::FAILURE;
+            }
+        },
         Err(error) => {
             tracing::error!("{error}\n{}", arguments::USAGE);
             return ExitCode::FAILURE;
         }
     };
-    match app::run(server) {
+    match app::run(purpose) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error}");

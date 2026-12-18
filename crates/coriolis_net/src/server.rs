@@ -32,6 +32,9 @@ pub struct EndpointSettings {
     pub steps_per_second: u16,
     /// The version clients must have.
     pub version: Version,
+    /// The name of the scene, told to the clients: at most
+    /// [`crate::MAX_SCENE_NAME_LENGTH`] bytes.
+    pub scene: String,
 }
 
 /// Why a client is no longer connected.
@@ -345,6 +348,7 @@ impl ServerEndpoint {
             token: client.token,
             player: client.player,
             steps_per_second: self.settings.steps_per_second,
+            scene: self.settings.scene.clone(),
         }
     }
 

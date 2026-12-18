@@ -257,8 +257,9 @@ pub(crate) struct Game {
     sender: IntentSender,
     /// Drives the bad-connection simulator the connection goes through.
     simulator: SimulatorControl,
-    /// What the local character collides with: the server's scenery.
-    scenery: Box<dyn CollisionWorld>,
+    /// What the local character collides with: the server's scenery, once
+    /// the server named its scene and that scene was loaded.
+    scenery: Option<Box<dyn CollisionWorld>>,
     tuning: Option<ServerTuning>,
     shooting: Option<ServerShooting>,
     /// Revision of the latest values of each set that could not be read.
@@ -290,13 +291,12 @@ pub(crate) struct Game {
 impl Game {
     /// Starts connecting to `server` through `transport`, which is wrapped
     /// in a bad-connection simulator, switched off, whose randomness comes
-    /// from `simulator_seed`. `scenery` is what the server's characters
-    /// collide with.
+    /// from `simulator_seed`. Nothing is known of the character before
+    /// [`Self::set_scenery`] gave what the server's characters collide with.
     pub(crate) fn connect(
         transport: Box<dyn Transport>,
         server: PeerAddress,
         settings: ConnectionSettings,
-        scenery: Box<dyn CollisionWorld>,
         simulator_seed: u64,
         now: Instant,
     ) -> Result<Self, RandomnessError> {
@@ -305,7 +305,7 @@ impl Game {
             connection: ClientConnection::connect(Box::new(transport), server, settings, now)?,
             sender: IntentSender::new(),
             simulator,
-            scenery,
+            scenery: None,
             tuning: None,
             shooting: None,
             unreadable_tuning: [None; TuningRecord::ALL.len()],
@@ -335,11 +335,27 @@ impl Game {
         let ConnectionState::Connected {
             player,
             steps_per_second,
-        } = *self.connection.state()
+            ..
+        } = self.connection.state()
         else {
             return None;
         };
-        Some((player, NonZeroU32::new(u32::from(steps_per_second))?))
+        Some((*player, NonZeroU32::new(u32::from(*steps_per_second))?))
+    }
+
+    /// The name of the scene the server simulates, once connected.
+    pub(crate) fn scene_name(&self) -> Option<&str> {
+        match self.connection.state() {
+            ConnectionState::Connected { scene, .. } => Some(scene),
+            _ => None,
+        }
+    }
+
+    /// Gives what the server's characters collide with: the scene the
+    /// server named, loaded. What the server said of the character before
+    /// is not kept; it says it again at every step.
+    pub(crate) fn set_scenery(&mut self, scenery: Box<dyn CollisionWorld>) {
+        self.scenery = Some(scenery);
     }
 
     /// What is known of the link to the server.
@@ -497,11 +513,11 @@ impl Game {
     ) -> FrameAdvance {
         self.simulator.set_time(now);
         self.receive(settings, now);
-        if let Some(shooting) = &self.shooting {
+        if let (Some(shooting), Some(scenery)) = (&self.shooting, &self.scenery) {
             let displayed = self.raid.as_ref().and_then(|raid| raid.playback.position());
             self.shots.advance(
                 shooting.values.tuning(),
-                self.scenery.as_ref(),
+                scenery.as_ref(),
                 &settings.shooting,
                 displayed,
                 now,
@@ -571,14 +587,14 @@ impl Game {
         self.connection.send(message, now);
         self.pacer.note_sent(number, self.pace);
 
-        if let (Some(raid), Some(tuning), Some(shooting)) =
-            (&mut self.raid, &self.tuning, &self.shooting)
+        if let (Some(raid), Some(tuning), Some(shooting), Some(scenery)) =
+            (&mut self.raid, &self.tuning, &self.shooting, &self.scenery)
         {
             raid.gather_obstacles(&mut self.obstacles, &tuning.values, seconds, settings, now);
             let context = StepContext {
                 tuning: &tuning.values,
                 weapon: &shooting.values.tuning().weapon,
-                scenery: self.scenery.as_ref(),
+                scenery: scenery.as_ref(),
                 others: &self.obstacles,
                 seconds,
             };
@@ -610,7 +626,7 @@ impl Game {
                     view: intent.view,
                     weapon: raid.own.weapon(),
                     shooting: &shooting.values,
-                    scenery: self.scenery.as_ref(),
+                    scenery: scenery.as_ref(),
                     others: &self.body_owners,
                     body: &body,
                     seconds,
@@ -751,10 +767,14 @@ impl Game {
 
     fn receive_snapshot(&mut self, snapshot: &Snapshot, settings: &ClientSettings, now: Instant) {
         // Without the movement values nothing says how tall a character is,
-        // and without the shooting values nothing says how its weapon fires.
-        let (Some(tuning), Some(shooting), Some((own_id, _))) =
-            (&self.tuning, &self.shooting, self.admission())
-        else {
+        // without the shooting values nothing says how its weapon fires, and
+        // without the scenery nothing says what stops it.
+        let (Some(tuning), Some(shooting), Some(scenery), Some((own_id, _))) = (
+            &self.tuning,
+            &self.shooting,
+            &self.scenery,
+            self.admission(),
+        ) else {
             return;
         };
         let weapon = &shooting.values.tuning().weapon;
@@ -772,7 +792,7 @@ impl Game {
             let context = StepContext {
                 tuning: &tuning.values,
                 weapon,
-                scenery: self.scenery.as_ref(),
+                scenery: scenery.as_ref(),
                 others: &[],
                 seconds,
             };
@@ -833,7 +853,7 @@ impl Game {
             let context = StepContext {
                 tuning: &tuning.values,
                 weapon,
-                scenery: self.scenery.as_ref(),
+                scenery: scenery.as_ref(),
                 others: &self.obstacles,
                 seconds,
             };

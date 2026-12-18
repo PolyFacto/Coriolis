@@ -18,6 +18,7 @@ The project is at its very beginning: a dedicated server simulates first-person 
 - `docs/decisions.md`: log of structural decisions and their reasons.
 - `docs/roadmap.md`: build order and status.
 - `docs/domains/`: requirements and decisions for each engine domain.
+- `docs/reports/`: reference flight reports of the renderer, one per rendering step.
 
 ## Building
 
@@ -27,11 +28,15 @@ Building needs the Rust toolchain named in `rust-toolchain.toml` and the `slangc
 cargo run --release -p coriolis_client
 cargo run --release -p coriolis_server
 cargo run --release -p coriolis_client -- --connect 127.0.0.1:27015
+cargo run --release -p coriolis_client -- --scene district
+cargo run --release -p coriolis_client -- --replay data/flights/district.ron
 cargo test --workspace
 cargo bench --workspace
 ```
 
 The client alone plays on a server it runs inside itself. To play together, start the dedicated server, then one client per player with `--connect` and the server's address; the port is in `data/server.ron`. Such a server is neither encrypted nor authenticated: keep it on one PC or a local network.
+
+There are two sample scenes, `test_ground` and `district`. A server simulates the one named by `scene` in `data/server.ron` and its clients load the same; `--scene` chooses it for a client that plays alone. `--replay` flies the camera along a recorded flight, writes what drawing it took to `reports/` and closes; F5 records what is seen as a flight, on foot or from the free camera (F1), and F5 again writes it.
 
 Run the programs from the root of the repository: they read their files from `data/` there, and fall back on the values they were built with when they cannot.
 

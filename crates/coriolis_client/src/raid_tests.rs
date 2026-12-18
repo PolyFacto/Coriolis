@@ -9,7 +9,7 @@ use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_net::{LinkConditions, MemoryNetwork, PeerAddress, PlayerId};
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_samples::{TargetTrack, TestGround};
+use coriolis_samples::{SampleScene, TargetTrack, TestGround};
 use coriolis_server::{
     BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_TEST_GROUND, Scene, Server, ServerConfig,
     ServerSettings, TestGroundRules,
@@ -252,7 +252,13 @@ impl World {
                     data_file("shooting", BUILT_IN_SHOOTING),
                     parse_record(BUILT_IN_SHOOTING).unwrap(),
                 ),
-                scene: Scene::new(ground.solids(), starts, ground.fall_limit()).unwrap(),
+                scene: Scene::new(
+                    SampleScene::TestGround.name(),
+                    ground.solids(),
+                    starts,
+                    ground.fall_limit(),
+                )
+                .unwrap(),
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,
                 rules: Box::new(rules),
                 random_seed: RANDOM_SEED,
@@ -273,15 +279,21 @@ impl World {
     }
 
     /// A game that starts connecting, through a simulator in the given
-    /// state.
+    /// state, and that already loaded the test ground.
     pub(crate) fn client(&mut self, conditions: Option<LinkConditions>) -> Client {
+        let mut client = self.client_without_scenery(conditions);
+        client.game.set_scenery(test_ground_scenery());
+        client
+    }
+
+    /// A game that starts connecting, through a simulator in the given
+    /// state, and that loaded no scene yet.
+    pub(crate) fn client_without_scenery(&mut self, conditions: Option<LinkConditions>) -> Client {
         self.clients += 1;
-        let ground = TestGround::generate();
         let game = Game::connect(
             Box::new(self.network.endpoint()),
             self.address,
             self.settings.network.connection(),
-            Box::new(StaticCollisionWorld::new(ground.solids()).unwrap()),
             self.clients,
             self.now,
         )
@@ -325,6 +337,11 @@ impl World {
             self.frame(&mut [&mut *client]);
         }
     }
+}
+
+/// What characters collide with on the test ground.
+fn test_ground_scenery() -> Box<StaticCollisionWorld> {
+    Box::new(StaticCollisionWorld::new(TestGround::generate().solids()).unwrap())
 }
 
 /// Farthest a character may be drawn from one frame to the next without it
@@ -927,6 +944,27 @@ mod connecting {
             },
             confirmed
         );
+    }
+
+    #[test]
+    fn a_game_has_no_character_before_it_loaded_the_scene_the_server_named() {
+        let mut world = World::new("scene", vec![start_at(OPEN_GROUND_X, 0.0, NORTH)]);
+        let mut client = world.client_without_scenery(None);
+        assert_eq!(client.game.scene_name(), None);
+        client.walk(1.0, false);
+        world.run(&mut [&mut client], 1.0);
+        assert_eq!(
+            client.game.scene_name(),
+            Some(SampleScene::TestGround.name())
+        );
+        assert!(client.game.tuning().is_some());
+        assert!(client.game.own().is_none());
+
+        client.game.set_scenery(test_ground_scenery());
+        world.run(&mut [&mut client], 3.0);
+        // The character then walks as if the scene had always been there.
+        assert!(client.state().position.y > 5.0);
+        assert!(client.corrections(world.now) <= 1);
     }
 
     #[test]

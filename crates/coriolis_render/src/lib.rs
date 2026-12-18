@@ -20,7 +20,8 @@ mod swapchain;
 mod texture;
 
 pub use error::RenderError;
+pub use gpu::DeviceInfo;
 pub use renderer::{
-    Camera, DebugOverlay, DrawItem, Frame, Lighting, Line, MeshHandle, Renderer, SurfaceSize,
-    TextureHandle,
+    Camera, DebugOverlay, DrawItem, Frame, FrameFigures, Lighting, Line, MeshHandle, Pacing,
+    Renderer, SurfaceSize, TextureHandle,
 };

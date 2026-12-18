@@ -1,4 +1,9 @@
 /target/
 
+# Flights recorded with the client's key and reports of everyday replays. A
+# flight is kept by renaming it, a report by copying it under docs/reports/.
+/data/flights/*_recorded.ron
+/reports/
+
 # Game design material is private and must never be published with the engine.
 /design/

@@ -11,6 +11,7 @@ use std::time::Duration;
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
 use coriolis_net::{Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats};
+use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
 use crate::app::ViewMode;
@@ -146,6 +147,10 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) camera_position: Vec3,
     /// Size of the drawn image, in pixels.
     pub(crate) resolution: (u32, u32),
+    /// The scene the server simulates, once it is loaded.
+    pub(crate) scene: Option<SampleScene>,
+    /// The flight being recorded, or what became of the latest one.
+    pub(crate) flight: Option<String>,
     /// What the keys and the mouse drive.
     pub(crate) view_mode: ViewMode,
     /// The connection to the server.
@@ -446,11 +451,17 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
                 "Resolution: {} x {}",
                 info.resolution.0, info.resolution.1
             ));
+            if let Some(scene) = info.scene {
+                ui.label(format!("Scene: {scene}"));
+            }
             let position = info.camera_position;
             ui.label(format!(
                 "Camera: X {:.1} m, Y {:.1} m, Z {:.1} m",
                 position.x, position.y, position.z
             ));
+            if let Some(flight) = &info.flight {
+                ui.label(flight);
+            }
             ui.separator();
             show_connection(ui, &info.connection);
             show_netcode(ui, &info.netcode);
@@ -471,6 +482,7 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             ui.label("F3: bad-connection simulator on / off");
             ui.label("F4: ghosts of what the server last said (own one: free camera),");
             ui.label("    and what it judged of your rounds: their path, the targets hit");
+            ui.label("F5: record what is seen as a flight, on foot or flying; F5 again writes it");
             ui.label("W A S D (Z Q S D on AZERTY): move");
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");

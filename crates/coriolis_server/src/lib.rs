@@ -14,6 +14,9 @@
 //! says who was hit; what a hit means belongs to the game, which plugs its
 //! [`Rules`] in. The rules of the engine's test ground are an example.
 //!
+//! A server simulates one scene and tells its name to each client it
+//! admits, so that every client collides against the same place.
+//!
 //! Step 3a limit, accepted by the owner: every client receives every
 //! player, instead of only those it can perceive. The filtering rules do
 //! not exist yet; see `docs/domains/networking.md`.
@@ -35,7 +38,7 @@ pub use settings::{
     BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BuiltInDataError, MOVEMENT_FILE,
     SETTINGS_FILE, SHOOTING_FILE, ServerSettings, read_data_file, watch_data_file,
 };
-pub use start::{StartError, start_on_test_ground};
+pub use start::{StartError, sample_scene, start_on_sample_scene};
 pub use test_ground::{
     BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundNotice, TestGroundRules, TestGroundStatus,
     TestGroundTuning,

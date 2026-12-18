@@ -367,11 +367,12 @@ impl TestGround {
     ///
     /// Fails when the blocks need more vertices than a mesh can index.
     pub fn mesh_of(&self, kind: BlockKind) -> Result<Mesh, MeshTooLarge> {
-        let mut mesh = Mesh::default();
-        for block in self.blocks.iter().filter(|block| block.kind == kind) {
-            mesh.push_solid(block.solid)?;
-        }
-        Ok(mesh)
+        Mesh::from_solids(
+            self.blocks
+                .iter()
+                .filter(|block| block.kind == kind)
+                .map(|block| block.solid),
+        )
     }
 
     fn add(&mut self, kind: BlockKind, a: Vec3, b: Vec3) {

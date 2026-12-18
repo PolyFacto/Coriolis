@@ -2,18 +2,20 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
-use coriolis_core::math::{Vec3, WORLD_UP};
+use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
 use coriolis_net::{LinkStats, PeerAddress, RandomnessError, Transport, UdpTransport};
-use coriolis_physics::{PhysicsError, StaticCollisionWorld};
+use coriolis_physics::PhysicsError;
 use coriolis_render::{
-    Camera, DebugOverlay, DrawItem, Frame, Line, RenderError, Renderer, SurfaceSize,
+    Camera, DebugOverlay, DrawItem, Frame, Line, Pacing, RenderError, Renderer, SurfaceSize,
+    TextureHandle,
 };
-use coriolis_samples::TestGround;
+use coriolis_samples::SampleScene;
 use coriolis_server::{MOVEMENT_FILE, SHOOTING_FILE, TestGroundNotice, TestGroundStatus};
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::collision::Capsule;
@@ -31,6 +33,7 @@ use crate::debug_draw::capsule_lines;
 use crate::debug_panel::{
     self, ConnectionInfo, DataFile, FrameStats, NetcodeInfo, PanelInfo, ServerValues, ShootingInfo,
 };
+use crate::flight::{Flight, FlightRecorder, FlightSample, Replay, ReplayStep};
 use crate::free_camera::FreeCamera;
 use crate::game::Game;
 use crate::hud::{self, Hud};
@@ -39,6 +42,7 @@ use crate::internal_server::{DataStatus, InternalServer, InternalServerError};
 use crate::look::{LeftPress, LookControl};
 use crate::notice;
 use crate::predicted::Predicted;
+use crate::report::{self, Figures, Setting};
 use crate::scene::{self, DrawnPlayer, LIGHTING, PlayerMeshes};
 use crate::settings::{BUILT_IN_SETTINGS, ClientSettings, SETTINGS_FILE};
 
@@ -47,6 +51,10 @@ const WINDOW_TITLE: &str = "Coriolis";
 
 /// Size of the window when it opens, in desktop units.
 const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
+
+/// Size of the drawn image while a flight is replayed, in pixels: the same
+/// on every screen, so that reports compare.
+const REPLAY_RESOLUTION: PhysicalSize<u32> = PhysicalSize::new(1920, 1080);
 
 /// Vertical field of view of the camera, in radians.
 const VERTICAL_FOV: f32 = 60.0_f32.to_radians();
@@ -111,12 +119,18 @@ pub(crate) enum ClientError {
     /// Drawing failed.
     #[error("rendering failed: {0}")]
     Render(#[from] RenderError),
-    /// The test ground could not be turned into meshes.
-    #[error("the test ground could not be built: {0}")]
+    /// The scene could not be turned into meshes.
+    #[error("the scene could not be built: {0}")]
     Mesh(#[from] MeshTooLarge),
-    /// The test ground could not be turned into collision volumes.
-    #[error("the collisions of the test ground could not be built: {0}")]
+    /// The scene could not be turned into collision volumes.
+    #[error("the collisions of the scene could not be built: {0}")]
     Scenery(#[from] PhysicsError),
+    /// The server simulates a scene this client does not have.
+    #[error("the server simulates {0}, a scene this client does not have")]
+    UnknownScene(String),
+    /// The report of a replayed flight could not be written.
+    #[error("the report of the flight could not be written under reports/: {0}")]
+    Report(#[source] io::Error),
     /// The copy of a data file built into the client is unusable.
     #[error("the built-in copy of {file} is unusable: {error}")]
     BuiltInData {
@@ -156,8 +170,8 @@ impl ServerLink {
     /// dedicated one.
     fn open(choice: ServerChoice) -> Result<Self, ClientError> {
         match choice {
-            ServerChoice::Internal => {
-                let link = InternalServer::start()?;
+            ServerChoice::Internal(scene) => {
+                let link = InternalServer::start(scene)?;
                 Ok(Self {
                     name: INTERNAL_SERVER_NAME.to_owned(),
                     transport: Box::new(link.transport),
@@ -179,12 +193,32 @@ impl ServerLink {
     }
 }
 
-/// Opens the client window and runs until the user closes it.
-pub(crate) fn run(server: ServerChoice) -> Result<(), ClientError> {
+/// What the client was started for.
+pub(crate) enum Purpose {
+    /// Playing on a server.
+    Play(ServerChoice),
+    /// Replaying a flight, writing its report and closing.
+    Replay {
+        /// The file the flight was read from.
+        path: PathBuf,
+        /// The flight.
+        flight: Flight,
+    },
+}
+
+/// A flight being replayed and the file it was read from.
+struct ReplayRun {
+    path: PathBuf,
+    replay: Replay,
+}
+
+/// Opens the client window and runs until the user closes it, or until the
+/// flight to replay is over.
+pub(crate) fn run(purpose: Purpose) -> Result<(), ClientError> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
-        server,
+        purpose: Some(purpose),
         session: None,
         failure: None,
     };
@@ -195,8 +229,8 @@ pub(crate) fn run(server: ServerChoice) -> Result<(), ClientError> {
 /// The client between the moment the window system starts and the moment
 /// it stops.
 struct App {
-    /// The server to play on.
-    server: ServerChoice,
+    /// What the client was started for, until the session takes it.
+    purpose: Option<Purpose>,
     /// The running session, once the window exists.
     session: Option<Session>,
     /// What made the client stop, if it was not the user.
@@ -213,10 +247,10 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.session.is_some() {
+        let Some(purpose) = self.purpose.take() else {
             return;
-        }
-        match Session::new(event_loop, self.server) {
+        };
+        match Session::new(event_loop, purpose) {
             Ok(session) => self.session = Some(session),
             Err(error) => self.fail(event_loop, error),
         }
@@ -270,11 +304,21 @@ enum Flow {
 struct Session {
     renderer: Renderer,
     overlay_input: egui_winit::State,
-    /// What is drawn: the test ground first, then the other players.
+    /// What is drawn: the scene first, then the other players.
     items: Vec<DrawItem>,
-    /// Number of items that draw the test ground.
-    ground_item_count: usize,
+    /// Number of items that draw the scene.
+    scene_item_count: usize,
+    /// The scene the server simulates, once it named it and it is loaded.
+    scene: Option<SampleScene>,
+    /// The prototype grid, which the scene wears.
+    grid: TextureHandle,
     player_meshes: PlayerMeshes,
+    /// The flight to replay, when the client was started for that.
+    replay: Option<ReplayRun>,
+    /// The flight being recorded, between two presses of its key.
+    recorder: Option<FlightRecorder>,
+    /// What became of the latest recording.
+    flight_note: Option<String>,
     settings: WatchedRecord<ClientSettings>,
     game: Game,
     /// How the server is named to the user.
@@ -308,15 +352,34 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn new(event_loop: &ActiveEventLoop, server: ServerChoice) -> Result<Self, ClientError> {
-        let attributes = Window::default_attributes()
-            .with_title(WINDOW_TITLE)
-            .with_inner_size(INITIAL_WINDOW_SIZE);
+    fn new(event_loop: &ActiveEventLoop, purpose: Purpose) -> Result<Self, ClientError> {
+        // A flight is replayed alone, on the scene it was recorded on.
+        let (server, replay) = match purpose {
+            Purpose::Play(server) => (server, None),
+            Purpose::Replay { path, flight } => (
+                ServerChoice::Internal(Some(flight.scene())),
+                Some(ReplayRun {
+                    path,
+                    replay: Replay::new(flight),
+                }),
+            ),
+        };
+        let attributes = Window::default_attributes().with_title(WINDOW_TITLE);
+        let attributes = if replay.is_some() {
+            attributes
+                .with_inner_size(REPLAY_RESOLUTION)
+                .with_resizable(false)
+        } else {
+            attributes.with_inner_size(INITIAL_WINDOW_SIZE)
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
 
         let mut renderer = Renderer::new(Arc::clone(&window), surface_size(window.inner_size()))?;
-        let ground = TestGround::generate();
-        let uploaded = scene::upload(&mut renderer, &ground)?;
+        if replay.is_some() {
+            renderer.set_pacing(Pacing::Unpaced);
+        }
+        let grid = scene::upload_grid(&mut renderer)?;
+        let player_meshes = scene::upload_players(&mut renderer, grid)?;
         let settings: WatchedRecord<ClientSettings> =
             watch_with_built_in(SETTINGS_FILE, BUILT_IN_SETTINGS).map_err(|error| {
                 ClientError::BuiltInData {
@@ -329,15 +392,10 @@ impl Session {
             link.transport,
             link.address,
             settings.value().network.connection(),
-            Box::new(StaticCollisionWorld::new(ground.solids())?),
             SIMULATOR_SEED,
             Instant::now(),
         )?;
-        let waiting_eye = ground
-            .start_points()
-            .first()
-            .map_or(Vec3::ZERO, |start| start.position)
-            + WORLD_UP * WAITING_EYE_HEIGHT;
+        let waiting_eye = WORLD_UP * WAITING_EYE_HEIGHT;
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -356,9 +414,14 @@ impl Session {
         Ok(Self {
             renderer,
             overlay_input,
-            ground_item_count: uploaded.ground.len(),
-            items: uploaded.ground,
-            player_meshes: uploaded.players,
+            items: Vec::new(),
+            scene_item_count: 0,
+            scene: None,
+            grid,
+            player_meshes,
+            replay,
+            recorder: None,
+            flight_note: None,
             settings,
             camera: FreeCamera::new(waiting_eye, game.view()),
             game,
@@ -379,7 +442,8 @@ impl Session {
 
     fn handle_window_event(&mut self, event: &WindowEvent) -> Result<Flow, ClientError> {
         let flow = self.apply_window_event(event)?;
-        self.set_looking(self.look.is_looking(self.view_mode));
+        // Nobody looks around during a replay: the cursor stays free.
+        self.set_looking(self.replay.is_none() && self.look.is_looking(self.view_mode));
         Ok(flow)
     }
 
@@ -400,7 +464,7 @@ impl Session {
         match event {
             WindowEvent::CloseRequested => return Ok(Flow::Quit),
             WindowEvent::Resized(size) => self.renderer.resize(surface_size(*size)),
-            WindowEvent::RedrawRequested => self.draw_frame()?,
+            WindowEvent::RedrawRequested => return self.draw_frame(),
             WindowEvent::Focused(false) => {
                 self.input.release_all();
                 self.look.focus_lost();
@@ -408,7 +472,13 @@ impl Session {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let is_pressed = event.state == ElementState::Pressed;
-                    if is_pressed && !event.repeat && !is_on_overlay {
+                    if self.replay.is_some() {
+                        // A replay takes no key but the one that gives it up.
+                        if is_pressed && key == KeyCode::Escape {
+                            tracing::warn!("the replay was given up: no report is written");
+                            return Ok(Flow::Quit);
+                        }
+                    } else if is_pressed && !event.repeat && !is_on_overlay {
                         match key {
                             KeyCode::Escape => {
                                 self.look.toggle_capture(self.view_mode);
@@ -418,12 +488,13 @@ impl Session {
                             KeyCode::F2 => self.game.request_return_to_start(),
                             KeyCode::F3 => self.toggle_simulator(),
                             KeyCode::F4 => self.shows_ghosts = !self.shows_ghosts,
+                            KeyCode::F5 => self.toggle_flight_recording(),
                             _ => {}
                         }
                     }
                     // Releases always go through, so a key cannot stay held
                     // because the overlay took the keyboard meanwhile.
-                    if !(is_pressed && is_on_overlay) {
+                    if self.replay.is_none() && !(is_pressed && is_on_overlay) {
                         self.input.set_key(key, is_pressed);
                     }
                 }
@@ -487,6 +558,72 @@ impl Session {
         self.input.set_trigger(false);
     }
 
+    /// Starts recording what is seen, through the eyes of the character or
+    /// from the free camera, or stops and writes it. Switching between the
+    /// two meanwhile carries on with the same flight.
+    fn toggle_flight_recording(&mut self) {
+        if self.recorder.is_some() {
+            self.stop_flight_recording();
+            return;
+        }
+        self.flight_note = match self.scene {
+            Some(scene) => {
+                self.recorder = Some(FlightRecorder::new(scene));
+                None
+            }
+            None => Some("A flight is recorded once the scene is loaded".to_owned()),
+        };
+    }
+
+    /// Ends the recording under way, if any, and writes its flight.
+    fn stop_flight_recording(&mut self) {
+        let Some(recorder) = self.recorder.take() else {
+            return;
+        };
+        let note = match recorder.finish().map(|flight| flight.write()) {
+            Some(Ok(path)) => format!("Flight written to {}", path.display()),
+            Some(Err(error)) => error.to_string(),
+            None => "No flight written: nothing was recorded".to_owned(),
+        };
+        tracing::info!("{note}");
+        self.flight_note = Some(note);
+    }
+
+    /// What the panel says of flights: the recording under way, or what
+    /// became of the latest one.
+    fn flight_status(&self) -> Option<String> {
+        match &self.recorder {
+            Some(recorder) => Some(format!(
+                "Recording a flight: {} views. F5 writes it",
+                recorder.len()
+            )),
+            None => self.flight_note.clone(),
+        }
+    }
+
+    /// Loads the scene the server simulates, once the server named it:
+    /// what draws it, and what the character collides with in it.
+    fn load_scene_once_named(&mut self) -> Result<(), ClientError> {
+        if self.scene.is_some() {
+            return Ok(());
+        }
+        let Some(name) = self.game.scene_name() else {
+            return Ok(());
+        };
+        let scene = SampleScene::from_name(name)
+            .ok_or_else(|| ClientError::UnknownScene(name.to_owned()))?;
+        let loaded = scene::load(&mut self.renderer, scene, self.grid)?;
+        tracing::info!("{scene} loaded: {} objects to draw", loaded.items.len());
+        self.game.set_scenery(Box::new(loaded.scenery));
+        self.scene_item_count = loaded.items.len();
+        self.items = loaded.items;
+        self.waiting_eye = loaded.first_start + WORLD_UP * WAITING_EYE_HEIGHT;
+        self.camera_position = self.waiting_eye;
+        self.camera = FreeCamera::new(self.waiting_eye, self.game.view());
+        self.scene = Some(scene);
+        Ok(())
+    }
+
     /// Switches the bad-connection simulator on, with the values of the
     /// settings file, or off.
     fn toggle_simulator(&mut self) {
@@ -542,10 +679,10 @@ impl Session {
             })
     }
 
-    /// Lists what draws the other characters after what draws the test
-    /// ground: their hit zones, once the server said where these are.
+    /// Lists what draws the other characters after what draws the scene:
+    /// their hit zones, once the server said where these are.
     fn list_other_characters(&mut self, now: Instant) {
-        self.items.truncate(self.ground_item_count);
+        self.items.truncate(self.scene_item_count);
         let zones = self
             .game
             .shooting()
@@ -709,6 +846,8 @@ impl Session {
             steps_per_second: self.game.steps_per_second().get(),
             camera_position,
             resolution: (size.width, size.height),
+            scene: self.scene,
+            flight: self.flight_status(),
             view_mode: self.view_mode,
             connection: ConnectionInfo {
                 server: &self.server_name,
@@ -761,15 +900,66 @@ impl Session {
         }
     }
 
-    /// Talks to the server, then draws what it described.
-    fn draw_frame(&mut self) -> Result<(), ClientError> {
+    /// Draws one view of the flight being replayed: the scene alone, so
+    /// that nothing but the renderer is measured.
+    fn draw_replayed(&mut self, view: FlightSample) -> Result<(), ClientError> {
+        self.camera_position = view.position;
+        let figures =
+            self.renderer
+                .draw(frame_of(&self.items, view.position, view.view, &[], None))?;
+        let memory = self.renderer.memory_in_use()?;
+        if let Some(run) = &mut self.replay {
+            run.replay.note_drawn(figures, memory);
+        }
+        Ok(())
+    }
+
+    /// Writes the report of the flight that was replayed.
+    fn write_report(&self) -> Result<(), ClientError> {
+        let Some((run, figures)) = self
+            .replay
+            .as_ref()
+            .and_then(|run| Some((run, Figures::of(run.replay.measured())?)))
+        else {
+            return Ok(());
+        };
+        let setting = Setting {
+            flight: run.path.clone(),
+            scene: run.replay.flight().scene(),
+            device: self.renderer.device_info().clone(),
+            resolution: surface_size(self.window.inner_size()),
+        };
+        let path = report::write_report(&setting, &figures).map_err(ClientError::Report)?;
+        tracing::info!(
+            "report written to {}
+{}",
+            path.display(),
+            report::report_text(&setting, &figures)
+        );
+        Ok(())
+    }
+
+    /// Talks to the server, then draws what it described, or the next view
+    /// of the flight being replayed.
+    fn draw_frame(&mut self) -> Result<Flow, ClientError> {
         let now = Instant::now();
         let frame_time = now.duration_since(self.last_frame);
         self.last_frame = now;
         self.stats.record(frame_time);
 
         let advance = self.exchange_with_server(frame_time, now);
+        self.load_scene_once_named()?;
         self.list_other_characters(now);
+
+        // A replay starts once there is a scene to fly through.
+        if self.scene.is_some()
+            && let Some(run) = &mut self.replay
+        {
+            return match run.replay.advance(frame_time) {
+                ReplayStep::Draw(view) => self.draw_replayed(view).map(|()| Flow::Continue),
+                ReplayStep::Finished => self.write_report().map(|()| Flow::Quit),
+            };
+        }
 
         let link = self.game.link_stats(now);
         let drawn = self
@@ -785,6 +975,15 @@ impl Session {
                 self.camera.angles(),
             ),
         };
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record_frame(
+                advance.steps,
+                FlightSample {
+                    position: camera_position,
+                    view,
+                },
+            );
+        }
         let lines = self.debug_lines(drawn.map(|drawn| drawn.bottom));
         self.camera_position = camera_position;
         let hud = (self.view_mode == ViewMode::Character && drawn.is_some()).then(|| self.hud(now));
@@ -810,23 +1009,41 @@ impl Session {
         self.overlay_input
             .handle_platform_output(&self.window, overlay_output.platform_output);
 
-        self.renderer.draw(Frame {
-            camera: Camera {
-                position: camera_position,
-                forward: view.forward(),
-                vertical_fov: VERTICAL_FOV,
-            },
-            lighting: LIGHTING,
-            items: &self.items,
-            lines: &lines,
-            overlay: Some(DebugOverlay {
-                primitives: overlay_context
-                    .tessellate(overlay_output.shapes, overlay_output.pixels_per_point),
-                textures_delta: overlay_output.textures_delta,
-                pixels_per_point: overlay_output.pixels_per_point,
-            }),
-        })?;
-        Ok(())
+        let overlay = DebugOverlay {
+            primitives: overlay_context
+                .tessellate(overlay_output.shapes, overlay_output.pixels_per_point),
+            textures_delta: overlay_output.textures_delta,
+            pixels_per_point: overlay_output.pixels_per_point,
+        };
+        self.renderer.draw(frame_of(
+            &self.items,
+            camera_position,
+            view,
+            &lines,
+            Some(overlay),
+        ))?;
+        Ok(Flow::Continue)
+    }
+}
+
+/// A frame that shows `items` from `position` along `view`.
+fn frame_of<'a>(
+    items: &'a [DrawItem],
+    position: Vec3,
+    view: ViewAngles,
+    lines: &'a [Line],
+    overlay: Option<DebugOverlay>,
+) -> Frame<'a> {
+    Frame {
+        camera: Camera {
+            position,
+            forward: view.forward(),
+            vertical_fov: VERTICAL_FOV,
+        },
+        lighting: LIGHTING,
+        items,
+        lines,
+        overlay,
     }
 }
 

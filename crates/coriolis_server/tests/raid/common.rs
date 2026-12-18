@@ -14,10 +14,10 @@ use coriolis_net::{
     PlayerSnapshot, RaidEvent, SentIntent, ServerMessage, ServerMoment, Snapshot, TuningRecord,
     Version,
 };
-use coriolis_samples::{TargetTrack, TestGround};
+use coriolis_samples::{SampleScene, TargetTrack};
 use coriolis_server::{
     BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_TEST_GROUND, NoRules, Rules,
-    Scene, Server, ServerConfig, ServerSettings, TestGroundRules,
+    Scene, Server, ServerConfig, ServerSettings, TestGroundRules, sample_scene,
 };
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning, ShootingTuning};
@@ -68,9 +68,16 @@ pub(crate) fn walking(yaw_degrees: f32) -> MovementIntent {
 
 /// The test ground as a server simulates it.
 pub(crate) fn test_ground() -> Scene {
-    let ground = TestGround::generate();
-    Scene::new(ground.solids(), ground.start_points(), ground.fall_limit()).unwrap()
+    sample_scene(SampleScene::TestGround).unwrap().0
 }
+
+/// The district as a server simulates it.
+pub(crate) fn district() -> Scene {
+    sample_scene(SampleScene::District).unwrap().0
+}
+
+/// The name of the scenes the tests build by hand.
+pub(crate) const HAND_MADE_SCENE: &str = "hand_made";
 
 /// A square platform 4 m wide with a single start point in its middle, and
 /// nothing around: whoever walks off it falls out of the scene.
@@ -80,7 +87,7 @@ pub(crate) fn lone_platform() -> Scene {
         position: Vec3::ZERO,
         angles: ViewAngles::new(1.0, 0.0),
     };
-    Scene::new([Solid::Box(platform)], vec![start], -5.0).unwrap()
+    Scene::new(HAND_MADE_SCENE, [Solid::Box(platform)], vec![start], -5.0).unwrap()
 }
 
 /// The seed the shots of the tests are scattered with.

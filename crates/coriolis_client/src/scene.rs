@@ -1,11 +1,14 @@
-//! The test ground as the renderer sees it: meshes, textures and light.
+//! The sample scenes as the renderer sees them: meshes, textures and light.
 
 use std::f32::consts::PI;
 
-use coriolis_core::math::{Aabb, Mat4, Vec3, ViewAngles, WORLD_UP};
+use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
+use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{DrawItem, Lighting, MeshHandle, Renderer, TextureHandle};
-use coriolis_samples::{BlockKind, TestGround, prototype_grid_texture};
+use coriolis_samples::{
+    BlockKind, District, DistrictKind, ObjectModel, SampleScene, TestGround, prototype_grid_texture,
+};
 use coriolis_sim::HitZonesTuning;
 use coriolis_sim::collision::{Capsule, PlacedCapsule};
 use coriolis_sim::hit_zones::{HitZone, HitZones};
@@ -25,7 +28,8 @@ const AMBIENT_RADIANCE: Vec3 = Vec3::new(0.24, 0.27, 0.32);
 /// Colour of the sky, in linear colour.
 const SKY_COLOR: Vec3 = Vec3::new(0.35, 0.55, 0.85);
 
-/// The light of the test ground: a fixed sun and ambient light, no shadows.
+/// The light of the sample scenes: a fixed sun and ambient light, no
+/// shadows.
 pub(crate) const LIGHTING: Lighting = Lighting {
     direction_to_sun: DIRECTION_TO_SUN,
     sun_radiance: SUN_RADIANCE,
@@ -78,6 +82,38 @@ const VIEW_MARK_TINT: Vec3 = Vec3::new(0.3, 0.85, 1.0);
 /// metres: across, along the view and upwards.
 const VIEW_MARK_HALF_SIZE: Vec3 = Vec3::new(0.09, 0.14, 0.05);
 
+/// Tint of the roadway of the district, an asphalt grey.
+const ROAD_TINT: Vec3 = Vec3::new(0.34, 0.35, 0.38);
+
+/// Tint of the pavements and the yards, a pale concrete.
+const PAVEMENT_TINT: Vec3 = Vec3::new(0.66, 0.66, 0.62);
+
+/// Tint of the outer walls of the buildings, a warm plaster.
+const FACADE_TINT: Vec3 = Vec3::new(0.86, 0.74, 0.58);
+
+/// Tint of the walls inside the buildings: the prototype grid as it is.
+const PARTITION_TINT: Vec3 = Vec3::ONE;
+
+/// Tint of the floors and the roofs, a cool grey.
+const SLAB_TINT: Vec3 = Vec3::new(0.6, 0.64, 0.7);
+
+/// Tint of the street lamps, the bollards and the skips: painted metal,
+/// dark, green-grey and green.
+const LAMP_TINT: Vec3 = Vec3::new(0.25, 0.27, 0.3);
+const BOLLARD_TINT: Vec3 = Vec3::new(0.45, 0.5, 0.48);
+const SKIP_TINT: Vec3 = Vec3::new(0.2, 0.45, 0.3);
+
+/// Tint of the barrels, a signal blue.
+const BARREL_TINT: Vec3 = Vec3::new(0.2, 0.4, 0.75);
+
+/// Tint of the wooden furniture: benches, tables and chairs, then the
+/// darker cabinets and shelves.
+const WOOD_TINT: Vec3 = CRATE_TINT;
+const DARK_WOOD_TINT: Vec3 = Vec3::new(0.6, 0.42, 0.26);
+
+/// Tint of the beds, a faded red.
+const BED_TINT: Vec3 = Vec3::new(0.75, 0.4, 0.38);
+
 /// Radius and height of the round meshes as uploaded. Drawing scales them
 /// to the size of each character.
 const UNIT: f32 = 1.0;
@@ -89,6 +125,31 @@ struct Appearance {
     has_texture: bool,
     /// Linear colour multiplied with the texture.
     tint: Vec3,
+}
+
+/// How a kind of block of the district is tinted.
+fn district_tint(kind: DistrictKind) -> Vec3 {
+    match kind {
+        DistrictKind::Road => ROAD_TINT,
+        DistrictKind::Pavement => PAVEMENT_TINT,
+        DistrictKind::Facade => FACADE_TINT,
+        DistrictKind::Partition => PARTITION_TINT,
+        DistrictKind::Slab => SLAB_TINT,
+        DistrictKind::Stair => STAIR_TINT,
+    }
+}
+
+/// How a model of repeated object is tinted.
+fn model_tint(model: ObjectModel) -> Vec3 {
+    match model {
+        ObjectModel::StreetLamp => LAMP_TINT,
+        ObjectModel::Barrel => BARREL_TINT,
+        ObjectModel::Bollard => BOLLARD_TINT,
+        ObjectModel::Skip => SKIP_TINT,
+        ObjectModel::Bench | ObjectModel::Table | ObjectModel::Chair => WOOD_TINT,
+        ObjectModel::Bed => BED_TINT,
+        ObjectModel::Cabinet | ObjectModel::Shelf => DARK_WOOD_TINT,
+    }
 }
 
 fn appearance_of(kind: BlockKind) -> Appearance {
@@ -223,20 +284,61 @@ impl PlayerMeshes {
     }
 }
 
-/// What the renderer holds once the scene is uploaded.
-pub(crate) struct UploadedScene {
-    /// What draws the test ground.
-    pub(crate) ground: Vec<DrawItem>,
-    /// What draws the other players.
-    pub(crate) players: PlayerMeshes,
+/// A scene loaded for drawing and for prediction.
+pub(crate) struct LoadedScene {
+    /// What draws it.
+    pub(crate) items: Vec<DrawItem>,
+    /// What characters collide with in it.
+    pub(crate) scenery: StaticCollisionWorld,
+    /// Its first start point, where the scene is seen from while there is
+    /// no character to follow.
+    pub(crate) first_start: Vec3,
 }
 
-/// Uploads the test ground and the shapes of the players to the renderer.
-pub(crate) fn upload(
+/// Uploads the prototype grid, which every sample scene and the players
+/// wear.
+pub(crate) fn upload_grid(renderer: &mut Renderer) -> Result<TextureHandle, ClientError> {
+    Ok(renderer.upload_texture(&prototype_grid_texture())?)
+}
+
+/// Uploads the shapes of the players, textured with `grid`.
+pub(crate) fn upload_players(
     renderer: &mut Renderer,
-    ground: &TestGround,
-) -> Result<UploadedScene, ClientError> {
-    let grid = renderer.upload_texture(&prototype_grid_texture())?;
+    grid: TextureHandle,
+) -> Result<PlayerMeshes, ClientError> {
+    let (mut dome, mut tube, mut view_mark) = (Mesh::default(), Mesh::default(), Mesh::default());
+    dome.push_dome(UNIT)?;
+    tube.push_tube(UNIT, UNIT)?;
+    view_mark.push_box(Aabb::from_corners(
+        -VIEW_MARK_HALF_SIZE,
+        VIEW_MARK_HALF_SIZE,
+    ))?;
+    Ok(PlayerMeshes {
+        dome: renderer.upload_mesh(&dome)?,
+        tube: renderer.upload_mesh(&tube)?,
+        view_mark: renderer.upload_mesh(&view_mark)?,
+        texture: grid,
+    })
+}
+
+/// Builds a sample scene and uploads it to the renderer, textured with
+/// `grid`.
+pub(crate) fn load(
+    renderer: &mut Renderer,
+    scene: SampleScene,
+    grid: TextureHandle,
+) -> Result<LoadedScene, ClientError> {
+    match scene {
+        SampleScene::TestGround => load_test_ground(renderer, grid),
+        SampleScene::District => load_district(renderer, grid),
+    }
+}
+
+fn load_test_ground(
+    renderer: &mut Renderer,
+    grid: TextureHandle,
+) -> Result<LoadedScene, ClientError> {
+    let ground = TestGround::generate();
     let mut items = Vec::new();
     for kind in BlockKind::ALL {
         let appearance = appearance_of(kind);
@@ -247,22 +349,53 @@ pub(crate) fn upload(
             world_from_local: Mat4::IDENTITY,
         });
     }
-    let (mut dome, mut tube, mut view_mark) = (Mesh::default(), Mesh::default(), Mesh::default());
-    dome.push_dome(UNIT)?;
-    tube.push_tube(UNIT, UNIT)?;
-    view_mark.push_box(Aabb::from_corners(
-        -VIEW_MARK_HALF_SIZE,
-        VIEW_MARK_HALF_SIZE,
-    ))?;
-    Ok(UploadedScene {
-        ground: items,
-        players: PlayerMeshes {
-            dome: renderer.upload_mesh(&dome)?,
-            tube: renderer.upload_mesh(&tube)?,
-            view_mark: renderer.upload_mesh(&view_mark)?,
-            texture: grid,
-        },
+    Ok(LoadedScene {
+        items,
+        scenery: StaticCollisionWorld::new(ground.solids())?,
+        first_start: first_position(&ground.start_points()),
     })
+}
+
+/// The district: one mesh per kind of block, then each repeated object as
+/// an item of its own, which this renderer draws with a draw call of its
+/// own.
+fn load_district(renderer: &mut Renderer, grid: TextureHandle) -> Result<LoadedScene, ClientError> {
+    let district = District::generate();
+    let mut items = Vec::new();
+    for kind in DistrictKind::ALL {
+        items.push(DrawItem {
+            mesh: renderer.upload_mesh(&district.mesh_of(kind)?)?,
+            texture: Some(grid),
+            tint: district_tint(kind),
+            world_from_local: Mat4::IDENTITY,
+        });
+    }
+    let mut models = Vec::new();
+    for model in ObjectModel::ALL {
+        models.push(renderer.upload_mesh(&model.mesh()?)?);
+    }
+    for object in district.objects() {
+        if let Some(mesh) = models.get(object.model.index()) {
+            items.push(DrawItem {
+                mesh: *mesh,
+                texture: Some(grid),
+                tint: model_tint(object.model),
+                world_from_local: object.world_from_local(),
+            });
+        }
+    }
+    Ok(LoadedScene {
+        items,
+        scenery: StaticCollisionWorld::new(district.solids())?,
+        first_start: first_position(&district.start_points()),
+    })
+}
+
+/// Where the first start point of a scene is.
+fn first_position(start_points: &[StartPoint]) -> Vec3 {
+    start_points
+        .first()
+        .map_or(Vec3::ZERO, |start| start.position)
 }
 
 #[cfg(test)]
@@ -306,6 +439,23 @@ mod tests {
             .map(|(zone, _)| zone.bottom.z + zone.capsule.height)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!((lowest - bottom.z).abs() < 1e-4 && (highest - bottom.z - 1.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn kinds_of_blocks_of_the_district_are_told_apart_by_their_tint() {
+        for (index, kind) in DistrictKind::ALL.into_iter().enumerate() {
+            for other in &DistrictKind::ALL[index + 1..] {
+                assert_ne!(
+                    district_tint(kind),
+                    district_tint(*other),
+                    "{kind:?} {other:?}"
+                );
+            }
+        }
+        // Objects stand out against the pavement they stand on.
+        for model in ObjectModel::ALL {
+            assert_ne!(model_tint(model), PAVEMENT_TINT, "{model:?}");
+        }
     }
 
     #[test]

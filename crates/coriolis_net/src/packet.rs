@@ -23,7 +23,7 @@ use coriolis_sim::weapon::WeaponState;
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 4;
+const PROTOCOL_VERSION: u16 = 5;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -34,6 +34,9 @@ const HANDSHAKE_SIZE: usize = 128;
 
 /// Longest build identification carried in a packet, in bytes.
 const MAX_BUILD_LENGTH: usize = 32;
+
+/// Longest name of a scene a server can tell its clients, in bytes.
+pub const MAX_SCENE_NAME_LENGTH: usize = 32;
 
 /// Most players a snapshot can describe, and so most players of a server.
 /// A snapshot of that many players fits in one datagram whatever they do.
@@ -104,6 +107,31 @@ const OUTCOME_EXPIRED: u8 = 0;
 const OUTCOME_SCENERY: u8 = 1;
 const OUTCOME_HIT: u8 = 2;
 
+/// Writes a short text: its length in bytes, then its bytes. A text longer
+/// than `max_length` bytes is cut.
+fn encode_text(writer: &mut ByteWriter, text: &str, max_length: usize) {
+    let bytes = text.as_bytes();
+    let bytes = bytes.get(..max_length).unwrap_or(bytes);
+    writer.u8(u8::try_from(bytes.len()).unwrap_or(u8::MAX));
+    writer.raw(bytes);
+}
+
+/// Reads a short text of at most `max_length` bytes; `what` names it when
+/// it cannot be read.
+fn decode_text(
+    reader: &mut ByteReader<'_>,
+    max_length: usize,
+    what: &'static str,
+) -> Result<String, ByteError> {
+    let length = usize::from(reader.u8()?);
+    if length > max_length {
+        return Err(ByteError::Invalid(what));
+    }
+    std::str::from_utf8(reader.raw(length)?)
+        .map(str::to_owned)
+        .map_err(|_| ByteError::Invalid(what))
+}
+
 /// What a program must share with another to talk to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
@@ -124,24 +152,14 @@ impl Version {
     }
 
     fn encode(&self, writer: &mut ByteWriter) {
-        let build = self.build.as_bytes();
-        let build = build.get(..MAX_BUILD_LENGTH).unwrap_or(build);
         writer.u16(self.protocol);
-        writer.u8(u8::try_from(build.len()).unwrap_or(u8::MAX));
-        writer.raw(build);
+        encode_text(writer, &self.build, MAX_BUILD_LENGTH);
     }
 
     fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
-        let protocol = reader.u16()?;
-        let length = usize::from(reader.u8()?);
-        if length > MAX_BUILD_LENGTH {
-            return Err(ByteError::Invalid("build identification"));
-        }
-        let build = std::str::from_utf8(reader.raw(length)?)
-            .map_err(|_| ByteError::Invalid("build identification"))?;
         Ok(Self {
-            protocol,
-            build: build.to_owned(),
+            protocol: reader.u16()?,
+            build: decode_text(reader, MAX_BUILD_LENGTH, "build identification")?,
         })
     }
 }
@@ -1002,11 +1020,12 @@ pub(crate) enum Packet {
     Challenge { client_salt: u64, server_salt: u64 },
     /// The client proves it.
     ChallengeResponse { token: u64 },
-    /// The server admits the client.
+    /// The server admits the client, and names the scene it simulates.
     Accepted {
         token: u64,
         player: PlayerId,
         steps_per_second: u16,
+        scene: String,
     },
     /// The server does not admit the client.
     Refused {
@@ -1064,11 +1083,13 @@ impl Packet {
                 token,
                 player,
                 steps_per_second,
+                scene,
             } => {
                 writer.u8(ACCEPTED);
                 writer.u64(*token);
                 writer.u8(player.0);
                 writer.u16(*steps_per_second);
+                encode_text(&mut writer, scene, MAX_SCENE_NAME_LENGTH);
             }
             Self::Refused {
                 client_salt,
@@ -1138,6 +1159,7 @@ impl Packet {
                 token: reader.u64()?,
                 player: PlayerId(reader.u8()?),
                 steps_per_second: reader.u16()?,
+                scene: decode_text(&mut reader, MAX_SCENE_NAME_LENGTH, "scene name")?,
             },
             REFUSED => Self::Refused {
                 client_salt: reader.u64()?,
@@ -1342,6 +1364,7 @@ mod tests {
                 token: 3,
                 player: PlayerId(5),
                 steps_per_second: 60,
+                scene: "district".to_owned(),
             },
             Packet::Refused {
                 client_salt: 1,
@@ -1453,6 +1476,13 @@ mod tests {
             HANDSHAKE_SIZE
         );
         assert!(longest_answer.encode().len() <= HANDSHAKE_SIZE);
+        let longest_acceptance = Packet::Accepted {
+            token: u64::MAX,
+            player: PlayerId(u8::MAX),
+            steps_per_second: u16::MAX,
+            scene: "x".repeat(MAX_SCENE_NAME_LENGTH + 10),
+        };
+        assert!(longest_acceptance.encode().len() <= HANDSHAKE_SIZE);
         let short_request = &request.encode()[..HANDSHAKE_SIZE - 1];
         assert!(Packet::decode(short_request).is_err());
     }

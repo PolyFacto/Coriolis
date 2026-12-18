@@ -12,7 +12,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::buffer::Buffer;
 use crate::error::RenderError;
-use crate::gpu::{DEPTH_FORMAT, Gpu};
+use crate::gpu::{DEPTH_FORMAT, DeviceInfo, Gpu};
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::pipeline::{
     FAR_DEPTH, FRAME_SET, FrameUniforms, MeshPipeline, ObjectConstants, TEXTURE_SET,
@@ -74,6 +74,27 @@ pub struct SurfaceSize {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+}
+
+/// When a drawn frame is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pacing {
+    /// In step with the display: no more frames are drawn than it shows.
+    #[default]
+    Display,
+    /// As soon as it is drawn, when the window allows it: frame times then
+    /// measure the renderer, not the display.
+    Unpaced,
+}
+
+/// What drawing the meshes of one frame took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameFigures {
+    /// Number of draw calls for the meshes of the scene. The debug lines
+    /// and the overlay are not counted.
+    pub draw_calls: u64,
+    /// Number of triangles sent to be drawn by those calls.
+    pub triangles: u64,
 }
 
 /// A mesh uploaded to a [`Renderer`].
@@ -163,6 +184,7 @@ struct GpuMesh {
     vertices: Buffer,
     indices: Buffer,
     index_count: u32,
+    triangle_count: u64,
 }
 
 /// A texture in graphics memory, with the descriptor set that exposes it.
@@ -304,6 +326,7 @@ pub struct Renderer {
     line_pipeline: LinePipeline,
     swapchain: Option<Swapchain>,
     swapchain_is_stale: bool,
+    pacing: Pacing,
     color_format: vk::Format,
     window_size: vk::Extent2D,
     upload_pool: CommandPool,
@@ -363,6 +386,7 @@ impl Renderer {
             line_pipeline,
             swapchain: None,
             swapchain_is_stale: true,
+            pacing: Pacing::default(),
             color_format,
             window_size: size.into(),
             upload_pool,
@@ -374,6 +398,35 @@ impl Renderer {
     pub fn resize(&mut self, size: SurfaceSize) {
         self.window_size = size.into();
         self.swapchain_is_stale = true;
+    }
+
+    /// Chooses when drawn frames are shown, from the next frame on.
+    pub fn set_pacing(&mut self, pacing: Pacing) {
+        if self.pacing != pacing {
+            self.pacing = pacing;
+            self.swapchain_is_stale = true;
+        }
+    }
+
+    /// The graphics card this renderer draws with.
+    #[must_use]
+    pub fn device_info(&self) -> &DeviceInfo {
+        &self.gpu.info
+    }
+
+    /// Graphics memory the renderer holds for its meshes, its textures, its
+    /// depth buffer and the overlay, in bytes. The images of the window,
+    /// which the driver allocates, are not counted.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an earlier failure left the memory allocator unusable.
+    pub fn memory_in_use(&self) -> Result<u64, RenderError> {
+        Ok(self
+            .gpu
+            .allocator()?
+            .generate_report()
+            .total_allocated_bytes)
     }
 
     /// Copies a mesh to graphics memory. Blocks until the copy is done.
@@ -403,6 +456,8 @@ impl Renderer {
             vertices,
             indices,
             index_count,
+            triangle_count: u64::try_from(mesh.triangle_count())
+                .map_err(|_| RenderError::ResourceTooLarge)?,
         });
         Ok(MeshHandle(self.meshes.len() - 1))
     }
@@ -420,10 +475,11 @@ impl Renderer {
         Ok(TextureHandle(self.textures.len() - 1))
     }
 
-    /// Draws one frame and shows it in the window.
+    /// Draws one frame and shows it in the window, and says what drawing
+    /// its meshes took.
     ///
     /// Does nothing while the window has no drawable area, as when it is
-    /// minimised.
+    /// minimised: the figures are then zero.
     ///
     /// # Errors
     ///
@@ -431,7 +487,7 @@ impl Renderer {
     /// `frame` holds more debug lines than a frame can draw, when the
     /// window's colour format changed since start-up, or when the graphics
     /// driver reports an error.
-    pub fn draw(&mut self, mut frame: Frame<'_>) -> Result<(), RenderError> {
+    pub fn draw(&mut self, mut frame: Frame<'_>) -> Result<FrameFigures, RenderError> {
         // Texture changes are applied even when nothing ends up drawn, or the
         // overlay would lose them.
         if let Some(overlay) = &mut frame.overlay {
@@ -440,7 +496,7 @@ impl Renderer {
         }
         self.refresh_swapchain()?;
         let Some(swapchain) = &self.swapchain else {
-            return Ok(());
+            return Ok(FrameFigures::default());
         };
         let (swapchain_handle, extent) = (swapchain.handle(), swapchain.extent());
         let depth = (swapchain.depth().handle(), swapchain.depth().view());
@@ -477,7 +533,7 @@ impl Renderer {
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.swapchain_is_stale = true;
-                return Ok(());
+                return Ok(FrameFigures::default());
             }
             Err(error) => return Err(error.into()),
         };
@@ -542,7 +598,19 @@ impl Renderer {
             Err(error) => return Err(error.into()),
         }
         self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
-        Ok(())
+        self.figures_of(frame.items)
+    }
+
+    /// What drawing these meshes takes: one draw call each.
+    fn figures_of(&self, items: &[DrawItem]) -> Result<FrameFigures, RenderError> {
+        Ok(FrameFigures {
+            draw_calls: u64::try_from(items.len()).map_err(|_| RenderError::ResourceTooLarge)?,
+            triangles: items
+                .iter()
+                .filter_map(|item| self.meshes.get(item.mesh.0))
+                .map(|mesh| mesh.triangle_count)
+                .sum(),
+        })
     }
 
     /// Creates or updates the overlay textures `egui` asked for, and notes the
@@ -577,7 +645,12 @@ impl Renderer {
         // SAFETY: the device is alive. Waiting makes it safe to destroy the
         // swapchain being replaced.
         unsafe { self.gpu.device.device_wait_idle()? };
-        let replacement = Swapchain::new(&self.gpu, self.window_size, self.swapchain.as_ref())?;
+        let replacement = Swapchain::new(
+            &self.gpu,
+            self.window_size,
+            self.pacing,
+            self.swapchain.as_ref(),
+        )?;
         if let Some(swapchain) = &replacement
             && swapchain.format() != self.color_format
         {
