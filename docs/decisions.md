@@ -503,3 +503,8 @@ Reason: decided by the owner while planning step 5b. A denser district would mak
 
 The reference images are one branch, merged once the owner has validated them; occlusion and the freeze are a second one, with its own conversation.
 Reason: decided by the owner on the preparation's recommendation. Occlusion is then written under a guard already validated, and whether software Vulkan on CI can draw the views is known before anything is built on it.
+
+## 2026-12-18 — Occlusion first; automatic reference images postponed
+
+Step 5b is built in one branch: occlusion, the freeze, the figures and the reports. That it leaves out nothing visible is proven on the owner's PC, by capturing six fixed views before and after and comparing them pixel by pixel. The reference images drawn by CI are postponed and planned again with the owner before step 7 or step 8. This replaces "Step 5b is built in two branches" and puts off, without undoing them, "CI on Linux is the reference for reference images" and "Six reference views at 1280 by 720, with a small tolerance"; `png` stays approved and unused until then.
+Reason: decided by the owner on the assistant's recommendation, when the first branch started and the owner asked what the images were for. A whole branch of infrastructure came before anything visible or measurable in game, while the same proof can be had at once on the owner's PC. Accepted cost: until the reference images exist, nothing automatic watches the picture between steps. Learnt before stopping: the software Vulkan device of GitHub's Linux machines (Mesa 26.2.4) offers everything the renderer requires, mesh shaders included; nothing was drawn with it.
