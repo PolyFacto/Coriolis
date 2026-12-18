@@ -5,12 +5,12 @@
 //! rather than in translation files.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::Duration;
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
-use coriolis_net::{LinkConditions, LinkStats, PlayerId, ServerStats};
-use coriolis_sim::MovementTuning;
+use coriolis_net::{Hit, LinkConditions, LinkStats, PlayerId, ServerStats};
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
 use crate::app::ViewMode;
@@ -83,15 +83,25 @@ pub(crate) struct DataFile<'a> {
     pub(crate) status: &'a ReloadStatus,
 }
 
-/// The movement values in use and where they come from.
-pub(crate) struct MovementValues<'a> {
-    /// The values the server sent.
-    pub(crate) tuning: &'a MovementTuning,
+/// A set of tuning values the server sent and where they come from.
+pub(crate) struct ServerValues<'a> {
+    /// The values.
+    pub(crate) values: &'a dyn fmt::Debug,
     /// How many times the server changed them, this one included.
     pub(crate) revision: u32,
     /// The file the server reads them from, when the server is the one
     /// inside this client.
     pub(crate) file: Option<DataFile<'a>>,
+}
+
+/// What the panel says of shooting.
+pub(crate) struct ShootingInfo<'a> {
+    /// The settings of the weapon and the life left, in words.
+    pub(crate) weapon: String,
+    /// Number of projectiles in flight on the server.
+    pub(crate) projectiles: u16,
+    /// The latest hit of the user's own rounds.
+    pub(crate) last_hit: Option<&'a Hit>,
 }
 
 /// What the panel says of the connection.
@@ -138,8 +148,12 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) netcode: NetcodeInfo,
     /// The character, once the server described it.
     pub(crate) character: Option<&'a CharacterState>,
+    /// Shooting, once the server described the character.
+    pub(crate) shooting: Option<ShootingInfo<'a>>,
     /// The movement values, once the server sent them.
-    pub(crate) movement: Option<MovementValues<'a>>,
+    pub(crate) movement: Option<ServerValues<'a>>,
+    /// The shooting values, once the server sent them.
+    pub(crate) shooting_values: Option<ServerValues<'a>>,
     /// The file the client settings come from.
     pub(crate) settings_file: DataFile<'a>,
 }
@@ -315,25 +329,59 @@ fn show_netcode(ui: &mut egui::Ui, netcode: &NetcodeInfo) {
     });
 }
 
-/// Shows the movement values: where they come from and what they are.
-fn show_movement(ui: &mut egui::Ui, movement: Option<&MovementValues<'_>>) {
-    let Some(movement) = movement else {
-        ui.label("Movement values: not received from the server yet");
+/// Shows a set of tuning values, named `name` with a capital: where they
+/// come from and what they are.
+fn show_values(ui: &mut egui::Ui, name: &str, values: Option<&ServerValues<'_>>) {
+    let Some(values) = values else {
+        ui.label(format!("{name} values: not received from the server yet"));
         return;
     };
-    if let Some(file) = &movement.file {
+    if let Some(file) = &values.file {
         show_data_file(ui, file);
     } else {
-        ui.label("Movement values: read by the server from its own file");
+        ui.label(format!(
+            "{name} values: read by the server from its own file"
+        ));
     }
     ui.collapsing(
         format!(
-            "Movement values sent by the server (version {})",
-            movement.revision
+            "{name} values sent by the server (version {})",
+            values.revision
         ),
         |ui| {
-            ui.monospace(format!("{:#?}", movement.tuning));
+            ui.monospace(format!("{:#?}", values.values));
         },
+    );
+}
+
+/// What the panel says of a hit.
+fn hit_text(hit: &Hit) -> String {
+    format!(
+        "Last hit: {}, {}, {:.1} m away, {:.0} damage, after {:.0} ms of flight, at {:.0} m/s",
+        hit.target,
+        hit.zone,
+        hit.distance,
+        hit.damage,
+        hit.flight_time * MILLISECONDS_PER_SECOND,
+        hit.speed
+    )
+}
+
+/// Shows shooting: the weapon, the projectiles in flight and the latest
+/// hit.
+fn show_shooting(ui: &mut egui::Ui, shooting: Option<&ShootingInfo<'_>>) {
+    let Some(shooting) = shooting else {
+        return;
+    };
+    ui.label(&shooting.weapon);
+    ui.label(format!(
+        "Projectiles in flight on the server: {}",
+        shooting.projectiles
+    ));
+    ui.label(
+        shooting
+            .last_hit
+            .map_or_else(|| "Last hit: none yet".to_owned(), hit_text),
     );
 }
 
@@ -375,11 +423,16 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             show_netcode(ui, &info.netcode);
             ui.separator();
             show_character(ui, info);
+            show_shooting(ui, info.shooting.as_ref());
             ui.separator();
-            show_movement(ui, info.movement.as_ref());
+            show_values(ui, "Movement", info.movement.as_ref());
+            show_values(ui, "Shooting", info.shooting_values.as_ref());
             show_data_file(ui, &info.settings_file);
             ui.separator();
-            ui.label("Hold the right mouse button to look around");
+            ui.label(
+                "Character: the mouse looks around; Escape frees the cursor, a click takes it back",
+            );
+            ui.label("Free camera: hold the right mouse button to look around");
             ui.label("F1: character / free camera");
             ui.label("F2: ask the server to return to a start point");
             ui.label("F3: bad-connection simulator on / off");
@@ -388,8 +441,9 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");
             ui.label("C: crouch    X: prone");
+            ui.label("Left mouse button: fire    B: fire mode");
+            ui.label("Page Up / Page Down: zero the weapon farther / nearer");
             ui.label("Free camera: Space / left Ctrl go up / down, left Shift flies faster");
-            ui.label("Escape: quit");
         });
 }
 
@@ -492,6 +546,22 @@ mod tests {
         let smoothing = smoothing_text(&stats);
         assert!(smoothing.contains("50 ms in the past"), "{smoothing}");
         assert!(smoothing.contains("12.5 %"), "{smoothing}");
+    }
+
+    #[test]
+    fn a_hit_is_told_with_who_where_and_how_hard() {
+        let text = hit_text(&Hit {
+            target: coriolis_net::CharacterId(17),
+            zone: coriolis_sim::hit_zones::HitZone::Head,
+            distance: 99.96,
+            flight_time: 0.1195,
+            speed: 786.4,
+            damage: 140.0,
+        });
+        assert_eq!(
+            text,
+            "Last hit: character 17, head, 100.0 m away, 140 damage, after 120 ms of flight, at 786 m/s"
+        );
     }
 
     #[test]

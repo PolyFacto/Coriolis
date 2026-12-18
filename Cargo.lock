@@ -516,6 +516,7 @@ dependencies = [
  "coriolis_samples",
  "coriolis_sim",
  "criterion",
+ "getrandom",
  "serde",
  "thiserror 2.0.21",
  "tracing",

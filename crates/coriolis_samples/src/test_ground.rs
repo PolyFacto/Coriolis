@@ -66,11 +66,13 @@ const CORRIDOR_HEIGHT: f32 = 2.5;
 /// Open ground between the corridor exit and the firing line.
 const LANE_APRON: f32 = 2.0;
 
-/// Length of the firing lane, from the firing line to the backstop.
-const LANE_LENGTH: f32 = 100.0;
+/// Length of the firing lane, from the firing line to the backstop: the
+/// farthest silhouette and some room behind it.
+const LANE_LENGTH: f32 = 310.0;
 
-/// Half the width of the firing lane, between its side walls.
-const LANE_HALF_WIDTH: f32 = 4.0;
+/// Half the width of the firing lane, between its side walls: room for the
+/// silhouettes on one side and for targets to walk across.
+const LANE_HALF_WIDTH: f32 = 8.0;
 
 /// Height of the low walls along the firing lane.
 const LANE_SIDE_WALL_HEIGHT: f32 = 0.5;
@@ -79,10 +81,11 @@ const LANE_SIDE_WALL_HEIGHT: f32 = 0.5;
 const FIRING_LINE_SIZE: f32 = 0.05;
 
 /// Distance between two distance posts along the lane.
-const DISTANCE_POST_SPACING: f32 = 10.0;
+const DISTANCE_POST_SPACING: f32 = 25.0;
 
-/// Number of distance posts on each side of the lane.
-const DISTANCE_POST_COUNT: u16 = 10;
+/// Number of distance posts on each side of the lane: the last ones stand
+/// at 300 m.
+const DISTANCE_POST_COUNT: u16 = 12;
 
 /// Side of a distance post.
 const DISTANCE_POST_WIDTH: f32 = 0.2;
@@ -105,9 +108,23 @@ const SILHOUETTE_WIDTH: f32 = 0.5;
 /// Thickness of a silhouette.
 const SILHOUETTE_THICKNESS: f32 = 0.05;
 
-/// Distance of each lane silhouette from the firing line, with its sideways
-/// offset from the middle of the lane.
-const LANE_SILHOUETTES: [(f32, f32); 4] = [(25.0, -1.5), (50.0, 0.0), (75.0, 1.5), (99.0, 0.0)];
+/// Sideways offset of the lane silhouettes from the middle of the lane:
+/// they stand in a row on its west side, clear of the moving targets.
+const LANE_SILHOUETTE_OFFSET: f32 = -6.0;
+
+/// Distance of each lane silhouette from the firing line: the distances a
+/// weapon can be zeroed at.
+const LANE_SILHOUETTES: [f32; 4] = [50.0, 100.0, 200.0, 300.0];
+
+/// Where each target of the lane walks: its distance from the firing line,
+/// the sideways offsets it walks between, and how fast. A target that
+/// sprints needs a metre or so to turn back: the offsets leave it that
+/// room before the silhouettes and before the east wall.
+const LANE_TARGETS: [(f32, (f32, f32), TargetPace); 3] = [
+    (25.0, (2.0, 2.0), TargetPace::Still),
+    (50.0, (-4.0, 6.0), TargetPace::Walking),
+    (100.0, (-4.0, 6.0), TargetPace::Sprinting),
+];
 
 /// Where the silhouette that stands inside the room is, on the floor.
 const ROOM_SILHOUETTE: (f32, f32) = (-2.0, 3.0);
@@ -234,6 +251,29 @@ impl BlockKind {
     ];
 }
 
+/// How fast a target of the firing lane goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetPace {
+    /// It stands where it starts.
+    Still,
+    /// It walks.
+    Walking,
+    /// It sprints.
+    Sprinting,
+}
+
+/// Where a target of the firing lane goes: to and fro between two points
+/// on the ground. It starts at the first one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetTrack {
+    /// Where it starts.
+    pub from: Vec3,
+    /// Where it turns back.
+    pub to: Vec3,
+    /// How fast it goes.
+    pub pace: TargetPace,
+}
+
 /// One solid piece of the test ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Block {
@@ -292,6 +332,24 @@ impl TestGround {
                     0.0,
                 ),
                 angles: ViewAngles::default(),
+            })
+            .collect()
+    }
+
+    /// Where the targets of the firing lane go: one that stands still, one
+    /// that walks across the lane and one that sprints across it, each
+    /// farther than the one before.
+    #[must_use]
+    pub fn target_tracks(&self) -> Vec<TargetTrack> {
+        LANE_TARGETS
+            .into_iter()
+            .map(|(distance, (from, to), pace)| {
+                let far = lane_start() + distance;
+                TargetTrack {
+                    from: Vec3::new(from, far, 0.0),
+                    to: Vec3::new(to, far, 0.0),
+                    pace,
+                }
             })
             .collect()
     }
@@ -533,7 +591,8 @@ impl TestGround {
             }
         }
 
-        for (distance, offset) in LANE_SILHOUETTES {
+        let offset = LANE_SILHOUETTE_OFFSET;
+        for distance in LANE_SILHOUETTES {
             let far = start + distance;
             self.add(
                 BlockKind::Silhouette,
@@ -710,12 +769,63 @@ mod tests {
     }
 
     #[test]
-    fn the_firing_lane_is_a_hundred_metres_long() {
+    fn the_firing_lane_has_posts_up_to_three_hundred_metres() {
         let ground = TestGround::generate();
         let markers = blocks_of(&ground, BlockKind::Marker);
         let firing_line = markers[0].max().y;
         let last_post = markers.last().unwrap().max().y;
-        assert!((last_post - firing_line - 100.0).abs() < TOLERANCE);
+        assert!((last_post - firing_line - 300.0).abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn silhouettes_stand_at_each_zeroing_distance_in_front_of_the_backstop() {
+        let ground = TestGround::generate();
+        let firing_line = blocks_of(&ground, BlockKind::Marker)[0].max().y;
+        let distances: Vec<f32> = blocks_of(&ground, BlockKind::Silhouette)
+            .into_iter()
+            .map(|silhouette| silhouette.max().y - firing_line)
+            .filter(|distance| *distance > 0.0)
+            .collect();
+        assert_eq!(distances.len(), 4);
+        for (distance, expected) in distances.iter().zip([50.0, 100.0, 200.0, 300.0]) {
+            assert!((distance - expected).abs() < TOLERANCE, "{distance}");
+        }
+        // The backstop stands behind the farthest one.
+        let backstop = blocks_of(&ground, BlockKind::Structure)
+            .into_iter()
+            .map(|block| block.max().y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(backstop - firing_line > 300.0);
+    }
+
+    #[test]
+    fn targets_walk_inside_the_lane_clear_of_every_block() {
+        const PERSON_HALF_WIDTH: f32 = 0.5;
+        const PERSON_HEIGHT: f32 = 2.0;
+        let ground = TestGround::generate();
+        let tracks = ground.target_tracks();
+        let paces: Vec<TargetPace> = tracks.iter().map(|track| track.pace).collect();
+        assert_eq!(
+            paces,
+            [
+                TargetPace::Still,
+                TargetPace::Walking,
+                TargetPace::Sprinting
+            ]
+        );
+        for track in tracks {
+            assert!(track.from.y > lane_start() && track.from.y < lane_end());
+            assert!((track.from.y - track.to.y).abs() < TOLERANCE);
+            let swept = Aabb::from_corners(
+                track.from.min(track.to) - Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, 0.0),
+                track.from.max(track.to)
+                    + Vec3::new(PERSON_HALF_WIDTH, PERSON_HALF_WIDTH, PERSON_HEIGHT),
+            );
+            assert!(swept.min().x > -LANE_HALF_WIDTH && swept.max().x < LANE_HALF_WIDTH);
+            for block in ground.blocks() {
+                assert!(!block.solid.bounds().overlaps(swept), "{block:?}");
+            }
+        }
     }
 
     #[test]

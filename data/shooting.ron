@@ -1,0 +1,58 @@
+// Shooting. Saving this file applies it to the running server and its
+// clients. Distances are in metres, durations in seconds, speeds in metres
+// per second.
+(
+    // Downward acceleration of everything that is fired.
+    gravity: 9.81,
+    // Time after which a projectile that met nothing is removed. At most 10.
+    max_flight_time: 5.0,
+    // What is fired. These starting values are those of a common assault
+    // rifle round.
+    munition: (
+        // Speed at the muzzle. Lower it to 200 to see a bullet fly and drop.
+        muzzle_speed: 900.0,
+        // Air drag: the share of its speed a bullet loses over each metre.
+        // 0.00135 leaves about 600 m/s at 300 m. 0 keeps the speed.
+        drag: 0.00135,
+        // Damage of a hit, before the multiplier of the zone that is hit.
+        damage: 35.0,
+    ),
+    // What fires it.
+    weapon: (
+        // Rate of fire. The server enforces it.
+        rounds_per_minute: 600.0,
+        // The modes the fire-mode key (B) cycles through, starting with the
+        // first: Single, Burst(number of rounds) and Automatic.
+        fire_modes: [Single, Burst(3), Automatic],
+        // Half angle, in degrees, of the cone shots are scattered in. 0
+        // sends every shot exactly where the barrel points.
+        spread_degrees: 0.0,
+        // Where the muzzle is, from the eye. A bullet leaves from there and
+        // whatever stands between the eye and the muzzle takes it. All three
+        // at 0 give a shot from the eye.
+        muzzle: (down: 0.10, right: 0.05, forward: 0.40),
+        zeroing: (
+            // The distances at which the bullet can be made to cross the
+            // middle of the screen, shortest first; Page Up and Page Down
+            // step through them. An empty list, [], gives a barrel parallel
+            // to the view: the bullet then lands low everywhere.
+            distances: [50.0, 100.0, 200.0, 300.0],
+            // The one a weapon starts on.
+            initial: 100.0,
+        ),
+        // One round in this many leaves a tracer.
+        tracer_interval: 1,
+        // Whether the weapon fires while its holder sprints or vaults.
+        fires_while_sprinting: false,
+        fires_while_vaulting: false,
+    ),
+    // Where a character can be hit: three upright capsules, one above the
+    // other. "from" and "to" are shares of the height of the body, 0 at the
+    // feet and 1 at the top of the head. A radius larger than the
+    // character's volume (0.3) is brought down to it.
+    hit_zones: (
+        head: (from: 0.86, to: 1.0, radius: 0.12, damage_multiplier: 4.0),
+        torso: (from: 0.45, to: 0.86, radius: 0.25, damage_multiplier: 1.0),
+        legs: (from: 0.0, to: 0.45, radius: 0.2, damage_multiplier: 0.6),
+    ),
+)

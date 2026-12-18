@@ -45,8 +45,14 @@ const JUMP_FLAG: u8 = 1 << 1;
 const CROUCH_FLAG: u8 = 1 << 2;
 /// Bit of a prone key press.
 const PRONE_FLAG: u8 = 1 << 3;
-/// Every bit that means something in the flags of an intent.
-const INTENT_FLAGS: u8 = SPRINT_FLAG | JUMP_FLAG | CROUCH_FLAG | PRONE_FLAG;
+/// Bit of the trigger being held.
+const FIRE_FLAG: u8 = 1 << 4;
+/// Bit of a fire-mode key press.
+const FIRE_MODE_FLAG: u8 = 1 << 5;
+/// Bit of a press of the key that lengthens the zeroing distance.
+const ZEROING_UP_FLAG: u8 = 1 << 6;
+/// Bit of a press of the key that shortens the zeroing distance.
+const ZEROING_DOWN_FLAG: u8 = 1 << 7;
 
 /// The byte that stands for a character on the ground in a packet.
 const GROUNDED_CODE: u8 = 0;
@@ -55,7 +61,8 @@ const AIRBORNE_CODE: u8 = 1;
 /// The byte that stands for a character that vaults.
 const VAULTING_CODE: u8 = 2;
 
-/// What a player asks of their character during one simulation step.
+/// What a player asks of their character, and of the weapon it holds, during
+/// one simulation step.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -74,6 +81,16 @@ pub struct MovementIntent {
     pub toggle_crouch: bool,
     /// Whether the prone key was pressed since the previous step.
     pub toggle_prone: bool,
+    /// Whether the trigger is held, or was pulled since the previous step.
+    pub fire: bool,
+    /// Whether the fire-mode key was pressed since the previous step.
+    pub cycle_fire_mode: bool,
+    /// Whether the key that lengthens the zeroing distance was pressed
+    /// since the previous step.
+    pub zeroing_up: bool,
+    /// Whether the key that shortens the zeroing distance was pressed since
+    /// the previous step.
+    pub zeroing_down: bool,
     /// Direction the player looks in.
     pub view: ViewAngles,
 }
@@ -87,6 +104,9 @@ impl MovementIntent {
             jump: false,
             toggle_crouch: false,
             toggle_prone: false,
+            cycle_fire_mode: false,
+            zeroing_up: false,
+            zeroing_down: false,
             ..self
         }
     }
@@ -99,7 +119,11 @@ impl MovementIntent {
         writer.u8(flag(self.sprint, SPRINT_FLAG)
             | flag(self.jump, JUMP_FLAG)
             | flag(self.toggle_crouch, CROUCH_FLAG)
-            | flag(self.toggle_prone, PRONE_FLAG));
+            | flag(self.toggle_prone, PRONE_FLAG)
+            | flag(self.fire, FIRE_FLAG)
+            | flag(self.cycle_fire_mode, FIRE_MODE_FLAG)
+            | flag(self.zeroing_up, ZEROING_UP_FLAG)
+            | flag(self.zeroing_down, ZEROING_DOWN_FLAG));
         writer.view_angles(self.view);
     }
 
@@ -108,7 +132,7 @@ impl MovementIntent {
     /// # Errors
     ///
     /// Fails when the packet is too short or holds what no key can ask for:
-    /// more than full speed along an axis, or a flag that does not exist.
+    /// more than full speed along an axis.
     pub fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
         let mut axis = || {
             let value = reader.f32()?;
@@ -120,9 +144,6 @@ impl MovementIntent {
         };
         let (forward, right) = (axis()?, axis()?);
         let flags = reader.u8()?;
-        if flags & !INTENT_FLAGS != 0 {
-            return Err(ByteError::Invalid("intent flags"));
-        }
         Ok(Self {
             forward,
             right,
@@ -130,6 +151,10 @@ impl MovementIntent {
             jump: flags & JUMP_FLAG != 0,
             toggle_crouch: flags & CROUCH_FLAG != 0,
             toggle_prone: flags & PRONE_FLAG != 0,
+            fire: flags & FIRE_FLAG != 0,
+            cycle_fire_mode: flags & FIRE_MODE_FLAG != 0,
+            zeroing_up: flags & ZEROING_UP_FLAG != 0,
+            zeroing_down: flags & ZEROING_DOWN_FLAG != 0,
             view: reader.view_angles()?,
         })
     }
@@ -268,6 +293,19 @@ impl CharacterState {
         self.position + WORLD_UP * self.stance.eye_height(tuning)
     }
 
+    /// Whether the character sprints when asked `intent`: sprinting takes
+    /// standing, with no change of stance under way.
+    #[must_use]
+    pub fn is_sprinting(&self, intent: &MovementIntent) -> bool {
+        sprints(self.stance, intent)
+    }
+
+    /// Whether the character is climbing onto an obstacle.
+    #[must_use]
+    pub fn is_vaulting(&self) -> bool {
+        matches!(self.locomotion, Locomotion::Vaulting(_))
+    }
+
     /// Speed over the ground, ignoring any vertical motion.
     #[must_use]
     pub fn horizontal_speed(&self) -> f32 {
@@ -320,7 +358,7 @@ pub fn step_character(
     }
     let stance = stance.advanced(tuning, seconds);
 
-    let top_speed = if intent.wants_sprint() && stance.is_standing() {
+    let top_speed = if sprints(stance, intent) {
         tuning.speeds.sprint
     } else {
         stance.speed(tuning)
@@ -371,6 +409,11 @@ pub fn step_character(
         },
         landing_speed: outcome.landing_speed,
     }
+}
+
+/// Whether a character in `stance` sprints when asked `intent`.
+fn sprints(stance: StanceState, intent: &MovementIntent) -> bool {
+    intent.wants_sprint() && stance.is_standing()
 }
 
 /// The horizontal part of a vector.
@@ -456,6 +499,10 @@ mod tests {
             jump: false,
             toggle_crouch: true,
             toggle_prone: false,
+            fire: true,
+            cycle_fire_mode: false,
+            zeroing_up: true,
+            zeroing_down: false,
             view: ViewAngles::new(1.0, -0.5),
         };
         let mut writer = ByteWriter::new();
@@ -484,9 +531,6 @@ mod tests {
             ..MovementIntent::default()
         });
         assert!(MovementIntent::decode(&mut ByteReader::new(&not_a_number)).is_err());
-        let mut unknown_flag = encoded(MovementIntent::default());
-        unknown_flag[8] = 0x80;
-        assert!(MovementIntent::decode(&mut ByteReader::new(&unknown_flag)).is_err());
     }
 
     #[test]
@@ -497,6 +541,10 @@ mod tests {
             jump: true,
             toggle_crouch: true,
             toggle_prone: true,
+            fire: true,
+            cycle_fire_mode: true,
+            zeroing_up: true,
+            zeroing_down: true,
             ..MovementIntent::default()
         };
         assert_eq!(
@@ -504,6 +552,7 @@ mod tests {
             MovementIntent {
                 forward: 1.0,
                 sprint: true,
+                fire: true,
                 ..MovementIntent::default()
             }
         );

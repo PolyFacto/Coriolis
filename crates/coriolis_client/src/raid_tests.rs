@@ -9,8 +9,11 @@ use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_net::{LinkConditions, MemoryNetwork, PeerAddress, PlayerId};
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_samples::TestGround;
-use coriolis_server::{BUILT_IN_MOVEMENT, Scene, Server, ServerConfig, ServerSettings};
+use coriolis_samples::{TargetTrack, TestGround};
+use coriolis_server::{
+    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_TEST_GROUND, Scene, Server, ServerConfig,
+    ServerSettings, TestGroundRules,
+};
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::{CharacterState, MovementIntent};
 
@@ -36,6 +39,9 @@ pub(crate) const DEGRADED_TIER: LinkConditions = LinkConditions {
     irregularity: Duration::from_millis(50),
     loss: 0.10,
 };
+
+/// The seed the shots of the tests are scattered with.
+const RANDOM_SEED: u64 = 4;
 
 /// A start point on the floor, facing a direction given in degrees.
 pub(crate) fn start_at(x: f32, y: f32, yaw_degrees: f32) -> StartPoint {
@@ -106,6 +112,13 @@ impl Client {
         self.game.look((-turn, 0.0), SENSITIVITY);
     }
 
+    /// Looks up, or down, by an angle given in radians from the horizon.
+    pub(crate) fn look_up(&mut self, pitch: f32) {
+        const SENSITIVITY: f32 = 1.0;
+        let raise = pitch - self.game.view().pitch();
+        self.game.look((0.0, -raise), SENSITIVITY);
+    }
+
     /// Number of corrections since the character appeared.
     pub(crate) fn corrections(&self, now: Instant) -> usize {
         self.game.netcode_stats(now).unwrap().corrections.total
@@ -158,13 +171,48 @@ impl World {
     }
 
     pub(crate) fn with(test: &str, starts: Vec<StartPoint>, settings: ServerSettings) -> Self {
+        Self::build(test, starts, settings, Vec::new())
+    }
+
+    /// The same with the shipped settings and one target of the rules of
+    /// the test ground for each of `tracks`.
+    pub(crate) fn with_targets(
+        test: &str,
+        starts: Vec<StartPoint>,
+        tracks: Vec<TargetTrack>,
+    ) -> Self {
+        Self::build(
+            test,
+            starts,
+            parse_record(coriolis_server::BUILT_IN_SETTINGS).unwrap(),
+            tracks,
+        )
+    }
+
+    fn build(
+        test: &str,
+        starts: Vec<StartPoint>,
+        settings: ServerSettings,
+        tracks: Vec<TargetTrack>,
+    ) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let address = transport.address();
         let directory = std::env::temp_dir().join("coriolis_client_tests");
         fs::create_dir_all(&directory).unwrap();
-        let movement_path = directory.join(format!("{test}.ron"));
-        fs::write(&movement_path, BUILT_IN_MOVEMENT).unwrap();
+        let data_file = |kind: &str, content: &str| {
+            let path = directory.join(format!("{test}.{kind}.ron"));
+            fs::write(&path, content).unwrap();
+            path
+        };
+        let movement_path = data_file("movement", BUILT_IN_MOVEMENT);
+        let rules = TestGroundRules::new(
+            WatchedRecord::open(
+                data_file("test_ground", BUILT_IN_TEST_GROUND),
+                parse_record(BUILT_IN_TEST_GROUND).unwrap(),
+            ),
+            tracks,
+        );
         let ground = TestGround::generate();
         let server = Server::new(
             Box::new(transport),
@@ -174,8 +222,14 @@ impl World {
                     &movement_path,
                     parse_record(BUILT_IN_MOVEMENT).unwrap(),
                 ),
+                shooting: WatchedRecord::open(
+                    data_file("shooting", BUILT_IN_SHOOTING),
+                    parse_record(BUILT_IN_SHOOTING).unwrap(),
+                ),
                 scene: Scene::new(ground.solids(), starts, ground.fall_limit()).unwrap(),
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,
+                rules: Box::new(rules),
+                random_seed: RANDOM_SEED,
             },
         )
         .unwrap();
@@ -834,8 +888,18 @@ mod connecting {
         assert_eq!(client.game.tuning().unwrap().revision, 1);
         assert_eq!(client.game.player_count(), Some(1));
         assert_eq!(client.game.view(), ViewAngles::new(WEST.to_radians(), 0.0));
+        // Standing still, the character is where the server confirmed it,
+        // to within what the last digit of a height in metres can hold.
         let own = client.game.own().unwrap();
-        assert_eq!(own.state(), own.confirmed());
+        let (predicted, confirmed) = (*own.state(), *own.confirmed());
+        assert!(predicted.position.distance(confirmed.position) < 1e-6);
+        assert_eq!(
+            CharacterState {
+                position: confirmed.position,
+                ..predicted
+            },
+            confirmed
+        );
     }
 
     #[test]
@@ -864,5 +928,234 @@ mod connecting {
             ConnectionState::Failed(ConnectionFailure::Refused(RefusalReason::ServerFull))
         );
         assert!(refused.game.own().is_none());
+    }
+}
+
+mod shooting {
+    use coriolis_net::CharacterId;
+    use coriolis_samples::TargetPace;
+    use coriolis_server::{TestGroundNotice, TestGroundStatus};
+    use coriolis_sim::hit_zones::HitZone;
+
+    use super::*;
+
+    /// Y of two start points on the open ground, 10 m apart.
+    const NEAR_Y: f32 = 0.0;
+    const FAR_Y: f32 = 10.0;
+
+    /// Pitch, in radians, at which a standing character hits the torso of
+    /// another one 10 m away.
+    const TORSO_PITCH: f32 = -0.03;
+
+    /// Pitch, in radians, that sends rounds into the ground some 30 m away.
+    const GROUND_PITCH: f32 = -0.05;
+
+    /// A shooter and, 10 m north of it, a watcher who faces it.
+    fn shooter_and_watcher(
+        test: &str,
+        conditions: Option<LinkConditions>,
+    ) -> (World, Client, Client) {
+        let starts = vec![
+            start_at(OPEN_GROUND_X, NEAR_Y, NORTH),
+            start_at(OPEN_GROUND_X, FAR_Y, NORTH),
+        ];
+        let mut world = World::new(test, starts);
+        let mut shooter = world.client(conditions);
+        world.run(&mut [&mut shooter], SETTLING_TIME);
+        let mut watcher = world.client(conditions);
+        world.run(&mut [&mut shooter, &mut watcher], SETTLING_TIME);
+        (world, shooter, watcher)
+    }
+
+    /// Pulls the trigger for a moment, then waits.
+    fn pull_trigger(world: &mut World, shooter: &mut Client, watcher: &mut Client, wait: f32) {
+        shooter.keys.fire = true;
+        world.run(&mut [&mut *shooter, &mut *watcher], 0.1);
+        shooter.keys.fire = false;
+        world.run(&mut [&mut *shooter, &mut *watcher], wait);
+    }
+
+    /// The life the test ground tells a client it has left.
+    fn life(client: &Client) -> f32 {
+        let status = client.game.own_status().unwrap();
+        TestGroundStatus::decode(&status.game).unwrap().life
+    }
+
+    #[test]
+    fn a_round_is_seen_flying_by_everyone_until_it_ends() {
+        let (mut world, mut shooter, mut watcher) =
+            shooter_and_watcher("shot_seen", Some(NORMAL_TIER));
+        let length = world.settings.shooting.tracer_length;
+        assert_eq!(shooter.game.shooting().unwrap().revision, 1);
+        // Westwards, over the edge of the ground: nothing to meet.
+        shooter.face(WEST);
+        world.run(&mut [&mut shooter, &mut watcher], 0.2);
+        shooter.keys.fire = true;
+        let mut heads = Vec::new();
+        for _ in 0..240 {
+            world.frame(&mut [&mut shooter, &mut watcher]);
+            let seen: Vec<_> = watcher.game.shots().tracers(length).collect();
+            assert!(seen.len() <= 1, "single shots: one pull, one round");
+            heads.extend(seen.first().map(|tracer| tracer.head.x));
+        }
+        // It flew west without ever going back, as far as the air lets a
+        // round that left at 900 m/s go in that time.
+        assert!(heads.len() > 100, "{}", heads.len());
+        assert!(heads.windows(2).all(|pair| pair[1] <= pair[0]));
+        let flown = heads[0] - heads[heads.len() - 1];
+        let seconds = FRAME.as_secs_f32() * f32::from(u16::try_from(heads.len() - 1).unwrap());
+        let expected = (900.0 * 0.00135 * seconds).ln_1p() / 0.00135;
+        assert!((flown - expected).abs() < 10.0, "{flown} m in {seconds} s");
+        assert_eq!(shooter.game.shots().tracers(length).count(), 1);
+
+        // The server removes it after its 5 seconds; nothing is left.
+        shooter.keys.fire = false;
+        world.run(&mut [&mut shooter, &mut watcher], 6.0);
+        for client in [&shooter, &watcher] {
+            assert_eq!(client.game.shots().tracers(length).count(), 0);
+            assert_eq!(client.game.shots().marks().count(), 0);
+            assert_eq!(client.game.own_status().unwrap().projectiles, 0);
+        }
+    }
+
+    #[test]
+    fn a_hit_is_told_to_the_shooter_and_its_life_to_the_one_hit() {
+        let (mut world, mut shooter, mut watcher) =
+            shooter_and_watcher("shot_hit", Some(NORMAL_TIER));
+        assert!((life(&watcher) - 100.0).abs() < 1e-3);
+        shooter.look_up(TORSO_PITCH);
+        world.run(&mut [&mut shooter, &mut watcher], 0.2);
+
+        pull_trigger(&mut world, &mut shooter, &mut watcher, 1.0);
+        let hit = *shooter.game.shots().own_hit().unwrap();
+        assert_eq!(hit.target, CharacterId::from(watcher.id()));
+        assert_eq!(hit.zone, HitZone::Torso);
+        assert!((hit.distance - 9.3).abs() < 0.3, "{hit:?}");
+        assert_eq!(watcher.game.shots().own_hit(), None);
+        assert!((life(&watcher) - 65.0).abs() < 1e-3);
+        assert!((life(&shooter) - 100.0).abs() < 1e-3);
+        for client in [&shooter, &watcher] {
+            let marks: Vec<bool> = client
+                .game
+                .shots()
+                .marks()
+                .map(|mark| mark.is_hit)
+                .collect();
+            assert_eq!(marks, [true]);
+        }
+        // The mark of the hit shows for a moment only.
+        let shown = world.settings.shooting.hit_mark_time;
+        assert!(!shooter.game.shots().has_hit_within(shown, world.now));
+
+        // Two more and the watcher is sent back to its start point, which
+        // everyone is told.
+        pull_trigger(&mut world, &mut shooter, &mut watcher, 1.0);
+        pull_trigger(&mut world, &mut shooter, &mut watcher, 1.0);
+        let expected = TestGroundNotice::Kill {
+            killer: CharacterId::from(shooter.id()),
+            victim: CharacterId::from(watcher.id()),
+        };
+        let told = world.settings.shooting.notice_time;
+        for client in [&shooter, &watcher] {
+            let notice = client.game.shots().notice_within(told, world.now).unwrap();
+            assert_eq!(TestGroundNotice::decode(notice), Some(expected));
+        }
+        assert!((life(&watcher) - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_weapon_keys_change_what_the_server_says_of_the_weapon() {
+        let (mut world, mut shooter, mut watcher) =
+            shooter_and_watcher("shot_keys", Some(DEGRADED_TIER));
+        let weapon = |client: &Client| client.game.own_status().unwrap().weapon;
+        assert_eq!(
+            (weapon(&shooter).fire_mode, weapon(&shooter).zeroing),
+            (0, 1)
+        );
+        shooter.keys.cycle_fire_mode = true;
+        world.run(&mut [&mut shooter, &mut watcher], 0.5);
+        shooter.keys.cycle_fire_mode = true;
+        shooter.keys.zeroing_up = true;
+        world.run(&mut [&mut shooter, &mut watcher], 0.5);
+        shooter.keys.zeroing_up = true;
+        world.run(&mut [&mut shooter, &mut watcher], 2.0);
+        // No press was lost and none counted twice, on a bad connection.
+        assert_eq!(
+            (weapon(&shooter).fire_mode, weapon(&shooter).zeroing),
+            (2, 3)
+        );
+        assert_eq!(
+            (weapon(&watcher).fire_mode, weapon(&watcher).zeroing),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn on_a_bad_connection_every_round_still_ends_up_shown_once() {
+        let (mut world, mut shooter, mut watcher) = shooter_and_watcher("shot_degraded", None);
+        shooter.game.set_simulator(Some(DEGRADED_TIER));
+        // On automatic, into the ground between the two.
+        shooter.face(EAST);
+        shooter.look_up(GROUND_PITCH);
+        for _ in 0..2 {
+            shooter.keys.cycle_fire_mode = true;
+            world.run(&mut [&mut shooter, &mut watcher], 0.5);
+        }
+        shooter.keys.fire = true;
+        world.run(&mut [&mut shooter, &mut watcher], 2.0);
+        shooter.keys.fire = false;
+        world.run(&mut [&mut shooter, &mut watcher], 4.0);
+        let marks = |client: &Client| -> Vec<Vec3> {
+            client.game.shots().marks().map(|mark| mark.point).collect()
+        };
+        assert!(marks(&watcher).len() >= 15, "{}", marks(&watcher).len());
+        assert_eq!(marks(&shooter), marks(&watcher));
+        let length = world.settings.shooting.tracer_length;
+        assert_eq!(shooter.game.shots().tracers(length).count(), 0);
+    }
+
+    #[test]
+    fn a_target_of_the_server_is_drawn_like_another_character_and_is_no_player() {
+        let track = TargetTrack {
+            from: Vec3::new(OPEN_GROUND_X - 5.0, 10.0, 0.0),
+            to: Vec3::new(OPEN_GROUND_X + 5.0, 10.0, 0.0),
+            pace: TargetPace::Walking,
+        };
+        let starts = vec![start_at(OPEN_GROUND_X, NEAR_Y, NORTH)];
+        let mut world = World::with_targets("shot_target", starts, vec![track]);
+        let mut client = world.client(Some(NORMAL_TIER));
+        world.run(&mut [&mut client], SETTLING_TIME);
+        assert_eq!(client.game.player_count(), Some(1));
+        let target = CharacterId(16);
+        let mut last: Option<Vec3> = None;
+        let mut largest_move: f32 = 0.0;
+        for _ in 0..1200 {
+            world.frame(&mut [&mut client]);
+            let drawn = client.game.others_drawn(&world.settings, world.now);
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(drawn[0].0, target);
+            let bottom = drawn[0].1.bottom;
+            if let Some(last) = last {
+                largest_move = largest_move.max(last.distance(bottom));
+            }
+            last = Some(bottom);
+            // Drawn slightly in the past: close to where the server has it.
+            let on_the_server = world.server.character_of(target).unwrap().position;
+            assert!(bottom.distance(on_the_server) < 1.5);
+        }
+        assert!(largest_move < SMOOTH_MOVE, "{largest_move}");
+
+        // A round of the client sends it back to where it starts.
+        client.look_up(TORSO_PITCH);
+        client.face(NORTH);
+        for _ in 0..40 {
+            client.keys.fire = true;
+            world.run(&mut [&mut client], 0.05);
+            client.keys.fire = false;
+            world.run(&mut [&mut client], 0.05);
+        }
+        world.run(&mut [&mut client], 1.0);
+        let hit = client.game.shots().own_hit();
+        assert!(hit.is_some_and(|hit| hit.target == target), "{hit:?}");
     }
 }

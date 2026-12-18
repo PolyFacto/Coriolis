@@ -40,11 +40,20 @@ pub(crate) enum InternalServerError {
     Vanished,
 }
 
+/// Outcome of the latest attempts of a server to read its data files.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DataStatus {
+    /// The movement file.
+    pub(crate) movement: ReloadStatus,
+    /// The shooting file.
+    pub(crate) shooting: ReloadStatus,
+}
+
 /// A server running inside the client. Dropping it stops the server.
 pub(crate) struct InternalServer {
     is_stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    movement_status: Arc<Mutex<ReloadStatus>>,
+    data_status: Arc<Mutex<DataStatus>>,
 }
 
 /// An internal server and what its client needs to talk to it.
@@ -64,12 +73,12 @@ impl InternalServer {
         let server_transport = network.endpoint();
         let address = server_transport.address();
         let is_stopped = Arc::new(AtomicBool::new(false));
-        let movement_status = Arc::new(Mutex::new(ReloadStatus::default()));
+        let data_status = Arc::new(Mutex::new(DataStatus::default()));
         let (started, has_started) = mpsc::channel();
 
         let thread = {
             let is_stopped = Arc::clone(&is_stopped);
-            let movement_status = Arc::clone(&movement_status);
+            let data_status = Arc::clone(&data_status);
             thread::Builder::new()
                 .name(THREAD_NAME.to_owned())
                 .spawn(move || {
@@ -89,17 +98,16 @@ impl InternalServer {
                         return;
                     }
                     coriolis_server::run(&mut server, &is_stopped, |server| {
-                        movement_status
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .clone_from(server.movement_status());
+                        let mut status = data_status.lock().unwrap_or_else(PoisonError::into_inner);
+                        status.movement.clone_from(server.movement_status());
+                        status.shooting.clone_from(server.shooting_status());
                     });
                 })?
         };
         let server = Self {
             is_stopped,
             thread: Some(thread),
-            movement_status,
+            data_status,
         };
         has_started
             .recv()
@@ -111,9 +119,9 @@ impl InternalServer {
         })
     }
 
-    /// Outcome of the server's latest attempts to read the movement file.
-    pub(crate) fn movement_status(&self) -> ReloadStatus {
-        self.movement_status
+    /// Outcome of the server's latest attempts to read its data files.
+    pub(crate) fn data_status(&self) -> DataStatus {
+        self.data_status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()

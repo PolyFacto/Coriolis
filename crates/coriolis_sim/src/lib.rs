@@ -12,10 +12,19 @@
 pub mod character;
 pub mod collision;
 mod fixed_step;
+pub mod hit_zones;
 mod movement_tuning;
 pub mod prediction;
+pub mod projectile;
+mod shooting_tuning;
+pub mod weapon;
+mod zeroing;
 
 pub use fixed_step::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
 pub use movement_tuning::{
     Ground, Inertia, MovementTuning, Speeds, StanceShape, Stances, VaultTuning,
+};
+pub use shooting_tuning::{
+    FireMode, HitZoneShape, HitZonesTuning, Munition, MuzzleOffset, Shooting, ShootingTuning,
+    WeaponTuning, ZeroingTuning,
 };

@@ -9,15 +9,17 @@ use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::{Aabb, StartPoint, Vec3, ViewAngles};
 use coriolis_core::solid::Solid;
 use coriolis_net::{
-    ClientConnection, ClientMessage, ConnectionSettings, ConnectionState, IntentSender,
-    MemoryNetwork, PeerAddress, PlayerId, PlayerSnapshot, ServerMessage, Snapshot, Version,
+    CharacterSnapshot, ClientConnection, ClientMessage, ClientReport, ConnectionSettings,
+    ConnectionState, EventInbox, IntentSender, MemoryNetwork, PeerAddress, PlayerId,
+    PlayerSnapshot, RaidEvent, ServerMessage, Snapshot, TuningRecord, Version,
 };
-use coriolis_samples::TestGround;
+use coriolis_samples::{TargetTrack, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, Scene, Server, ServerConfig, ServerSettings,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_TEST_GROUND, NoRules, Rules,
+    Scene, Server, ServerConfig, ServerSettings, TestGroundRules,
 };
 use coriolis_sim::character::MovementIntent;
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning};
+use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning, ShootingTuning};
 
 /// Duration of one simulation step.
 pub(crate) const STEP: Duration = Duration::from_nanos(1_000_000_000 / 60);
@@ -80,13 +82,51 @@ pub(crate) fn lone_platform() -> Scene {
     Scene::new([Solid::Box(platform)], vec![start], -5.0).unwrap()
 }
 
-/// A movement file of its own for a test, holding the shipped values.
-pub(crate) fn movement_file(test: &str) -> PathBuf {
+/// The seed the shots of the tests are scattered with.
+const RANDOM_SEED: u64 = 4;
+
+/// A data file of its own for a test, holding `text`. `kind` tells apart
+/// the files of one test.
+pub(crate) fn data_file(test: &str, kind: &str, content: &str) -> PathBuf {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("raid");
     fs::create_dir_all(&directory).unwrap();
-    let path = directory.join(format!("{test}.ron"));
-    fs::write(&path, BUILT_IN_MOVEMENT).unwrap();
+    let path = directory.join(format!("{test}.{kind}.ron"));
+    fs::write(&path, content).unwrap();
     path
+}
+
+/// The rules of the test ground with the shipped values, for a test, with
+/// one target for each of `tracks`.
+pub(crate) fn test_ground_rules(test: &str, tracks: Vec<TargetTrack>) -> Box<dyn Rules> {
+    let path = data_file(test, "test_ground", BUILT_IN_TEST_GROUND);
+    let fallback = parse_record(BUILT_IN_TEST_GROUND).unwrap();
+    Box::new(TestGroundRules::new(
+        WatchedRecord::open(&path, fallback),
+        tracks,
+    ))
+}
+
+/// What a server of the tests is built from, with the paths of its movement
+/// and shooting files. `shooting` is the text of the latter.
+pub(crate) fn server_config(
+    test: &str,
+    settings: ServerSettings,
+    scene: Scene,
+    rules: Box<dyn Rules>,
+    shooting: &str,
+) -> (ServerConfig, PathBuf, PathBuf) {
+    let movement_path = data_file(test, "movement", BUILT_IN_MOVEMENT);
+    let shooting_path = data_file(test, "shooting", shooting);
+    let config = ServerConfig {
+        settings,
+        movement: WatchedRecord::open(&movement_path, parse_record(BUILT_IN_MOVEMENT).unwrap()),
+        shooting: WatchedRecord::open(&shooting_path, parse_record(BUILT_IN_SHOOTING).unwrap()),
+        scene,
+        steps_per_second: DEFAULT_STEPS_PER_SECOND,
+        rules,
+        random_seed: RANDOM_SEED,
+    };
+    (config, movement_path, shooting_path)
 }
 
 /// A client as the tests drive it.
@@ -96,8 +136,18 @@ pub(crate) struct Player {
     sender: IntentSender,
     /// The latest snapshot received.
     pub(crate) snapshot: Option<Snapshot>,
+    /// The characters that are not players, as last received, and the step
+    /// they were told for.
+    pub(crate) others: (u32, Vec<CharacterSnapshot>),
+    /// The events received, each once and in order.
+    pub(crate) events: Vec<RaidEvent>,
+    inbox: EventInbox,
+    /// Number of packets of events received.
+    pub(crate) event_messages: usize,
     /// The latest movement values received, with their revision.
     pub(crate) tuning: Option<(u32, MovementTuning)>,
+    /// The latest shooting values received, with their revision.
+    pub(crate) shooting: Option<(u32, ShootingTuning)>,
     /// Number of times movement values were received.
     pub(crate) tuning_messages: usize,
     /// Whether the client tells the server which values it received.
@@ -116,12 +166,24 @@ impl Player {
     /// Builds the message of one step without sending it, as when the
     /// packet that carries it is lost.
     pub(crate) fn next_message(&mut self, intent: MovementIntent) -> ClientMessage {
-        let revision = match &self.tuning {
-            Some((revision, _)) if self.acknowledges_tuning => *revision,
+        let revision = |received: Option<u32>| match received {
+            Some(revision) if self.acknowledges_tuning => revision,
             _ => 0,
         };
-        self.sender
-            .message(intent, INTENT_REPEATS, revision, self.return_requests)
+        let report = ClientReport {
+            tuning_revisions: [
+                revision(self.tuning.as_ref().map(|(revision, _)| *revision)),
+                revision(self.shooting.as_ref().map(|(revision, _)| *revision)),
+            ],
+            return_requests: self.return_requests,
+            events_received: self.inbox.received(),
+        };
+        self.sender.message(intent, INTENT_REPEATS, report)
+    }
+
+    /// Loses what the server sent, as when its packets never arrive.
+    pub(crate) fn lose_received(&mut self, now: Instant) {
+        self.connection.poll(now);
     }
 
     /// Reads what the server sent.
@@ -143,9 +205,27 @@ impl Player {
                     self.snapshot = Some(snapshot);
                 }
             }
-            ServerMessage::Tuning { revision, text } => {
+            ServerMessage::Tuning {
+                record: TuningRecord::Movement,
+                revision,
+                text,
+            } => {
                 self.tuning_messages += 1;
                 self.tuning = Some((revision, parse_record(&text).unwrap()));
+            }
+            ServerMessage::Tuning {
+                record: TuningRecord::Shooting,
+                revision,
+                text,
+            } => self.shooting = Some((revision, parse_record(&text).unwrap())),
+            ServerMessage::Characters { step, characters } => {
+                if step >= self.others.0 {
+                    self.others = (step, characters);
+                }
+            }
+            ServerMessage::Events { oldest, events } => {
+                self.event_messages += 1;
+                self.events.extend(self.inbox.take(oldest, events));
             }
         }
     }
@@ -175,6 +255,7 @@ pub(crate) struct Raid {
     pub(crate) server_address: PeerAddress,
     pub(crate) now: Instant,
     pub(crate) movement_path: PathBuf,
+    pub(crate) shooting_path: PathBuf,
 }
 
 impl Raid {
@@ -184,28 +265,33 @@ impl Raid {
         Self::with(test, shipped_settings(), test_ground())
     }
 
+    /// A server with no rules: it only simulates.
     pub(crate) fn with(test: &str, settings: ServerSettings, scene: Scene) -> Self {
+        Self::with_rules(test, settings, scene, Box::new(NoRules), BUILT_IN_SHOOTING)
+    }
+
+    /// A server with rules, and with `shooting` as the text of its
+    /// shooting file.
+    pub(crate) fn with_rules(
+        test: &str,
+        settings: ServerSettings,
+        scene: Scene,
+        rules: Box<dyn Rules>,
+        shooting: &str,
+    ) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let server_address = transport.address();
-        let movement_path = movement_file(test);
-        let fallback = parse_record(BUILT_IN_MOVEMENT).unwrap();
-        let server = Server::new(
-            Box::new(transport),
-            ServerConfig {
-                settings,
-                movement: WatchedRecord::open(&movement_path, fallback),
-                scene,
-                steps_per_second: DEFAULT_STEPS_PER_SECOND,
-            },
-        )
-        .unwrap();
+        let (config, movement_path, shooting_path) =
+            server_config(test, settings, scene, rules, shooting);
+        let server = Server::new(Box::new(transport), config).unwrap();
         Self {
             network,
             server,
             server_address,
             now: Instant::now(),
             movement_path,
+            shooting_path,
         }
     }
 
@@ -247,7 +333,12 @@ impl Raid {
             id: player,
             sender: IntentSender::new(),
             snapshot: None,
+            others: (0, Vec::new()),
+            events: Vec::new(),
+            inbox: EventInbox::new(),
+            event_messages: 0,
             tuning: None,
+            shooting: None,
             tuning_messages: 0,
             acknowledges_tuning: true,
             return_requests: 0,

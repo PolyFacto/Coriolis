@@ -40,6 +40,28 @@
         // elsewhere is moved there at once instead of gliding.
         teleport_distance: 3.0,
     ),
+    // How shots are shown. Nothing here changes where a round goes: that is
+    // the server's business (see shooting.ron).
+    shooting: (
+        // Length of the line that shows a round in flight, in metres. At
+        // 900 m/s a round covers 15 m between two pictures at 60 pictures
+        // per second.
+        tracer_length: 12.0,
+        // Half the size of the cross left where a round ended, in metres,
+        // and the time it stays.
+        impact_mark_size: 0.08,
+        impact_mark_time: 20.0,
+        // Time the whole path of a round stays drawn after the round ended,
+        // to see how it flew. 0 draws no path.
+        trajectory_time: 3.0,
+        // Radius of the dot in the middle of the screen, in points.
+        dot_radius: 2.0,
+        // Time the mark that tells of a hit stays around the dot.
+        hit_mark_time: 0.25,
+        // Time the line that tells who was sent back to a start point
+        // stays on screen.
+        notice_time: 4.0,
+    ),
     network: (
         // Time after which a server that does not answer is given up on.
         connect_timeout: 10.0,

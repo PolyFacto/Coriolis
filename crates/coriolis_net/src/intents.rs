@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use coriolis_sim::character::MovementIntent;
 
-use crate::packet::{ClientMessage, MAX_INTENTS_PER_PACKET};
+use crate::packet::{ClientMessage, ClientReport, MAX_INTENTS_PER_PACKET};
 
 /// Numbers the intents of a client, one per simulation step, and repeats
 /// the latest ones in every packet.
@@ -35,14 +35,13 @@ impl IntentSender {
 
     /// Takes the intent of a new step and builds the message that carries
     /// it after the `repeats` intents before it; a packet never carries more
-    /// than [`MAX_INTENTS_PER_PACKET`] intents. The two other values are
-    /// those of [`ClientMessage::Intents`].
+    /// than [`MAX_INTENTS_PER_PACKET`] intents. `report` is what the client
+    /// says of itself with them.
     pub fn message(
         &mut self,
         intent: MovementIntent,
         repeats: usize,
-        tuning_revision: u32,
-        return_requests: u16,
+        report: ClientReport,
     ) -> ClientMessage {
         let kept = repeats.saturating_add(1).min(MAX_INTENTS_PER_PACKET);
         self.newest = self.newest.wrapping_add(1);
@@ -53,8 +52,7 @@ impl IntentSender {
         ClientMessage::Intents {
             newest: self.newest,
             intents: self.recent.iter().copied().collect(),
-            tuning_revision,
-            return_requests,
+            report,
         }
     }
 }
@@ -73,15 +71,19 @@ mod tests {
     #[test]
     fn each_message_carries_the_new_intent_after_the_previous_ones() {
         let mut sender = IntentSender::new();
+        let report = ClientReport {
+            tuning_revisions: [5, 6],
+            return_requests: 1,
+            events_received: 9,
+        };
         let messages =
-            [0.1, 0.2, 0.3, 0.4].map(|forward| sender.message(walking(forward), 2, 5, 1));
+            [0.1, 0.2, 0.3, 0.4].map(|forward| sender.message(walking(forward), 2, report));
         assert_eq!(
             messages[0],
             ClientMessage::Intents {
                 newest: 1,
                 intents: vec![walking(0.1)],
-                tuning_revision: 5,
-                return_requests: 1,
+                report,
             }
         );
         let ClientMessage::Intents {
@@ -100,7 +102,7 @@ mod tests {
         let mut sender = IntentSender::new();
         let mut last = None;
         for _ in 0..3 * MAX_INTENTS_PER_PACKET {
-            last = Some(sender.message(walking(1.0), usize::MAX, 0, 0));
+            last = Some(sender.message(walking(1.0), usize::MAX, ClientReport::default()));
         }
         let Some(ClientMessage::Intents { intents, .. }) = last else {
             panic!("the sender builds intent messages");

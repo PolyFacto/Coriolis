@@ -1,12 +1,13 @@
-//! Movement values: the server reads them and hands them to its clients.
+//! Movement and shooting values: the server reads them and hands them to
+//! its clients.
 
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::data::parse_record;
-use coriolis_server::BUILT_IN_MOVEMENT;
-use coriolis_sim::MovementTuning;
+use coriolis_server::{BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING};
+use coriolis_sim::{MovementTuning, ShootingTuning};
 
 use crate::common::{NORTH, Player, Raid, facing, walking};
 
@@ -20,6 +21,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn shipped() -> MovementTuning {
     parse_record(BUILT_IN_MOVEMENT).unwrap()
+}
+
+fn shipped_shooting() -> ShootingTuning {
+    parse_record(BUILT_IN_SHOOTING).unwrap()
 }
 
 /// Steps the raid in real time until `done` holds; panics when it takes
@@ -103,5 +108,52 @@ fn a_bad_file_keeps_the_previous_values_everywhere() {
     step_until(&mut raid, &mut player, |raid, player| {
         (raid.server.tuning().speeds.walk - 5.0).abs() < 1e-6
             && matches!(&player.tuning, Some((2, _)))
+    });
+}
+
+#[test]
+fn saving_the_shooting_file_changes_the_server_and_its_clients() {
+    let mut raid = Raid::new("shooting_changed");
+    let mut player = raid.join();
+    assert_eq!(player.shooting, Some((1, shipped_shooting())));
+    let slower = BUILT_IN_SHOOTING.replace("rounds_per_minute: 600.0", "rounds_per_minute: 300.0");
+    assert_ne!(slower, BUILT_IN_SHOOTING);
+    fs::write(&raid.shooting_path, slower).unwrap();
+    step_until(
+        &mut raid,
+        &mut player,
+        |_, player| matches!(&player.shooting, Some((2, tuning)) if (tuning.weapon.rounds_per_minute - 300.0).abs() < 1e-6),
+    );
+    assert!((raid.server.shooting().weapon.rounds_per_minute - 300.0).abs() < 1e-6);
+    // The movement values were not sent again for that.
+    assert_eq!(player.tuning_messages, 1);
+}
+
+#[test]
+fn a_bad_shooting_file_keeps_the_previous_values_everywhere() {
+    let mut raid = Raid::new("shooting_bad");
+    let mut player = raid.join();
+    // A distance the munition cannot reach before it is removed.
+    let unreachable = BUILT_IN_SHOOTING.replace("[50.0, 100.0, 200.0, 300.0]", "[50.0, 9000.0]");
+    assert_ne!(unreachable, BUILT_IN_SHOOTING);
+    for bad in ["(gravity: oops", unreachable.as_str()] {
+        fs::write(&raid.shooting_path, bad).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            thread::sleep(POLL_INTERVAL);
+            raid.step(&mut [(&mut player, facing(NORTH))]);
+        }
+        assert_eq!(*raid.server.shooting(), shipped_shooting());
+        assert_eq!(player.shooting, Some((1, shipped_shooting())));
+        assert!(raid.server.shooting_status().last_error.is_some());
+    }
+
+    // Fixing the file applies it.
+    let heavier = BUILT_IN_SHOOTING.replace("gravity: 9.81", "gravity: 12.0");
+    assert_ne!(heavier, BUILT_IN_SHOOTING);
+    fs::write(&raid.shooting_path, heavier).unwrap();
+    step_until(&mut raid, &mut player, |raid, player| {
+        (raid.server.shooting().gravity - 12.0).abs() < 1e-6
+            && matches!(&player.shooting, Some((2, _)))
     });
 }

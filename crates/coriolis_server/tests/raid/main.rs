@@ -10,4 +10,5 @@ mod common;
 mod connections;
 mod integrity;
 mod movement;
+mod shooting;
 mod values;

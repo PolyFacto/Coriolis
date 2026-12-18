@@ -8,7 +8,11 @@ use thiserror::Error;
 
 use crate::scene::{Scene, SceneError};
 use crate::server::{Server, ServerConfig, ServerError};
-use crate::settings::{BuiltInDataError, ServerSettings, watch_movement_file};
+use crate::settings::{
+    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE,
+    ServerSettings, watch_data_file,
+};
+use crate::test_ground::{BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundRules};
 
 /// Reason a server could not be started on the test ground.
 #[derive(Debug, Error)]
@@ -22,29 +26,39 @@ pub enum StartError {
     /// The server refused its configuration.
     #[error(transparent)]
     Server(#[from] ServerError),
+    /// The operating system gave no random number to scatter shots with.
+    #[error("the operating system gave no random number: {0}")]
+    Randomness(#[from] getrandom::Error),
 }
 
-/// A server that simulates the test ground with the movement values of
-/// their data file, listening on `transport`.
+/// A server that simulates the test ground and applies its rules, with the
+/// values of their data files, listening on `transport`.
 ///
 /// # Errors
 ///
-/// Fails when the built-in movement values are unusable, or when the server
-/// cannot be built from them and from `settings`.
+/// Fails when built-in values are unusable, when the server cannot be built
+/// from them and from `settings`, or when the operating system gives no
+/// random number.
 pub fn start_on_test_ground(
     transport: Box<dyn Transport>,
     settings: ServerSettings,
 ) -> Result<Server, StartError> {
-    let movement = watch_movement_file()?;
     let ground = TestGround::generate();
     let scene = Scene::new(ground.solids(), ground.start_points(), ground.fall_limit())?;
+    let rules = TestGroundRules::new(
+        watch_data_file(TEST_GROUND_FILE, BUILT_IN_TEST_GROUND)?,
+        ground.target_tracks(),
+    );
     Ok(Server::new(
         transport,
         ServerConfig {
             settings,
-            movement,
+            movement: watch_data_file(MOVEMENT_FILE, BUILT_IN_MOVEMENT)?,
+            shooting: watch_data_file(SHOOTING_FILE, BUILT_IN_SHOOTING)?,
             scene,
             steps_per_second: DEFAULT_STEPS_PER_SECOND,
+            rules: Box::new(rules),
+            random_seed: getrandom::u64()?,
         },
     )?)
 }

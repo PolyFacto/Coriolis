@@ -1,6 +1,8 @@
 //! Cost of one simulation step of a server with sixteen players on the test
 //! ground: reading what they sent, advancing their characters against the
-//! scenery and against each other, and sending everyone the outcome.
+//! scenery and against each other, their weapons and the rounds in flight,
+//! and sending everyone the outcome. Once with nobody firing, once with
+//! everybody firing on automatic.
 //!
 //! The clients are real connections over the in-memory transport. What they
 //! do between two steps is not measured.
@@ -17,25 +19,33 @@ use std::time::{Duration, Instant};
 use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::ViewAngles;
 use coriolis_net::{
-    ClientConnection, ConnectionSettings, ConnectionState, IntentSender, MAX_PLAYERS,
-    MemoryNetwork, Version,
+    ClientConnection, ClientReport, ConnectionSettings, ConnectionState, EventInbox, IntentSender,
+    MAX_PLAYERS, MemoryNetwork, ServerMessage, Version,
 };
 use coriolis_samples::TestGround;
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, MOVEMENT_FILE, Scene, Server, ServerConfig,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, MOVEMENT_FILE, NoRules, SHOOTING_FILE,
+    Scene, Server, ServerConfig,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::MovementIntent;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 /// Number of steps run before measuring, enough for every client to be
-/// admitted and to have the movement values.
+/// admitted and to have the tuning values.
 const WARM_UP_STEPS: usize = 30;
+
+/// The steps of the warm-up in which the players who fire press the key
+/// that changes the fire mode: twice, from single shots to automatic.
+const FIRE_MODE_STEPS: [usize; 2] = [20, 22];
+
+/// The seed the shots are scattered with.
+const RANDOM_SEED: u64 = 4;
 
 /// Number of intents repeated in each packet, as a client does.
 const INTENT_REPEATS: usize = 2;
 
-/// Revision of the movement values of a server that never reloaded them,
+/// Revision of the tuning values of a server that never reloaded them,
 /// which every client says it received.
 const FIRST_TUNING_REVISION: u32 = 1;
 
@@ -51,32 +61,42 @@ const STEPS_BETWEEN_TURNS: usize = 240;
 /// A server with every place taken, and the clients that take them.
 struct Raid {
     server: Server,
-    clients: Vec<(ClientConnection, IntentSender)>,
+    clients: Vec<(ClientConnection, IntentSender, EventInbox)>,
     now: Instant,
     step: Duration,
     steps_run: usize,
+    /// Whether every player holds the trigger, on automatic.
+    fires: bool,
 }
 
 impl Raid {
-    fn new() -> Self {
+    fn new(fires: bool) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let server_address = transport.address();
         let ground = TestGround::generate();
-        let movement_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(MOVEMENT_FILE);
+        let data_file = |file: &str| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(file)
+        };
         let server = Server::new(
             Box::new(transport),
             ServerConfig {
                 settings: parse_record(BUILT_IN_SETTINGS).unwrap(),
                 movement: WatchedRecord::open(
-                    movement_file,
+                    data_file(MOVEMENT_FILE),
                     parse_record(BUILT_IN_MOVEMENT).unwrap(),
+                ),
+                shooting: WatchedRecord::open(
+                    data_file(SHOOTING_FILE),
+                    parse_record(BUILT_IN_SHOOTING).unwrap(),
                 ),
                 scene: Scene::new(ground.solids(), ground.start_points(), ground.fall_limit())
                     .unwrap(),
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,
+                rules: Box::new(NoRules),
+                random_seed: RANDOM_SEED,
             },
         )
         .unwrap();
@@ -96,7 +116,7 @@ impl Raid {
                     now,
                 )
                 .unwrap();
-                (connection, IntentSender::new())
+                (connection, IntentSender::new(), EventInbox::new())
             })
             .collect();
         let mut raid = Self {
@@ -105,12 +125,13 @@ impl Raid {
             clients,
             now,
             steps_run: 0,
+            fires,
         };
         for _ in 0..WARM_UP_STEPS {
             raid.step();
         }
         assert_eq!(raid.server.player_count(), MAX_PLAYERS);
-        for (connection, _) in &raid.clients {
+        for (connection, ..) in &raid.clients {
             assert!(matches!(
                 connection.state(),
                 ConnectionState::Connected { .. }
@@ -123,17 +144,22 @@ impl Raid {
     fn step(&mut self) -> Duration {
         let is_turned_back = (self.steps_run / STEPS_BETWEEN_TURNS) % 2 == 1;
         let mut heading = if is_turned_back { PI } else { 0.0 };
-        for (connection, sender) in &mut self.clients {
-            // A client that is not admitted yet has to read the answers of
-            // the server to become so.
-            connection.poll(self.now);
+        let cycles_fire_mode = self.fires && FIRE_MODE_STEPS.contains(&self.steps_run);
+        for (connection, sender, inbox) in &mut self.clients {
             heading += HEADING_SPREAD;
             let intent = MovementIntent {
                 forward: 1.0,
                 view: ViewAngles::new(heading, 0.0),
+                fire: self.fires,
+                cycle_fire_mode: cycles_fire_mode,
                 ..MovementIntent::default()
             };
-            let message = sender.message(intent, INTENT_REPEATS, FIRST_TUNING_REVISION, 0);
+            let report = ClientReport {
+                tuning_revisions: [FIRST_TUNING_REVISION; 2],
+                return_requests: 0,
+                events_received: inbox.received(),
+            };
+            let message = sender.message(intent, INTENT_REPEATS, report);
             connection.send(message, self.now);
         }
         self.now += self.step;
@@ -141,19 +167,30 @@ impl Raid {
         let started = Instant::now();
         self.server.step(self.now);
         let spent = started.elapsed();
-        for (connection, _) in &mut self.clients {
-            connection.poll(self.now);
+        // A client reads the answers of the server to be admitted, then to
+        // report the events it received, as a real one does.
+        for (connection, _, inbox) in &mut self.clients {
+            for message in connection.poll(self.now) {
+                if let ServerMessage::Events { oldest, events } = message {
+                    inbox.take(oldest, events);
+                }
+            }
         }
         spent
     }
 }
 
 fn server_step(criterion: &mut Criterion) {
-    let mut raid = Raid::new();
     let mut group = criterion.benchmark_group("server step");
-    group.bench_function("sixteen players walking around the room", |bencher| {
-        bencher.iter_custom(|iterations| (0..iterations).map(|_| raid.step()).sum());
-    });
+    for (name, fires) in [
+        ("sixteen players walking around the room", false),
+        ("sixteen players firing on automatic", true),
+    ] {
+        let mut raid = Raid::new(fires);
+        group.bench_function(name, |bencher| {
+            bencher.iter_custom(|iterations| (0..iterations).map(|_| raid.step()).sum());
+        });
+    }
     group.finish();
 }
 

@@ -1,0 +1,174 @@
+//! What the user sees over the scene while playing: a dot where the
+//! weapon is aimed, a mark when a round hits, the settings of the weapon
+//! and what the game announces.
+//!
+//! Like the debug panel, this is development text, in English in the code.
+
+use coriolis_net::{CharacterId, WeaponStatus};
+use coriolis_server::TestGroundNotice;
+use coriolis_sim::WeaponTuning;
+
+/// Colour of the dot in the middle of the screen.
+const DOT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+
+/// Colour of the mark that tells of a hit.
+const HIT_MARK_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 70, 50);
+
+/// Where the four strokes of the hit mark start and end, in dot radii from
+/// the middle of the screen.
+const HIT_MARK_SPAN: (f32, f32) = (3.0, 7.0);
+
+/// Width of the strokes of the hit mark, in points.
+const HIT_MARK_WIDTH: f32 = 2.0;
+
+/// Distance of the announcement from the top of the screen and of the
+/// weapon line from its bottom, in points.
+const EDGE_MARGIN: f32 = 48.0;
+
+/// What separates the parts of the weapon line.
+const PART_SEPARATOR: &str = "    ";
+
+/// What is shown over the scene.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Hud {
+    /// Radius of the dot, in points.
+    pub(crate) dot_radius: f32,
+    /// Whether one of the user's rounds just hit.
+    pub(crate) shows_hit: bool,
+    /// The settings of the weapon and what the game says of the character.
+    pub(crate) weapon: Option<String>,
+    /// What the game announces.
+    pub(crate) announcement: Option<String>,
+}
+
+/// The line that tells the settings of the weapon, and the life left when
+/// the game tells it.
+pub(crate) fn weapon_text(
+    weapon: WeaponStatus,
+    tuning: &WeaponTuning,
+    life: Option<f32>,
+) -> String {
+    let mode = tuning
+        .fire_mode(weapon.fire_mode)
+        .map(|mode| format!("Fire mode: {mode}"));
+    let zeroing = tuning
+        .zeroing_distance(weapon.zeroing)
+        .map(|distance| format!("Zeroed at {distance:.0} m"));
+    let life = life.map(|life| format!("Life: {life:.0}"));
+    [mode, zeroing, life]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(PART_SEPARATOR)
+}
+
+/// How an announcement names a character to the user whose character is
+/// `own`.
+fn name_of(character: CharacterId, own: Option<CharacterId>) -> String {
+    if Some(character) == own {
+        "you".to_owned()
+    } else if character.player().is_some() {
+        character.to_string()
+    } else {
+        format!("target {}", character.0)
+    }
+}
+
+/// What an announcement of the test ground says, to the user whose
+/// character is `own`.
+pub(crate) fn announcement_text(notice: TestGroundNotice, own: Option<CharacterId>) -> String {
+    let TestGroundNotice::Kill { killer, victim } = notice;
+    format!(
+        "{} sent {} back to the start",
+        name_of(killer, own),
+        name_of(victim, own)
+    )
+}
+
+/// Draws what is shown over the scene.
+pub(crate) fn show(ui: &egui::Ui, hud: &Hud) {
+    let reach = hud.dot_radius * HIT_MARK_SPAN.1;
+    egui::Area::new(egui::Id::new("aim"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            let (response, painter) =
+                ui.allocate_painter(egui::Vec2::splat(2.0 * reach), egui::Sense::hover());
+            let center = response.rect.center();
+            painter.circle_filled(center, hud.dot_radius, DOT_COLOR);
+            if hud.shows_hit {
+                let stroke = egui::Stroke::new(HIT_MARK_WIDTH, HIT_MARK_COLOR);
+                for (x, y) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    let towards_corner = egui::Vec2::new(x, y) * hud.dot_radius;
+                    painter.line_segment(
+                        [
+                            center + towards_corner * HIT_MARK_SPAN.0,
+                            center + towards_corner * HIT_MARK_SPAN.1,
+                        ],
+                        stroke,
+                    );
+                }
+            }
+        });
+    if let Some(weapon) = &hud.weapon {
+        egui::Area::new(egui::Id::new("weapon"))
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::Vec2::new(0.0, -EDGE_MARGIN),
+            )
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(weapon));
+            });
+    }
+    if let Some(announcement) = &hud.announcement {
+        egui::Area::new(egui::Id::new("announcement"))
+            .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, EDGE_MARGIN))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| ui.heading(announcement));
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::data::parse_record;
+    use coriolis_server::BUILT_IN_SHOOTING;
+    use coriolis_sim::ShootingTuning;
+
+    use super::*;
+
+    #[test]
+    fn the_weapon_line_names_the_fire_mode_the_zeroing_and_the_life() {
+        let shooting: ShootingTuning = parse_record(BUILT_IN_SHOOTING).unwrap();
+        let weapon = WeaponStatus {
+            fire_mode: 1,
+            zeroing: 3,
+        };
+        assert_eq!(
+            weapon_text(weapon, &shooting.weapon, Some(64.6)),
+            "Fire mode: burst of 3    Zeroed at 300 m    Life: 65"
+        );
+        assert_eq!(
+            weapon_text(WeaponStatus::default(), &shooting.weapon, None),
+            "Fire mode: single shot    Zeroed at 50 m"
+        );
+    }
+
+    #[test]
+    fn an_announcement_names_the_user_the_players_and_the_targets() {
+        let own = Some(CharacterId(2));
+        let text = |killer, victim| {
+            announcement_text(
+                TestGroundNotice::Kill {
+                    killer: CharacterId(killer),
+                    victim: CharacterId(victim),
+                },
+                own,
+            )
+        };
+        assert_eq!(text(2, 17), "you sent target 17 back to the start");
+        assert_eq!(text(5, 2), "player 5 sent you back to the start");
+    }
+}

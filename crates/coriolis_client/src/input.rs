@@ -25,6 +25,13 @@ enum Action {
     Sprint,
     Crouch,
     Prone,
+    /// The trigger of the weapon.
+    Fire,
+    /// Change the fire mode of the weapon.
+    FireMode,
+    /// Zero the weapon at the next distance, farther or nearer.
+    ZeroingUp,
+    ZeroingDown,
 }
 
 /// The action a key triggers, if any.
@@ -43,6 +50,9 @@ fn action_of(key: KeyCode) -> Option<Action> {
         KeyCode::ShiftLeft => Some(Action::Sprint),
         KeyCode::KeyC => Some(Action::Crouch),
         KeyCode::KeyX => Some(Action::Prone),
+        KeyCode::KeyB => Some(Action::FireMode),
+        KeyCode::PageUp => Some(Action::ZeroingUp),
+        KeyCode::PageDown => Some(Action::ZeroingDown),
         _ => None,
     }
 }
@@ -68,9 +78,18 @@ impl InputState {
     /// Records that a key went down or up. A key that repeats while held
     /// counts as one press.
     pub(crate) fn set_key(&mut self, key: KeyCode, is_pressed: bool) {
-        let Some(action) = action_of(key) else {
-            return;
-        };
+        if let Some(action) = action_of(key) {
+            self.set_action(action, is_pressed);
+        }
+    }
+
+    /// Records that the mouse button that pulls the trigger went down or
+    /// up.
+    pub(crate) fn set_trigger(&mut self, is_pressed: bool) {
+        self.set_action(Action::Fire, is_pressed);
+    }
+
+    fn set_action(&mut self, action: Action, is_pressed: bool) {
         if !is_pressed {
             self.held.remove(&action);
         } else if self.held.insert(action) {
@@ -111,6 +130,10 @@ impl InputState {
             jump: pressed.contains(&Action::Jump),
             toggle_crouch: pressed.contains(&Action::Crouch),
             toggle_prone: pressed.contains(&Action::Prone),
+            fire: self.held.contains(&Action::Fire),
+            cycle_fire_mode: pressed.contains(&Action::FireMode),
+            zeroing_up: pressed.contains(&Action::ZeroingUp),
+            zeroing_down: pressed.contains(&Action::ZeroingDown),
             view,
         }
     }
@@ -193,6 +216,25 @@ mod tests {
         input.set_key(KeyCode::Space, false);
         input.set_key(KeyCode::Space, true);
         assert!(input.movement_intent(ViewAngles::default()).jump);
+    }
+
+    #[test]
+    fn the_trigger_acts_for_as_long_as_it_is_held_and_weapon_keys_act_once() {
+        let mut input = InputState::default();
+        input.set_trigger(true);
+        input.set_key(KeyCode::KeyB, true);
+        input.set_key(KeyCode::PageUp, true);
+        input.set_key(KeyCode::PageDown, true);
+        let first = input.movement_intent(ViewAngles::default());
+        assert!(first.fire && first.cycle_fire_mode && first.zeroing_up && first.zeroing_down);
+        let second = input.movement_intent(ViewAngles::default());
+        assert!(second.fire);
+        assert!(!second.cycle_fire_mode && !second.zeroing_up && !second.zeroing_down);
+        input.set_trigger(false);
+        assert!(!input.movement_intent(ViewAngles::default()).fire);
+        input.set_trigger(true);
+        input.release_all();
+        assert!(!input.movement_intent(ViewAngles::default()).fire);
     }
 
     #[test]

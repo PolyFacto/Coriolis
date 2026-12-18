@@ -308,3 +308,18 @@ Reason: a recoil applied by the client can be removed by a cheat or a mouse macr
 
 A weapon lists its zeroing distances in its data (the test weapon: 50, 100, 200 and 300 m, starting at 100 m) and the player steps through them with two keys. The server holds the setting and raises the barrel by a fixed angle per distance, computed from the munition's values so that a level shot crosses the line of sight at that distance. It corrects height only; the barrel stays parallel to the view sideways. The line of sight is the middle of the screen until sights exist. This replaces the first choice of the step 4a plan, which left zeroing for the step that brings sights.
 Reason: asked for by the owner, as in every realistic shooter. It costs one angle at the start of a shot and makes the 300 m lane far easier to judge, since the owner knows where the bullet must land. Keys rather than a single value in the file because it is the final behaviour and uses the mechanism of the fire-mode key; held by the server because the client is never trusted.
+
+## 2026-12-18 — Events are acknowledged by a count, per client
+
+Shots, their ends and notices are numbered separately for each client, and every packet of the client says how many it has received in order. The server resends what is not acknowledged. The step 4a plan asked to rely on the packet acknowledgements that already exist.
+Reason: packet acknowledgements say which packets arrived, so the server would have had to remember which events each packet carried. A count gives the same guarantee, exactly once and in order, with less state, and does not depend on how events were split between packets. Reported to the owner at the end of step 4a.
+
+## 2026-12-18 — The rules of a game plug into the server through one object
+
+The server is given a `Rules` object when it starts. It hears arrivals, departures and hits, may drive characters it added, decides what small status each player receives, and acts through a narrow control: read characters, place one, add or remove a character that is not a player, send a notice. Status and notices are bytes the engine carries without reading. The rules of the test ground (life, return to a start point, kill notice, targets) are written against it in `coriolis_server::test_ground`.
+Reason: it is the first piece of the boundary between the engine and the game's repository; life and death must not leak into the engine. It grew a little beyond the plan's "receives hit events and may place a character": arrival and departure hooks, because life has to start and end with a player, and placing a character anywhere, because a target returns to the start of its path and not to a start point. Reported to the owner at the end of step 4a.
+
+## 2026-12-18 — The firing lane is 16 m wide and its targets cross it
+
+The lane is 310 m long and 16 m wide instead of 8 m. Silhouettes stand on its west side and the three moving targets use the rest: still at 25 m, walking at 50 m, sprinting at 100 m. Posts stand every 25 m.
+Reason: a target crossing 8 m at a sprint is in view for hardly more than a second, too short to judge a lead; and silhouettes in the middle hid the targets behind them.
