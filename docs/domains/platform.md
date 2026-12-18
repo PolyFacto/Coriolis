@@ -32,4 +32,4 @@ Platforms, input, text, crash reporting and distribution.
 
 ## Status
 
-Step 4a built on 2026-12-18, waiting for the owner's check: firing keys, tracers, impact marks, the dot, the hit mark and the weapon line. Step 3a built: the client opens a resizable window, reads keyboard and mouse for the character and the free camera, joins a server given on the command line or runs its own, and shows the connection in the debug panel. Nothing else exists yet.
+Step 4a built on 2026-12-18, accepted by the owner the same day: firing keys, tracers, impact marks, the dot, the hit mark and the weapon line. Step 3a built: the client opens a resizable window, reads keyboard and mouse for the character and the free camera, joins a server given on the command line or runs its own, and shows the connection in the debug panel. Nothing else exists yet.
