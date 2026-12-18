@@ -1,14 +1,15 @@
-//! The local character: moved at once by the keys, ahead of the server,
-//! and corrected when the server disagrees.
+//! The local character and its weapon: moved and fired at once by the keys,
+//! ahead of the server, and corrected when the server disagrees.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use coriolis_core::math::{Vec3, WORLD_UP};
-use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, Locomotion, MovementIntent, step_character};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
-use coriolis_sim::prediction::{PredictionHistory, Reconciliation};
+use coriolis_sim::prediction::{Predictable, PredictionHistory, Reconciliation};
+use coriolis_sim::weapon::{Shot, WeaponState, step_held_weapon};
+use coriolis_sim::{MovementTuning, WeaponTuning};
 
 use crate::settings::ViewSettings;
 use crate::smoothing::FadingOffset;
@@ -20,11 +21,29 @@ const HISTORY_CAPACITY: usize = 1024;
 /// Time over which the corrections shown in the debug panel are counted.
 const CORRECTION_MEMORY: Duration = Duration::from_secs(5);
 
+/// A character and the weapon it holds: what the client predicts of its
+/// own, and what the server says of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Armed {
+    /// The character.
+    pub(crate) character: CharacterState,
+    /// Its weapon.
+    pub(crate) weapon: WeaponState,
+}
+
+impl Predictable for Armed {
+    fn is_close_to(&self, other: &Self) -> bool {
+        self.character.is_close_to(&other.character) && self.weapon.is_close_to(&other.weapon)
+    }
+}
+
 /// What one step of the local character is computed from.
 #[derive(Clone, Copy)]
 pub(crate) struct StepContext<'a> {
     /// The movement values of the server.
     pub(crate) tuning: &'a MovementTuning,
+    /// The values of the weapon, the server's too.
+    pub(crate) weapon: &'a WeaponTuning,
     /// The scenery, the same as the server's.
     pub(crate) scenery: &'a dyn CollisionWorld,
     /// The other players, where they are drawn.
@@ -34,16 +53,26 @@ pub(crate) struct StepContext<'a> {
 }
 
 impl StepContext<'_> {
-    fn step(&self, state: &CharacterState, intent: &MovementIntent) -> CharacterState {
-        step_character(
-            state,
+    /// One step, in the order of the server: the character moves, then its
+    /// weapon advances in its hands. Returns the rounds that leave.
+    fn step(&self, state: &Armed, intent: &MovementIntent) -> (Armed, Vec<Shot>) {
+        let character = step_character(
+            &state.character,
             intent,
             self.tuning,
             self.scenery,
             self.others,
             self.seconds,
         )
-        .state
+        .state;
+        let weapon = step_held_weapon(&state.weapon, &character, intent, self.weapon, self.seconds);
+        (
+            Armed {
+                character,
+                weapon: weapon.state,
+            },
+            weapon.shots,
+        )
     }
 }
 
@@ -90,7 +119,7 @@ pub(crate) struct CorrectionStats {
     pub(crate) total: usize,
 }
 
-/// The local character, predicted.
+/// The local character and its weapon, predicted.
 ///
 /// Each simulation step applies the intent of that step at once. What is
 /// drawn glides between the last two predicted states, so it moves smoothly
@@ -100,9 +129,9 @@ pub(crate) struct CorrectionStats {
 /// once and the picture glides to it.
 #[derive(Debug, Clone)]
 pub(crate) struct Predicted {
-    history: PredictionHistory,
+    history: PredictionHistory<Armed>,
     /// The newest state the server gave.
-    confirmed: CharacterState,
+    confirmed: Armed,
     /// What the state before the newest predicted one asks to draw.
     previous: Drawn,
     /// What the newest predicted state asks to draw.
@@ -121,15 +150,10 @@ pub(crate) struct Predicted {
 }
 
 impl Predicted {
-    /// The character as the server first described it, after it applied
-    /// intent number `number`.
-    pub(crate) fn new(
-        number: u32,
-        state: CharacterState,
-        tuning: &MovementTuning,
-        now: Instant,
-    ) -> Self {
-        let drawn = Drawn::of(&state, tuning, 0.0);
+    /// The character and its weapon as the server first described them,
+    /// after it applied intent number `number`.
+    pub(crate) fn new(number: u32, state: Armed, tuning: &MovementTuning, now: Instant) -> Self {
+        let drawn = Drawn::of(&state.character, tuning, 0.0);
         Self {
             history: PredictionHistory::new(number, state, HISTORY_CAPACITY),
             confirmed: state,
@@ -144,12 +168,17 @@ impl Predicted {
 
     /// The character as predicted after the newest intent.
     pub(crate) fn state(&self) -> &CharacterState {
-        self.history.newest()
+        &self.history.newest().character
+    }
+
+    /// Its weapon as predicted after the newest intent.
+    pub(crate) fn weapon(&self) -> &WeaponState {
+        &self.history.newest().weapon
     }
 
     /// The character as the server last gave it.
     pub(crate) fn confirmed(&self) -> &CharacterState {
-        &self.confirmed
+        &self.confirmed.character
     }
 
     /// Number of steps the character is ahead of what the server confirmed.
@@ -157,17 +186,24 @@ impl Predicted {
         self.history.len()
     }
 
-    /// Applies the intent of a new step at once.
+    /// Applies the intent of a new step at once. Returns the rounds that
+    /// leave the weapon during that step.
     pub(crate) fn predict(
         &mut self,
         intent: MovementIntent,
         context: &StepContext<'_>,
         view: &ViewSettings,
-    ) {
-        let before = *self.history.newest();
+    ) -> Vec<Shot> {
+        let before = self.history.newest().character;
+        let mut shots = Vec::new();
         let after = self
             .history
-            .predict(intent, |state, intent| context.step(state, intent));
+            .predict(intent, |state, intent| {
+                let (state, fired) = context.step(state, intent);
+                shots = fired;
+                state
+            })
+            .character;
         let stays_on_the_ground =
             before.locomotion == Locomotion::Grounded && after.locomotion == Locomotion::Grounded;
         if stays_on_the_ground {
@@ -180,16 +216,22 @@ impl Predicted {
         self.eye_lag = (self.eye_lag * kept).clamp(-most, most);
         self.previous = self.current;
         self.current = Drawn::of(&after, context.tuning, self.eye_lag);
+        shots
     }
 
     /// Takes into account the state the server gave after it applied intent
     /// number `acknowledged`. `is_placed` says that the server put the
     /// character somewhere instead of moving it there: it is then drawn
     /// there at once.
+    ///
+    /// The intents the server has not applied yet are played again when
+    /// the server disagrees. The rounds that leave the weapon while they
+    /// are played again are not returned: what was fired was shown when it
+    /// was first predicted, and is not shown twice.
     pub(crate) fn reconcile(
         &mut self,
         acknowledged: u32,
-        server: &CharacterState,
+        server: &Armed,
         is_placed: bool,
         context: &StepContext<'_>,
         view: &ViewSettings,
@@ -199,12 +241,12 @@ impl Predicted {
         let outcome = self
             .history
             .reconcile(acknowledged, server, |state, intent| {
-                context.step(state, intent)
+                context.step(state, intent).0
             });
         if let Reconciliation::Corrected { before, after } = outcome {
-            let movement = after.position - before.position;
+            let movement = after.character.position - before.character.position;
             self.previous = self.previous.moved_by(movement);
-            self.current = Drawn::of(&after, context.tuning, self.eye_lag);
+            self.current = Drawn::of(&after.character, context.tuning, self.eye_lag);
             if !is_placed {
                 self.correction.absorb(-movement, view.glide(), now);
                 self.corrections.push_back((now, movement.length()));
@@ -214,7 +256,7 @@ impl Predicted {
         if is_placed {
             self.eye_lag = 0.0;
             self.correction.clear(now);
-            self.current = Drawn::of(self.history.newest(), context.tuning, 0.0);
+            self.current = Drawn::of(&self.history.newest().character, context.tuning, 0.0);
             self.previous = self.current;
         }
         while self
@@ -253,7 +295,8 @@ mod tests {
     use coriolis_core::data::parse_record;
     use coriolis_physics::StaticCollisionWorld;
     use coriolis_samples::TestGround;
-    use coriolis_server::BUILT_IN_MOVEMENT;
+    use coriolis_server::{BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING};
+    use coriolis_sim::ShootingTuning;
 
     use super::*;
     use crate::settings::{BUILT_IN_SETTINGS, ClientSettings};
@@ -281,27 +324,33 @@ mod tests {
     /// before the answer, and the moment of the answer.
     fn corrected_by(error: Vec3, is_placed: bool, check: impl Fn(&Predicted, Drawn, Instant)) {
         let tuning: MovementTuning = parse_record(BUILT_IN_MOVEMENT).unwrap();
+        let shooting: ShootingTuning = parse_record(BUILT_IN_SHOOTING).unwrap();
         let settings: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
         let scenery = StaticCollisionWorld::new(TestGround::generate().solids()).unwrap();
         let context = StepContext {
             tuning: &tuning,
+            weapon: &shooting.weapon,
             scenery: &scenery,
             others: &[],
             seconds: STEP_SECONDS,
         };
         let now = Instant::now();
-        let start = CharacterState::standing_at(START);
+        let start = Armed {
+            character: CharacterState::standing_at(START),
+            weapon: WeaponState::new(&shooting.weapon),
+        };
         let mut predicted = Predicted::new(0, start, &tuning, now);
         let mut server = start;
         for number in 1..=PREDICTED_STEPS {
-            predicted.predict(walking(), &context, &settings.view);
+            let shots = predicted.predict(walking(), &context, &settings.view);
+            assert!(shots.is_empty());
             if number <= ACKNOWLEDGED {
-                server = context.step(&server, &walking());
+                server = context.step(&server, &walking()).0;
             }
         }
         let before = predicted.drawn(1.0, &settings.view, now);
         let newest_before = *predicted.state();
-        server.position += error;
+        server.character.position += error;
         predicted.reconcile(
             ACKNOWLEDGED,
             &server,
@@ -310,7 +359,7 @@ mod tests {
             &settings.view,
             now,
         );
-        assert_eq!(*predicted.confirmed(), server);
+        assert_eq!(*predicted.confirmed(), server.character);
         assert_eq!(predicted.steps_ahead(), 5);
         let moved = predicted.state().position - newest_before.position;
         assert!((moved - error).length() < 1e-3, "{moved:?}");
@@ -364,6 +413,71 @@ mod tests {
             assert!(drawn.bottom.distance(predicted.state().position) < TOLERANCE);
             assert_eq!(predicted.corrections(now).total, 1);
         });
+    }
+
+    #[test]
+    fn the_weapon_fires_at_once_and_a_replay_fires_nothing_again() {
+        let tuning: MovementTuning = parse_record(BUILT_IN_MOVEMENT).unwrap();
+        let shooting: ShootingTuning = parse_record(BUILT_IN_SHOOTING).unwrap();
+        let settings: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        let scenery = StaticCollisionWorld::new(TestGround::generate().solids()).unwrap();
+        let context = StepContext {
+            tuning: &tuning,
+            weapon: &shooting.weapon,
+            scenery: &scenery,
+            others: &[],
+            seconds: STEP_SECONDS,
+        };
+        let now = Instant::now();
+        let start = Armed {
+            character: CharacterState::standing_at(START),
+            weapon: WeaponState::new(&shooting.weapon),
+        };
+        let firing = MovementIntent {
+            fire: true,
+            ..MovementIntent::default()
+        };
+        let mut predicted = Predicted::new(0, start, &tuning, now);
+        // The trigger is pulled: the round leaves in that very step.
+        let shots = predicted.predict(firing, &context, &settings.view);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].number, 1);
+        assert_eq!(predicted.weapon().shots_fired(), 1);
+        // On single shots, holding the trigger fires nothing more.
+        for _ in 0..5 {
+            assert!(
+                predicted
+                    .predict(firing, &context, &settings.view)
+                    .is_empty()
+            );
+        }
+        // The server applied the first intent and agrees.
+        let (server, _) = context.step(&start, &firing);
+        predicted.reconcile(1, &server, false, &context, &settings.view, now);
+        assert_eq!(predicted.corrections(now).total, 0);
+        // The server then says the weapon was on another fire mode all
+        // along: the weapon is corrected and the intents played again, and
+        // the round already shown is still counted once.
+        let (mut disagreeing, _) = context.step(&server, &firing);
+        let cycled = MovementIntent {
+            cycle_fire_mode: true,
+            ..MovementIntent::default()
+        };
+        disagreeing.weapon = step_held_weapon(
+            &server.weapon,
+            &server.character,
+            &cycled,
+            &shooting.weapon,
+            STEP_SECONDS,
+        )
+        .state;
+        assert_ne!(disagreeing.weapon.fire_mode_index(), 0);
+        predicted.reconcile(2, &disagreeing, false, &context, &settings.view, now);
+        assert_eq!(predicted.corrections(now).total, 1);
+        assert_eq!(
+            predicted.weapon().fire_mode_index(),
+            disagreeing.weapon.fire_mode_index()
+        );
     }
 
     #[test]

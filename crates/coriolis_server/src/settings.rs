@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use coriolis_core::data::{
     DataError, InvalidValue, Record, WatchedRecord, load_record, parse_record, require,
-    require_positive, watch_with_built_in,
+    require_not_negative, require_positive, watch_with_built_in,
 };
 use coriolis_net::MAX_PLAYERS;
 use serde::Deserialize;
@@ -71,6 +71,10 @@ pub fn read_data_file<T: Record>(
     })
 }
 
+/// Longest lag compensation a server may be set to, in seconds: each
+/// character's past is remembered for that long.
+const MAX_REWIND_CEILING: f32 = 1.0;
+
 /// What a server lets its owner set.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +95,15 @@ pub struct ServerSettings {
     pub allow_development_requests: bool,
     /// Seconds between two summary lines in the console.
     pub summary_interval: f32,
+    /// Farthest back in time a shot is judged, in seconds: the ceiling of
+    /// lag compensation.
+    pub max_rewind: f32,
+    /// Longest delay, in seconds, a client is believed to draw the other
+    /// characters with. It bounds what a client can claim to have seen.
+    pub max_display_delay: f32,
+    /// Seconds by which what a client claims to have seen may be older
+    /// than its ping, its waiting intents and that delay explain.
+    pub rewind_tolerance: f32,
 }
 
 impl ServerSettings {
@@ -130,7 +143,14 @@ impl Record for ServerSettings {
             "intent_queue_length",
             "be at least 1",
         )?;
-        require_positive(self.summary_interval, "summary_interval")
+        require_positive(self.summary_interval, "summary_interval")?;
+        require(
+            (0.0..=MAX_REWIND_CEILING).contains(&self.max_rewind),
+            "max_rewind",
+            "be between 0 and 1 second",
+        )?;
+        require_not_negative(self.max_display_delay, "max_display_delay")?;
+        require_not_negative(self.rewind_tolerance, "rewind_tolerance")
     }
 }
 
@@ -172,6 +192,27 @@ mod tests {
         let text = BUILT_IN_SETTINGS.replace("silence_timeout: 5.0", "silence_timeout: 0.0");
         assert!(parse_record::<ServerSettings>(&text).is_err());
         let text = BUILT_IN_SETTINGS.replace("intent_queue_length: 16", "intent_queue_length: 0");
+        assert!(parse_record::<ServerSettings>(&text).is_err());
+    }
+
+    #[test]
+    fn lag_compensation_can_be_switched_off_but_not_set_beyond_what_is_remembered() {
+        for (value, is_valid) in [
+            ("0.0", true),
+            ("1.0", true),
+            ("1.5", false),
+            ("-0.1", false),
+        ] {
+            let text =
+                BUILT_IN_SETTINGS.replace("max_rewind: 0.35", &format!("max_rewind: {value}"));
+            assert_ne!(text, BUILT_IN_SETTINGS);
+            assert_eq!(
+                parse_record::<ServerSettings>(&text).is_ok(),
+                is_valid,
+                "{value}"
+            );
+        }
+        let text = BUILT_IN_SETTINGS.replace("rewind_tolerance: 0.05", "rewind_tolerance: -1.0");
         assert!(parse_record::<ServerSettings>(&text).is_err());
     }
 }

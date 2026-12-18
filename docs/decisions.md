@@ -323,3 +323,33 @@ Reason: it is the first piece of the boundary between the engine and the game's 
 
 The lane is 310 m long and 16 m wide instead of 8 m. Silhouettes stand on its west side and the three moving targets use the rest: still at 25 m, walking at 50 m, sprinting at 100 m. Posts stand every 25 m.
 Reason: a target crossing 8 m at a sprint is in view for hardly more than a second, too short to judge a lead; and silhouettes in the middle hid the targets behind them.
+
+## 2026-12-18 — A round is judged where each character was when it went by, as if it had left when it was aimed
+
+Within a simulation step a round covers 15 m and a sprinting character 11 cm. The server, and the client for its own rounds, look each character up at the moment the round passes it within the step, not at the end of the step. That moment is counted as if the round had left at the end of the step it was fired in, which is when the view it was aimed with was taken, although the round flies the rest of that step at once.
+Reason: found while building the agreement test of step 4b. Judging at the end of the step, a head shot led exactly for the time of flight missed a sprinting target, with no latency at all: the error was as large as the radius of a head. The plan's test asks that a shot led for the flight time only hits the zone aimed at; this is what makes it true. Reported to the owner at the end of step 4b.
+
+## 2026-12-18 — `max_rewind` ships at 0.35 s, not 0.25 s
+
+The ceiling of lag compensation in `data/server.ron` is 0.35 s.
+Reason: the plan gave 0.25 s as the value that covers a ping of 150 ms and asked to settle it against the tier tests. Measured, a client at 150 ms displays the others 0.30 to 0.32 s in the past, because the display delay and the reserve of intents add to the ping; at 0.25 s every shot of the normal tier was cut and the agreement test failed. 0.35 s is the smallest round value that covers the normal tier. It is the owner's to tune in the check of step 4b; the objective recorded for after this step (tightening the display delay and the reserve on a good connection) would allow lowering it.
+
+## 2026-12-18 — The server bounds a claimed display moment by what it can explain itself
+
+Besides the ceiling, a rewind is never longer than the measured ping plus `max_display_delay` plus `rewind_tolerance` plus the intents that were waiting and one step. Two settings were added to `data/server.ron` for it.
+Reason: the plan asked that a displayed time "beyond what the connection explains" be bounded. The server knows the ping and the queue; it does not know the display delay a client really uses, so it grants the longest one a client may use. What a lying client can still gain is written in `docs/domains/networking.md`.
+
+## 2026-12-18 — What only the shooter needs is sent to the shooter only
+
+How far back a round was judged, and where its target was judged to be, are events sent to the shooter alone; the second only from a server that allows development requests. The path of the server's round shown by F4 is not sent: the client flies it again from the shot event every client already receives.
+Reason: the server sends a client only what it is entitled to perceive; where the server judged a target is a development aid and tells more than a player should know. Flying the path again costs no bandwidth and uses the shared function, so it is the server's path.
+
+## 2026-12-18 — A snapshot carries the whole state of the receiver's weapon
+
+Fire mode, zeroing, cooldown, rounds left of a burst, rounds fired and trigger, instead of fire mode and zeroing only.
+Reason: the client now predicts its weapon; to be corrected it must be given everything the weapon's step depends on, as for the character.
+
+## 2026-12-18 — Recoil is procedural and random, from a vertical and a horizontal value per weapon
+
+Each weapon has a vertical recoil value and a horizontal recoil value in its data. Each shot moves the barrel by an amount the server draws at random from them; no fixed pattern is stored. Only the server knows the draw, and the client is never told it in advance. The same holds for spread. What the player sees (arms and weapon placed by procedural inverse kinematics) follows the barrel and decides nothing. This completes the decision of 2026-12-17 and settles the open question of the step 4b plan.
+Reason: decided by the owner. A cheat that removes recoil on the client changes nothing, since the bullet leaves from the server's barrel; a cheat that compensates with the mouse cannot compensate a draw it does not know. Accepted cost: the tracer and the impact the client shows at once come from its own draw, so they can differ a little from the real bullet; the server's verdict, the counters of the debug panel and the "once confirmed" setting are what tell the truth. How much of each value is steady and how much is random is tuning, set in the weapon's data.

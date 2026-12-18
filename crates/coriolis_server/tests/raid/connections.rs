@@ -178,8 +178,9 @@ fn a_client_of_another_version_is_refused_and_told_so() {
 #[test]
 fn a_client_of_an_earlier_step_is_refused() {
     /// Versions of the packet formats before snapshots acknowledged
-    /// intents (step 3a), then before shooting (step 3b).
-    const EARLIER_PROTOCOLS: [u16; 2] = [1, 2];
+    /// intents (step 3a), before shooting (step 3b), then before intents
+    /// said which moment the client displays (step 4a).
+    const EARLIER_PROTOCOLS: [u16; 3] = [1, 2, 3];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {

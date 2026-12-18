@@ -4,9 +4,10 @@
 //!
 //! Like the debug panel, this is development text, in English in the code.
 
-use coriolis_net::{CharacterId, WeaponStatus};
+use coriolis_net::CharacterId;
 use coriolis_server::TestGroundNotice;
 use coriolis_sim::WeaponTuning;
+use coriolis_sim::weapon::WeaponState;
 
 /// Colour of the dot in the middle of the screen.
 const DOT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
@@ -44,15 +45,15 @@ pub(crate) struct Hud {
 /// The line that tells the settings of the weapon, and the life left when
 /// the game tells it.
 pub(crate) fn weapon_text(
-    weapon: WeaponStatus,
+    weapon: &WeaponState,
     tuning: &WeaponTuning,
     life: Option<f32>,
 ) -> String {
     let mode = tuning
-        .fire_mode(weapon.fire_mode)
+        .fire_mode(weapon.fire_mode_index())
         .map(|mode| format!("Fire mode: {mode}"));
     let zeroing = tuning
-        .zeroing_distance(weapon.zeroing)
+        .zeroing_distance(weapon.zeroing_index())
         .map(|distance| format!("Zeroed at {distance:.0} m"));
     let life = life.map(|life| format!("Life: {life:.0}"));
     [mode, zeroing, life]
@@ -134,25 +135,45 @@ pub(crate) fn show(ui: &egui::Ui, hud: &Hud) {
 #[cfg(test)]
 mod tests {
     use coriolis_core::data::parse_record;
+    use coriolis_core::math::Vec3;
     use coriolis_server::BUILT_IN_SHOOTING;
     use coriolis_sim::ShootingTuning;
+    use coriolis_sim::character::{CharacterState, MovementIntent};
+    use coriolis_sim::weapon::step_held_weapon;
 
     use super::*;
 
     #[test]
     fn the_weapon_line_names_the_fire_mode_the_zeroing_and_the_life() {
         let shooting: ShootingTuning = parse_record(BUILT_IN_SHOOTING).unwrap();
-        let weapon = WeaponStatus {
-            fire_mode: 1,
-            zeroing: 3,
+        let at_rest = WeaponState::new(&shooting.weapon);
+        let holder = CharacterState::standing_at(Vec3::ZERO);
+        let press = |weapon: &WeaponState, intent: MovementIntent| {
+            step_held_weapon(weapon, &holder, &intent, &shooting.weapon, 1.0).state
         };
+        let mut weapon = press(
+            &at_rest,
+            MovementIntent {
+                cycle_fire_mode: true,
+                ..MovementIntent::default()
+            },
+        );
+        for _ in 0..2 {
+            weapon = press(
+                &weapon,
+                MovementIntent {
+                    zeroing_up: true,
+                    ..MovementIntent::default()
+                },
+            );
+        }
         assert_eq!(
-            weapon_text(weapon, &shooting.weapon, Some(64.6)),
+            weapon_text(&weapon, &shooting.weapon, Some(64.6)),
             "Fire mode: burst of 3    Zeroed at 300 m    Life: 65"
         );
         assert_eq!(
-            weapon_text(WeaponStatus::default(), &shooting.weapon, None),
-            "Fire mode: single shot    Zeroed at 50 m"
+            weapon_text(&at_rest, &shooting.weapon, None),
+            "Fire mode: single shot    Zeroed at 100 m"
         );
     }
 

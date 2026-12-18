@@ -29,5 +29,9 @@ harness = false
 name = "projectile_step"
 harness = false
 
+[[bench]]
+name = "rewind"
+harness = false
+
 [lints]
 workspace = true

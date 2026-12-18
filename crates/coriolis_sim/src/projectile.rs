@@ -88,6 +88,41 @@ impl Projectile {
             flight_time: self.flight_time + seconds,
         }
     }
+
+    /// Where a flight of `seconds` takes the projectile nearest to
+    /// `place`, and when. Its path is taken for a straight line flown at a
+    /// steady speed, which is off by far less than a character moves.
+    ///
+    /// A character moves while a projectile flies through a step. Whoever
+    /// judges the projectile against a character looks that character up
+    /// [`Passing::time_left`] before the end of the step: it is then found
+    /// where it was when the projectile went by, not where it stood once
+    /// the step was over.
+    #[must_use]
+    pub fn passing(&self, place: Vec3, seconds: f32) -> Passing {
+        let path = self.velocity * seconds;
+        let length_squared = path.length_squared();
+        let share = if length_squared > 0.0 {
+            ((place - self.position).dot(path) / length_squared).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Passing {
+            time_left: (1.0 - share) * seconds,
+            distance: place.distance(self.position + path * share),
+        }
+    }
+}
+
+/// When and how near a projectile passes a place during a flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Passing {
+    /// Seconds left of the flight when the projectile is at its nearest:
+    /// the whole flight when that is as it starts, 0 when it only gets
+    /// there as the flight ends.
+    pub time_left: f32,
+    /// How near it gets, in metres.
+    pub distance: f32,
 }
 
 /// What a projectile can meet.
@@ -229,6 +264,24 @@ mod tests {
     /// of a flight slowed by drag.
     fn time_to(distance: f32) -> f32 {
         ((DRAG * distance).exp() - 1.0) / (DRAG * MUZZLE_SPEED)
+    }
+
+    #[test]
+    fn a_projectile_says_when_and_how_near_it_passes_a_place_during_a_step() {
+        let projectile = Projectile::fired(Vec3::ZERO, Vec3::Y * MUZZLE_SPEED);
+        let reach = MUZZLE_SPEED * STEP;
+        let passing = |y: f32| projectile.passing(Vec3::new(2.0, y, 0.0), STEP);
+        // A third of the way: two thirds of the step are left.
+        assert!((passing(reach / 3.0).time_left - STEP * 2.0 / 3.0).abs() < 1e-6);
+        assert!((passing(reach / 3.0).distance - 2.0).abs() < 1e-5);
+        // Behind it or beyond its reach: the start and the end of the step.
+        assert!((passing(-5.0).time_left - STEP).abs() < 1e-6);
+        assert!((passing(-5.0).distance - 29.0_f32.sqrt()).abs() < 1e-5);
+        assert!(passing(reach * 2.0).time_left.abs() < 1e-6);
+        assert!((passing(reach + 3.0).distance - 13.0_f32.sqrt()).abs() < 1e-4);
+        // A projectile that does not move stays where it is.
+        let still = Projectile::fired(Vec3::ZERO, Vec3::ZERO).passing(Vec3::Y, STEP);
+        assert!(still.time_left.abs() < 1e-6 && (still.distance - 1.0).abs() < 1e-6);
     }
 
     #[test]

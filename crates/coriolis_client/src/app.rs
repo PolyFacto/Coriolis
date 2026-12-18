@@ -15,8 +15,9 @@ use coriolis_render::{
 };
 use coriolis_samples::TestGround;
 use coriolis_server::{MOVEMENT_FILE, SHOOTING_FILE, TestGroundNotice, TestGroundStatus};
-use coriolis_sim::FrameAdvance;
 use coriolis_sim::character::MovementIntent;
+use coriolis_sim::collision::Capsule;
+use coriolis_sim::{FrameAdvance, MovementTuning};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -80,6 +81,10 @@ const SCENERY_MARK_COLOR: Vec3 = Vec3::ONE;
 
 /// Colour of the cross left where a round hit a character, a bright red.
 const HIT_MARK_COLOR: Vec3 = Vec3::new(1.0, 0.1, 0.1);
+
+/// Colour of what the server judged of the user's own rounds: their path
+/// and the characters they hit where it judged them.
+const SERVER_VIEW_COLOR: Vec3 = Vec3::new(0.2, 0.8, 1.0);
 
 /// Seed of the randomness of the bad-connection simulator. It is fixed:
 /// the simulator is a development tool and need not surprise anyone.
@@ -544,7 +549,7 @@ impl Session {
         let zones = self
             .game
             .shooting()
-            .map(|shooting| &shooting.values.hit_zones);
+            .map(|shooting| &shooting.values.tuning().hit_zones);
         for (_, other) in self.game.others_drawn(self.settings.value(), now) {
             self.player_meshes.draw(
                 &DrawnPlayer {
@@ -561,6 +566,29 @@ impl Session {
                 &mut self.items,
             );
         }
+    }
+
+    /// The lines that show what the server judged of the user's own rounds:
+    /// the path it flew each along, and each character hit where it was
+    /// judged to be.
+    fn server_view_lines(&self, tuning: &MovementTuning) -> Vec<Line> {
+        let shots = self.game.shots();
+        let mut lines: Vec<Line> = shots
+            .server_trajectories()
+            .map(|(from, to)| Line {
+                from,
+                to,
+                color: SERVER_VIEW_COLOR,
+            })
+            .collect();
+        for judged in shots.judged_targets() {
+            let capsule = Capsule {
+                radius: tuning.stances.radius,
+                height: judged.body_height,
+            };
+            lines.extend(capsule_lines(capsule, judged.bottom, SERVER_VIEW_COLOR));
+        }
+        lines
     }
 
     /// The lines that show shooting: the rounds in flight, and a cross
@@ -619,10 +647,11 @@ impl Session {
     /// character, in words, once the server told them.
     fn weapon_text(&self) -> Option<String> {
         let (status, shooting) = self.game.own_status().zip(self.game.shooting())?;
+        let weapon = self.game.own()?.weapon();
         let life = TestGroundStatus::decode(&status.game).map(|status| status.life);
         Some(hud::weapon_text(
-            status.weapon,
-            &shooting.values.weapon,
+            weapon,
+            &shooting.values.tuning().weapon,
             life,
         ))
     }
@@ -652,6 +681,7 @@ impl Session {
             }
         }
         if self.shows_ghosts {
+            lines.extend(self.server_view_lines(&tuning.values));
             for (_, received) in self.game.others_confirmed() {
                 lines.extend(capsule_lines(
                     received.capsule(&tuning.values),
@@ -702,6 +732,8 @@ impl Session {
                     weapon,
                     projectiles: status.projectiles,
                     last_hit: self.game.shots().own_hit(),
+                    compensation: self.game.shots().compensation(),
+                    tally: self.game.shots().tally(),
                 }),
             movement: tuning.map(|tuning| ServerValues {
                 values: &tuning.values,
@@ -713,7 +745,7 @@ impl Session {
                 }),
             }),
             shooting_values: shooting.map(|shooting| ServerValues {
-                values: &shooting.values,
+                values: shooting.values.tuning(),
                 revision: shooting.revision,
                 file: data_status.map(|status| DataFile {
                     title: "Shooting values",

@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
-use coriolis_net::{Hit, LinkConditions, LinkStats, PlayerId, ServerStats};
+use coriolis_net::{Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats};
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 
 use crate::app::ViewMode;
 use crate::game::NetcodeStats;
+use crate::shots::HitTally;
 
 /// Number of recent frames the statistics cover.
 const SAMPLE_COUNT: usize = 120;
@@ -102,6 +103,11 @@ pub(crate) struct ShootingInfo<'a> {
     pub(crate) projectiles: u16,
     /// The latest hit of the user's own rounds.
     pub(crate) last_hit: Option<&'a Hit>,
+    /// How far back the server judged the latest of the user's rounds.
+    pub(crate) compensation: Option<&'a Compensation>,
+    /// How often the client and the server agreed on what the user's
+    /// rounds hit.
+    pub(crate) tally: HitTally,
 }
 
 /// What the panel says of the connection.
@@ -383,6 +389,33 @@ fn show_shooting(ui: &mut egui::Ui, shooting: Option<&ShootingInfo<'_>>) {
             .last_hit
             .map_or_else(|| "Last hit: none yet".to_owned(), hit_text),
     );
+    ui.label(
+        shooting
+            .compensation
+            .map_or_else(|| "Last shot: none yet".to_owned(), compensation_text),
+    );
+    ui.label(tally_text(shooting.tally));
+}
+
+/// How far back in time the server judged a round, in words.
+fn compensation_text(compensation: &Compensation) -> String {
+    let cut = if compensation.is_cut {
+        ", cut short: lead the target by the rest"
+    } else {
+        ""
+    };
+    format!(
+        "Last shot judged {:.0} ms back in time{cut}",
+        compensation.seconds * MILLISECONDS_PER_SECOND
+    )
+}
+
+/// How often the client and the server agreed on hits, in words.
+fn tally_text(tally: HitTally) -> String {
+    format!(
+        "Hits counted: {}    shown but not counted: {}    counted but not shown: {}",
+        tally.counted, tally.refused, tally.unannounced
+    )
 }
 
 fn milliseconds(duration: Duration) -> f32 {
@@ -436,7 +469,8 @@ pub(crate) fn show(ui: &egui::Ui, stats: &FrameStats, info: &PanelInfo<'_>) {
             ui.label("F1: character / free camera");
             ui.label("F2: ask the server to return to a start point");
             ui.label("F3: bad-connection simulator on / off");
-            ui.label("F4: ghosts of what the server last said (own one: free camera)");
+            ui.label("F4: ghosts of what the server last said (own one: free camera),");
+            ui.label("    and what it judged of your rounds: their path, the targets hit");
             ui.label("W A S D (Z Q S D on AZERTY): move");
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");

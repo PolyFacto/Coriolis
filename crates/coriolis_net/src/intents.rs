@@ -2,9 +2,7 @@
 
 use std::collections::VecDeque;
 
-use coriolis_sim::character::MovementIntent;
-
-use crate::packet::{ClientMessage, ClientReport, MAX_INTENTS_PER_PACKET};
+use crate::packet::{ClientMessage, ClientReport, MAX_INTENTS_PER_PACKET, SentIntent};
 
 /// Numbers the intents of a client, one per simulation step, and repeats
 /// the latest ones in every packet.
@@ -17,7 +15,7 @@ pub struct IntentSender {
     /// Number of the latest intent.
     newest: u32,
     /// The latest intents, oldest first.
-    recent: VecDeque<MovementIntent>,
+    recent: VecDeque<SentIntent>,
 }
 
 impl IntentSender {
@@ -39,7 +37,7 @@ impl IntentSender {
     /// says of itself with them.
     pub fn message(
         &mut self,
-        intent: MovementIntent,
+        intent: SentIntent,
         repeats: usize,
         report: ClientReport,
     ) -> ClientMessage {
@@ -59,12 +57,21 @@ impl IntentSender {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use coriolis_sim::character::MovementIntent;
 
-    fn walking(forward: f32) -> MovementIntent {
-        MovementIntent {
-            forward,
-            ..MovementIntent::default()
+    use super::*;
+    use crate::packet::ServerMoment;
+
+    fn walking(forward: f32) -> SentIntent {
+        SentIntent {
+            intent: MovementIntent {
+                forward,
+                ..MovementIntent::default()
+            },
+            displayed: Some(ServerMoment {
+                step: 12,
+                part: forward,
+            }),
         }
     }
 

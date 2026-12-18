@@ -13,7 +13,7 @@ use coriolis_core::ecs::{Entity, Schedule, World};
 use coriolis_net::{
     CharacterId, CharacterSnapshot, ClientMessage, EndpointSettings, EventOutbox, LeaveReason,
     MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot, ServerEndpoint, ServerEvent, ServerMessage,
-    ServerStats, Snapshot, Transport, TuningRecord, Version, WeaponStatus,
+    ServerStats, Snapshot, Transport, TuningRecord, Version,
 };
 use coriolis_sim::character::CharacterState;
 use coriolis_sim::weapon::WeaponState;
@@ -24,7 +24,9 @@ use thiserror::Error;
 use crate::rules::Rules;
 use crate::scene::Scene;
 use crate::settings::ServerSettings;
-use crate::simulation::{self, IntentQueue, Placed, Simulation, SimulationParts, View};
+use crate::simulation::{
+    self, IntentQueue, Link, Placed, RewindLimits, Simulation, SimulationParts, View,
+};
 
 /// Time between two sendings of tuning values to a client that has not said
 /// it received them. Events wait as long before the time an answer takes to
@@ -249,6 +251,12 @@ impl Server {
                 intent_repeat_limit: config.settings.intent_repeat_limit,
                 rules: config.rules,
                 random_seed: config.random_seed,
+                limits: RewindLimits {
+                    max_rewind: config.settings.max_rewind,
+                    max_display_delay: config.settings.max_display_delay,
+                    tolerance: config.settings.rewind_tolerance,
+                },
+                tells_judgements: config.settings.allow_development_requests,
             }),
             seats: HashMap::new(),
             settings: config.settings,
@@ -309,6 +317,12 @@ impl Server {
         self.shooting.status()
     }
 
+    /// The weapon of a player.
+    #[must_use]
+    pub fn weapon(&self, player: PlayerId) -> Option<&WeaponState> {
+        self.world.get(self.seats.get(&player)?.entity)
+    }
+
     /// Number of projectiles in flight.
     #[must_use]
     pub fn projectile_count(&self) -> usize {
@@ -342,6 +356,14 @@ impl Server {
         self.apply_data_files();
         for event in self.endpoint.poll(now) {
             self.handle(event);
+        }
+        for (player, seat) in &self.seats {
+            let ping = self
+                .endpoint
+                .stats(*player, now)
+                .and_then(|stats| stats.ping)
+                .map(|ping| ping.as_secs_f32());
+            self.world.insert(seat.entity, Link { ping });
         }
         self.step = self.step.wrapping_add(1);
         self.simulation.step = self.step;
@@ -453,6 +475,7 @@ impl Server {
     /// and the tuning values to those that do not have the current ones.
     fn send_to_everyone(&mut self, now: Instant) {
         let events = mem::take(&mut self.simulation.events);
+        let own_events = mem::take(&mut self.simulation.own_events);
         let mut players = Vec::new();
         let mut others = Vec::new();
         for (entity, character) in simulation::characters(&self.world) {
@@ -504,6 +527,11 @@ impl Server {
             for event in &events {
                 seat.events.push(event.clone());
             }
+            for (character, event) in &own_events {
+                if *character == CharacterId::from(*player) {
+                    seat.events.push(event.clone());
+                }
+            }
             let resend_after = self
                 .endpoint
                 .stats(*player, now)
@@ -531,13 +559,11 @@ impl Server {
             ) else {
                 continue;
             };
-            let weapon = self.world.get::<WeaponState>(seat.entity).map_or_else(
-                WeaponStatus::default,
-                |weapon| WeaponStatus {
-                    fire_mode: weapon.fire_mode_index(),
-                    zeroing: weapon.zeroing_index(),
-                },
-            );
+            let weapon = self
+                .world
+                .get::<WeaponState>(seat.entity)
+                .copied()
+                .unwrap_or_default();
             let snapshot = ServerMessage::Snapshot(Snapshot {
                 step: self.step,
                 stats: self.stats,
