@@ -7,6 +7,7 @@
 )]
 
 mod common;
+mod compensation;
 mod connections;
 mod integrity;
 mod movement;

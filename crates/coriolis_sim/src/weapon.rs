@@ -12,15 +12,24 @@
 
 use std::f32::consts::TAU;
 
+use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 use coriolis_core::ecs::{Component, DenseStorage};
 use coriolis_core::math::{Vec3, ViewAngles};
 
 use crate::character::{CharacterState, MovementIntent};
+use crate::prediction::Predictable;
 use crate::projectile::{Impact, Projectile, Surroundings};
-use crate::shooting_tuning::{FireMode, WeaponTuning};
+use crate::shooting_tuning::{FireMode, Shooting, WeaponTuning};
 
-/// Everything that describes a weapon between two simulation steps.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Farthest apart the times two weapons wait before their next round can
+/// be, in seconds, and still be the same to a client that compares its
+/// prediction with the server's state.
+const COOLDOWN_TOLERANCE: f32 = 1e-5;
+
+/// Everything that describes a weapon between two simulation steps. By
+/// default it has not fired and is on the first fire mode and the first
+/// zeroing distance of its lists.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WeaponState {
     /// Where the fire mode in use is in the weapon's list.
     fire_mode: u8,
@@ -48,6 +57,15 @@ pub struct Shot {
     /// When it leaves, as a share of the step: 0 at its start. The bullet
     /// flies the rest of the step at once.
     pub moment: f32,
+}
+
+impl Shot {
+    /// Seconds the round flies during the step it leaves in, when a step
+    /// lasts `step_seconds`.
+    #[must_use]
+    pub fn seconds_left(&self, step_seconds: f32) -> f32 {
+        (1.0 - self.moment) * step_seconds
+    }
 }
 
 /// Outcome of one simulation step of a weapon.
@@ -102,6 +120,48 @@ impl WeaponState {
     #[must_use]
     pub fn shots_fired(&self) -> u32 {
         self.shots_fired
+    }
+
+    /// Writes the weapon to a packet.
+    pub fn encode(&self, writer: &mut ByteWriter) {
+        writer.u8(self.fire_mode);
+        writer.u8(self.zeroing);
+        writer.f32(self.cooldown);
+        writer.u8(self.burst_left);
+        writer.u32(self.shots_fired);
+        writer.bool(self.trigger_held);
+    }
+
+    /// Reads a weapon from a packet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the packet is too short or holds a value no weapon can
+    /// have.
+    pub fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let (fire_mode, zeroing) = (reader.u8()?, reader.u8()?);
+        let cooldown = reader.f32()?;
+        if cooldown < 0.0 {
+            return Err(ByteError::Invalid("weapon cooldown"));
+        }
+        Ok(Self {
+            fire_mode,
+            zeroing,
+            cooldown,
+            burst_left: reader.u8()?,
+            shots_fired: reader.u32()?,
+            trigger_held: reader.bool()?,
+        })
+    }
+}
+
+impl Predictable for WeaponState {
+    fn is_close_to(&self, other: &Self) -> bool {
+        (self.cooldown - other.cooldown).abs() <= COOLDOWN_TOLERANCE
+            && Self {
+                cooldown: other.cooldown,
+                ..*self
+            } == *other
     }
 }
 
@@ -205,6 +265,27 @@ pub fn step_weapon(
     WeaponStep { state: next, shots }
 }
 
+/// Advances the weapon `holder` holds by one simulation step of `seconds`,
+/// `holder` being the character as it is once it has moved for that step.
+/// This is the one way a held weapon advances, on a server and in a
+/// client's prediction alike.
+#[must_use]
+pub fn step_held_weapon(
+    state: &WeaponState,
+    holder: &CharacterState,
+    intent: &MovementIntent,
+    tuning: &WeaponTuning,
+    seconds: f32,
+) -> WeaponStep {
+    step_weapon(
+        state,
+        intent,
+        tuning.fires_for(holder, intent),
+        tuning,
+        seconds,
+    )
+}
+
 /// Where a shot leaves from and where it goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aim {
@@ -279,5 +360,115 @@ pub fn launch(aim: &Aim, muzzle_speed: f32, surroundings: &Surroundings<'_>) -> 
             flight_time: 0.0,
             speed: muzzle_speed,
         }),
+    }
+}
+
+impl Shooting {
+    /// Fires a round of `weapon` for a shooter who sees from `eye` and
+    /// looks along `view`: the barrel is raised by the zeroing in use, and
+    /// `scatter` says where in the spread the round goes, see [`aim`].
+    #[must_use]
+    pub fn fire(
+        &self,
+        eye: Vec3,
+        view: ViewAngles,
+        weapon: &WeaponState,
+        scatter: [f32; 2],
+        surroundings: &Surroundings<'_>,
+    ) -> Launch {
+        let tuning = self.tuning();
+        let zeroing_angle = self.zeroing_angle(weapon.zeroing_index());
+        let aim = aim(eye, view, &tuning.weapon, zeroing_angle, scatter);
+        launch(&aim, tuning.munition.muzzle_speed, surroundings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::data::parse_record;
+
+    use super::*;
+    use crate::shooting_tuning::ShootingTuning;
+
+    const STEP: f32 = 1.0 / 60.0;
+
+    fn tuning() -> ShootingTuning {
+        parse_record(include_str!("../../../data/shooting.ron")).unwrap()
+    }
+
+    /// A weapon that fired on automatic for a few steps.
+    fn used(tuning: &WeaponTuning) -> WeaponState {
+        let mut state = WeaponState::new(tuning);
+        let firing = MovementIntent {
+            fire: true,
+            cycle_fire_mode: true,
+            ..MovementIntent::default()
+        };
+        for _ in 0..7 {
+            state = step_weapon(&state, &firing, true, tuning, STEP).state;
+        }
+        state
+    }
+
+    #[test]
+    fn a_weapon_survives_a_packet_and_an_impossible_one_is_refused() {
+        let tuning = tuning();
+        let state = used(&tuning.weapon);
+        assert!(state.shots_fired() > 0);
+        let mut writer = ByteWriter::new();
+        state.encode(&mut writer);
+        let bytes = writer.into_bytes();
+        assert_eq!(WeaponState::decode(&mut ByteReader::new(&bytes)), Ok(state));
+        assert!(WeaponState::decode(&mut ByteReader::new(&bytes[..bytes.len() - 1])).is_err());
+
+        let mut writer = ByteWriter::new();
+        WeaponState {
+            cooldown: -1.0,
+            ..state
+        }
+        .encode(&mut writer);
+        assert!(WeaponState::decode(&mut ByteReader::new(&writer.into_bytes())).is_err());
+    }
+
+    #[test]
+    fn two_weapons_are_the_same_within_what_rounding_explains_only() {
+        let tuning = tuning();
+        let state = used(&tuning.weapon);
+        let rounded = WeaponState {
+            cooldown: state.cooldown + COOLDOWN_TOLERANCE / 2.0,
+            ..state
+        };
+        assert!(state.is_close_to(&rounded));
+        let later = WeaponState {
+            cooldown: state.cooldown + 0.01,
+            ..state
+        };
+        assert!(!state.is_close_to(&later));
+        let one_more = WeaponState {
+            shots_fired: state.shots_fired + 1,
+            ..state
+        };
+        assert!(!state.is_close_to(&one_more));
+    }
+
+    #[test]
+    fn a_held_weapon_does_not_fire_while_its_holder_sprints() {
+        let tuning = tuning();
+        let holder = CharacterState::standing_at(Vec3::ZERO);
+        let state = WeaponState::new(&tuning.weapon);
+        let firing = MovementIntent {
+            fire: true,
+            ..MovementIntent::default()
+        };
+        let sprinting = MovementIntent {
+            forward: 1.0,
+            sprint: true,
+            ..firing
+        };
+        let fired = step_held_weapon(&state, &holder, &firing, &tuning.weapon, STEP);
+        assert_eq!(fired.shots.len(), 1);
+        assert!((fired.shots[0].seconds_left(STEP) - STEP).abs() < f32::EPSILON);
+        let held = step_held_weapon(&state, &holder, &sprinting, &tuning.weapon, STEP);
+        assert!(held.shots.is_empty());
     }
 }

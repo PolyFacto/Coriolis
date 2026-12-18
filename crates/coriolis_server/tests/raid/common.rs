@@ -11,7 +11,8 @@ use coriolis_core::solid::Solid;
 use coriolis_net::{
     CharacterSnapshot, ClientConnection, ClientMessage, ClientReport, ConnectionSettings,
     ConnectionState, EventInbox, IntentSender, MemoryNetwork, PeerAddress, PlayerId,
-    PlayerSnapshot, RaidEvent, ServerMessage, Snapshot, TuningRecord, Version,
+    PlayerSnapshot, RaidEvent, SentIntent, ServerMessage, ServerMoment, Snapshot, TuningRecord,
+    Version,
 };
 use coriolis_samples::{TargetTrack, TestGround};
 use coriolis_server::{
@@ -154,6 +155,9 @@ pub(crate) struct Player {
     pub(crate) acknowledges_tuning: bool,
     /// Number of return-to-start requests made.
     pub(crate) return_requests: u16,
+    /// The moment the client says it displays the other characters at,
+    /// sent with each intent until changed.
+    pub(crate) displayed: Option<ServerMoment>,
 }
 
 impl Player {
@@ -178,7 +182,29 @@ impl Player {
             return_requests: self.return_requests,
             events_received: self.inbox.received(),
         };
-        self.sender.message(intent, INTENT_REPEATS, report)
+        let sent = SentIntent {
+            intent,
+            displayed: self.displayed,
+        };
+        self.sender.message(sent, INTENT_REPEATS, report)
+    }
+
+    /// Says, from now on, that the other characters are displayed
+    /// `steps_back` steps before the newest snapshot received; each call
+    /// gives the moment for the next intent.
+    pub(crate) fn display_behind(&mut self, steps_back: f32) {
+        let newest = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.step);
+        let whole = steps_back.ceil();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "tests go back a small number of steps, never a negative one"
+        )]
+        let step = newest.wrapping_sub(whole as u32);
+        self.displayed = Some(ServerMoment {
+            step,
+            part: whole - steps_back,
+        });
     }
 
     /// Loses what the server sent, as when its packets never arrive.
@@ -342,6 +368,7 @@ impl Raid {
             tuning_messages: 0,
             acknowledges_tuning: true,
             return_requests: 0,
+            displayed: None,
         };
         for message in received {
             player.take(message);

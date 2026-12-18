@@ -61,6 +61,16 @@
         // Time the line that tells who was sent back to a start point
         // stays on screen.
         notice_time: 4.0,
+        // When the impact of one of your own rounds on a character is
+        // shown. AtOnce: as soon as the tracer reaches the character where
+        // it is drawn; rarely the server then does not count it.
+        // WhenConfirmed: only once the server says the hit counts, one
+        // round trip later. The mark around the dot is always the server's.
+        character_impacts: AtOnce,
+        // Time the F4 drawings of what the server judged stay: the path of
+        // your rounds as the server flew them, and each target hit where
+        // the server judged it.
+        server_view_time: 5.0,
     ),
     network: (
         // Time after which a server that does not answer is given up on.

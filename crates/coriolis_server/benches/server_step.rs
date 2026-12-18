@@ -2,7 +2,8 @@
 //! ground: reading what they sent, advancing their characters against the
 //! scenery and against each other, their weapons and the rounds in flight,
 //! and sending everyone the outcome. Once with nobody firing, once with
-//! everybody firing on automatic.
+//! everybody firing on automatic. Every client says it displays the others
+//! a few steps in the past, so every round is judged back in time.
 //!
 //! The clients are real connections over the in-memory transport. What they
 //! do between two steps is not measured.
@@ -20,7 +21,7 @@ use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::ViewAngles;
 use coriolis_net::{
     ClientConnection, ClientReport, ConnectionSettings, ConnectionState, EventInbox, IntentSender,
-    MAX_PLAYERS, MemoryNetwork, ServerMessage, Version,
+    MAX_PLAYERS, MemoryNetwork, SentIntent, ServerMessage, ServerMoment, Version,
 };
 use coriolis_samples::TestGround;
 use coriolis_server::{
@@ -45,6 +46,15 @@ const RANDOM_SEED: u64 = 4;
 /// Number of intents repeated in each packet, as a client does.
 const INTENT_REPEATS: usize = 2;
 
+/// Number of steps before the newest snapshot it received at which a client
+/// says it displays the other characters: a display delay of 50 ms and a
+/// little more.
+const DISPLAY_LAG_STEPS: u32 = 4;
+
+/// A client: its connection, what numbers its intents, what receives its
+/// events, and the step of the newest snapshot it received.
+type Client = (ClientConnection, IntentSender, EventInbox, Option<u32>);
+
 /// Revision of the tuning values of a server that never reloaded them,
 /// which every client says it received.
 const FIRST_TUNING_REVISION: u32 = 1;
@@ -61,7 +71,7 @@ const STEPS_BETWEEN_TURNS: usize = 240;
 /// A server with every place taken, and the clients that take them.
 struct Raid {
     server: Server,
-    clients: Vec<(ClientConnection, IntentSender, EventInbox)>,
+    clients: Vec<Client>,
     now: Instant,
     step: Duration,
     steps_run: usize,
@@ -116,7 +126,7 @@ impl Raid {
                     now,
                 )
                 .unwrap();
-                (connection, IntentSender::new(), EventInbox::new())
+                (connection, IntentSender::new(), EventInbox::new(), None)
             })
             .collect();
         let mut raid = Self {
@@ -145,7 +155,7 @@ impl Raid {
         let is_turned_back = (self.steps_run / STEPS_BETWEEN_TURNS) % 2 == 1;
         let mut heading = if is_turned_back { PI } else { 0.0 };
         let cycles_fire_mode = self.fires && FIRE_MODE_STEPS.contains(&self.steps_run);
-        for (connection, sender, inbox) in &mut self.clients {
+        for (connection, sender, inbox, newest_step) in &mut self.clients {
             heading += HEADING_SPREAD;
             let intent = MovementIntent {
                 forward: 1.0,
@@ -159,7 +169,14 @@ impl Raid {
                 return_requests: 0,
                 events_received: inbox.received(),
             };
-            let message = sender.message(intent, INTENT_REPEATS, report);
+            let sent = SentIntent {
+                intent,
+                displayed: newest_step.map(|step| ServerMoment {
+                    step: step.wrapping_sub(DISPLAY_LAG_STEPS),
+                    part: 0.5,
+                }),
+            };
+            let message = sender.message(sent, INTENT_REPEATS, report);
             connection.send(message, self.now);
         }
         self.now += self.step;
@@ -169,10 +186,14 @@ impl Raid {
         let spent = started.elapsed();
         // A client reads the answers of the server to be admitted, then to
         // report the events it received, as a real one does.
-        for (connection, _, inbox) in &mut self.clients {
+        for (connection, _, inbox, newest_step) in &mut self.clients {
             for message in connection.poll(self.now) {
-                if let ServerMessage::Events { oldest, events } = message {
-                    inbox.take(oldest, events);
+                match message {
+                    ServerMessage::Events { oldest, events } => {
+                        inbox.take(oldest, events);
+                    }
+                    ServerMessage::Snapshot(snapshot) => *newest_step = Some(snapshot.step),
+                    ServerMessage::Tuning { .. } | ServerMessage::Characters { .. } => {}
                 }
             }
         }

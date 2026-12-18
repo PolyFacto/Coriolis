@@ -113,6 +113,24 @@ pub(crate) struct ShotDisplaySettings {
     /// Time, in seconds, the line that tells who was sent back to a start
     /// point stays on screen.
     pub(crate) notice_time: f32,
+    /// When the impact of one of the user's own rounds on a character is
+    /// shown.
+    pub(crate) character_impacts: ImpactTiming,
+    /// Time, in seconds, the drawings of what the server judged stay: the
+    /// path of the user's rounds as the server flew them, and the targets
+    /// where it judged them.
+    pub(crate) server_view_time: f32,
+}
+
+/// When the impact of one of the user's own rounds on a character is
+/// shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) enum ImpactTiming {
+    /// As soon as the round reaches the character where it is drawn,
+    /// without waiting for the server.
+    AtOnce,
+    /// Only once the server says that the hit counts.
+    WhenConfirmed,
 }
 
 /// How the client talks to its server.
@@ -211,6 +229,7 @@ impl Record for ClientSettings {
         require_positive(shooting.dot_radius, "shooting.dot_radius")?;
         require_not_negative(shooting.hit_mark_time, "shooting.hit_mark_time")?;
         require_not_negative(shooting.notice_time, "shooting.notice_time")?;
+        require_not_negative(shooting.server_view_time, "shooting.server_view_time")?;
 
         let network = &self.network;
         require_positive(network.connect_timeout, "network.connect_timeout")?;

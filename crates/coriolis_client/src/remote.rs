@@ -14,6 +14,7 @@ use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_sim::MovementTuning;
 use coriolis_sim::character::CharacterState;
 use coriolis_sim::collision::{Capsule, PlacedCapsule};
+use coriolis_sim::rewind::BlendedBody;
 
 use crate::settings::OtherPlayersSettings;
 use crate::smoothing::{FadingOffset, Glide};
@@ -274,20 +275,14 @@ impl RemotePlayer {
             (Some(from), Some(to)) => {
                 let span = f64::from(to.step - from.step);
                 let amount = narrowed((sight.position - f64::from(from.step)) / span);
-                let lerp = |from: f32, to: f32| from + (to - from) * amount;
                 let nearest = if amount < 0.5 { from } else { to };
-                let bottom = from.state.position.lerp(to.state.position, amount);
-                let eye_height = lerp(
-                    from.state.stance.eye_height(sight.tuning),
-                    to.state.stance.eye_height(sight.tuning),
-                );
+                // The function the server finds a character in the past
+                // with: what is drawn is what a shot is judged against.
+                let body = BlendedBody::between(&from.state, &to.state, amount, sight.tuning);
                 DrawnOther {
-                    bottom,
-                    eye: bottom + WORLD_UP * eye_height,
-                    body_height: lerp(
-                        from.state.stance.body_height(sight.tuning),
-                        to.state.stance.body_height(sight.tuning),
-                    ),
+                    bottom: body.bottom,
+                    eye: body.bottom + WORLD_UP * body.eye_height,
+                    body_height: body.body_height,
                     collision: nearest.state.capsule(sight.tuning),
                     view: blended_view(from.view, to.view, amount),
                     is_carried_on: false,

@@ -55,6 +55,22 @@ fn firing(intent: MovementIntent) -> MovementIntent {
     }
 }
 
+/// The events of a player that every client is told: not what only a
+/// shooter learns of its own rounds.
+fn public_events(player: &Player) -> Vec<RaidEvent> {
+    player
+        .events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                RaidEvent::Compensation(_) | RaidEvent::JudgedTarget(_)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 fn shots(player: &Player) -> Vec<ShotEvent> {
     player
         .events
@@ -117,7 +133,7 @@ fn select_automatic(raid: &mut Raid, player: &mut Player) {
     }
     raid.run(&mut [(&mut *player, facing(NORTH))], 0.1);
     assert_eq!(
-        player.snapshot.as_ref().unwrap().weapon.fire_mode,
+        player.snapshot.as_ref().unwrap().weapon.fire_mode_index(),
         AUTOMATIC
     );
 }
@@ -178,7 +194,7 @@ fn a_shot_is_told_to_every_client_with_where_it_ends() {
         "{:?}",
         ended[0]
     );
-    assert_eq!(witness.events, shooter.events);
+    assert_eq!(witness.events, public_events(&shooter));
     assert_eq!(raid.server.projectile_count(), 0);
 }
 
@@ -191,7 +207,13 @@ fn a_weapon_fires_at_its_own_rate_whatever_the_client_sends() {
     select_automatic(&mut raid, &mut cheater);
     let seconds = 3;
     for _ in 0..seconds * 60 {
-        // The cheater sends the keys of three steps during each step.
+        // The cheater sends the keys of three steps during each step, and
+        // says it displays a moment that makes no sense.
+        cheater.display_behind(if honest.events.len().is_multiple_of(2) {
+            1e6
+        } else {
+            0.0
+        });
         for _ in 0..2 {
             cheater.send(firing(facing(NORTH)), raid.now);
         }
@@ -248,7 +270,13 @@ fn a_weapon_key_press_survives_a_lost_packet_and_counts_once() {
     let weapon = |player: &Player| player.snapshot.as_ref().unwrap().weapon;
     // The shipped weapon starts on single shots, zeroed at 100 m: the
     // second of its four distances.
-    assert_eq!((weapon(&player).fire_mode, weapon(&player).zeroing), (0, 1));
+    assert_eq!(
+        (
+            weapon(&player).fire_mode_index(),
+            weapon(&player).zeroing_index()
+        ),
+        (0, 1)
+    );
     for (press, expected) in [
         (
             MovementIntent {
@@ -277,7 +305,10 @@ fn a_weapon_key_press_survives_a_lost_packet_and_counts_once() {
         raid.advance(&mut [(&mut player, facing(NORTH))]);
         raid.run(&mut [(&mut player, facing(NORTH))], 0.5);
         assert_eq!(
-            (weapon(&player).fire_mode, weapon(&player).zeroing),
+            (
+                weapon(&player).fire_mode_index(),
+                weapon(&player).zeroing_index()
+            ),
             expected
         );
     }
@@ -290,7 +321,7 @@ fn a_weapon_key_press_survives_a_lost_packet_and_counts_once() {
         raid.step(&mut [(&mut player, up)]);
     }
     raid.run(&mut [(&mut player, facing(NORTH))], 0.1);
-    assert_eq!(weapon(&player).zeroing, 3);
+    assert_eq!(weapon(&player).zeroing_index(), 3);
 }
 
 #[test]
@@ -327,7 +358,7 @@ fn events_arrive_exactly_once_whatever_packets_are_lost() {
     let fired = shots(&witness);
     assert!(fired.len() > 2 * ROUNDS_PER_SECOND, "{}", fired.len());
     assert_eq!(ends(&witness).len(), fired.len());
-    assert_eq!(lossy.events, witness.events);
+    assert_eq!(public_events(&lossy), witness.events);
     // Nothing is sent any more once everything was reported.
     let (lossy_packets, witness_packets) = (lossy.event_messages, witness.event_messages);
     raid.run(
@@ -397,7 +428,7 @@ fn a_hit_says_who_where_from_how_far_and_how_hard() {
             .iter()
             .all(|hit| hit.target != CharacterId::from(shooter.id))
     );
-    assert_eq!(target.events, shooter.events);
+    assert_eq!(target.events, public_events(&shooter));
     assert_eq!(target.snapshot.as_ref().unwrap().placement.count, 0);
     assert!(shooter.snapshot.as_ref().unwrap().status.is_empty());
 }

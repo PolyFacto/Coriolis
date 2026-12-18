@@ -69,6 +69,7 @@ jobs:
         coriolis_sim/character_step
         coriolis_sim/prediction_replay
         coriolis_sim/projectile_step
+        coriolis_sim/rewind
         coriolis_core/ecs
         coriolis_server/server_step
     steps:

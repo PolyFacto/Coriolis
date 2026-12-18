@@ -10,7 +10,8 @@
 //! [`PredictionHistory`] is that memory: the numbered intents not yet
 //! acknowledged, each with the state predicted after it. It knows nothing
 //! of collisions or tuning values: whoever owns it passes the function that
-//! runs one step.
+//! runs one step. What is predicted is a character, or anything else that
+//! is [`Predictable`], such as a character together with its weapon.
 
 use std::collections::VecDeque;
 
@@ -18,20 +19,33 @@ use coriolis_core::counter::is_later;
 
 use crate::character::{CharacterState, MovementIntent};
 
+/// A state a client can predict and compare with its server's.
+pub trait Predictable: Copy + PartialEq {
+    /// Whether another state describes the same thing at the same moment,
+    /// within what two machines may compute differently.
+    fn is_close_to(&self, other: &Self) -> bool;
+}
+
+impl Predictable for CharacterState {
+    fn is_close_to(&self, other: &Self) -> bool {
+        CharacterState::is_close_to(self, other)
+    }
+}
+
 /// One intent that was applied ahead of the server.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PredictedStep {
+pub struct PredictedStep<S = CharacterState> {
     /// Number of the intent.
     pub number: u32,
     /// What was asked of the character.
     pub intent: MovementIntent,
-    /// The character after that intent, as predicted.
-    pub state: CharacterState,
+    /// What was predicted after that intent.
+    pub state: S,
 }
 
 /// What comparing a prediction with the server's state led to.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Reconciliation {
+pub enum Reconciliation<S = CharacterState> {
     /// The server's state is the one that was predicted, to within what
     /// rounding explains, or it is older than anything remembered and says
     /// nothing new.
@@ -39,32 +53,32 @@ pub enum Reconciliation {
     /// The prediction was wrong and was computed again.
     Corrected {
         /// The newest predicted state before the correction.
-        before: CharacterState,
+        before: S,
         /// The newest predicted state after it.
-        after: CharacterState,
+        after: S,
     },
 }
 
 /// The intents a client applied that its server has not acknowledged yet,
 /// and the state predicted after each.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PredictionHistory {
+pub struct PredictionHistory<S = CharacterState> {
     /// Number of the intent the remembered steps follow.
     start_number: u32,
-    /// The character after that intent.
-    start: CharacterState,
+    /// The state after that intent.
+    start: S,
     /// The steps predicted since, oldest first, numbered one after the
     /// other from the start.
-    steps: VecDeque<PredictedStep>,
+    steps: VecDeque<PredictedStep<S>>,
     capacity: usize,
 }
 
-impl PredictionHistory {
+impl<S: Predictable> PredictionHistory<S> {
     /// A history with no predicted step: the character is in `state` after
     /// intent number `number`. At most `capacity` steps are remembered;
     /// beyond that the oldest is forgotten.
     #[must_use]
-    pub fn new(number: u32, state: CharacterState, capacity: usize) -> Self {
+    pub fn new(number: u32, state: S, capacity: usize) -> Self {
         Self {
             start_number: number,
             start: state,
@@ -86,7 +100,7 @@ impl PredictionHistory {
     }
 
     /// The predicted steps the server has not acknowledged, oldest first.
-    pub fn steps(&self) -> impl Iterator<Item = &PredictedStep> {
+    pub fn steps(&self) -> impl Iterator<Item = &PredictedStep<S>> {
         self.steps.iter()
     }
 
@@ -98,9 +112,9 @@ impl PredictionHistory {
             .map_or(self.start_number, |step| step.number)
     }
 
-    /// The character after the newest intent applied.
+    /// The state after the newest intent applied.
     #[must_use]
-    pub fn newest(&self) -> &CharacterState {
+    pub fn newest(&self) -> &S {
         self.steps.back().map_or(&self.start, |step| &step.state)
     }
 
@@ -110,8 +124,8 @@ impl PredictionHistory {
     pub fn predict(
         &mut self,
         intent: MovementIntent,
-        step: impl FnOnce(&CharacterState, &MovementIntent) -> CharacterState,
-    ) -> CharacterState {
+        step: impl FnOnce(&S, &MovementIntent) -> S,
+    ) -> S {
         let state = step(self.newest(), &intent);
         if self.steps.len() >= self.capacity
             && let Some(forgotten) = self.steps.pop_front()
@@ -147,9 +161,9 @@ impl PredictionHistory {
     pub fn reconcile(
         &mut self,
         acknowledged: u32,
-        server: &CharacterState,
-        mut step: impl FnMut(&CharacterState, &MovementIntent) -> CharacterState,
-    ) -> Reconciliation {
+        server: &S,
+        mut step: impl FnMut(&S, &MovementIntent) -> S,
+    ) -> Reconciliation<S> {
         if is_later(self.start_number, acknowledged) {
             return Reconciliation::Confirmed;
         }

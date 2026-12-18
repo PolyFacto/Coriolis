@@ -17,12 +17,13 @@ use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::hit_zones::HitZone;
+use coriolis_sim::weapon::WeaponState;
 
 /// First bytes of every packet: "CORI" in ASCII.
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 3;
+const PROTOCOL_VERSION: u16 = 4;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -92,6 +93,12 @@ const SERVER_EVENTS: u8 = 4;
 const EVENT_SHOT: u8 = 1;
 const EVENT_SHOT_END: u8 = 2;
 const EVENT_NOTICE: u8 = 3;
+const EVENT_COMPENSATION: u8 = 4;
+const EVENT_JUDGED_TARGET: u8 = 5;
+
+/// Number of parts a simulation step is cut in to write a moment within
+/// it in a packet.
+const STEP_PARTS: f32 = 65_536.0;
 
 const OUTCOME_EXPIRED: u8 = 0;
 const OUTCOME_SCENERY: u8 = 1;
@@ -317,6 +324,68 @@ impl ChannelHeader {
     }
 }
 
+/// A moment of a server's time: a simulation step and how far into the
+/// following one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServerMoment {
+    /// Number of the step, as snapshots carry it.
+    pub step: u32,
+    /// How far towards the next step, from 0 to 1 excluded.
+    pub part: f32,
+}
+
+impl ServerMoment {
+    fn encode(self, writer: &mut ByteWriter) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share of a step, brought between 0 and the number of parts just before"
+        )]
+        let parts = (self.part * STEP_PARTS).clamp(0.0, STEP_PARTS - 1.0) as u16;
+        writer.u32(self.step);
+        writer.u16(parts);
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        Ok(Self {
+            step: reader.u32()?,
+            part: f32::from(reader.u16()?) / STEP_PARTS,
+        })
+    }
+}
+
+/// What a client sends for one simulation step.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SentIntent {
+    /// What the player asks of their character.
+    pub intent: MovementIntent,
+    /// The moment of the server's time at which the client was drawing the
+    /// other characters during that step; nothing while it draws none. The
+    /// server judges the shots of the step against the characters as they
+    /// were then, once it has checked that the claim is plausible.
+    pub displayed: Option<ServerMoment>,
+}
+
+impl SentIntent {
+    fn encode(&self, writer: &mut ByteWriter) {
+        self.intent.encode(writer);
+        writer.bool(self.displayed.is_some());
+        self.displayed
+            .unwrap_or(ServerMoment { step: 0, part: 0.0 })
+            .encode(writer);
+    }
+
+    fn decode(reader: &mut ByteReader<'_>) -> Result<Self, ByteError> {
+        let intent = MovementIntent::decode(reader)?;
+        let has_displayed = reader.bool()?;
+        let displayed = ServerMoment::decode(reader)?;
+        Ok(Self {
+            intent,
+            displayed: has_displayed.then_some(displayed),
+        })
+    }
+}
+
 /// What a client tells the server it is admitted to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMessage {
@@ -327,7 +396,7 @@ pub enum ClientMessage {
         newest: u32,
         /// The latest intents, oldest first. Recent ones are repeated from
         /// packet to packet so that a lost packet loses no key press.
-        intents: Vec<MovementIntent>,
+        intents: Vec<SentIntent>,
         /// What the client says of itself.
         report: ClientReport,
     },
@@ -376,7 +445,7 @@ impl ClientMessage {
                     return Err(ByteError::Invalid("number of intents"));
                 }
                 let intents = (0..count)
-                    .map(|_| MovementIntent::decode(reader))
+                    .map(|_| SentIntent::decode(reader))
                     .collect::<Result<_, _>>()?;
                 Ok(Self::Intents {
                     newest,
@@ -428,16 +497,6 @@ fn decode_character(
         CharacterState::decode(reader)?,
         reader.view_angles()?,
     ))
-}
-
-/// The settings of the weapon a client's character holds: where the fire
-/// mode and the zeroing distance in use are in the lists of the weapon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WeaponStatus {
-    /// The fire mode.
-    pub fire_mode: u8,
-    /// The zeroing distance.
-    pub zeroing: u8,
 }
 
 /// A round that was fired.
@@ -498,8 +557,35 @@ pub struct ShotEnd {
     pub outcome: ShotOutcome,
 }
 
-/// Something that happened in a raid and that every client must learn
-/// exactly once, whatever packets are lost.
+/// How far back in time a server judged a round, told to its shooter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Compensation {
+    /// Number of the round for the shooter's weapon.
+    pub shot: u32,
+    /// How long before the round left the other characters were where it
+    /// is judged against them, in seconds.
+    pub seconds: f32,
+    /// Whether the shooter was displaying an older moment still, which the
+    /// server did not go back to.
+    pub is_cut: bool,
+}
+
+/// Where a server judged a character to be when a round hit it, told to
+/// the shooter by a server that allows development requests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JudgedTarget {
+    /// Number of the round for the shooter's weapon.
+    pub shot: u32,
+    /// Who was hit.
+    pub target: CharacterId,
+    /// Lowest point of the volume of the character as it was judged.
+    pub bottom: Vec3,
+    /// Height of its body as it was judged, in metres.
+    pub body_height: f32,
+}
+
+/// Something that happened in a raid and that the clients it concerns must
+/// learn exactly once, whatever packets are lost.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RaidEvent {
     /// A round was fired.
@@ -509,6 +595,11 @@ pub enum RaidEvent {
     /// Something the game says, which the engine carries without reading
     /// it; at most [`MAX_NOTICE_LENGTH`] bytes.
     Notice(Vec<u8>),
+    /// How far back in time one of the receiver's own rounds is judged.
+    Compensation(Compensation),
+    /// Where the character one of the receiver's own rounds hit was judged
+    /// to be.
+    JudgedTarget(JudgedTarget),
 }
 
 impl RaidEvent {
@@ -547,6 +638,19 @@ impl RaidEvent {
                 writer.u8(EVENT_NOTICE);
                 writer.u8(u8::try_from(notice.len()).unwrap_or(u8::MAX));
                 writer.raw(notice);
+            }
+            Self::Compensation(compensation) => {
+                writer.u8(EVENT_COMPENSATION);
+                writer.u32(compensation.shot);
+                writer.f32(compensation.seconds);
+                writer.bool(compensation.is_cut);
+            }
+            Self::JudgedTarget(judged) => {
+                writer.u8(EVENT_JUDGED_TARGET);
+                writer.u32(judged.shot);
+                writer.u8(judged.target.0);
+                writer.vec3(judged.bottom);
+                writer.f32(judged.body_height);
             }
         }
     }
@@ -593,6 +697,24 @@ impl RaidEvent {
                 }
                 Ok(Self::Notice(reader.raw(length)?.to_vec()))
             }
+            EVENT_COMPENSATION => {
+                let compensation = Compensation {
+                    shot: reader.u32()?,
+                    seconds: reader.f32()?,
+                    is_cut: reader.bool()?,
+                };
+                if compensation.seconds >= 0.0 {
+                    Ok(Self::Compensation(compensation))
+                } else {
+                    Err(ByteError::Invalid("compensated delay"))
+                }
+            }
+            EVENT_JUDGED_TARGET => Ok(Self::JudgedTarget(JudgedTarget {
+                shot: reader.u32()?,
+                target: CharacterId(reader.u8()?),
+                bottom: reader.vec3()?,
+                body_height: reader.f32()?,
+            })),
             _ => Err(ByteError::Invalid("event")),
         }
     }
@@ -655,8 +777,9 @@ pub struct Snapshot {
     pub placement: Placement,
     /// What the server did with the receiver's intents.
     pub intents: IntentAck,
-    /// The settings of the weapon the receiver's own character holds.
-    pub weapon: WeaponStatus,
+    /// The weapon the receiver's own character holds, after the same
+    /// intent as the character.
+    pub weapon: WeaponState,
     /// Number of projectiles in flight on the server.
     pub projectiles: u16,
     /// What the game says to the receiver, which the engine carries without
@@ -717,8 +840,7 @@ impl ServerMessage {
                 writer.bool(snapshot.intents.applied.is_some());
                 writer.u32(snapshot.intents.applied.unwrap_or(0));
                 writer.u8(snapshot.intents.waiting);
-                writer.u8(snapshot.weapon.fire_mode);
-                writer.u8(snapshot.weapon.zeroing);
+                snapshot.weapon.encode(writer);
                 writer.u16(snapshot.projectiles);
                 let status = &snapshot.status;
                 let status = status.get(..MAX_STATUS_LENGTH).unwrap_or(status);
@@ -787,10 +909,7 @@ impl ServerMessage {
                     applied: has_applied.then_some(applied),
                     waiting: reader.u8()?,
                 };
-                let weapon = WeaponStatus {
-                    fire_mode: reader.u8()?,
-                    zeroing: reader.u8()?,
-                };
+                let weapon = WeaponState::decode(reader)?;
                 let projectiles = reader.u16()?;
                 let status_length = usize::from(reader.u8()?);
                 if status_length > MAX_STATUS_LENGTH {
@@ -1069,11 +1188,17 @@ mod tests {
         ClientMessage::Intents {
             newest: 77,
             intents: vec![
-                MovementIntent {
-                    forward: 1.0,
-                    jump: true,
-                    view: ViewAngles::new(0.5, 0.1),
-                    ..MovementIntent::default()
+                SentIntent {
+                    intent: MovementIntent {
+                        forward: 1.0,
+                        jump: true,
+                        view: ViewAngles::new(0.5, 0.1),
+                        ..MovementIntent::default()
+                    },
+                    displayed: Some(ServerMoment {
+                        step: 4_000_000_001,
+                        part: 0.25,
+                    }),
                 };
                 count
             ],
@@ -1116,6 +1241,23 @@ mod tests {
         }
     }
 
+    fn compensation() -> Compensation {
+        Compensation {
+            shot: 4_000_000_000,
+            seconds: 0.25,
+            is_cut: true,
+        }
+    }
+
+    fn judged_target() -> JudgedTarget {
+        JudgedTarget {
+            shot: 4_000_000_000,
+            target: CharacterId(17),
+            bottom: Vec3::new(1.0, 300.0, 0.01),
+            body_height: 1.8,
+        }
+    }
+
     fn shot_end(outcome: ShotOutcome) -> ShotEnd {
         ShotEnd {
             shooter: CharacterId(3),
@@ -1143,6 +1285,19 @@ mod tests {
         vaulting
     }
 
+    /// A weapon that has fired. It is taken from a packet, since a weapon
+    /// cannot be built by hand.
+    fn weapon() -> WeaponState {
+        let mut writer = ByteWriter::new();
+        writer.raw(&[2, 3]);
+        writer.f32(0.05);
+        writer.u8(1);
+        writer.u32(4_000_000_000);
+        writer.bool(true);
+        let bytes = writer.into_bytes();
+        WeaponState::decode(&mut ByteReader::new(&bytes)).unwrap()
+    }
+
     fn snapshot(player_count: u8) -> ServerMessage {
         let state = character();
         ServerMessage::Snapshot(Snapshot {
@@ -1159,10 +1314,7 @@ mod tests {
                 applied: Some(4_000_000_000),
                 waiting: 3,
             },
-            weapon: WeaponStatus {
-                fire_mode: 2,
-                zeroing: 3,
-            },
+            weapon: weapon(),
             projectiles: 700,
             status: vec![0xAB; MAX_STATUS_LENGTH],
             players: (0..player_count)
@@ -1254,6 +1406,8 @@ mod tests {
                         (43, RaidEvent::ShotEnded(shot_end(ShotOutcome::Scenery))),
                         (44, RaidEvent::ShotEnded(shot_end(ShotOutcome::Expired))),
                         (45, RaidEvent::Notice(vec![7; MAX_NOTICE_LENGTH])),
+                        (46, RaidEvent::Compensation(compensation())),
+                        (47, RaidEvent::JudgedTarget(judged_target())),
                     ],
                 },
             },
@@ -1421,9 +1575,12 @@ mod tests {
             header: HEADER,
             message: ClientMessage::Intents {
                 newest: 1,
-                intents: vec![MovementIntent {
-                    forward: 50.0,
-                    ..MovementIntent::default()
+                intents: vec![SentIntent {
+                    intent: MovementIntent {
+                        forward: 50.0,
+                        ..MovementIntent::default()
+                    },
+                    displayed: None,
                 }],
                 report: ClientReport::default(),
             },
@@ -1460,6 +1617,8 @@ mod tests {
         for other in [
             RaidEvent::ShotEnded(shot_end(ShotOutcome::Hit(hit()))),
             RaidEvent::Notice(vec![0; MAX_NOTICE_LENGTH]),
+            RaidEvent::Compensation(compensation()),
+            RaidEvent::JudgedTarget(judged_target()),
         ] {
             assert!(other.size_in_packet() <= longest.size_in_packet());
         }
@@ -1479,6 +1638,25 @@ mod tests {
         assert!(datagram.len() <= MAX_DATAGRAM_SIZE, "{}", datagram.len());
         assert!(datagram.len() + longest.size_in_packet() > MAX_DATAGRAM_SIZE);
         assert_eq!(Packet::decode(&datagram), Ok(packet));
+    }
+
+    #[test]
+    fn a_displayed_moment_survives_a_packet_to_a_fraction_of_a_millisecond() {
+        /// Finest share of a step a packet tells.
+        const PRECISION: f32 = 1.0 / STEP_PARTS;
+        for part in [0.0, 0.25, 0.333_33, 0.999_999] {
+            let moment = ServerMoment {
+                step: u32::MAX,
+                part,
+            };
+            let mut writer = ByteWriter::new();
+            moment.encode(&mut writer);
+            let bytes = writer.into_bytes();
+            let read = ServerMoment::decode(&mut ByteReader::new(&bytes)).unwrap();
+            assert_eq!(read.step, u32::MAX);
+            assert!((read.part - part).abs() <= PRECISION, "{part}");
+            assert!((0.0..1.0).contains(&read.part));
+        }
     }
 
     #[test]
@@ -1509,5 +1687,10 @@ mod tests {
         let mut long_notice = encoded(RaidEvent::Notice(vec![1; MAX_NOTICE_LENGTH]));
         long_notice[1] = u8::MAX;
         assert!(RaidEvent::decode(&mut ByteReader::new(&long_notice)).is_err());
+        let forwards = encoded(RaidEvent::Compensation(Compensation {
+            seconds: -0.1,
+            ..compensation()
+        }));
+        assert!(RaidEvent::decode(&mut ByteReader::new(&forwards)).is_err());
     }
 }

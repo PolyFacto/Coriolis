@@ -5,33 +5,36 @@
 //! the client moves its own character at once, ahead of the server, and
 //! corrects itself when the server disagrees; and it draws the other
 //! characters slightly in the past, gliding between the states received.
-//! Shots are not predicted: the client shows what the server says of them.
+//! Its own weapon is predicted with its character, and its own rounds are
+//! flown at once; the server then says which of their hits count.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use coriolis_core::counter::is_later;
-use coriolis_core::data::parse_record;
+use coriolis_core::data::{DataError, parse_record};
 use coriolis_core::math::ViewAngles;
 use coriolis_net::{
     CharacterId, CharacterSnapshot, ClientConnection, ClientReport, ConnectionSettings,
     ConnectionState, EventInbox, IntentSender, LinkConditions, LinkStats, PeerAddress, PlayerId,
-    PlayerSnapshot, RandomnessError, ServerMessage, ServerStats, SimulatedTransport,
-    SimulatorControl, Snapshot, Transport, TuningRecord, WeaponStatus,
+    PlayerSnapshot, RaidEvent, RandomnessError, SentIntent, ServerMessage, ServerMoment,
+    ServerStats, SimulatedTransport, SimulatorControl, Snapshot, Transport, TuningRecord,
 };
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
+use coriolis_sim::hit_zones::HitZones;
 use coriolis_sim::{
-    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, ShootingTuning,
+    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, Shooting,
+    ShootingTuning,
 };
 
 use crate::input::turned_by_mouse;
 use crate::pace::Pacer;
-use crate::predicted::{CorrectionStats, Drawn, Predicted, StepContext};
+use crate::predicted::{Armed, CorrectionStats, Drawn, Predicted, StepContext};
 use crate::remote::{DrawnOther, Playback, RemotePlayer, Sight};
-use crate::settings::ClientSettings;
-use crate::shots::Shots;
+use crate::settings::{ClientSettings, ImpactTiming};
+use crate::shots::{OwnStep, Shots};
 
 /// Most intents remembered between the moment the client is admitted and
 /// the moment the server first describes its character.
@@ -55,15 +58,13 @@ pub(crate) struct ServerTuning {
 pub(crate) struct ServerShooting {
     /// Number the server gave these values; it changes when they do.
     pub(crate) revision: u32,
-    /// The values.
-    pub(crate) values: ShootingTuning,
+    /// The values, with what is worked out from them once.
+    pub(crate) values: Shooting,
 }
 
 /// What the server says of the client's own character besides where it is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OwnStatus {
-    /// The settings of its weapon.
-    pub(crate) weapon: WeaponStatus,
     /// Number of projectiles in flight on the server.
     pub(crate) projectiles: u16,
     /// What the game says of it, as bytes only the game reads.
@@ -192,6 +193,42 @@ impl Raid {
         }
     }
 
+    /// The moment of the server's time the other characters are drawn at,
+    /// as the server numbers its steps; nothing before any is drawn.
+    fn displayed_moment(&self) -> Option<ServerMoment> {
+        let position = self
+            .playback
+            .position()
+            .filter(|position| *position >= 0.0)?;
+        let whole = position.floor();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a number of steps since the first snapshot, never negative; step numbers wrap around"
+        )]
+        let steps = whole as u64 as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a share of a step, between 0 and 1"
+        )]
+        let part = (position - whole) as f32;
+        Some(ServerMoment {
+            step: self.first_step.wrapping_add(steps),
+            part,
+        })
+    }
+
+    /// The moment displayed at which what happened at `moment` of the step
+    /// `step` of the server is shown, counted like the playback; nothing
+    /// for a step from before the first snapshot.
+    fn shown_from(&self, step: u32, moment: f32) -> Option<f64> {
+        if is_later(self.first_step, step) {
+            return None;
+        }
+        let steps = f64::from(step.wrapping_sub(self.first_step));
+        Some(steps - 1.0 + f64::from(moment))
+    }
+
     /// Fills `obstacles` with the volume of every other player, where it is
     /// drawn.
     fn gather_obstacles(
@@ -245,6 +282,8 @@ pub(crate) struct Game {
     waiting: VecDeque<(u32, MovementIntent)>,
     /// The volumes of the other players, rebuilt for each step.
     obstacles: Vec<PlacedCapsule>,
+    /// The other characters, listed again for each step.
+    body_owners: Vec<CharacterId>,
     raid: Option<Raid>,
 }
 
@@ -280,6 +319,7 @@ impl Game {
             pace: 1.0,
             waiting: VecDeque::new(),
             obstacles: Vec::new(),
+            body_owners: Vec::new(),
             raid: None,
         })
     }
@@ -458,10 +498,12 @@ impl Game {
         self.simulator.set_time(now);
         self.receive(settings, now);
         if let Some(shooting) = &self.shooting {
+            let displayed = self.raid.as_ref().and_then(|raid| raid.playback.position());
             self.shots.advance(
-                &shooting.values,
+                shooting.values.tuning(),
                 self.scenery.as_ref(),
                 &settings.shooting,
+                displayed,
                 now,
             );
         }
@@ -488,7 +530,9 @@ impl Game {
     }
 
     /// Runs one simulation step: sends the intent after those of the steps
-    /// before it, and applies it to the character without waiting.
+    /// before it, with the moment the other characters are drawn at, and
+    /// applies it to the character and its weapon without waiting. The
+    /// rounds that leave the weapon are flown at once.
     fn step(&mut self, intent: MovementIntent, settings: &ClientSettings, now: Instant) {
         if self.admission().is_none() {
             return;
@@ -516,22 +560,64 @@ impl Game {
             return_requests: self.return_requests,
             events_received: self.inbox.received(),
         };
+        let sent = SentIntent {
+            intent,
+            displayed: self.raid.as_ref().and_then(Raid::displayed_moment),
+        };
         let message = self
             .sender
-            .message(intent, settings.network.intent_repeats, report);
+            .message(sent, settings.network.intent_repeats, report);
         let number = self.sender.newest();
         self.connection.send(message, now);
         self.pacer.note_sent(number, self.pace);
 
-        if let (Some(raid), Some(tuning)) = (&mut self.raid, &self.tuning) {
+        if let (Some(raid), Some(tuning), Some(shooting)) =
+            (&mut self.raid, &self.tuning, &self.shooting)
+        {
             raid.gather_obstacles(&mut self.obstacles, &tuning.values, seconds, settings, now);
             let context = StepContext {
                 tuning: &tuning.values,
+                weapon: &shooting.values.tuning().weapon,
                 scenery: self.scenery.as_ref(),
                 others: &self.obstacles,
                 seconds,
             };
-            raid.own.predict(intent, &context, &settings.view);
+            let shots = raid.own.predict(intent, &context, &settings.view);
+            self.body_owners.clear();
+            self.body_owners
+                .extend(raid.others.iter().map(|(id, _)| *id));
+            let sight = raid.sight(&tuning.values, seconds, settings);
+            let others = &raid.others;
+            let body = |index: usize, earlier: f32| {
+                let (_, other) = others.get(index)?;
+                let sight = sight.map(|sight| Sight {
+                    position: sight.position - f64::from(earlier / seconds),
+                    ..sight
+                })?;
+                let drawn = other.drawn(&sight, settings.view.correction_time, now)?;
+                let zones = HitZones::placed(
+                    drawn.bottom,
+                    drawn.body_height,
+                    tuning.values.stances.radius,
+                    &shooting.values.tuning().hit_zones,
+                );
+                Some((drawn.bottom, zones))
+            };
+            self.shots.step_own(
+                &OwnStep {
+                    shots: &shots,
+                    eye: raid.own.state().eye_position(&tuning.values),
+                    view: intent.view,
+                    weapon: raid.own.weapon(),
+                    shooting: &shooting.values,
+                    scenery: self.scenery.as_ref(),
+                    others: &self.body_owners,
+                    body: &body,
+                    seconds,
+                    marks_characters: settings.shooting.character_impacts == ImpactTiming::AtOnce,
+                },
+                now,
+            );
         } else {
             if self.waiting.len() >= MAX_WAITING_INTENTS {
                 self.waiting.pop_front();
@@ -558,9 +644,20 @@ impl Game {
                 }
                 ServerMessage::Events { oldest, events } => {
                     let own = self.admission().map(|(player, _)| player.into());
-                    let shooting = self.shooting.as_ref().map(|shooting| &shooting.values);
+                    let shooting = self
+                        .shooting
+                        .as_ref()
+                        .map(|shooting| shooting.values.tuning());
+                    let seconds = self.clock.step().as_secs_f32();
                     for event in self.inbox.take(oldest, events) {
-                        self.shots.take(event, own, shooting, now);
+                        let shown_from = match (&event, &self.raid) {
+                            (RaidEvent::Shot(shot), Some(raid)) => {
+                                raid.shown_from(shot.step, shot.moment)
+                            }
+                            _ => None,
+                        };
+                        self.shots
+                            .take(event, own, shooting, seconds, shown_from, now);
                     }
                 }
             }
@@ -591,8 +688,15 @@ impl Game {
         let outcome = match record {
             TuningRecord::Movement => parse_record(text)
                 .map(|values| self.tuning = Some(ServerTuning { revision, values })),
-            TuningRecord::Shooting => parse_record(text)
-                .map(|values| self.shooting = Some(ServerShooting { revision, values })),
+            TuningRecord::Shooting => parse_record::<ShootingTuning>(text).and_then(|values| {
+                let values = Shooting::new(values).map_err(|invalid| DataError::OutOfRange {
+                    line: None,
+                    field: invalid.field,
+                    requirement: invalid.requirement,
+                })?;
+                self.shooting = Some(ServerShooting { revision, values });
+                Ok(())
+            }),
         };
         if let Err(error) = outcome {
             // The server sends them again until they are acknowledged: one
@@ -646,10 +750,14 @@ impl Game {
     }
 
     fn receive_snapshot(&mut self, snapshot: &Snapshot, settings: &ClientSettings, now: Instant) {
-        // Without the movement values nothing says how tall a character is.
-        let (Some(tuning), Some((own_id, _))) = (&self.tuning, self.admission()) else {
+        // Without the movement values nothing says how tall a character is,
+        // and without the shooting values nothing says how its weapon fires.
+        let (Some(tuning), Some(shooting), Some((own_id, _))) =
+            (&self.tuning, &self.shooting, self.admission())
+        else {
             return;
         };
+        let weapon = &shooting.values.tuning().weapon;
         let Some(own) = snapshot
             .players
             .iter()
@@ -663,6 +771,7 @@ impl Game {
             self.view = snapshot.placement.view;
             let context = StepContext {
                 tuning: &tuning.values,
+                weapon,
                 scenery: self.scenery.as_ref(),
                 others: &[],
                 seconds,
@@ -697,18 +806,8 @@ impl Game {
         let step = snapshot.step.wrapping_sub(raid.first_step);
         raid.playback.note_arrival(step, now);
         let is_newest = is_first || step > raid.step;
-        let seen: Vec<Seen> = snapshot
-            .players
-            .iter()
-            .filter(|player| player.player != own_id)
-            .map(|player| Seen {
-                character: player.player.into(),
-                state: player.state,
-                view: player.view,
-            })
-            .collect();
         raid.see_others(
-            &seen,
+            &other_players(snapshot, own_id),
             true,
             step,
             is_newest,
@@ -733,13 +832,14 @@ impl Game {
             raid.gather_obstacles(&mut self.obstacles, &tuning.values, seconds, settings, now);
             let context = StepContext {
                 tuning: &tuning.values,
+                weapon,
                 scenery: self.scenery.as_ref(),
                 others: &self.obstacles,
                 seconds,
             };
             raid.own.reconcile(
                 applied,
-                &own.state,
+                &armed(own, snapshot),
                 is_placed,
                 &context,
                 &settings.view,
@@ -749,18 +849,39 @@ impl Game {
     }
 }
 
+/// What a snapshot says of the players other than `own_id`.
+fn other_players(snapshot: &Snapshot, own_id: PlayerId) -> Vec<Seen> {
+    snapshot
+        .players
+        .iter()
+        .filter(|player| player.player != own_id)
+        .map(|player| Seen {
+            character: player.player.into(),
+            state: player.state,
+            view: player.view,
+        })
+        .collect()
+}
+
+/// The client's own character and its weapon as a snapshot gives them.
+fn armed(own: &PlayerSnapshot, snapshot: &Snapshot) -> Armed {
+    Armed {
+        character: own.state,
+        weapon: snapshot.weapon,
+    }
+}
+
 /// What a snapshot says of the client's own character besides where it is.
 fn own_status(snapshot: &Snapshot) -> OwnStatus {
     OwnStatus {
-        weapon: snapshot.weapon,
         projectiles: snapshot.projectiles,
         game: snapshot.status.clone(),
     }
 }
 
-/// The local character when the server first describes it: the intents
-/// sent so far, `waiting`, are applied to it at once, from the newest one
-/// the server says it applied.
+/// The local character and its weapon when the server first describes
+/// them: the intents sent so far, `waiting`, are applied to them at once,
+/// from the newest one the server says it applied.
 fn first_prediction(
     own: &PlayerSnapshot,
     snapshot: &Snapshot,
@@ -780,10 +901,12 @@ fn first_prediction(
         .applied
         .filter(|applied| !is_later(before_waiting, *applied) && !is_later(*applied, newest))
         .unwrap_or(before_waiting);
-    let mut predicted = Predicted::new(applied, own.state, context.tuning, now);
+    let mut predicted = Predicted::new(applied, armed(own, snapshot), context.tuning, now);
     for (number, intent) in waiting {
         if is_later(number, applied) {
-            predicted.predict(intent, context, &settings.view);
+            // What these intents fired was not seen flying: the server
+            // tells those rounds like the rounds of anyone else.
+            let _unseen = predicted.predict(intent, context, &settings.view);
         }
     }
     predicted

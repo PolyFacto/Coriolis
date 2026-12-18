@@ -119,6 +119,14 @@ impl Client {
         self.game.look((0.0, -raise), SENSITIVITY);
     }
 
+    /// Turns the view towards a point, seen from the eye of the character.
+    pub(crate) fn aim_at(&mut self, point: Vec3) {
+        let tuning = &self.game.tuning().unwrap().values;
+        let way = point - self.state().eye_position(tuning);
+        self.face((-way.x).atan2(way.y).to_degrees());
+        self.look_up((way.z / way.length()).asin());
+    }
+
     /// Number of corrections since the character appeared.
     pub(crate) fn corrections(&self, now: Instant) -> usize {
         self.game.netcode_stats(now).unwrap().corrections.total
@@ -155,6 +163,8 @@ pub(crate) struct World {
     pub(crate) now: Instant,
     frames: u32,
     pub(crate) settings: ClientSettings,
+    /// The settings the server was started with.
+    pub(crate) server_settings: ServerSettings,
     pub(crate) movement_path: PathBuf,
     clients: u64,
 }
@@ -171,7 +181,7 @@ impl World {
     }
 
     pub(crate) fn with(test: &str, starts: Vec<StartPoint>, settings: ServerSettings) -> Self {
-        Self::build(test, starts, settings, Vec::new())
+        Self::build(test, starts, settings, Vec::new(), BUILT_IN_TEST_GROUND)
     }
 
     /// The same with the shipped settings and one target of the rules of
@@ -186,6 +196,25 @@ impl World {
             starts,
             parse_record(coriolis_server::BUILT_IN_SETTINGS).unwrap(),
             tracks,
+            BUILT_IN_TEST_GROUND,
+        )
+    }
+
+    /// The same with targets that no number of hits sends back to where
+    /// they start.
+    pub(crate) fn with_lasting_targets(
+        test: &str,
+        starts: Vec<StartPoint>,
+        tracks: Vec<TargetTrack>,
+    ) -> Self {
+        let rules = BUILT_IN_TEST_GROUND.replace("life: 100.0", "life: 100000000.0");
+        assert_ne!(rules, BUILT_IN_TEST_GROUND);
+        Self::build(
+            test,
+            starts,
+            parse_record(coriolis_server::BUILT_IN_SETTINGS).unwrap(),
+            tracks,
+            &rules,
         )
     }
 
@@ -194,6 +223,7 @@ impl World {
         starts: Vec<StartPoint>,
         settings: ServerSettings,
         tracks: Vec<TargetTrack>,
+        rules: &str,
     ) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
@@ -208,12 +238,13 @@ impl World {
         let movement_path = data_file("movement", BUILT_IN_MOVEMENT);
         let rules = TestGroundRules::new(
             WatchedRecord::open(
-                data_file("test_ground", BUILT_IN_TEST_GROUND),
-                parse_record(BUILT_IN_TEST_GROUND).unwrap(),
+                data_file("test_ground", rules),
+                parse_record(rules).unwrap(),
             ),
             tracks,
         );
         let ground = TestGround::generate();
+        let server_settings = settings.clone();
         let server = Server::new(
             Box::new(transport),
             ServerConfig {
@@ -240,6 +271,7 @@ impl World {
             now: Instant::now(),
             frames: 0,
             settings: parse_record(BUILT_IN_SETTINGS).unwrap(),
+            server_settings,
             movement_path,
             clients: 0,
         }
@@ -1064,30 +1096,36 @@ mod shooting {
     }
 
     #[test]
-    fn the_weapon_keys_change_what_the_server_says_of_the_weapon() {
+    fn the_weapon_keys_act_at_once_and_the_server_agrees() {
         let (mut world, mut shooter, mut watcher) =
             shooter_and_watcher("shot_keys", Some(DEGRADED_TIER));
-        let weapon = |client: &Client| client.game.own_status().unwrap().weapon;
-        assert_eq!(
-            (weapon(&shooter).fire_mode, weapon(&shooter).zeroing),
-            (0, 1)
-        );
+        let weapon = |client: &Client| {
+            let weapon = client.game.own().unwrap().weapon();
+            (weapon.fire_mode_index(), weapon.zeroing_index())
+        };
+        let on_server = |world: &World, client: &Client| {
+            let weapon = world.server.weapon(client.id()).unwrap();
+            (weapon.fire_mode_index(), weapon.zeroing_index())
+        };
+        assert_eq!(weapon(&shooter), (0, 1));
+        let corrections = shooter.corrections(world.now);
         shooter.keys.cycle_fire_mode = true;
+        // The key acts in the very next step, long before the server's
+        // answer can be back.
+        world.run_steps(&mut shooter, 1);
+        assert_eq!(weapon(&shooter), (1, 1));
         world.run(&mut [&mut shooter, &mut watcher], 0.5);
         shooter.keys.cycle_fire_mode = true;
         shooter.keys.zeroing_up = true;
         world.run(&mut [&mut shooter, &mut watcher], 0.5);
         shooter.keys.zeroing_up = true;
         world.run(&mut [&mut shooter, &mut watcher], 2.0);
-        // No press was lost and none counted twice, on a bad connection.
-        assert_eq!(
-            (weapon(&shooter).fire_mode, weapon(&shooter).zeroing),
-            (2, 3)
-        );
-        assert_eq!(
-            (weapon(&watcher).fire_mode, weapon(&watcher).zeroing),
-            (0, 1)
-        );
+        // No press was lost and none counted twice, on a bad connection,
+        // and the server never had to correct the weapon.
+        assert_eq!(weapon(&shooter), (2, 3));
+        assert_eq!(on_server(&world, &shooter), (2, 3));
+        assert_eq!(shooter.corrections(world.now), corrections);
+        assert_eq!(weapon(&watcher), (0, 1));
     }
 
     #[test]
@@ -1157,5 +1195,348 @@ mod shooting {
         world.run(&mut [&mut client], 1.0);
         let hit = client.game.shots().own_hit();
         assert!(hit.is_some_and(|hit| hit.target == target), "{hit:?}");
+    }
+}
+
+mod fair_hits {
+    use coriolis_core::math::WORLD_UP;
+    use coriolis_net::CharacterId;
+    use coriolis_samples::TargetPace;
+    use coriolis_sim::hit_zones::HitZone;
+
+    use super::*;
+    use crate::settings::ImpactTiming;
+    use crate::shots::HitTally;
+
+    /// Sideways offset of the shooter from the middle of the firing lane,
+    /// and the offsets the target runs between.
+    const SHOOTER_X: f32 = 1.0;
+    const TRACK: (f32, f32) = (-4.0, 6.0);
+
+    /// How far behind the firing line the lane's nearest target stands, and
+    /// how far inside the lane the shooter does, in metres.
+    const NEAREST_LANE_TARGET: f32 = 25.0;
+    const SHOOTER_INSIDE: f32 = 1.0;
+
+    /// The first character that is no player: the target.
+    const TARGET: CharacterId = CharacterId(16);
+
+    /// Farthest from the shooter's side of the lane the target is shot at,
+    /// in metres: clear of the ends of its run, where it turns back.
+    const STEADY_RUN: f32 = 2.5;
+
+    /// Seconds given to a round to fly and to the server's verdict to
+    /// come back, on any tier.
+    const VERDICT_TIME: f32 = 1.2;
+
+    /// The share of the height of a body each zone is aimed at: its middle.
+    fn aimed_share(zone: HitZone) -> f32 {
+        match zone {
+            HitZone::Head => 0.93,
+            HitZone::Torso => 0.65,
+            HitZone::Legs => 0.25,
+        }
+    }
+
+    /// A shooter in the firing lane and a target that runs to and fro
+    /// across it some distance ahead.
+    struct Range {
+        world: World,
+        shooter: Client,
+        /// Where the target was drawn at the latest frame, and how fast it
+        /// was drawn going.
+        seen: Option<Vec3>,
+        velocity: Vec3,
+    }
+
+    impl Range {
+        fn new(
+            test: &str,
+            distance: f32,
+            pace: TargetPace,
+            conditions: Option<LinkConditions>,
+        ) -> Self {
+            let firing_line =
+                TestGround::generate().target_tracks()[0].from.y - NEAREST_LANE_TARGET;
+            let shooter_y = firing_line + SHOOTER_INSIDE;
+            let track = TargetTrack {
+                from: Vec3::new(TRACK.0, shooter_y + distance, 0.0),
+                to: Vec3::new(TRACK.1, shooter_y + distance, 0.0),
+                pace,
+            };
+            let starts = vec![start_at(SHOOTER_X, shooter_y, NORTH)];
+            let mut world = World::with_lasting_targets(test, starts, vec![track]);
+            let mut shooter = world.client(conditions);
+            world.run(&mut [&mut shooter], SETTLING_TIME);
+            Self {
+                world,
+                shooter,
+                seen: None,
+                velocity: Vec3::ZERO,
+            }
+        }
+
+        /// Where the target is drawn, and how tall.
+        fn drawn(&self) -> (Vec3, f32) {
+            let drawn = self
+                .shooter
+                .game
+                .others_drawn(&self.world.settings, self.world.now);
+            assert_eq!((drawn.len(), drawn[0].0), (1, TARGET));
+            (drawn[0].1.bottom, drawn[0].1.body_height)
+        }
+
+        /// Runs one frame during which the shooter aims at a zone of the
+        /// target where it is drawn, ahead of it by what it is drawn
+        /// covering while a round flies there and nothing more.
+        fn frame(&mut self, zone: HitZone) {
+            let (bottom, height) = self.drawn();
+            if let Some(seen) = self.seen {
+                self.velocity = (bottom - seen) / FRAME.as_secs_f32();
+            }
+            self.seen = Some(bottom);
+            let point = bottom + WORLD_UP * (height * aimed_share(zone));
+            let munition = &self
+                .shooter
+                .game
+                .shooting()
+                .unwrap()
+                .values
+                .tuning()
+                .munition;
+            let (drag, speed) = (munition.drag, munition.muzzle_speed);
+            let distance = self.shooter.state().position.distance(point);
+            let flight = (drag * distance).exp_m1() / (drag * speed);
+            // The view is set one frame before the step that fires with it.
+            let lead = flight + FRAME.as_secs_f32();
+            self.shooter.aim_at(point + self.velocity * lead);
+            self.world.frame(&mut [&mut self.shooter]);
+        }
+
+        /// Fires one round at a zone of the target while it runs steadily,
+        /// and waits for the server's verdict.
+        fn shoot(&mut self, zone: HitZone) {
+            while (self.drawn().0.x - SHOOTER_X).abs() > STEADY_RUN || self.seen.is_none() {
+                self.frame(zone);
+            }
+            let fired = self.fired();
+            self.shooter.keys.fire = true;
+            while self.fired() == fired {
+                self.frame(zone);
+            }
+            self.shooter.keys.fire = false;
+            let end = self.world.now + Duration::from_secs_f32(VERDICT_TIME);
+            while self.world.now < end {
+                self.frame(zone);
+            }
+        }
+
+        /// Number of rounds the shooter fired, as it predicts it.
+        fn fired(&self) -> u32 {
+            self.shooter.game.own().unwrap().weapon().shots_fired()
+        }
+
+        fn tally(&self) -> HitTally {
+            self.shooter.game.shots().tally()
+        }
+
+        /// Fires `rounds` rounds at each zone in turn and checks that each
+        /// hits the zone aimed at, and that what the client showed is what
+        /// the server counted.
+        fn check_every_zone(&mut self, rounds: u32) {
+            let mut shots = 0;
+            for _ in 0..rounds {
+                for zone in HitZone::ALL {
+                    self.shoot(zone);
+                    shots += 1;
+                    let hit = self.shooter.game.shots().own_hit().copied();
+                    let compensation = self.shooter.game.shots().compensation().copied();
+                    assert_eq!(
+                        self.tally(),
+                        HitTally {
+                            counted: shots,
+                            refused: 0,
+                            unannounced: 0,
+                        },
+                        "shot {shots} at {zone:?}: {hit:?}, {compensation:?}"
+                    );
+                    assert_eq!(hit.map(|hit| (hit.target, hit.zone)), Some((TARGET, zone)));
+                }
+            }
+            // No round was lost and none fired twice.
+            let on_server = self.world.server.weapon(self.shooter.id()).unwrap();
+            assert_eq!((self.fired(), on_server.shots_fired()), (shots, shots));
+        }
+    }
+
+    #[test]
+    fn on_the_normal_tier_what_is_hit_on_screen_is_what_the_server_counts_at_25_m() {
+        Range::new("fair_25", 25.0, TargetPace::Sprinting, Some(NORMAL_TIER)).check_every_zone(8);
+    }
+
+    #[test]
+    fn on_the_normal_tier_what_is_hit_on_screen_is_what_the_server_counts_at_50_m() {
+        Range::new("fair_50", 50.0, TargetPace::Sprinting, Some(NORMAL_TIER)).check_every_zone(8);
+    }
+
+    #[test]
+    fn on_the_normal_tier_what_is_hit_on_screen_is_what_the_server_counts_at_100_m() {
+        Range::new("fair_100", 100.0, TargetPace::Sprinting, Some(NORMAL_TIER)).check_every_zone(8);
+    }
+
+    #[test]
+    fn on_the_normal_tier_the_server_goes_back_as_far_as_the_shooter_sees_and_no_further() {
+        let mut range = Range::new("fair_delay", 50.0, TargetPace::Sprinting, Some(NORMAL_TIER));
+        range.check_every_zone(1);
+        // The ping, the delay the others are drawn with and the reserve of
+        // intents: under the ceiling, so nothing is left to lead by.
+        let compensation = *range.shooter.game.shots().compensation().unwrap();
+        let ceiling = range.world.server_settings.max_rewind;
+        assert!(
+            compensation.seconds > 0.25 && compensation.seconds < ceiling,
+            "{compensation:?}"
+        );
+        assert!(!compensation.is_cut);
+    }
+
+    #[test]
+    fn on_the_degraded_tier_no_round_is_lost_or_counted_twice_and_disagreements_are_reported() {
+        /// Rounds fired, one at a time.
+        const ROUNDS: u32 = 30;
+        let mut range = Range::new(
+            "fair_degraded",
+            50.0,
+            TargetPace::Sprinting,
+            Some(DEGRADED_TIER),
+        );
+        for _ in 0..ROUNDS {
+            range.shoot(HitZone::Torso);
+        }
+        range.world.run(&mut [&mut range.shooter], 2.0);
+        // Every round was fired once on both sides.
+        let on_server = range.world.server.weapon(range.shooter.id()).unwrap();
+        assert_eq!((range.fired(), on_server.shots_fired()), (ROUNDS, ROUNDS));
+        // The delay is beyond the ceiling: the server says so, and the
+        // hits it did not count as shown are reported, none hidden.
+        let compensation = *range.shooter.game.shots().compensation().unwrap();
+        assert!(compensation.is_cut, "{compensation:?}");
+        let tally = range.tally();
+        assert!(tally.counted <= ROUNDS && tally.refused <= ROUNDS);
+        assert!(tally.refused > 0, "{tally:?}");
+        assert!(tally.unannounced <= tally.counted);
+        // Nothing is left in flight or waiting for a verdict.
+        let length = range.world.settings.shooting.tracer_length;
+        assert_eq!(range.shooter.game.shots().tracers(length).count(), 0);
+    }
+
+    /// Whether a mark of a hit is shown and whether the server's verdict
+    /// came, at each frame of one shot at a target that stands still.
+    fn marks_of_one_shot(test: &str, timing: ImpactTiming) -> Vec<(bool, bool)> {
+        let mut range = Range::new(test, 25.0, TargetPace::Still, Some(NORMAL_TIER));
+        range.world.settings.shooting.character_impacts = timing;
+        range.shooter.keys.fire = true;
+        let frames = (0..240).map(|_| {
+            range.frame(HitZone::Torso);
+            let shots = range.shooter.game.shots();
+            (
+                shots.marks().any(|mark| mark.is_hit),
+                shots.own_hit().is_some(),
+            )
+        });
+        let seen: Vec<(bool, bool)> = frames.collect();
+        assert_eq!(range.fired(), 1);
+        assert_eq!(range.shooter.game.shots().marks().count(), 1);
+        seen
+    }
+
+    #[test]
+    fn an_impact_on_a_character_is_shown_at_once_or_once_confirmed_as_the_user_chose() {
+        let first = |seen: &[(bool, bool)], pick: fn(&(bool, bool)) -> bool| {
+            seen.iter().position(pick).unwrap()
+        };
+        let at_once = marks_of_one_shot("fair_at_once", ImpactTiming::AtOnce);
+        let (marked, confirmed) = (
+            first(&at_once, |seen| seen.0),
+            first(&at_once, |seen| seen.1),
+        );
+        // The mark is there within a few steps; the verdict takes the ping
+        // at least, 150 ms, which is nine steps.
+        let frames_per_step = usize::try_from(FRAMES_PER_STEP).unwrap();
+        assert!(marked <= 4 * frames_per_step, "{marked}");
+        assert!(confirmed > marked + 8 * frames_per_step, "{confirmed}");
+
+        let waiting = marks_of_one_shot("fair_confirmed", ImpactTiming::WhenConfirmed);
+        // Never a mark before the verdict; the mark comes with it.
+        assert!(
+            waiting
+                .iter()
+                .all(|(marked, confirmed)| !marked || *confirmed)
+        );
+        assert_eq!(
+            first(&waiting, |seen| seen.0),
+            first(&waiting, |seen| seen.1)
+        );
+    }
+
+    #[test]
+    fn a_correction_while_firing_shows_no_round_twice_and_loses_none() {
+        /// Pitch, in radians, that sends rounds into the ground some 30 m
+        /// away.
+        const GROUND_PITCH: f32 = -0.05;
+        // Two players side by side, facing north, who step sideways into
+        // each other: each sees the other late and is corrected.
+        let starts = vec![
+            start_at(OPEN_GROUND_X - 1.5, 0.0, NORTH),
+            start_at(OPEN_GROUND_X + 1.5, 0.0, NORTH),
+        ];
+        let mut world = World::new("fair_corrected", starts);
+        let mut shooter = world.client(Some(NORMAL_TIER));
+        world.run(&mut [&mut shooter], SETTLING_TIME);
+        let mut other = world.client(Some(NORMAL_TIER));
+        world.run(&mut [&mut shooter, &mut other], SETTLING_TIME);
+        shooter.look_up(GROUND_PITCH);
+        for _ in 0..2 {
+            shooter.keys.cycle_fire_mode = true;
+            world.run(&mut [&mut shooter, &mut other], 0.5);
+        }
+        // On automatic, all the while.
+        shooter.keys.fire = true;
+        shooter.keys.right = 1.0;
+        other.keys.right = -1.0;
+        world.run(&mut [&mut shooter, &mut other], 2.0);
+        assert!(shooter.corrections(world.now) > 0);
+        shooter.keys.fire = false;
+        shooter.keys.right = 0.0;
+        other.keys.right = 0.0;
+        world.run(&mut [&mut shooter, &mut other], 2.0);
+
+        let fired = shooter.game.own().unwrap().weapon().shots_fired();
+        let on_server = world.server.weapon(shooter.id()).unwrap().shots_fired();
+        assert!(fired >= 15, "{fired}");
+        assert_eq!(fired, on_server);
+        // One mark in the ground for each round, for the one who fired as
+        // for the one who watched.
+        let rounds = usize::try_from(fired).unwrap();
+        for client in [&shooter, &other] {
+            let shots = client.game.shots();
+            assert_eq!(shots.marks().count(), rounds);
+            assert!(shots.marks().all(|mark| !mark.is_hit));
+            let length = world.settings.shooting.tracer_length;
+            assert_eq!(shots.tracers(length).count(), 0);
+        }
+        assert_eq!(shooter.game.shots().tally(), HitTally::default());
+    }
+
+    #[test]
+    fn with_no_latency_the_same_shots_give_the_same_hits() {
+        for (test, distance) in [("fair_none_25", 25.0), ("fair_none_100", 100.0)] {
+            let mut range = Range::new(test, distance, TargetPace::Sprinting, None);
+            range.check_every_zone(4);
+            // Hardly anything to compensate for: the delay the others are
+            // drawn with and the reserve of intents.
+            let compensation = *range.shooter.game.shots().compensation().unwrap();
+            assert!(compensation.seconds < 0.15, "{compensation:?}");
+            assert!(!compensation.is_cut);
+        }
     }
 }

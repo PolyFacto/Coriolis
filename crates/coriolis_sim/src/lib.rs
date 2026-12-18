@@ -16,6 +16,7 @@ pub mod hit_zones;
 mod movement_tuning;
 pub mod prediction;
 pub mod projectile;
+pub mod rewind;
 mod shooting_tuning;
 pub mod weapon;
 mod zeroing;
