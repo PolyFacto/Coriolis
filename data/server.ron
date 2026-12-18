@@ -28,12 +28,13 @@
     // earlier: their ping, plus the delay they draw the others with, plus
     // the keys they keep in reserve. The server judges a shot against the
     // characters where its shooter saw them, going back at most this long.
-    // 0.35 covers a ping of 150 ms, which shows the others about 0.31
-    // in the past; beyond it the shooter has to lead by the surplus. It is
-    // also the longest a player can still be hit after reaching cover. 0
-    // switches lag compensation off: everyone then leads by their own
-    // ping. At most 1.
-    max_rewind: 0.35,
+    // It is also the longest a player can still be hit after reaching
+    // cover. 0.2 is what competitive shooters use. It covers a ping of
+    // about 50 ms today: at 150 ms a client shows the others about 0.31
+    // in the past, and the shooter has to lead by the surplus, which the
+    // debug panel reports. 0.35 covers 150 ms. 0 switches lag
+    // compensation off: everyone then leads by their own ping. At most 1.
+    max_rewind: 0.2,
     // A client says which moment it was displaying; the server never goes
     // back farther than the client's measured ping, its waiting keys and
     // this delay explain. It is the longest delay a client draws the other

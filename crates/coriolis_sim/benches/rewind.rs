@@ -22,13 +22,13 @@ use criterion::{Criterion, criterion_group, criterion_main};
 /// Number of characters looked up: a full raid.
 const CHARACTER_COUNT: u8 = 16;
 
-/// Number of steps each character remembers: a rewind of 350 ms and the
+/// Number of steps each character remembers: a rewind of 200 ms and the
 /// margin a server keeps.
-const REMEMBERED_STEPS: u32 = 23;
+const REMEMBERED_STEPS: u32 = 14;
 
 /// How far back the characters are looked up, in steps, between two of
-/// them: what a ping of 150 ms asks for.
-const REWIND_STEPS: f32 = 18.4;
+/// them: close to that ceiling.
+const REWIND_STEPS: f32 = 11.4;
 
 /// Distance between two characters, in metres, and how far each runs
 /// during a step.

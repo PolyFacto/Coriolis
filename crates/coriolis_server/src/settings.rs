@@ -204,7 +204,7 @@ mod tests {
             ("-0.1", false),
         ] {
             let text =
-                BUILT_IN_SETTINGS.replace("max_rewind: 0.35", &format!("max_rewind: {value}"));
+                BUILT_IN_SETTINGS.replace("max_rewind: 0.2", &format!("max_rewind: {value}"));
             assert_ne!(text, BUILT_IN_SETTINGS);
             assert_eq!(
                 parse_record::<ServerSettings>(&text).is_ok(),

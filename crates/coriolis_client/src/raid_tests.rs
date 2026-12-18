@@ -206,16 +206,11 @@ impl World {
         test: &str,
         starts: Vec<StartPoint>,
         tracks: Vec<TargetTrack>,
+        settings: ServerSettings,
     ) -> Self {
         let rules = BUILT_IN_TEST_GROUND.replace("life: 100.0", "life: 100000000.0");
         assert_ne!(rules, BUILT_IN_TEST_GROUND);
-        Self::build(
-            test,
-            starts,
-            parse_record(coriolis_server::BUILT_IN_SETTINGS).unwrap(),
-            tracks,
-            &rules,
-        )
+        Self::build(test, starts, settings, tracks, &rules)
     }
 
     fn build(
@@ -1229,6 +1224,12 @@ mod fair_hits {
     /// come back, on any tier.
     const VERDICT_TIME: f32 = 1.2;
 
+    /// A ceiling of lag compensation, in seconds, that covers the normal
+    /// tier: a client at 150 ms displays the others up to 0.32 s in the
+    /// past. The ceiling a server ships with is a tuning value and may be
+    /// lower; these tests are about what happens under the ceiling.
+    const COVERING_REWIND: f32 = 0.35;
+
     /// The share of the height of a body each zone is aimed at: its middle.
     fn aimed_share(zone: HitZone) -> f32 {
         match zone {
@@ -1250,11 +1251,26 @@ mod fair_hits {
     }
 
     impl Range {
+        /// A range whose server goes back as far as the normal tier needs.
         fn new(
             test: &str,
             distance: f32,
             pace: TargetPace,
             conditions: Option<LinkConditions>,
+        ) -> Self {
+            let settings = ServerSettings {
+                max_rewind: COVERING_REWIND,
+                ..parse_record(coriolis_server::BUILT_IN_SETTINGS).unwrap()
+            };
+            Self::with(test, distance, pace, conditions, settings)
+        }
+
+        fn with(
+            test: &str,
+            distance: f32,
+            pace: TargetPace,
+            conditions: Option<LinkConditions>,
+            settings: ServerSettings,
         ) -> Self {
             let firing_line =
                 TestGround::generate().target_tracks()[0].from.y - NEAREST_LANE_TARGET;
@@ -1265,7 +1281,7 @@ mod fair_hits {
                 pace,
             };
             let starts = vec![start_at(SHOOTER_X, shooter_y, NORTH)];
-            let mut world = World::with_lasting_targets(test, starts, vec![track]);
+            let mut world = World::with_lasting_targets(test, starts, vec![track], settings);
             let mut shooter = world.client(conditions);
             world.run(&mut [&mut shooter], SETTLING_TIME);
             Self {
@@ -1397,6 +1413,38 @@ mod fair_hits {
             "{compensation:?}"
         );
         assert!(!compensation.is_cut);
+    }
+
+    #[test]
+    fn beyond_the_ceiling_the_shooter_is_told_and_what_was_not_counted_is_reported() {
+        /// Rounds fired, one at a time.
+        const ROUNDS: u32 = 12;
+        /// A ceiling well under what the normal tier needs, in seconds.
+        const LOW_CEILING: f32 = 0.2;
+        let settings = ServerSettings {
+            max_rewind: LOW_CEILING,
+            ..parse_record(coriolis_server::BUILT_IN_SETTINGS).unwrap()
+        };
+        let mut range = Range::with(
+            "fair_cut",
+            50.0,
+            TargetPace::Sprinting,
+            Some(NORMAL_TIER),
+            settings,
+        );
+        for _ in 0..ROUNDS {
+            range.shoot(HitZone::Head);
+        }
+        // The server went back to its ceiling and said it stopped there.
+        let compensation = *range.shooter.game.shots().compensation().unwrap();
+        assert!(compensation.is_cut, "{compensation:?}");
+        assert!((compensation.seconds - LOW_CEILING).abs() < 1e-3);
+        // The target had moved on by more than a head: what the client
+        // showed hitting was not counted, and the counter says so.
+        let tally = range.tally();
+        assert!(tally.refused > ROUNDS / 2, "{tally:?}");
+        let on_server = range.world.server.weapon(range.shooter.id()).unwrap();
+        assert_eq!((range.fired(), on_server.shots_fired()), (ROUNDS, ROUNDS));
     }
 
     #[test]
