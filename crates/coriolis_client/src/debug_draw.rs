@@ -2,7 +2,7 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use coriolis_core::math::{Vec3, WORLD_UP};
+use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_render::Line;
 use coriolis_sim::collision::Capsule;
 
@@ -15,6 +15,52 @@ const MERIDIANS: usize = 4;
 /// Number of straight lines that draw the quarter circle from the side of a
 /// capsule to one of its poles.
 const DOME_SEGMENTS: usize = CIRCLE_SEGMENTS / 4;
+
+/// Number of edges of the pyramid that shows a field of view: four from the
+/// eye and four around its far end.
+const VIEW_PYRAMID_EDGES: usize = 8;
+
+/// A field of view to draw: where the eye is, where it looks and how wide
+/// it sees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ViewPyramid {
+    /// Where the eye is.
+    pub(crate) eye: Vec3,
+    /// Where it looks.
+    pub(crate) view: ViewAngles,
+    /// Its vertical field of view, in radians.
+    pub(crate) vertical_fov: f32,
+    /// Width of what it sees divided by its height.
+    pub(crate) aspect_ratio: f32,
+}
+
+/// The outline of a field of view, as a pyramid that starts at the eye and
+/// is cut `length` ahead of it.
+pub(crate) fn view_pyramid_lines(pyramid: &ViewPyramid, length: f32, color: Vec3) -> Vec<Line> {
+    let (forward, right) = (pyramid.view.forward(), pyramid.view.right());
+    let up = right.cross(forward);
+    let half_height = (pyramid.vertical_fov / 2.0).tan() * length;
+    let half_width = half_height * pyramid.aspect_ratio;
+    let center = pyramid.eye + forward * length;
+    // The corners of the far end, in the order that goes around it.
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .map(|(across, above)| center + right * half_width * across + up * half_height * above);
+    let mut lines = Vec::with_capacity(VIEW_PYRAMID_EDGES);
+    for (place, corner) in corners.into_iter().enumerate() {
+        let next = corners[(place + 1) % corners.len()];
+        lines.push(Line {
+            from: pyramid.eye,
+            to: corner,
+            color,
+        });
+        lines.push(Line {
+            from: corner,
+            to: next,
+            color,
+        });
+    }
+    lines
+}
 
 /// The angle at `index` of `count` equal shares of `whole`.
 fn share(index: usize, count: usize, whole: f32) -> f32 {
@@ -101,6 +147,46 @@ mod tests {
             let nearest_on_axis = Vec3::new(BOTTOM.x, BOTTOM.y, end.z.clamp(lower, upper));
             assert!((end.distance(nearest_on_axis) - CAPSULE.radius).abs() < TOLERANCE);
         }
+    }
+
+    #[test]
+    fn a_view_pyramid_starts_at_the_eye_and_spans_the_field_of_view() {
+        let pyramid = ViewPyramid {
+            eye: Vec3::new(4.0, -2.0, 1.7),
+            view: ViewAngles::new(0.6, -0.2),
+            vertical_fov: 1.0,
+            aspect_ratio: 16.0 / 9.0,
+        };
+        let color = Vec3::new(1.0, 0.5, 0.0);
+        let lines = view_pyramid_lines(&pyramid, 20.0, color);
+        assert_eq!(lines.len(), VIEW_PYRAMID_EDGES);
+        assert!(lines.iter().all(|line| line.color == color));
+        let from_eye: Vec<&Line> = lines
+            .iter()
+            .filter(|line| line.from == pyramid.eye)
+            .collect();
+        assert_eq!(from_eye.len(), 4);
+        let forward = pyramid.view.forward();
+        for line in &lines {
+            for end in [line.from, line.to] {
+                if end == pyramid.eye {
+                    continue;
+                }
+                // Every corner is 20 m ahead of the eye, at the edge of
+                // what it sees: half the vertical field of view above or
+                // below, and wider across.
+                let towards = end - pyramid.eye;
+                assert!((towards.dot(forward) - 20.0).abs() < TOLERANCE);
+                let above = towards.dot(pyramid.view.right().cross(forward));
+                assert!((above.abs() / 20.0 - 0.5_f32.tan()).abs() < TOLERANCE);
+                let across = towards.dot(pyramid.view.right());
+                assert!((across.abs() / above.abs() - 16.0 / 9.0).abs() < TOLERANCE);
+            }
+        }
+        // The far end is a closed outline: each corner ends two of its
+        // edges and one edge from the eye.
+        let far_edges = lines.iter().filter(|line| line.from != pyramid.eye);
+        assert_eq!(far_edges.count(), 4);
     }
 
     #[test]

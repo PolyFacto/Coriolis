@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use coriolis_core::data::{DataError, InvalidValue, Record, load_record, require};
 use coriolis_core::math::{Vec3, ViewAngles};
-use coriolis_render::FrameFigures;
+use coriolis_render::{DebugView, FrameFigures};
 use coriolis_samples::SampleScene;
 use serde::Deserialize;
 use thiserror::Error;
@@ -69,6 +69,10 @@ impl FlightSample {
 struct FlightRecord {
     /// Name of the scene the flight goes through.
     scene: String,
+    /// Name of what the scene is drawn as when the flight is replayed:
+    /// normal when the file does not say.
+    #[serde(default)]
+    view: Option<String>,
     /// The views, one per frame in which the simulation advanced when
     /// recorded, and one per frame when replayed.
     samples: Vec<StoredSample>,
@@ -80,6 +84,13 @@ impl Record for FlightRecord {
             SampleScene::from_name(&self.scene).is_some(),
             "scene",
             &format!("be {}", SampleScene::names()),
+        )?;
+        require(
+            self.view
+                .as_deref()
+                .is_none_or(|view| DebugView::from_name(view).is_some()),
+            "view",
+            &format!("be {}", DebugView::ALL.map(DebugView::name).join(" or ")),
         )?;
         require(
             !self.samples.is_empty(),
@@ -121,6 +132,7 @@ pub(crate) enum FlightError {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Flight {
     scene: SampleScene,
+    view: DebugView,
     samples: Vec<FlightSample>,
 }
 
@@ -134,6 +146,12 @@ impl Flight {
         Self {
             // A record that passed validation names a scene.
             scene: SampleScene::from_name(&record.scene).unwrap_or_default(),
+            // A record that passed validation names a view or none.
+            view: record
+                .view
+                .as_deref()
+                .and_then(DebugView::from_name)
+                .unwrap_or_default(),
             samples: record
                 .samples
                 .into_iter()
@@ -145,6 +163,13 @@ impl Flight {
     /// The scene the flight goes through.
     pub(crate) fn scene(&self) -> SampleScene {
         self.scene
+    }
+
+    /// What the scene is drawn as when the flight is replayed. A recorded
+    /// flight is replayed as the scene is; a file written by hand can ask
+    /// for another view, to capture it.
+    pub(crate) fn view(&self) -> DebugView {
+        self.view
     }
 
     /// The flight as the text of its data file.
@@ -212,6 +237,7 @@ impl FlightRecorder {
     pub(crate) fn finish(self) -> Option<Flight> {
         (!self.samples.is_empty()).then_some(Flight {
             scene: self.scene,
+            view: DebugView::Normal,
             samples: self.samples,
         })
     }
@@ -342,6 +368,7 @@ mod tests {
         let text = recorded.text();
         assert_eq!(read(&text).unwrap(), recorded);
         assert_eq!(recorded.scene(), SampleScene::District);
+        assert_eq!(recorded.view(), DebugView::Normal);
         assert_eq!(recorded.samples[7], sample(7));
         // One view per line.
         let view_lines = text.lines().filter(|line| line.ends_with("),"));
@@ -363,6 +390,23 @@ mod tests {
                 "{sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_flight_file_can_ask_for_the_view_it_is_replayed_in() {
+        let good = flight(3).text();
+        for view in DebugView::ALL {
+            let asked = good.replace(
+                "samples:",
+                &format!("view: Some(\"{}\"), samples:", view.name()),
+            );
+            assert_eq!(read(&asked).unwrap().view(), view);
+        }
+        let unknown = good.replace("samples:", "view: Some(\"wireframe\"), samples:");
+        let Err(DataError::OutOfRange { field, .. }) = read(&unknown) else {
+            panic!("{unknown} should be refused");
+        };
+        assert_eq!(field, "view");
     }
 
     #[test]

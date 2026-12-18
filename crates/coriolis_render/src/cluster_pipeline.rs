@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use crate::depth_pyramid::DepthPyramid;
 use crate::error::RenderError;
 use crate::gpu::Gpu;
 use crate::interface::{
     BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING,
     COUNTERS_BINDING, DrawConstants, FRAME_SET, FRAME_UNIFORMS_BINDING, GEOMETRY_SET,
-    INSTANCES_BINDING, RUNS_BINDING, TEXTURES_BINDING, VERTICES_BINDING,
+    INSTANCES_BINDING, PYRAMID_BINDING, RUNS_BINDING, TEXTURES_BINDING, VERTICES_BINDING,
+    VISIBILITY_BINDING,
 };
 use crate::pipeline::{PipelineDescription, Shape, create_graphics_pipeline, size_as_u32};
 
@@ -40,8 +42,9 @@ const SET_COUNT: usize = 3;
 /// Number of storage buffers of the geometry set.
 const GEOMETRY_BUFFER_COUNT: u32 = 4;
 
-/// Number of storage buffers of a batch set.
-const BATCH_BUFFER_COUNT: u32 = 2;
+/// Number of storage buffers of a batch set: its instances, its runs and
+/// what it remembers.
+const BATCH_BUFFER_COUNT: u32 = 3;
 
 /// Stages that read the values of a draw call.
 pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
@@ -139,7 +142,8 @@ impl ClusterPipeline {
     }
 
     /// Creates the descriptor set of one frame in flight: its values and
-    /// the counters its shaders add to.
+    /// the counters its shaders add to. The pyramid of depths is written
+    /// to it once it exists.
     pub(crate) fn create_frame_set(
         &self,
         uniforms: vk::Buffer,
@@ -185,14 +189,41 @@ impl ClusterPipeline {
         }
     }
 
-    /// Points a batch set to the tables of its batch. No frame that uses
+    /// Points a frame set to the pyramid of depths. No frame that uses
     /// the set may still be drawing.
+    pub(crate) fn write_pyramid(&self, set: vk::DescriptorSet, pyramid: &DepthPyramid) {
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(pyramid.view())
+            .image_layout(DepthPyramid::layout())];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(PYRAMID_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&image_info);
+        // SAFETY: the set and the view belong to this device, the binding
+        // has this type in the layout of the set, and callers only write a
+        // set no frame still draws with.
+        unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+    }
+
+    /// Points a batch set to the tables of its batch, and to what the
+    /// batch remembers from one frame to the next when it does. No frame
+    /// that uses the set may still be drawing.
     pub(crate) fn write_batch(
         &self,
         set: vk::DescriptorSet,
         instances: vk::Buffer,
         runs: vk::Buffer,
+        visibility: Option<vk::Buffer>,
     ) {
+        if let Some(visibility) = visibility {
+            self.write_buffer(
+                set,
+                VISIBILITY_BINDING,
+                vk::DescriptorType::STORAGE_BUFFER,
+                visibility,
+            );
+        }
         self.write_buffer(
             set,
             INSTANCES_BINDING,
@@ -270,6 +301,12 @@ impl ClusterPipeline {
                 ALL_STAGES,
             ),
             binding(COUNTERS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(
+                PYRAMID_BINDING,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                1,
+                vk::ShaderStageFlags::TASK_EXT,
+            ),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
         let geometry = [
@@ -298,7 +335,16 @@ impl ClusterPipeline {
         let batch = [
             binding(INSTANCES_BINDING, storage, 1, ALL_STAGES),
             binding(RUNS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(
+                VISIBILITY_BINDING,
+                storage,
+                1,
+                vk::ShaderStageFlags::TASK_EXT,
+            ),
         ];
+        // A batch that remembers nothing leaves that binding empty, and
+        // its draw calls say so to the shaders.
+        let batch_flags = [plain, plain, vk::DescriptorBindingFlags::PARTIALLY_BOUND];
 
         let mut geometry_flags_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&geometry_flags);
@@ -307,7 +353,11 @@ impl ClusterPipeline {
             .bindings(&geometry)
             .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
             .push_next(&mut geometry_flags_info);
-        let batch_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&batch);
+        let mut batch_flags_info =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&batch_flags);
+        let batch_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&batch)
+            .push_next(&mut batch_flags_info);
         for (set, create_info) in [
             (FRAME_SET, frame_info),
             (GEOMETRY_SET, geometry_info),
@@ -354,6 +404,10 @@ impl ClusterPipeline {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(MAX_TEXTURES),
+            // The pyramid of depths, in the set of each frame.
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(frame_count),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)

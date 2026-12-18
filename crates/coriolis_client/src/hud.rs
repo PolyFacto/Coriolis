@@ -26,6 +26,18 @@ const HIT_MARK_WIDTH: f32 = 2.0;
 /// weapon line from its bottom, in points.
 const EDGE_MARGIN: f32 = 48.0;
 
+/// Distance from the top of the screen of the mention that the culling is
+/// frozen, in points: under the announcement.
+const FROZEN_MENTION_MARGIN: f32 = 2.0 * EDGE_MARGIN;
+
+/// Colour of the frame around the mention that the culling is frozen: the
+/// orange of the pyramid that shows where it was frozen from.
+const FROZEN_MENTION_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 140, 30);
+
+/// What the screen says while the culling is frozen.
+pub(crate) const FROZEN_MENTION: &str = "Culling frozen: what is drawn is what was seen from the \
+                                         orange pyramid. F6 brings everything back";
+
 /// What separates the parts of the weapon line.
 const PART_SEPARATOR: &str = "    ";
 
@@ -84,6 +96,21 @@ pub(crate) fn announcement_text(notice: TestGroundNotice, own: Option<CharacterI
         name_of(killer, own),
         name_of(victim, own)
     )
+}
+
+/// Says on screen that the culling is frozen, for as long as it lasts.
+pub(crate) fn show_frozen_culling(ui: &egui::Ui) {
+    egui::Area::new(egui::Id::new("culling frozen"))
+        .anchor(
+            egui::Align2::CENTER_TOP,
+            egui::Vec2::new(0.0, FROZEN_MENTION_MARGIN),
+        )
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            let mut frame = egui::Frame::popup(ui.style());
+            frame.stroke.color = FROZEN_MENTION_COLOR;
+            frame.show(ui, |ui| ui.heading(FROZEN_MENTION));
+        });
 }
 
 /// Draws what is shown over the scene.

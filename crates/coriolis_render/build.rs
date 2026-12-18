@@ -151,7 +151,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 5] = [
+const STAGES: [ShaderStage; 6] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -169,6 +169,12 @@ const STAGES: [ShaderStage; 5] = [
         entry_point: "fragment_main",
         kind: "fragment",
         output: "clusters.frag.spv",
+    },
+    ShaderStage {
+        source: "depth_pyramid.slang",
+        entry_point: "reduce_main",
+        kind: "compute",
+        output: "depth_pyramid.comp.spv",
     },
     ShaderStage {
         source: "lines.slang",

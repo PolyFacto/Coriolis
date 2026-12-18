@@ -76,7 +76,8 @@ impl Swapchain {
                 format: DEPTH_FORMAT,
                 extent,
                 mip_levels: 1,
-                usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                // The pyramid of depths is built by reading it.
+                usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                 aspect: vk::ImageAspectFlags::DEPTH,
             },
         )?;
