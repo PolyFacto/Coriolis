@@ -1,8 +1,9 @@
-//! Cost of one simulation step of a server with sixteen players on the test
-//! ground: reading what they sent, advancing their characters against the
-//! scenery and against each other, their weapons and the rounds in flight,
-//! and sending everyone the outcome. Once with nobody firing, once with
-//! everybody firing on automatic. Every client says it displays the others
+//! Cost of one simulation step of a server with sixteen players: reading
+//! what they sent, advancing their characters against the scenery and
+//! against each other, their weapons and the rounds in flight, and sending
+//! everyone the outcome. On the test ground, once with nobody firing and
+//! once with everybody firing on automatic; then on the district, whose
+//! scenery is thousands of collision boxes, with nobody firing. Every client says it displays the others
 //! a few steps in the past, so every round is judged back in time.
 //!
 //! The clients are real connections over the in-memory transport. What they
@@ -23,10 +24,10 @@ use coriolis_net::{
     ClientConnection, ClientReport, ConnectionSettings, ConnectionState, EventInbox, IntentSender,
     MAX_PLAYERS, MemoryNetwork, SentIntent, ServerMessage, ServerMoment, Version,
 };
-use coriolis_samples::TestGround;
+use coriolis_samples::SampleScene;
 use coriolis_server::{
     BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, MOVEMENT_FILE, NoRules, SHOOTING_FILE,
-    Scene, Server, ServerConfig,
+    Server, ServerConfig, sample_scene,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::MovementIntent;
@@ -80,11 +81,10 @@ struct Raid {
 }
 
 impl Raid {
-    fn new(fires: bool) -> Self {
+    fn new(scene: SampleScene, fires: bool) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let server_address = transport.address();
-        let ground = TestGround::generate();
         let data_file = |file: &str| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
@@ -102,8 +102,7 @@ impl Raid {
                     data_file(SHOOTING_FILE),
                     parse_record(BUILT_IN_SHOOTING).unwrap(),
                 ),
-                scene: Scene::new(ground.solids(), ground.start_points(), ground.fall_limit())
-                    .unwrap(),
+                scene: sample_scene(scene).unwrap().0,
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,
                 rules: Box::new(NoRules),
                 random_seed: RANDOM_SEED,
@@ -203,11 +202,24 @@ impl Raid {
 
 fn server_step(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("server step");
-    for (name, fires) in [
-        ("sixteen players walking around the room", false),
-        ("sixteen players firing on automatic", true),
+    for (name, scene, fires) in [
+        (
+            "sixteen players walking around the room",
+            SampleScene::TestGround,
+            false,
+        ),
+        (
+            "sixteen players firing on automatic",
+            SampleScene::TestGround,
+            true,
+        ),
+        (
+            "sixteen players walking around the district",
+            SampleScene::District,
+            false,
+        ),
     ] {
-        let mut raid = Raid::new(fires);
+        let mut raid = Raid::new(scene, fires);
         group.bench_function(name, |bencher| {
             bencher.iter_custom(|iterations| (0..iterations).map(|_| raid.step()).sum());
         });

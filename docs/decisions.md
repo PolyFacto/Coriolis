@@ -414,6 +414,26 @@ Reason: accepted by the owner, who chooses what a flight shows and will need the
 Meshes are cut into clusters, and from step 7 decimated, by `meshopt`, the Rust binding of the C++ library meshoptimizer.
 Reason: decided by the owner on the preparation's recommendation, after hesitating over C++. It is the reference of the field and covers both needs with one dependency; the quality of clusters conditions culling, levels of detail and the later hierarchy, and nobody reviews an in-house version. The C++ is compiled as is, runs at launch or at import on our own meshes, never on the server nor during a raid. A pure Rust port exists (`meshopt-pure`) but had a single release seven weeks old; it can be reconsidered at step 7.
 
+## 2026-12-18 — Step 5a is built in two branches
+
+The district, the choice of the scene, the flights and the reference report of the step 1 renderer are one branch, merged on its own; clustering, the new renderer, the figures panel and the view modes are a second one, with its own conversation.
+Reason: proposed by the coding conversation and accepted by the owner. The plan names that point as one where the checks are green, and a conversation that replaces the renderer starts better from a merged district and a committed reference than from two thousand lines of unmerged scenery.
+
+## 2026-12-18 — A flight is replayed alone, in a fixed window, without overlay
+
+`--replay` excludes `--connect` and `--scene`: the client starts its internal server on the scene the flight names, in a window of 1920 by 1080 pixels that cannot be resized, and draws the scene alone.
+Reason: decided while coding. Two reports only compare when they drew the same picture at the same size, and the debug panel would add its own cost to every frame of both renderers. The figures the panel shows live and those of a report still come from the same code.
+
+## 2026-12-18 — A flight records what is seen, on foot or flying
+
+F5 records the view that is drawn, through the eyes of the character as well as from the free camera, and switching between the two does not end the recording.
+Reason: asked by the owner at the end of the first branch of step 5a. Walking is simpler to steer than the free camera, and eye level inside rooms and streets is where occlusion will matter in step 5b. A flight stays a list of views, so replays and reports do not change.
+
+## 2026-12-18 — The supplied flight of the district is the owner's
+
+`data/flights/district.ron` is a flight the owner recorded, on foot from a start point and then flying above the roofs. It replaced a first one computed from waypoints before anything was merged, and the reference report of the step 1 renderer was produced with it.
+Reason: accepted by the owner on the assistant's recommendation. A flight that walks the streets and then flies over them shows more of what the renderer will be judged on than a smoothed path. Replacing it later means the reports before and after no longer compare.
+
 ## 2026-12-18 — Mesh shaders are required
 
 The GPU culls and draws clusters with mesh shaders. A card without them is refused at launch with a message that names what is missing. Culling by a compute pass with ordinary indirect drawing is kept as a fallback, to be decided on the figures of the beta.

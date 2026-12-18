@@ -1,0 +1,18 @@
+Coriolis flight report
+
+Flight: data/flights/district.ron (6168 frames)
+Scene: district
+Engine build: Coriolis 0.1.0
+Renderer: one draw call per object, nothing culled (phase 1)
+Graphics card: NVIDIA GeForce RTX 4070 Ti
+Driver: NVIDIA 616.92
+Resolution: 1920 x 1080
+Presentation: not waiting for the display
+
+Frame time, mean: 0.892 ms
+Frame time, worst: 2.259 ms
+Frame time, worst without the slowest 1 %: 1.436 ms
+Video memory, peak: 24.3 MiB
+Triangles drawn: mean 13670004, peak 13670004
+Clusters drawn: none, this renderer does not cut meshes into clusters
+Draw calls: mean 5078, peak 5078

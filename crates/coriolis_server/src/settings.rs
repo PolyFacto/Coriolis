@@ -7,6 +7,7 @@ use coriolis_core::data::{
     require_not_negative, require_positive, watch_with_built_in,
 };
 use coriolis_net::MAX_PLAYERS;
+use coriolis_samples::SampleScene;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -79,6 +80,8 @@ const MAX_REWIND_CEILING: f32 = 1.0;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSettings {
+    /// Name of the sample scene to simulate.
+    pub scene: String,
     /// UDP port the dedicated server listens on.
     pub port: u16,
     /// Most players at once.
@@ -133,6 +136,11 @@ impl ServerSettings {
 impl Record for ServerSettings {
     fn validate(&self) -> Result<(), InvalidValue> {
         require(
+            SampleScene::from_name(&self.scene).is_some(),
+            "scene",
+            &format!("be {}", SampleScene::names()),
+        )?;
+        require(
             (1..=MAX_PLAYERS).contains(&self.max_players),
             "max_players",
             "be between 1 and 16",
@@ -185,6 +193,25 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn the_scene_is_one_of_the_sample_scenes_and_the_test_ground_unless_changed() {
+        let shipped: ServerSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        assert_eq!(shipped.scene, SampleScene::TestGround.name());
+        for scene in SampleScene::ALL {
+            let text = BUILT_IN_SETTINGS.replace(
+                "scene: \"test_ground\"",
+                &format!("scene: \"{}\"", scene.name()),
+            );
+            let settings: ServerSettings = parse_record(&text).unwrap();
+            assert_eq!(settings.scene, scene.name());
+        }
+        let text = BUILT_IN_SETTINGS.replace("scene: \"test_ground\"", "scene: \"nowhere\"");
+        assert!(matches!(
+            parse_record::<ServerSettings>(&text),
+            Err(DataError::OutOfRange { field: "scene", .. })
+        ));
     }
 
     #[test]

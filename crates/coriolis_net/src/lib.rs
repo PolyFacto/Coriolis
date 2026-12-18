@@ -33,9 +33,9 @@ pub use intents::IntentSender;
 pub use packet::{
     CharacterId, CharacterSnapshot, ClientMessage, ClientReport, Compensation, Hit, IntentAck,
     JudgedTarget, MAX_INTENTS_PER_PACKET, MAX_NOTICE_LENGTH, MAX_OTHER_CHARACTERS, MAX_PLAYERS,
-    MAX_STATUS_LENGTH, MAX_TUNING_TEXT_LENGTH, Placement, PlayerId, PlayerSnapshot, RaidEvent,
-    RefusalReason, SentIntent, ServerMessage, ServerMoment, ServerStats, ShotEnd, ShotEvent,
-    ShotOutcome, Snapshot, TuningRecord, Version,
+    MAX_SCENE_NAME_LENGTH, MAX_STATUS_LENGTH, MAX_TUNING_TEXT_LENGTH, Placement, PlayerId,
+    PlayerSnapshot, RaidEvent, RefusalReason, SentIntent, ServerMessage, ServerMoment, ServerStats,
+    ShotEnd, ShotEvent, ShotOutcome, Snapshot, TuningRecord, Version,
 };
 pub use server::{EndpointSettings, LeaveReason, ServerEndpoint, ServerEvent};
 pub use simulator::{LinkConditions, SimulatedTransport, SimulatorControl};

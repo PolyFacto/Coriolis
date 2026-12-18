@@ -59,12 +59,18 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// A character standing on a floor at the given point.
+    /// A character standing on a floor of the test ground at the given
+    /// point.
     pub(crate) fn standing_at(x: f32, y: f32, floor_height: f32) -> Self {
+        Self::standing_in(test_ground_world(), Vec3::new(x, y, floor_height))
+    }
+
+    /// A character standing on a floor of `world` at the given point.
+    pub(crate) fn standing_in(world: StaticCollisionWorld, position: Vec3) -> Self {
         Self {
-            world: test_ground_world(),
+            world,
             tuning: shipped_tuning(),
-            state: CharacterState::standing_at(Vec3::new(x, y, floor_height)),
+            state: CharacterState::standing_at(position),
         }
     }
 

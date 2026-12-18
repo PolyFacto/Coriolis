@@ -77,9 +77,19 @@ struct PhysicalDeviceChoice {
     max_sampler_anisotropy: Option<f32>,
 }
 
+/// The graphics card a renderer draws with, as its driver names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Name of the graphics card.
+    pub name: String,
+    /// Name and version of its driver.
+    pub driver: String,
+}
+
 /// Everything needed to talk to the graphics card. Shared by every GPU
 /// resource, so the device outlives them all.
 pub(crate) struct Gpu {
+    pub(crate) info: DeviceInfo,
     allocator: ManuallyDrop<Arc<Mutex<Allocator>>>,
     pub(crate) device: ash::Device,
     pub(crate) swapchain_loader: swapchain::Device,
@@ -128,6 +138,8 @@ impl Gpu {
         };
 
         let choice = pick_physical_device(&instance.instance, &surface)?;
+        let info = describe_device(&instance.instance, choice.handle);
+        tracing::info!("rendering on {}, driver {}", info.name, info.driver);
         let device = create_device(&instance.instance, &choice)?;
         let allocator = match Allocator::new(&AllocatorCreateDesc {
             instance: instance.instance.clone(),
@@ -148,6 +160,7 @@ impl Gpu {
         let queue = unsafe { device.get_device_queue(choice.queue_family, 0) };
 
         Ok(Self {
+            info,
             allocator: ManuallyDrop::new(Arc::new(Mutex::new(allocator))),
             swapchain_loader: swapchain::Device::new(&instance.instance, &device),
             device,
@@ -356,17 +369,33 @@ fn pick_physical_device(
             best = Some(choice);
         }
     }
-    let best = best.ok_or(RenderError::NoSuitableDevice)?;
-    // SAFETY: the chosen device was enumerated from this instance.
-    let properties = unsafe { instance.get_physical_device_properties(best.handle) };
-    tracing::info!(
-        "rendering on {}",
-        properties.device_name_as_c_str().map_or(
-            Cow::Borrowed("an unnamed graphics card"),
-            CStr::to_string_lossy
-        )
+    best.ok_or(RenderError::NoSuitableDevice)
+}
+
+/// A name the driver gave, or `fallback` when it is not a readable text.
+fn driver_text(text: Result<&CStr, std::ffi::FromBytesUntilNulError>, fallback: &str) -> String {
+    text.map_or(Cow::Borrowed(fallback), CStr::to_string_lossy)
+        .into_owned()
+}
+
+/// How the driver names a graphics card and itself.
+fn describe_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> DeviceInfo {
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: the device was enumerated from this instance, which offers
+    // Vulkan 1.3 and so this query, and both structures live until the call
+    // returns.
+    unsafe { instance.get_physical_device_properties2(device, &mut properties) };
+    let name = driver_text(
+        properties.properties.device_name_as_c_str(),
+        "an unnamed graphics card",
     );
-    Ok(best)
+    let driver_name = driver_text(driver.driver_name_as_c_str(), "an unnamed driver");
+    let driver_version = driver_text(driver.driver_info_as_c_str(), "");
+    DeviceInfo {
+        name,
+        driver: format!("{driver_name} {driver_version}").trim().to_owned(),
+    }
 }
 
 /// Checks that a graphics card offers everything the renderer relies on.

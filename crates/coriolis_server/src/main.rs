@@ -1,7 +1,7 @@
 //! The Coriolis authoritative dedicated server.
 //!
-//! It listens on the UDP port of `data/server.ron` and simulates the test
-//! ground until its terminal is closed.
+//! It listens on the UDP port of `data/server.ron` and simulates the sample
+//! scene that file names until its terminal is closed.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
@@ -30,11 +30,12 @@ enum DedicatedError {
 fn start() -> Result<Server, DedicatedError> {
     let settings = ServerSettings::read()?;
     let (port, max_players) = (settings.port, settings.max_players);
+    let scene = settings.scene.clone();
     let transport = UdpTransport::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
         .map_err(|error| DedicatedError::Port { port, error })?;
-    let server = coriolis_server::start_on_test_ground(Box::new(transport), settings)?;
+    let server = coriolis_server::start_on_sample_scene(Box::new(transport), settings)?;
     tracing::info!(
-        "listening on UDP port {port} for up to {max_players} players, at {DEFAULT_STEPS_PER_SECOND} steps per second"
+        "simulating {scene}, listening on UDP port {port} for up to {max_players} players, at {DEFAULT_STEPS_PER_SECOND} steps per second"
     );
     tracing::info!("this server is not encrypted: keep it on one PC or a local network");
     Ok(server)

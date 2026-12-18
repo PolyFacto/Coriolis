@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_net::{MemoryNetwork, MemoryTransport, PeerAddress};
+use coriolis_samples::SampleScene;
 use coriolis_server::{BuiltInDataError, ServerSettings, StartError};
 use thiserror::Error;
 
@@ -66,9 +67,14 @@ pub(crate) struct InternalLink {
 }
 
 impl InternalServer {
-    /// Starts a server on its own thread and waits until it listens.
-    pub(crate) fn start() -> Result<InternalLink, InternalServerError> {
-        let settings = ServerSettings::read()?;
+    /// Starts a server on its own thread and waits until it listens. It
+    /// simulates `scene` when one is given, and else the scene of the
+    /// server settings.
+    pub(crate) fn start(scene: Option<SampleScene>) -> Result<InternalLink, InternalServerError> {
+        let mut settings = ServerSettings::read()?;
+        if let Some(scene) = scene {
+            scene.name().clone_into(&mut settings.scene);
+        }
         let network = MemoryNetwork::new();
         let server_transport = network.endpoint();
         let address = server_transport.address();
@@ -82,7 +88,7 @@ impl InternalServer {
             thread::Builder::new()
                 .name(THREAD_NAME.to_owned())
                 .spawn(move || {
-                    let mut server = match coriolis_server::start_on_test_ground(
+                    let mut server = match coriolis_server::start_on_sample_scene(
                         Box::new(server_transport),
                         settings,
                     ) {
@@ -153,7 +159,7 @@ mod tests {
     fn a_client_reaches_its_internal_server_and_stopping_it_ends_its_thread() {
         const PATIENCE: Duration = Duration::from_secs(20);
         let settings: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
-        let link = InternalServer::start().unwrap();
+        let link = InternalServer::start(Some(SampleScene::District)).unwrap();
         let mut connection = ClientConnection::connect(
             Box::new(link.transport),
             link.address,
@@ -167,6 +173,11 @@ mod tests {
             connection.poll(Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
+        // The server simulates the scene it was started on, and says so.
+        assert!(matches!(
+            connection.state(),
+            ConnectionState::Connected { scene, .. } if scene == SampleScene::District.name()
+        ));
         // Dropping the server joins its thread: the test ends only if the
         // server really stops.
         drop(link.server);

@@ -237,6 +237,7 @@ impl Server {
                 silence_timeout: config.settings.silence_timeout(),
                 steps_per_second,
                 version: Version::current(),
+                scene: config.scene.name.clone(),
             },
         );
         Ok(Self {

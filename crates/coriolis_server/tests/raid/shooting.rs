@@ -11,8 +11,8 @@ use coriolis_sim::character::MovementIntent;
 use coriolis_sim::hit_zones::HitZone;
 
 use crate::common::{
-    NORTH, Player, Raid, STEP, WEST, facing, lone_platform, shipped_settings, test_ground,
-    test_ground_rules, walking,
+    HAND_MADE_SCENE, NORTH, Player, Raid, STEP, WEST, facing, lone_platform, shipped_settings,
+    test_ground, test_ground_rules, walking,
 };
 
 /// Where the fire mode that fires for as long as the trigger is held is in
@@ -619,7 +619,13 @@ fn a_target_that_something_blocks_turns_around() {
         position: Vec3::new(-8.0, 2.0, 0.0),
         angles: ViewAngles::default(),
     };
-    let scene = Scene::new([Solid::Box(ground), Solid::Box(wall)], vec![start], -5.0).unwrap();
+    let scene = Scene::new(
+        HAND_MADE_SCENE,
+        [Solid::Box(ground), Solid::Box(wall)],
+        vec![start],
+        -5.0,
+    )
+    .unwrap();
     let track = TargetTrack {
         from: Vec3::new(-5.0, 0.0, 0.0),
         to: Vec3::new(8.0, 0.0, 0.0),
