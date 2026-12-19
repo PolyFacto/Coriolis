@@ -753,3 +753,33 @@ Reason: decided while coding the second branch of step 7: what may be left out o
 
 The reference views are drawn with a fade time of 0, whatever `data/client.ron` says.
 Reason: chosen while coding the second branch of step 7. Warm-up frames drawn without waiting for the display may last less than a fade; drawn without one, three runs in a row gave the same files byte for byte.
+
+## 2026-12-20 — The material file is the material
+
+A material's file under `content/materials/` names its textures, their UV set, its tiling and its mode, besides its surface type and thickness; every model that wears the material gets the same thing, as with a Material Instance in Unreal. When the file names no texture, or there is no file, what the glTF carries for that material is used.
+Reason: decided by the owner while planning step 8. A material exists in one place and is shared, and the file is what the editor will write. Taking textures from each glTF would let two models disagree on one material.
+
+## 2026-12-20 — Deferred rendering for what is opaque
+
+Opaque, cutout, foliage and layered surfaces write what each pixel is made of into images apart, then light is computed once per pixel. Glass and transparent surfaces are drawn afterwards, forward.
+Reason: decided by the owner while planning step 8. Many flashlights cost per pixel rather than per object and light, the view modes read the images, and the temporal anti-aliasing and contact shadows of step 9 need them. Staying forward would have made step 9 rebuild part of it.
+
+## 2026-12-20 — Textures compressed by `intel_tex_2`, the format chosen by role
+
+Textures are compressed at import by `intel_tex_2` 0.5: base colour BC7 sRGB, normal BC5, ORM BC7 linear, emissive BC7 sRGB, masks and heights BC4; a material file can take the format over. Its fast profile is shown at once, its high-quality one replaces it in the background. It stays out of what the server compiles.
+Reason: approved by the owner while planning step 8. No mature pure Rust encoder exists; `rusty_dds` is pre-1.0 and unmeasured. Accepted cost: `intel_tex_2` ships its kernels precompiled.
+
+## 2026-12-20 — A provisional sky until step 9
+
+A fixed gradient serves as the reflection and the ambient light of every material, so that metals and glass can be judged. Step 9 removes it and replaces it with the computed atmosphere; only the source changes.
+Reason: decided by the owner while planning step 8, on condition that it is removed and replaced by the real sky. Without it a metal is almost black and glass invisible.
+
+## 2026-12-20 — Emissive intensity in nits
+
+An emissive surface's intensity is a luminance in cd/m². It glows but lights nothing around it.
+Reason: decided by the owner while planning step 8. With physical units a sign keeps the right brightness by day and by night once step 9 brings exposure, without touching materials.
+
+## 2026-12-20 — Vertex-painted layers are existing materials
+
+A layered material names three materials; black in the vertex colour shows the first, red the second, green the third, blue is reserved for puddles. Transitions follow each layer's height. The surface type is the layered material's own.
+Reason: decided by the owner while planning step 8. Layers stay reusable alone, as Unreal's Material Layers, and penetration does not depend on paint.
