@@ -69,6 +69,13 @@ Decided by the owner on 2026-12-19 while planning step 6b (`docs/plans/step-6b-p
 - The client no longer reads `data/surface_types.ron` itself: it uses the list its server sent, so the "surfaces" view, the type aimed at and the problems of material files follow the server. With the server inside the client, saving the file still shows at once. The "surfaces" view also tints the generated panels and plates with the colour of their type.
 - What material files declare (type and thickness) is part of the fingerprint compared with the server's: a client whose material file differs gets the "Content differs from the server's" mention.
 
+Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-automatic-levels-of-detail.md`). Not built yet.
+
+- Everything automatic keeps a setting to take it over (see `docs/decisions.md`). The settings file of a model gains, all optional: `detail` (a multiplier on the distance at which detail is kept), `lod_count` (how many levels are used), `reduction` (the share of triangles a level keeps from the one before), `keep_seams` (whether UV seams and hard edges are kept at every level), `fade` (cross-fade or change at once) and `disappears` (`Auto`, `Never` or `Allowed`).
+- A placed object can override `detail`, `lod_count`, `fade` and `disappears` for that copy only. `reduction` and `keep_seams` belong to the model, whose levels are generated once.
+- Levels of detail are stored in the cache with the model; `reduction` and `keep_seams` trigger a reimport, the others are read when drawing.
+- The owner models a quick public mid-poly sample in `content/samples/` for the LOD alley; private models to judge by eye go in `content/local/`.
+
 ## Open questions
 
 - Removing from `imported/` the cache files of assets that no longer exist.
