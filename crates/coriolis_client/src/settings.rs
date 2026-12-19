@@ -23,6 +23,10 @@ pub(crate) const BUILT_IN_SETTINGS: &str = include_str!("../../../data/client.ro
 /// character would visibly speed up and slow down.
 const MAX_PACE_RANGE: f32 = 0.2;
 
+/// Longest a cross-fade between two levels of detail may last, in seconds:
+/// beyond it the grain of the fade would stay on objects as one walks.
+const MAX_FADE_TIME: f32 = 2.0;
+
 /// What the client lets the owner tune that is not part of the simulation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +58,9 @@ pub(crate) struct RenderingSettings {
     /// How many pixels a level of detail may differ from the full model on
     /// screen before a more detailed one is drawn.
     pub(crate) level_error_pixels: f32,
+    /// How long an object cross-fades between two levels of detail, in
+    /// seconds; 0 changes level at once.
+    pub(crate) fade_time: f32,
 }
 
 /// How the content folder is followed while the client runs.
@@ -278,6 +285,11 @@ impl Record for ClientSettings {
             self.rendering.level_error_pixels,
             "rendering.level_error_pixels",
         )?;
+        require(
+            (0.0..=MAX_FADE_TIME).contains(&self.rendering.fade_time),
+            "rendering.fade_time",
+            &format!("be between 0, no fade, and {MAX_FADE_TIME} seconds"),
+        )?;
         require_positive(self.free_camera.speed, "free_camera.speed")?;
         require_positive(
             self.free_camera.fast_speed_factor,
@@ -399,6 +411,20 @@ mod tests {
         let text =
             BUILT_IN_SETTINGS.replace("ricochet: (1.0, 0.9, 0.1)", "ricochet: (1.0, 9.0, 0.1)");
         assert_eq!(refused_field(&text), Some("shooting.mark_colours.ricochet"));
+    }
+
+    #[test]
+    fn a_fade_lasts_no_time_or_a_reasonable_one() {
+        for (time, is_valid) in [
+            ("0.0", true),
+            ("2.0", true),
+            ("-0.1", false),
+            ("3.0", false),
+        ] {
+            let text = BUILT_IN_SETTINGS.replace("fade_time: 0.25", &format!("fade_time: {time}"));
+            let expected = (!is_valid).then_some("rendering.fade_time");
+            assert_eq!(refused_field(&text), expected, "{time}");
+        }
     }
 
     #[test]

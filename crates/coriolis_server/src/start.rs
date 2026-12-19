@@ -15,8 +15,9 @@ use thiserror::Error;
 use crate::scene::{Scene, SceneError};
 use crate::server::{Server, ServerConfig, ServerError};
 use crate::settings::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BuiltInDataError, MOVEMENT_FILE,
-    SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings, watch_data_file,
+    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BUILT_IN_VISIBILITY,
+    BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings,
+    VISIBILITY_FILE, watch_data_file,
 };
 use crate::test_ground::{BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundRules};
 
@@ -216,6 +217,7 @@ pub fn start_on_sample_scene(
             movement: watch_data_file(MOVEMENT_FILE, BUILT_IN_MOVEMENT)?,
             shooting: watch_data_file(SHOOTING_FILE, BUILT_IN_SHOOTING)?,
             surfaces,
+            visibility: watch_data_file(VISIBILITY_FILE, BUILT_IN_VISIBILITY)?,
             scene,
             steps_per_second: DEFAULT_STEPS_PER_SECOND,
             rules: Box::new(rules),

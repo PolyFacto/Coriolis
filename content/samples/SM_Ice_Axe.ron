@@ -1,0 +1,14 @@
+// The settings of the model SM_Ice_Axe, the model of the LOD alley.
+// The axe has no UCX_ volume, so characters would collide with its 229,012
+// drawn triangles: a character walking into one took up to 1.4 s per step
+// of simulation, freezing the server. Until the axe gets a simple volume,
+// characters walk through it; shots still meet its triangles.
+(
+    // What the model does on each collision channel: Block or Ignore.
+    collision: (
+        // Characters.
+        movement: Ignore,
+        // Projectiles, with the triangles that are drawn.
+        shots: Block,
+    ),
+)

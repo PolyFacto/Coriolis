@@ -59,4 +59,7 @@ const _: () = assert!(MAX_CLUSTER_TRIANGLES as usize == coriolis_geometry::MAX_C
 // level it showed always tells apart from the unknown one.
 const _: () = assert!(MAX_DETAIL_LEVELS as usize == coriolis_geometry::MAX_DETAIL_LEVELS);
 const _: () = assert!(MAX_DETAIL_LEVELS <= LEVEL_UNKNOWN);
-const _: () = assert!(COUNTER_OBJECTS_AT_LEVEL + MAX_DETAIL_LEVELS == COUNTER_COUNT);
+const _: () = assert!(LEVEL_UNKNOWN <= LEVEL_MASK && LEVEL_MASK < 1 << LEVEL_LEAVING_SHIFT);
+const _: () = assert!(COUNTER_OBJECTS_AT_LEVEL + MAX_DETAIL_LEVELS == COUNTER_OBJECTS_FADING);
+const _: () = assert!(COUNTER_OBJECTS_FADING + 1 == COUNTER_OBJECTS_VANISHED);
+const _: () = assert!(COUNTER_OBJECTS_VANISHED + 1 == COUNTER_COUNT);

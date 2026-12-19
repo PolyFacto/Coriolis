@@ -21,7 +21,7 @@ use coriolis_net::{
 use coriolis_sim::character::CharacterState;
 use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::weapon::WeaponState;
-use coriolis_sim::{FixedStepClock, MovementTuning, Shooting, ShootingTuning};
+use coriolis_sim::{FixedStepClock, MovementTuning, Shooting, ShootingTuning, VisibilityTuning};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -111,6 +111,9 @@ pub struct ServerConfig {
     /// The list of surface types, with what each does to a round, and the
     /// file it is kept in step with.
     pub surfaces: WatchedRecord<SurfaceTypes>,
+    /// What may be left out of the picture when it looks small and far,
+    /// the same for every client, and the file it is kept in step with.
+    pub visibility: WatchedRecord<VisibilityTuning>,
     /// The place to simulate.
     pub scene: Scene,
     /// Simulation rate.
@@ -229,6 +232,7 @@ pub struct Server {
     movement: WatchedRecord<MovementTuning>,
     shooting: WatchedRecord<ShootingTuning>,
     surfaces: WatchedRecord<SurfaceTypes>,
+    visibility: WatchedRecord<VisibilityTuning>,
     /// The tuning values in use as sent to clients, in the order of
     /// [`TuningRecord::ALL`].
     shared: [SharedValues; TuningRecord::ALL.len()],
@@ -266,6 +270,8 @@ impl Server {
             .map_err(|error| unusable(TuningRecord::Shooting)(error.into()))?;
         let surfaces = config.surfaces.value().clone();
         let surfaces_text = tuning_text(&surfaces).map_err(unusable(TuningRecord::Surfaces))?;
+        let visibility_text =
+            tuning_text(config.visibility.value()).map_err(unusable(TuningRecord::Visibility))?;
         let mut scene = config.scene;
         scene.resolve(&surfaces)?;
         let endpoint = ServerEndpoint::new(
@@ -305,10 +311,12 @@ impl Server {
             movement: config.movement,
             shooting: config.shooting,
             surfaces: config.surfaces,
+            visibility: config.visibility,
             shared: [
                 SharedValues::new(movement_text),
                 SharedValues::new(shooting_text),
                 SharedValues::new(surfaces_text),
+                SharedValues::new(visibility_text),
             ],
             had_other_characters: false,
             step_duration,
@@ -371,6 +379,19 @@ impl Server {
     #[must_use]
     pub fn surfaces_status(&self) -> &ReloadStatus {
         self.surfaces.status()
+    }
+
+    /// What may be left out of the picture when it looks small and far.
+    #[must_use]
+    pub fn visibility(&self) -> &VisibilityTuning {
+        self.visibility.value()
+    }
+
+    /// Outcome of the latest attempts to read the file of what may be left
+    /// out of the picture.
+    #[must_use]
+    pub fn visibility_status(&self) -> &ReloadStatus {
+        self.visibility.status()
     }
 
     /// The weapon of a player.
@@ -494,6 +515,9 @@ impl Server {
                 }
                 Err(error) => tracing::error!("the new surface values are not used: {error}"),
             }
+        }
+        if let Some(text) = reloaded(&mut self.visibility, TuningRecord::Visibility) {
+            self.shared[TuningRecord::Visibility.index()].replace(text);
         }
     }
 

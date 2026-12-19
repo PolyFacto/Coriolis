@@ -26,7 +26,7 @@ use coriolis_sim::weapon::WeaponState;
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 7;
+const PROTOCOL_VERSION: u16 = 8;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -235,11 +235,18 @@ pub enum TuningRecord {
     Shooting,
     /// The list of surface types, with what each does to a round.
     Surfaces,
+    /// What may be left out of the picture when it looks small and far.
+    Visibility,
 }
 
 impl TuningRecord {
     /// Every set of values, in the order clients acknowledge them.
-    pub const ALL: [Self; 3] = [Self::Movement, Self::Shooting, Self::Surfaces];
+    pub const ALL: [Self; 4] = [
+        Self::Movement,
+        Self::Shooting,
+        Self::Surfaces,
+        Self::Visibility,
+    ];
 
     /// Where the set is in [`TuningRecord::ALL`], which is also the byte
     /// that stands for it in a packet.
@@ -249,6 +256,7 @@ impl TuningRecord {
             Self::Movement => 0,
             Self::Shooting => 1,
             Self::Surfaces => 2,
+            Self::Visibility => 3,
         }
     }
 
@@ -267,6 +275,7 @@ impl fmt::Display for TuningRecord {
             Self::Movement => "movement",
             Self::Shooting => "shooting",
             Self::Surfaces => "surface",
+            Self::Visibility => "visibility",
         })
     }
 }
@@ -1358,7 +1367,7 @@ mod tests {
                 count
             ],
             report: ClientReport {
-                tuning_revisions: [3, 8, 2],
+                tuning_revisions: [3, 8, 2, 5],
                 return_requests: 2,
                 events_received: 1_000,
             },

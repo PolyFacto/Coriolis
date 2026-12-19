@@ -418,6 +418,8 @@ impl SceneContent {
                     levels: LevelSettings {
                         detail: object.detail,
                         lod_count: object.lod_count,
+                        fade: object.fade,
+                        disappears: object.disappears,
                     },
                 }
             }));

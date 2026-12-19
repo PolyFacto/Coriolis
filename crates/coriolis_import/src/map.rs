@@ -5,13 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use std::fs;
-
 use coriolis_core::content::{
-    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, ModelCollision, ModelSettings,
-    PlacedCollision, PlacedObject, read_map,
+    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, ModelCollision,
+    ModelSettings, PlacedCollision, PlacedObject, read_map,
 };
-use coriolis_core::data::parse_record;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_core::math::Mat4;
@@ -32,6 +29,12 @@ pub struct PlacedModel {
     /// How many levels of detail this copy uses, the full model included:
     /// its own setting, else its model's; all when neither says.
     pub lod_count: Option<u32>,
+    /// Whether this copy cross-fades between two levels of detail: its own
+    /// setting, else its model's.
+    pub fade: bool,
+    /// Whether this copy may stop being drawn when it looks small and far:
+    /// its own setting, else its model's.
+    pub disappears: Disappearance,
 }
 
 /// What reading a map found, compared with the reading before: what is
@@ -156,6 +159,7 @@ impl MapReader {
             if let Some(known) = self.models.get(&model) {
                 let world_from_local = object.world_from_local();
                 let settings = self.settings.get(&model);
+                let disappears = object.disappearance(settings);
                 update.placed.push(PlacedModel {
                     model: model.clone(),
                     world_from_local,
@@ -166,12 +170,18 @@ impl MapReader {
                     lod_count: object
                         .lod_count
                         .or(settings.and_then(|settings| settings.lod_count)),
+                    fade: object
+                        .fade
+                        .or(settings.map(|settings| settings.fade))
+                        .unwrap_or(true),
+                    disappears,
                 });
                 update.collisions.push(PlacedCollision {
                     model: model.clone(),
                     world_from_local,
                     collision: Arc::clone(&known.collision),
                     identity: known.collision_identity,
+                    disappears,
                 });
                 placed_models.insert(model);
             }
@@ -233,14 +243,7 @@ impl MapReader {
             let Ok(model) = object.model_path() else {
                 continue;
             };
-            let file = ModelSettings::file_of(&model);
-            let read = match file.locate(&content) {
-                Ok(path) => fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| parse_record::<ModelSettings>(&text).ok()),
-                Err(_) => Some(ModelSettings::default()),
-            };
-            if let Some(settings) = read {
+            if let Some(settings) = ModelSettings::read(&content, &model) {
                 self.settings.insert(model, settings);
             }
         }

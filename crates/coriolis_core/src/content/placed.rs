@@ -3,7 +3,9 @@
 use glam::EulerRot;
 use serde::{Deserialize, Serialize};
 
-use crate::content::{ContentPath, validate_detail, validate_lod_count};
+use crate::content::{
+    ContentPath, Disappearance, ModelSettings, validate_detail, validate_lod_count,
+};
 use crate::data::{InvalidValue, Record, require};
 use crate::math::{Mat4, Quat, Vec3};
 
@@ -45,6 +47,14 @@ pub struct PlacedObject {
     /// model's when left out.
     #[serde(default)]
     pub lod_count: Option<u32>,
+    /// The `fade` of the model's settings for this copy only. The
+    /// model's when left out.
+    #[serde(default)]
+    pub fade: Option<bool>,
+    /// The `disappears` of the model's settings for this copy only. The
+    /// model's when left out.
+    #[serde(default)]
+    pub disappears: Option<Disappearance>,
 }
 
 impl PlacedObject {
@@ -56,6 +66,16 @@ impl PlacedObject {
     /// was validated never fails.
     pub fn model_path(&self) -> Result<ContentPath, crate::content::InvalidContentPath> {
         ContentPath::new(&self.model)
+    }
+
+    /// Whether this copy may stop being drawn when it looks small and far:
+    /// its own setting, else that of its model's `settings` when they could
+    /// be read, else the engine's rule.
+    #[must_use]
+    pub fn disappearance(&self, settings: Option<&ModelSettings>) -> Disappearance {
+        self.disappears
+            .or(settings.map(|settings| settings.disappears))
+            .unwrap_or_default()
     }
 
     /// Takes the model's own space to the world.
@@ -132,6 +152,7 @@ mod tests {
         assert_eq!(placed.rotation, (0.0, 0.0, 0.0));
         assert_eq!(placed.scale, (1.0, 1.0, 1.0));
         assert_eq!((placed.detail, placed.lod_count), (None, None));
+        assert_eq!((placed.fade, placed.disappears), (None, None));
         let moved = placed.world_from_local().transform_point3(Vec3::ZERO);
         assert!(moved.abs_diff_eq(Vec3::new(1.0, 2.0, 0.5), TOLERANCE));
     }
@@ -159,11 +180,17 @@ mod tests {
             refused_field(&with("lod_count: Some(0)")),
             Some("lod_count")
         );
-        let overridden: PlacedObject =
-            parse_record(&with("detail: Some(2.0), lod_count: Some(1)")).unwrap();
+        let overridden: PlacedObject = parse_record(&with(
+            "detail: Some(2.0), lod_count: Some(1), fade: Some(false), disappears: Some(Never)",
+        ))
+        .unwrap();
         assert_eq!(
             (overridden.detail, overridden.lod_count),
             (Some(2.0), Some(1))
+        );
+        assert_eq!(
+            (overridden.fade, overridden.disappears),
+            (Some(false), Some(Disappearance::Never))
         );
         assert!(matches!(
             parse_record::<PlacedObject>("(model: \"samples/crate\")"),
@@ -181,6 +208,8 @@ mod tests {
                 scale: UNIT_SCALE,
                 detail: None,
                 lod_count: None,
+                fade: None,
+                disappears: None,
             }
             .world_from_local()
         };
@@ -213,8 +242,26 @@ mod tests {
             scale: (2.0, 1.0, 1.0),
             detail: None,
             lod_count: None,
+            fade: None,
+            disappears: None,
         };
         let corner = placed.world_from_local().transform_point3(Vec3::X);
         assert!(corner.abs_diff_eq(Vec3::new(10.0, 2.0, 0.0), TOLERANCE));
+    }
+
+    #[test]
+    fn a_copy_takes_over_only_what_it_names() {
+        let read = |text: &str| parse_record::<PlacedObject>(text).unwrap();
+        let plain = read("(model: \"samples/crate\", position: (0, 0, 0))");
+        let never =
+            read("(model: \"samples/crate\", position: (0, 0, 0), disappears: Some(Never))");
+        let allowed = ModelSettings {
+            disappears: Disappearance::Allowed,
+            ..ModelSettings::default()
+        };
+        assert_eq!(plain.disappearance(None), Disappearance::Auto);
+        assert_eq!(plain.disappearance(Some(&allowed)), Disappearance::Allowed);
+        assert_eq!(never.disappearance(Some(&allowed)), Disappearance::Never);
+        assert_eq!(never.disappearance(None), Disappearance::Never);
     }
 }

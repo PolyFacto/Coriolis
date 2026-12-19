@@ -200,6 +200,9 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) shooting_values: Option<ServerValues<'a>>,
     /// The list of surface types, once the server sent it.
     pub(crate) surface_values: Option<ServerValues<'a>>,
+    /// What the server leaves out of the picture when it looks small,
+    /// once received.
+    pub(crate) visibility_values: Option<ServerValues<'a>>,
     /// Where the imported content of the scene stands, once it is read.
     pub(crate) content: Option<&'a ContentStatus>,
     /// What the scene is made of where the centre of the screen aims.
@@ -699,6 +702,10 @@ fn figures_text(frame: &FrameFigures) -> Vec<String> {
             frame.triangles, culling.triangles_drawn
         ),
         levels_text(&culling.objects_at_level),
+        format!(
+            "Objects fading between two levels: {}    left out as too small: {}",
+            culling.objects_fading, culling.objects_vanished
+        ),
         format!("Draw calls: {}", frame.draw_calls),
     ]
 }
@@ -790,6 +797,7 @@ pub(crate) fn show(
             show_values(ui, "Movement", info.movement.as_ref());
             show_values(ui, "Shooting", info.shooting_values.as_ref());
             show_values(ui, "Surface", info.surface_values.as_ref());
+            show_values(ui, "Visibility", info.visibility_values.as_ref());
             show_data_file(ui, &info.settings_file);
             show_content(ui, info.content);
             show_surface(ui, &info.surface);
@@ -876,6 +884,8 @@ mod tests {
 
         frame.culling = Some(coriolis_render::CullingFigures {
             objects_at_level: [700, 150, 0, 50, 0, 0, 0, 0],
+            objects_fading: 3,
+            objects_vanished: 12,
             objects_left: 900,
             clusters_out_of_view: 150_000,
             clusters_facing_away: 10_000,
@@ -891,6 +901,7 @@ mod tests {
                  12000 hidden, 8000 drawn",
                 "Triangles: 13670004 in the scene, 1500000 drawn",
                 "Levels of detail: 700 at 0, 150 at 1, 0 at 2, 50 at 3",
+                "Objects fading between two levels: 3    left out as too small: 12",
                 "Draw calls: 2",
             ]
         );

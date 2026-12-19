@@ -733,3 +733,23 @@ Reason: found while coding the first branch of step 7.
 
 Importing a model of 100,000 triangles takes about twice as long since step 7 (0.24 s instead of 0.12 s on GitHub's machine), because import now makes its levels of detail. The import benchmark was renamed to say so, so that the comparison starts over from this cost; the levels alone are watched by `coriolis_geometry`'s `levels` benchmark, now compared by CI too.
 Reason: accepted by the owner on 2026-12-19 rather than speeding up the generation first. It only costs at import, never in game: the owner's ice axe (229,012 triangles) takes about 2 s more to show after an export. Most of that time goes to measuring the real error of each level; speeding it up stays possible if it gets in the way.
+
+## 2026-12-19 — The fade is chosen in the task shader too, and timed by the renderer
+
+The state of a fade (the level shown, the level left, when the fade started) is kept per object in two words read by a frame and two written for the next, and updated by the task shader that chooses the level; both levels are drawn during the fade with complementary 4 by 4 patterns. The renderer times fades with its own clock.
+Reason: decided while coding the second branch of step 7, following the choice of the level in the task shader. No pass is added; the only new cost is a `discard` in the pixel shader, not measurable on the district (0.33 ms on average for the supplied flight, 0.35 ms before).
+
+## 2026-12-19 — A small object leaves at once, judged from the nearest point of its ball
+
+An object left out for being small is neither faded nor given a margin: it is drawn or not according to the angle its largest dimension makes from the nearest point of its ball. The size is the box that holds the whole model, scaled by its placement axis by axis; it is stored in the drawing file of the cache.
+Reason: decided while coding the second branch of step 7. At about 0.12 degree the object is a pixel or two; a fade or a margin would cost more than the pop they hide. The box of the whole model is what the artist means by the size of the object.
+
+## 2026-12-19 — The server reads `disappears`
+
+The server reads the settings file of each placed model for `disappears`, and the setting is part of the fingerprint of the scenery the client compares with the server's.
+Reason: decided while coding the second branch of step 7: what may be left out of the picture must be the same for every player, so a client whose content says otherwise than its server's shows "content differs".
+
+## 2026-12-19 — Reference images are drawn without fades
+
+The reference views are drawn with a fade time of 0, whatever `data/client.ron` says.
+Reason: chosen while coding the second branch of step 7. Warm-up frames drawn without waiting for the display may last less than a fade; drawn without one, three runs in a row gave the same files byte for byte.

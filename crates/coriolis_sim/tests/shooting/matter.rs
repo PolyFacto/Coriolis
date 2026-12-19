@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use coriolis_core::content::{
-    CollisionMesh, CollisionSettings, ContentPath, MaterialRun, ModelCollision, PlacedCollision,
+    CollisionMesh, CollisionSettings, ContentPath, Disappearance, MaterialRun, ModelCollision,
+    PlacedCollision,
 };
 use coriolis_core::data::parse_record;
 use coriolis_core::fingerprint::Fingerprint;
@@ -289,6 +290,7 @@ fn sheets(distances: &[f32], material: &str) -> PlacedCollision {
             ModelCollision::new(Vec::new(), mesh, CollisionSettings::default()).unwrap(),
         ),
         identity: Fingerprint::of(b"sheets"),
+        disappears: Disappearance::Auto,
     }
 }
 

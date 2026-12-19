@@ -50,6 +50,8 @@ pub(crate) struct DataStatus {
     pub(crate) shooting: ReloadStatus,
     /// The list of surface types.
     pub(crate) surfaces: ReloadStatus,
+    /// What may be left out of the picture when it looks small.
+    pub(crate) visibility: ReloadStatus,
 }
 
 /// A server running inside the client. Dropping it stops the server.
@@ -128,6 +130,7 @@ impl InternalServer {
                         status.movement.clone_from(server.movement_status());
                         status.shooting.clone_from(server.shooting_status());
                         status.surfaces.clone_from(server.surfaces_status());
+                        status.visibility.clone_from(server.visibility_status());
                     });
                 })?
         };

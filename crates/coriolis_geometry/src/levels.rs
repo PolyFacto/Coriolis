@@ -17,7 +17,9 @@ use meshopt::{
     SimplifyOptions, VertexDataAdapter, simplify_with_attributes_and_locks, typed_to_bytes,
 };
 
-use crate::clusters::{ClusteredMesh, GeometryError, Sphere, bounds_of};
+use coriolis_core::math::Vec3;
+
+use crate::clusters::{ClusteredMesh, GeometryError, Sphere, bounds_of, size_of_vertices};
 use crate::distance::farthest_distance;
 
 /// Most levels a mesh has, the full mesh included: the number of colours
@@ -108,6 +110,9 @@ pub struct DetailedMesh {
     /// A ball that contains the whole model: every part chooses its level
     /// from the same one, so that they all change together.
     bounds: Sphere,
+    /// The size of the box around the whole model along its own axes, in
+    /// metres: whether it may hide a character is judged on it.
+    size: Vec3,
 }
 
 impl DetailedMesh {
@@ -120,6 +125,7 @@ impl DetailedMesh {
         let clustered = ClusteredMesh::build(mesh)?;
         Ok(Self {
             bounds: clustered.bounds(),
+            size: size_of_vertices(mesh.vertices()),
             levels: vec![clustered],
             errors: vec![0.0],
         })
@@ -165,6 +171,7 @@ impl DetailedMesh {
                     levels,
                     errors: reduced.errors.clone(),
                     bounds: reduced.bounds,
+                    size: reduced.size,
                 })
             })
             .collect()
@@ -176,12 +183,14 @@ impl DetailedMesh {
     /// # Errors
     ///
     /// Fails when there is no level, when there are more errors than a
-    /// model has levels or fewer than the part has, or when the errors are
-    /// not distances that start at zero and never shrink.
+    /// model has levels or fewer than the part has, when the errors are
+    /// not distances that start at zero and never shrink, or when the ball
+    /// or the size of the model are not those of a model.
     pub fn from_parts(
         levels: Vec<ClusteredMesh>,
         errors: Vec<f32>,
         bounds: Sphere,
+        size: Vec3,
     ) -> Result<Self, GeometryError> {
         if levels.is_empty() {
             return Err(GeometryError::EmptyMesh);
@@ -197,7 +206,8 @@ impl DetailedMesh {
             .all(|pair| pair[0] <= pair[1] && pair[1].is_finite());
         let is_ball =
             bounds.radius.is_finite() && bounds.radius >= 0.0 && bounds.center.is_finite();
-        if !(starts_whole && grows && is_ball) {
+        let is_size = size.is_finite() && size.min_element() >= 0.0;
+        if !(starts_whole && grows && is_ball && is_size) {
             return Err(GeometryError::Stored(
                 "the errors of the levels make no sense",
             ));
@@ -206,6 +216,7 @@ impl DetailedMesh {
             levels,
             errors,
             bounds,
+            size,
         })
     }
 
@@ -226,6 +237,13 @@ impl DetailedMesh {
     #[must_use]
     pub fn bounds(&self) -> Sphere {
         self.bounds
+    }
+
+    /// The size of the box around the whole model the part belongs to,
+    /// along its own axes, in metres.
+    #[must_use]
+    pub fn size(&self) -> Vec3 {
+        self.size
     }
 
     /// The full mesh.
@@ -253,6 +271,8 @@ pub struct ReducedModel {
     pub errors: Vec<f32>,
     /// A ball that contains the whole model.
     pub bounds: Sphere,
+    /// The size of the box around the whole model along its own axes.
+    pub size: Vec3,
 }
 
 /// Makes the levels of a model of one or more parts.
@@ -294,6 +314,7 @@ pub fn reduce_model(
         .flat_map(|part| part.vertices().iter().copied())
         .collect();
     let bounds = bounds_of(&all_vertices);
+    let size = size_of_vertices(&all_vertices);
     let max_error = MAX_RELATIVE_ERROR * bounds.radius;
     let kept_at_most = settings.kept_at_most();
 
@@ -361,6 +382,7 @@ pub fn reduce_model(
         levels,
         errors,
         bounds,
+        size,
     })
 }
 
@@ -679,6 +701,27 @@ mod tests {
     }
 
     #[test]
+    fn every_part_knows_the_size_of_the_whole_model() {
+        let part = |low: Vec3, high: Vec3| {
+            let mut mesh = Mesh::default();
+            mesh.push_box(Aabb::from_corners(low, high)).unwrap();
+            mesh
+        };
+        let head = part(Vec3::new(0.0, 0.0, 0.6), Vec3::new(0.3, 0.05, 0.7));
+        let handle = part(Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.15, 0.05, 0.6));
+        let parts =
+            DetailedMesh::build_model(&[head.clone(), handle], ReductionSettings::default())
+                .unwrap();
+        let whole_model = Vec3::new(0.3, 0.05, 0.7);
+        for part in &parts {
+            assert!(part.size().abs_diff_eq(whole_model, 1e-6));
+        }
+        // A part alone is a model of its own size.
+        let alone = DetailedMesh::whole(&head).unwrap();
+        assert!(alone.size().abs_diff_eq(Vec3::new(0.3, 0.05, 0.1), 1e-6));
+    }
+
+    #[test]
     fn a_large_mesh_gets_at_most_the_number_of_levels_the_view_shows() {
         let large = grid_of_rows(2 * GRID_QUADS, 0, 2 * GRID_QUADS, None);
         assert!(large.triangle_count() > 100_000);
@@ -853,10 +896,11 @@ mod tests {
             built.levels().to_vec(),
             built.errors().to_vec(),
             built.bounds(),
+            built.size(),
         );
         assert_eq!(again.as_ref(), Ok(&built));
         let with = |levels: Vec<ClusteredMesh>, errors: Vec<f32>| {
-            DetailedMesh::from_parts(levels, errors, built.bounds())
+            DetailedMesh::from_parts(levels, errors, built.bounds(), built.size())
         };
         let levels = built.levels().to_vec();
         assert_eq!(with(Vec::new(), vec![0.0]), Err(GeometryError::EmptyMesh));
@@ -867,5 +911,15 @@ mod tests {
         assert!(with(levels[..1].to_vec(), vec![0.0; MAX_DETAIL_LEVELS + 1]).is_err());
         // A part may have fewer levels than its model.
         assert!(with(levels[..1].to_vec(), vec![0.0, 0.1]).is_ok());
+        let sized = |size: Vec3| {
+            DetailedMesh::from_parts(
+                levels.clone(),
+                built.errors().to_vec(),
+                built.bounds(),
+                size,
+            )
+        };
+        assert!(sized(Vec3::new(1.0, -1.0, 1.0)).is_err());
+        assert!(sized(Vec3::new(1.0, f32::NAN, 1.0)).is_err());
     }
 }

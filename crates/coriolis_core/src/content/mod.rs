@@ -38,8 +38,8 @@ pub use material::{
 pub use path::{ContentPath, InvalidContentPath, LocateError, PATH_SEPARATOR, file_name_problem};
 pub use placed::PlacedObject;
 pub use settings::{
-    DEFAULT_DETAIL, DEFAULT_REDUCTION, MAX_DETAIL_LEVELS, MAX_REDUCTION, MIN_REDUCTION,
-    MODEL_SETTINGS_EXTENSION, ModelSettings, validate_detail, validate_lod_count,
+    DEFAULT_DETAIL, DEFAULT_REDUCTION, Disappearance, MAX_DETAIL_LEVELS, MAX_REDUCTION,
+    MIN_REDUCTION, MODEL_SETTINGS_EXTENSION, ModelSettings, validate_detail, validate_lod_count,
 };
 
 use crate::fingerprint::Fingerprint;

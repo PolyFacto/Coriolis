@@ -40,6 +40,14 @@ pub const SURFACE_TYPES_FILE: &str = "data/surface_types.ron";
 /// when the file cannot be.
 pub const BUILT_IN_SURFACE_TYPES: &str = include_str!("../../../data/surface_types.ron");
 
+/// What may be left out of the picture when it looks small and far,
+/// relative to the directory a program is started in.
+pub const VISIBILITY_FILE: &str = "data/visibility.ron";
+
+/// What may be left out of the picture as it was when the program was
+/// built, used when the file cannot be.
+pub const BUILT_IN_VISIBILITY: &str = include_str!("../../../data/visibility.ron");
+
 /// The copy of a data file built into the program is unusable.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("the built-in copy of {file} is unusable: {error}")]
@@ -172,7 +180,7 @@ impl Record for ServerSettings {
 
 #[cfg(test)]
 mod tests {
-    use coriolis_sim::{MovementTuning, ShootingTuning};
+    use coriolis_sim::{MovementTuning, ShootingTuning, VisibilityTuning};
 
     use super::*;
 
@@ -181,6 +189,7 @@ mod tests {
         assert!(parse_record::<ServerSettings>(BUILT_IN_SETTINGS).is_ok());
         assert!(parse_record::<MovementTuning>(BUILT_IN_MOVEMENT).is_ok());
         assert!(parse_record::<ShootingTuning>(BUILT_IN_SHOOTING).is_ok());
+        assert!(parse_record::<VisibilityTuning>(BUILT_IN_VISIBILITY).is_ok());
     }
 
     #[test]

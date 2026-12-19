@@ -11,7 +11,7 @@ use coriolis_core::data::{WatchedRecord, watch_with_built_in};
 use coriolis_core::math::Vec3;
 use coriolis_net::{PeerAddress, Transport, UdpTransport};
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_render::{DebugView, Instance, Renderer, TextureHandle};
+use coriolis_render::{DebugView, DetailSettings, Instance, Renderer, TextureHandle, Vanishing};
 use coriolis_samples::SampleScene;
 use coriolis_server::{Scenery, TargetMotion};
 use coriolis_sim::surface::SurfaceTypes;
@@ -131,6 +131,21 @@ impl Drop for Stage {
 }
 
 impl Stage {
+    /// How detailed the scene is drawn and what is left out of it: the
+    /// client's settings, and the server's rule for small objects once the
+    /// server sent it.
+    pub(crate) fn detail(&self) -> DetailSettings {
+        let rendering = self.settings.value().rendering;
+        DetailSettings {
+            level_threshold: rendering.level_error_pixels,
+            fade_time: rendering.fade_time,
+            vanishing: self.game.visibility().map(|visibility| Vanishing {
+                smallest_angle: visibility.values.smallest_angle_radians(),
+                cover_size: visibility.values.cover_size,
+            }),
+        }
+    }
+
     /// Gives `renderer` what every scene wears, joins the server
     /// `server` names, starting it first when it runs inside the client
     /// with its targets moving as `targets` says, and reads the map of

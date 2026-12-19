@@ -4,7 +4,9 @@
 //! A model keeps two collisions, as in Unreal: a simple one, the convex
 //! volumes its file names `UCX_`, and a complex one, the triangles that
 //! are drawn. Its settings say, for each channel, whether the model blocks
-//! or is ignored. A dedicated server reads nothing else of a model.
+//! or is ignored. A dedicated server reads nothing else of a model, but
+//! whether it may stop being drawn when small and far, which is the same
+//! for every player.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -17,8 +19,9 @@ use thiserror::Error;
 
 use crate::bytes::{ByteError, ByteReader, ByteWriter};
 use crate::content::{
-    CacheKind, ContentFolders, ContentPath, ContentProblem, Dependency, FileFingerprints,
-    LocateError, MaterialFiles, find_model_source, read_cache_file, read_map,
+    CacheKind, ContentFolders, ContentPath, ContentProblem, Dependency, Disappearance,
+    FileFingerprints, LocateError, MaterialFiles, ModelSettings, find_model_source,
+    read_cache_file, read_map,
 };
 use crate::fingerprint::Fingerprint;
 use crate::math::{Mat4, Vec3};
@@ -501,11 +504,15 @@ pub struct PlacedCollision {
     pub collision: Arc<ModelCollision>,
     /// What tells this version of the collision from any other.
     pub identity: Fingerprint,
+    /// Whether it may stop being drawn when it looks small and far. It
+    /// collides all the same, but what each player sees must be the same.
+    pub disappears: Disappearance,
 }
 
 /// One fingerprint for everything a map adds to what is collided against:
 /// it changes when a model is placed, moved or removed, when the
-/// collision of a placed model changes, and when the file of one of
+/// collision of a placed model changes, when whether a placed model may
+/// stop being drawn changes, and when the file of one of
 /// `materials`, those the placed models wear, names another surface type
 /// or another thickness. Two programs that find the same one collide
 /// against the same thing, and their rounds cross the same matter.
@@ -520,6 +527,7 @@ pub fn scenery_fingerprint(placed: &[PlacedCollision], materials: &MaterialFiles
                 writer.f32(value);
             }
             writer.u64(object.identity.number());
+            writer.u8(object.disappears.number());
             Fingerprint::of(writer.as_slice())
         })
         .collect();
@@ -557,6 +565,7 @@ pub fn load_map_collisions(
     let mut fingerprints = FileFingerprints::default();
     let mut models: HashMap<ContentPath, Option<(Arc<ModelCollision>, Fingerprint)>> =
         HashMap::new();
+    let mut settings: HashMap<ContentPath, Option<ModelSettings>> = HashMap::new();
     let mut placed = Vec::with_capacity(files.files.len());
     for file in files.files {
         let object = match file.object {
@@ -583,7 +592,11 @@ pub fn load_map_collisions(
             }
         });
         if let Some((collision, identity)) = loaded {
+            let model_settings = settings
+                .entry(model.clone())
+                .or_insert_with(|| ModelSettings::read(&folders.content, &model));
             placed.push(PlacedCollision {
+                disappears: object.disappearance(model_settings.as_ref()),
                 model,
                 world_from_local: object.world_from_local(),
                 collision: Arc::clone(collision),
@@ -752,6 +765,7 @@ mod tests {
             world_from_local: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
             collision: Arc::new(collision(CollisionSettings::default())),
             identity: Fingerprint::of(identity),
+            disappears: Disappearance::Auto,
         };
         let of =
             |placed: &[PlacedCollision]| scenery_fingerprint(placed, &MaterialFiles::default());
@@ -764,6 +778,17 @@ mod tests {
         assert_ne!(of(&scenery), of(&exported_again));
         assert_ne!(of(&scenery), of(&scenery[..1]));
         assert_ne!(of(&scenery), of(&[]));
+        // What may be left out of the picture must be the same for all.
+        for disappears in [Disappearance::Never, Disappearance::Allowed] {
+            let taken_over = [
+                object(1.0, b"a"),
+                PlacedCollision {
+                    disappears,
+                    ..object(2.0, b"a")
+                },
+            ];
+            assert_ne!(of(&scenery), of(&taken_over));
+        }
     }
 
     #[test]
