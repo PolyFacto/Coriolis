@@ -1,9 +1,9 @@
-//! Reading PNG files into images.
+//! Reading PNG files into images, and writing images as PNG files.
 
 use std::io::Cursor;
 
 use coriolis_core::image::{BYTES_PER_PIXEL, Image};
-use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
+use png::{BitDepth, ColorType, Decoder, Encoder, Limits, Transformations};
 use thiserror::Error;
 
 /// Most texels along a side of a texture, as `docs/domains/rendering.md`
@@ -46,6 +46,34 @@ impl From<png::DecodingError> for TextureError {
     fn from(error: png::DecodingError) -> Self {
         Self::Damaged(error.to_string())
     }
+}
+
+/// An image could not be written as a PNG file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the image could not be written as a PNG file: {0}")]
+pub struct PngEncodingError(String);
+
+impl From<png::EncodingError> for PngEncodingError {
+    fn from(error: png::EncodingError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Encodes an image as a PNG file of four 8-bit channels, without loss:
+/// [`decode_png`] reads back the same pixels.
+///
+/// # Errors
+///
+/// Fails when the encoder refuses the image.
+pub fn encode_png(image: &Image) -> Result<Vec<u8>, PngEncodingError> {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, image.width(), image.height());
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(image.pixels())?;
+    writer.finish()?;
+    Ok(bytes)
 }
 
 /// Decodes a PNG file into an image of four 8-bit channels.

@@ -18,6 +18,7 @@ pub mod culling;
 mod depth_pyramid;
 mod error;
 mod gpu;
+mod image_target;
 mod interface;
 mod line_pipeline;
 pub mod occlusion;

@@ -70,6 +70,13 @@ pub enum RenderError {
     /// A mesh or a texture the scene still draws was to be removed.
     #[error("a mesh or a texture that the scene still draws cannot be removed")]
     StillDrawn,
+    /// Something only a window has was asked of a renderer without one.
+    #[error("the renderer draws without a window and has no window to show frames in")]
+    NoWindow,
+    /// A picture was asked of a renderer that draws into a window, or
+    /// before it drew anything.
+    #[error("only a renderer without a window that has drawn a frame can give its picture")]
+    NoPicture,
     /// A handle does not belong to this renderer.
     #[error("a mesh or texture handle does not belong to this renderer")]
     UnknownHandle,

@@ -43,6 +43,7 @@ Anything that matters to the project is written in this repository's Markdown, i
   - `editor.md`: editor, asset import, collaboration.
   - `platform.md`: platforms, input, UI, text, crash reports, distribution.
 - `docs/reports/`: the reference flight report of each rendering step, with the card that produced it. Reports of everyday replays go to `reports/`, which git ignores.
+- `docs/reference-images/`: the reference images the owner validated, one PNG per view of `data/reference_views.ron`, and `references.ron`, the card, driver and date of validation of each.
 - `design/` (git-ignored, French): private game design material. Never committed here.
 
 ## Code rules
@@ -86,3 +87,11 @@ cargo deny check
 ```
 
 Every simulation system has headless tests. Performance-sensitive code gets a benchmark, and CI flags regressions once the first benchmark exists.
+
+At the end of every change to code or content, whatever it touches, also draw the reference images on the owner's PC:
+
+```sh
+cargo run --release -p coriolis_client -- --reference-images
+```
+
+When nothing moved, the report to the owner says "7 views identical". Otherwise give the owner the path of the page it writes under `reports/reference-images/` and show the views that differ. Only the views the owner validates by name become references, with `--reference-images --accept <view> <view>...`, in the same commit as the change; say in the report which views were replaced and why. A view not validated is a defect to fix.

@@ -1,0 +1,308 @@
+//! The fixed views of the sample scenes that the reference images show, as
+//! `data/reference_views.ron` lists them.
+
+use coriolis_core::data::{InvalidValue, Record, require};
+use coriolis_core::math::{Vec3, ViewAngles};
+use coriolis_render::DebugView;
+use coriolis_samples::SampleScene;
+use serde::Deserialize;
+
+/// The file of the views, relative to the directory the client is started
+/// in.
+pub(crate) const VIEWS_FILE: &str = "data/reference_views.ron";
+
+/// Smallest and largest share of its track a target may be held at.
+const TRACK_SHARES: (f32, f32) = (0.0, 1.0);
+
+/// One view as the file writes it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewRecord {
+    /// Its name, which names its image too.
+    name: String,
+    /// The sample scene it looks at.
+    scene: String,
+    /// What the scene is drawn as, by the name the debug panel gives it.
+    mode: String,
+    /// Where the eye is, in metres: X east, Y north, Z up.
+    position: (f32, f32, f32),
+    /// Where it looks: yaw and pitch in radians.
+    yaw: f32,
+    pitch: f32,
+}
+
+/// The values of `data/reference_views.ron`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewsRecord {
+    /// How much a channel of a pixel, from 0 to 255, may change before the
+    /// pixel counts as changed.
+    channel_threshold: u8,
+    /// How many pixels of a view may change before the view counts as
+    /// changed.
+    pixel_threshold: u64,
+    /// Where each target of the firing lane is held, in the order of the
+    /// lane, as a share of its track.
+    target_points: Vec<f32>,
+    /// The views, in the order they are drawn and shown.
+    views: Vec<ViewRecord>,
+}
+
+/// Whether a name can name a view and its image: lower-case letters,
+/// digits and underscores.
+fn is_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+}
+
+impl Record for ViewsRecord {
+    fn validate(&self) -> Result<(), InvalidValue> {
+        for (place, view) in self.views.iter().enumerate() {
+            require(
+                is_file_name(&view.name),
+                "views",
+                &format!(
+                    "have names made of lower-case letters, digits and underscores: {:?} is not one",
+                    view.name
+                ),
+            )?;
+            require(
+                self.views[..place]
+                    .iter()
+                    .all(|earlier| earlier.name != view.name),
+                "views",
+                &format!("have names of their own: {} is given twice", view.name),
+            )?;
+            require(
+                SampleScene::from_name(&view.scene).is_some(),
+                "views",
+                &format!(
+                    "name a scene, {}: {} is not one, in the view {}",
+                    SampleScene::names(),
+                    view.scene,
+                    view.name
+                ),
+            )?;
+            require(
+                DebugView::from_name(&view.mode).is_some(),
+                "views",
+                &format!(
+                    "name a view mode, {}: {} is not one, in the view {}",
+                    DebugView::ALL.map(DebugView::name).join(", "),
+                    view.mode,
+                    view.name
+                ),
+            )?;
+            let (x, y, z) = view.position;
+            require(
+                [x, y, z, view.yaw, view.pitch]
+                    .iter()
+                    .all(|value| value.is_finite()),
+                "views",
+                &format!("be placed and turned by numbers, in the view {}", view.name),
+            )?;
+        }
+        require(!self.views.is_empty(), "views", "list at least one view")?;
+        let (first, last) = TRACK_SHARES;
+        require(
+            self.target_points
+                .iter()
+                .all(|share| (first..=last).contains(share)),
+            "target_points",
+            "each be a share of its track, from 0 at its start to 1 at its far end",
+        )
+    }
+}
+
+/// One fixed view of a sample scene.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReferenceView {
+    /// Its name, which names its image too.
+    pub(crate) name: String,
+    /// The scene it looks at.
+    pub(crate) scene: SampleScene,
+    /// What the scene is drawn as.
+    pub(crate) mode: DebugView,
+    /// Where the eye is, in metres.
+    pub(crate) position: Vec3,
+    /// Where it looks.
+    pub(crate) angles: ViewAngles,
+}
+
+/// What a pixel and a view may change before they count as changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Thresholds {
+    /// How much a channel of a pixel may change before the pixel counts as
+    /// changed.
+    pub(crate) channel: u8,
+    /// How many pixels may change before the view counts as changed.
+    pub(crate) pixels: u64,
+}
+
+/// Every view, with what a view may change and where the targets stand.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReferenceViews {
+    /// The views, in the order of the file.
+    pub(crate) views: Vec<ReferenceView>,
+    /// What a pixel and a view may change.
+    pub(crate) thresholds: Thresholds,
+    /// Where each target of the firing lane is held, as a share of its
+    /// track.
+    pub(crate) target_points: Vec<f32>,
+}
+
+impl ReferenceViews {
+    /// The views of a valid file.
+    fn from_record(record: ViewsRecord) -> Self {
+        let views = record
+            .views
+            .into_iter()
+            .filter_map(|view| {
+                let (x, y, z) = view.position;
+                Some(ReferenceView {
+                    scene: SampleScene::from_name(&view.scene)?,
+                    mode: DebugView::from_name(&view.mode)?,
+                    position: Vec3::new(x, y, z),
+                    angles: ViewAngles::new(view.yaw, view.pitch),
+                    name: view.name,
+                })
+            })
+            .collect();
+        Self {
+            views,
+            thresholds: Thresholds {
+                channel: record.channel_threshold,
+                pixels: record.pixel_threshold,
+            },
+            target_points: record.target_points,
+        }
+    }
+
+    /// Reads and checks the file of the views.
+    pub(crate) fn load() -> Result<Self, coriolis_core::data::DataError> {
+        coriolis_core::data::load_record(std::path::Path::new(VIEWS_FILE)).map(Self::from_record)
+    }
+
+    /// The views named `names`, in the order of the file, or the first
+    /// name that is not a view.
+    pub(crate) fn named<'a>(
+        &'a self,
+        names: &'a [String],
+    ) -> Result<Vec<&'a ReferenceView>, &'a str> {
+        if let Some(unknown) = names
+            .iter()
+            .find(|name| self.views.iter().all(|view| view.name != **name))
+        {
+            return Err(unknown);
+        }
+        Ok(self
+            .views
+            .iter()
+            .filter(|view| names.contains(&view.name))
+            .collect())
+    }
+
+    /// The names of every view, as a sentence lists them.
+    pub(crate) fn names(&self) -> String {
+        self.views
+            .iter()
+            .map(|view| view.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::data::{DataError, parse_record};
+
+    use super::*;
+
+    const SHIPPED: &str = include_str!("../../../../data/reference_views.ron");
+
+    fn read(text: &str) -> Result<ReferenceViews, DataError> {
+        parse_record::<ViewsRecord>(text).map(ReferenceViews::from_record)
+    }
+
+    fn refused_field(text: &str) -> Option<&'static str> {
+        match read(text) {
+            Err(DataError::OutOfRange { field, .. }) => Some(field),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_shipped_views_are_seven_views_of_both_scenes_without_tolerance() {
+        let views = read(SHIPPED).unwrap();
+        assert_eq!(views.views.len(), 7);
+        assert_eq!(views.thresholds, Thresholds::default());
+        for scene in SampleScene::ALL {
+            assert!(
+                views.views.iter().any(|view| view.scene == scene),
+                "{scene}"
+            );
+        }
+        assert!(
+            views
+                .views
+                .iter()
+                .any(|view| view.mode == DebugView::Clusters)
+        );
+        let overview = views
+            .views
+            .iter()
+            .find(|view| view.name == "overview")
+            .unwrap();
+        assert!(overview.position.distance(Vec3::new(55.0, -20.0, 45.0)) < 1e-4);
+    }
+
+    #[test]
+    fn an_unknown_scene_or_mode_and_a_name_given_twice_are_refused() {
+        let first = SHIPPED.find("scene: \"district\"").unwrap();
+        let mut unknown_scene = SHIPPED.to_owned();
+        unknown_scene.replace_range(
+            first..first + "scene: \"district\"".len(),
+            "scene: \"moon\"",
+        );
+        assert_eq!(refused_field(&unknown_scene), Some("views"));
+        let unknown_mode = SHIPPED.replacen("mode: \"clusters\"", "mode: \"wireframe\"", 1);
+        assert_ne!(unknown_mode, SHIPPED);
+        assert_eq!(refused_field(&unknown_mode), Some("views"));
+        let twice = SHIPPED.replacen("name: \"street\"", "name: \"avenue\"", 1);
+        assert_ne!(twice, SHIPPED);
+        assert_eq!(refused_field(&twice), Some("views"));
+        let bad_name = SHIPPED.replacen("name: \"street\"", "name: \"Street view\"", 1);
+        assert_eq!(refused_field(&bad_name), Some("views"));
+    }
+
+    #[test]
+    fn a_target_point_outside_its_track_is_refused() {
+        let views = read(SHIPPED).unwrap();
+        assert!(!views.target_points.is_empty());
+        let start = SHIPPED.find("target_points: [").unwrap();
+        let end = start + SHIPPED[start..].find(']').unwrap() + 1;
+        for points in [
+            "target_points: [0.0, 1.5, 0.5]",
+            "target_points: [-0.1, 0.5, 0.5]",
+        ] {
+            let mut text = SHIPPED.to_owned();
+            text.replace_range(start..end, points);
+            assert_eq!(refused_field(&text), Some("target_points"), "{points}");
+        }
+    }
+
+    #[test]
+    fn views_are_named_and_an_unknown_name_is_given_back() {
+        let views = read(SHIPPED).unwrap();
+        let asked = ["street".to_owned(), "avenue".to_owned()];
+        let named = views.named(&asked).unwrap();
+        // In the order of the file, whatever the order asked.
+        let in_order: Vec<&str> = named.iter().map(|view| view.name.as_str()).collect();
+        assert_eq!(in_order, ["avenue", "street"]);
+        let unknown = ["street".to_owned(), "roof".to_owned()];
+        assert_eq!(views.named(&unknown), Err("roof"));
+        assert!(views.names().starts_with("avenue, "));
+    }
+}

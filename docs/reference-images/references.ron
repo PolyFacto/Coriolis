@@ -1,0 +1,41 @@
+// Who drew each reference image beside this file, and the day the owner validated it.
+// Written by `coriolis_client --reference-images --accept`: do not edit by hand.
+(
+    views: {
+        "avenue": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "firing_lane": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "overview": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "overview_clusters": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "room": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "sample_models": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "street": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+    },
+)

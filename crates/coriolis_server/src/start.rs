@@ -43,6 +43,47 @@ pub enum StartError {
     /// draw ricochets with.
     #[error("the operating system gave no random number: {0}")]
     Randomness(#[from] getrandom::Error),
+    /// The targets were to be held still, but not one point was given for
+    /// each of them.
+    #[error("the scene has {tracks} targets but {given} points to hold them at were given")]
+    HeldTargets {
+        /// Number of points given.
+        given: usize,
+        /// Number of targets of the scene.
+        tracks: usize,
+    },
+}
+
+/// How the targets of the firing lane move.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum TargetMotion {
+    /// They walk and sprint to and fro along their tracks, as in play.
+    #[default]
+    Moving,
+    /// Each stands still at a share of its track, from 0 at its start to 1
+    /// at its far end, in the order of the lane: for pictures that must be
+    /// the same every time. A scene without targets ignores it.
+    Held(Vec<f32>),
+}
+
+impl TargetMotion {
+    /// The tracks the targets of a scene follow, given those they follow in
+    /// play.
+    fn tracks(&self, tracks: Vec<TargetTrack>) -> Result<Vec<TargetTrack>, StartError> {
+        match self {
+            Self::Moving => Ok(tracks),
+            Self::Held(_) if tracks.is_empty() => Ok(tracks),
+            Self::Held(shares) if shares.len() != tracks.len() => Err(StartError::HeldTargets {
+                given: shares.len(),
+                tracks: tracks.len(),
+            }),
+            Self::Held(shares) => Ok(tracks
+                .into_iter()
+                .zip(shares)
+                .map(|(track, share)| track.held_at(*share))
+                .collect()),
+        }
+    }
 }
 
 /// Why a server refuses to start on the content it finds: it converts
@@ -141,7 +182,8 @@ pub fn named_scene(settings: &ServerSettings) -> Result<SampleScene, StartError>
 
 /// A server that simulates the sample scene `settings` names with
 /// `scenery` placed in it, and applies the rules of the test ground there,
-/// with the values of their data files, listening on `transport`. What is
+/// with the values of their data files and its targets moving as
+/// `targets` says, listening on `transport`. What is
 /// wrong with the surfaces of the scene is logged: materials left without
 /// a type, files that cannot be used, names the list does not have.
 ///
@@ -149,14 +191,17 @@ pub fn named_scene(settings: &ServerSettings) -> Result<SampleScene, StartError>
 ///
 /// Fails when the settings name no sample scene, when built-in values are
 /// unusable, when the server cannot be built from them and from `settings`,
-/// when the placed models cannot be collided against, or when the
-/// operating system gives no random number.
+/// when the placed models cannot be collided against, when the targets are
+/// to be held without one point for each, or when the operating system
+/// gives no random number.
 pub fn start_on_sample_scene(
     transport: Box<dyn Transport>,
     settings: ServerSettings,
     scenery: &Scenery,
+    targets: &TargetMotion,
 ) -> Result<Server, StartError> {
     let (mut scene, target_tracks) = sample_scene(named_scene(&settings)?)?;
+    let target_tracks = targets.tracks(target_tracks)?;
     let surfaces = watch_data_file::<SurfaceTypes>(SURFACE_TYPES_FILE, BUILT_IN_SURFACE_TYPES)?;
     scene.place(&scenery.placed, &scenery.materials, surfaces.value())?;
     scene.surface_report(surfaces.value()).log();
@@ -178,4 +223,36 @@ pub fn start_on_sample_scene(
             raid_seed: getrandom::u64()?,
         },
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_targets_stand_at_their_point_and_moving_ones_keep_their_tracks() {
+        let tracks = TestGround::generate().target_tracks();
+        let moving = TargetMotion::Moving.tracks(tracks.clone()).unwrap();
+        assert_eq!(moving, tracks);
+        let shares = vec![0.5; tracks.len()];
+        let held = TargetMotion::Held(shares).tracks(tracks.clone()).unwrap();
+        assert_eq!(held.len(), tracks.len());
+        for (held, track) in held.iter().zip(&tracks) {
+            assert_eq!(*held, track.held_at(0.5));
+        }
+    }
+
+    #[test]
+    fn held_targets_need_one_point_each_unless_the_scene_has_none() {
+        let tracks = TestGround::generate().target_tracks();
+        let outcome = TargetMotion::Held(vec![0.5]).tracks(tracks.clone());
+        assert!(matches!(
+            outcome,
+            Err(StartError::HeldTargets { given: 1, tracks }) if tracks > 1
+        ));
+        assert_eq!(
+            TargetMotion::Held(vec![0.5]).tracks(Vec::new()).unwrap(),
+            []
+        );
+    }
 }

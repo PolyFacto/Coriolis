@@ -165,9 +165,26 @@ pub fn parse_record<T: Record>(text: &str) -> Result<T, DataError> {
 ///
 /// Fails when the record holds something the format cannot express.
 pub fn record_text<T: Serialize>(record: &T) -> Result<String, DataError> {
-    ron::to_string(record).map_err(|error| DataError::Unwritable {
+    ron::to_string(record).map_err(|error| unwritable(&error))
+}
+
+/// Writes a record as the text of a data file kept in the repository: one
+/// value a line, indented, so that a change to one value is one changed
+/// line. [`parse_record`] reads the same values back.
+///
+/// # Errors
+///
+/// Fails when the record holds something the format cannot express.
+pub fn readable_record_text<T: Serialize>(record: &T) -> Result<String, DataError> {
+    ron::ser::to_string_pretty(record, ron::ser::PrettyConfig::default())
+        .map_err(|error| unwritable(&error))
+}
+
+/// The error of a record the format cannot express.
+fn unwritable(error: &ron::Error) -> DataError {
+    DataError::Unwritable {
         reason: error.to_string(),
-    })
+    }
 }
 
 /// Reads a record from a data file.
@@ -408,6 +425,17 @@ mod tests {
         let sample: Sample = parse_record(VALID).unwrap();
         let text = record_text(&sample).unwrap();
         assert_eq!(parse_record::<Sample>(&text).unwrap(), sample);
+    }
+
+    #[test]
+    fn a_record_written_readably_puts_one_value_a_line() {
+        let sample: Sample = parse_record(VALID).unwrap();
+        let text = readable_record_text(&sample).unwrap();
+        assert_eq!(parse_record::<Sample>(&text).unwrap(), sample);
+        assert!(
+            text.lines().any(|line| line.trim() == "sprint: 6.5,"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -1,0 +1,40 @@
+// The fixed views of the sample scenes that the reference images show.
+// `cargo run --release -p coriolis_client -- --reference-images` draws each
+// without a window, at the size of a replay and with the field of view of
+// the game, and compares it pixel by pixel with its reference under
+// docs/reference-images/, which the owner validated.
+// Read once, when the command starts.
+(
+    // How much one channel of a pixel, from 0 to 255, may change before the
+    // pixel counts as changed. 0: any change counts.
+    channel_threshold: 0,
+    // How many changed pixels a view may have before it counts as changed.
+    // 0: a single pixel is enough.
+    pixel_threshold: 0,
+    // Where each target of the firing lane stands still in the pictures, in
+    // the order of the lane (the still one, the walking one, the sprinting
+    // one), as a share of its track: 0 where it starts, 1 where it turns
+    // back. In game they keep moving.
+    target_points: [0.0, 0.3, 0.7],
+    // Each view: its name, which names its image; the scene; what the scene
+    // is drawn as (normal, clusters, objects or surfaces); where the eye
+    // is, in metres (X east, Y north, Z up); where it looks, yaw and pitch
+    // in radians (yaw 0 looks north, pitch below 0 looks down).
+    views: [
+        // The sight line of 300 m.
+        (name: "avenue", scene: "district", mode: "normal", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0),
+        // The whole district, thousands of objects.
+        (name: "overview", scene: "district", mode: "normal", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
+        // Fronts seen close, rooms through the windows.
+        (name: "street", scene: "district", mode: "normal", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0),
+        // Where occlusion leaves almost everything out.
+        (name: "room", scene: "district", mode: "normal", position: (24.3, 53.3, 8.26), yaw: 2.7, pitch: -0.1),
+        // Any change in how models are cut into clusters.
+        (name: "overview_clusters", scene: "district", mode: "clusters", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
+        // The other scene, its targets and the panels of step 6b.
+        (name: "firing_lane", scene: "test_ground", mode: "normal", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: 0.0),
+        // The models exported from Blender that the map of the test ground
+        // places: the cube, the object with two materials and the stairs.
+        (name: "sample_models", scene: "test_ground", mode: "normal", position: (26.0, 0.0, 1.7), yaw: 0.45, pitch: -0.05),
+    ],
+)

@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use coriolis_core::content::ContentFolders;
 use coriolis_core::{ENGINE_BUILD, ProgramRole, logging};
 use coriolis_net::UdpTransport;
-use coriolis_server::{BuiltInDataError, Server, ServerSettings, StartError};
+use coriolis_server::{BuiltInDataError, Server, ServerSettings, StartError, TargetMotion};
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use thiserror::Error;
 
@@ -39,7 +39,12 @@ fn start() -> Result<Server, DedicatedError> {
     let scenery = coriolis_server::imported_scenery(&ContentFolders::beside_program(), &scene)?;
     let transport = UdpTransport::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
         .map_err(|error| DedicatedError::Port { port, error })?;
-    let server = coriolis_server::start_on_sample_scene(Box::new(transport), settings, &scenery)?;
+    let server = coriolis_server::start_on_sample_scene(
+        Box::new(transport),
+        settings,
+        &scenery,
+        &TargetMotion::Moving,
+    )?;
     tracing::info!(
         "{} imported models placed by the map of {scene}",
         scenery.placed.len()

@@ -10,7 +10,7 @@ use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 
 use crate::buffer::{Buffer, free_allocation};
 use crate::error::RenderError;
-use crate::gpu::{Gpu, TEXTURE_FORMAT};
+use crate::gpu::{DEPTH_FORMAT, Gpu, TEXTURE_FORMAT};
 
 /// A change of layout of part of an image, with the accesses and pipeline
 /// stages on each side of it.
@@ -167,6 +167,22 @@ impl Drop for GpuImage {
         }
         free_allocation(&self.gpu, std::mem::take(&mut self.allocation));
     }
+}
+
+/// A depth buffer of the size of the images drawn, which the pyramid of
+/// depths is built by reading.
+pub(crate) fn depth_buffer(gpu: &Arc<Gpu>, extent: vk::Extent2D) -> Result<GpuImage, RenderError> {
+    GpuImage::new(
+        gpu,
+        &ImageDescription {
+            name: "depth buffer",
+            format: DEPTH_FORMAT,
+            extent,
+            mip_levels: 1,
+            usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            aspect: vk::ImageAspectFlags::DEPTH,
+        },
+    )
 }
 
 /// Mip levels `first_level..first_level + level_count` of a single-layer image.

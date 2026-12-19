@@ -31,7 +31,7 @@ const RECORDING_SUFFIX: &str = "_recorded.ron";
 
 /// Number of frames drawn from the first view of a flight before measuring
 /// starts, so that what the first frames of a program cost is left out.
-const WARM_UP_FRAMES: usize = 120;
+pub(crate) const WARM_UP_FRAMES: usize = 120;
 
 /// Coordinate beyond which a sample is not a place of a scene, in metres.
 const FARTHEST_COORDINATE: f32 = 100_000.0;

@@ -5,13 +5,14 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::error::RenderError;
-use crate::gpu::{DEPTH_FORMAT, Gpu};
+use crate::gpu::{Gpu, IMAGE_FORMAT};
 use crate::renderer::Pacing;
-use crate::texture::{GpuImage, ImageDescription};
+use crate::texture::{GpuImage, depth_buffer};
 
 /// Colour formats the renderer prefers to present in, best first. Both store
 /// sRGB, so shaders can output linear light.
-const PREFERRED_FORMATS: [vk::Format; 2] = [vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB];
+/// The first is the one a renderer without a window draws in.
+const PREFERRED_FORMATS: [vk::Format; 2] = [IMAGE_FORMAT, vk::Format::R8G8B8A8_SRGB];
 
 /// Images kept ready beyond the minimum the driver needs, so that drawing
 /// does not wait for the driver to release one.
@@ -52,7 +53,7 @@ impl Swapchain {
         pacing: Pacing,
         previous: Option<&Self>,
     ) -> Result<Option<Self>, RenderError> {
-        let (surface_loader, surface) = gpu.surface();
+        let (surface_loader, surface) = gpu.surface().ok_or(RenderError::NoWindow)?;
         // SAFETY: the surface and the physical device belong to the same
         // live instance.
         let (capabilities, present_modes) = unsafe {
@@ -69,18 +70,7 @@ impl Swapchain {
         }
         let surface_format = surface_format(gpu)?;
 
-        let depth = GpuImage::new(
-            gpu,
-            &ImageDescription {
-                name: "depth buffer",
-                format: DEPTH_FORMAT,
-                extent,
-                mip_levels: 1,
-                // The pyramid of depths is built by reading it.
-                usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-                aspect: vk::ImageAspectFlags::DEPTH,
-            },
-        )?;
+        let depth = depth_buffer(gpu, extent)?;
 
         let create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
@@ -193,7 +183,7 @@ impl Drop for Swapchain {
 
 /// The colour format and colour space the window is presented in.
 pub(crate) fn surface_format(gpu: &Gpu) -> Result<vk::SurfaceFormatKHR, RenderError> {
-    let (surface_loader, surface) = gpu.surface();
+    let (surface_loader, surface) = gpu.surface().ok_or(RenderError::NoWindow)?;
     // SAFETY: the surface and the physical device belong to the same live
     // instance.
     let formats = unsafe {

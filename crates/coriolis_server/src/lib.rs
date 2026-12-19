@@ -43,7 +43,7 @@ pub use settings::{
     ServerSettings, read_data_file, watch_data_file,
 };
 pub use start::{
-    ContentRefusal, Scenery, StartError, imported_scenery, named_scene, sample_scene,
+    ContentRefusal, Scenery, StartError, TargetMotion, imported_scenery, named_scene, sample_scene,
     start_on_sample_scene,
 };
 pub use test_ground::{
