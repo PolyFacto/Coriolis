@@ -18,6 +18,7 @@ pub mod culling;
 mod depth_pyramid;
 pub mod detail;
 mod error;
+pub mod fade;
 mod gpu;
 mod image_target;
 mod interface;
@@ -29,11 +30,13 @@ mod renderer;
 mod scene;
 mod swapchain;
 mod texture;
+pub mod vanishing;
 
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
 pub use renderer::{
-    Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, Frame, FrameFigures,
-    Lighting, Line, Pacing, Renderer, SurfaceSize,
+    Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
+    FrameFigures, Lighting, Line, Pacing, Renderer, SurfaceSize,
 };
 pub use scene::{Instance, LevelSettings, MeshHandle, TextureHandle};
+pub use vanishing::Vanishing;

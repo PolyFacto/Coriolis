@@ -19,7 +19,7 @@ use crate::source::{PartTexture, SourcePart};
 /// what import produces does, which makes every model import again.
 pub const DRAWING_KIND: CacheKind = CacheKind {
     magic: *b"CORIDRAW",
-    version: 3,
+    version: 4,
 };
 
 /// Bytes a vertex takes in a drawing file: position, normal and texture
@@ -172,15 +172,19 @@ impl ImportedModel {
                 write_mesh(&mut writer, level);
             }
         }
-        // Every part of a model shares its errors and its ball.
-        let (errors, bounds) = self.parts.first().map_or((&[][..], NO_BALL), |part| {
-            (part.mesh.errors(), part.mesh.bounds())
-        });
+        // Every part of a model shares its errors, its ball and its size.
+        let (errors, bounds, size) = self
+            .parts
+            .first()
+            .map_or((&[][..], NO_BALL, Vec3::ZERO), |part| {
+                (part.mesh.errors(), part.mesh.bounds(), part.mesh.size())
+            });
         writer.count(errors.len());
         for error in errors {
             writer.f32(*error);
         }
         write_sphere(&mut writer, bounds);
+        writer.vec3(size);
         writer.count(self.warnings.len());
         for warning in &self.warnings {
             writer.text(warning);
@@ -225,11 +229,12 @@ impl ImportedModel {
             errors.push(reader.f32()?);
         }
         let bounds = read_sphere(&mut reader)?;
+        let size = reader.vec3()?;
         let mut parts = Vec::with_capacity(read_parts.len());
         for (material, levels, tint, texture) in read_parts {
             parts.push(ModelPart {
                 material,
-                mesh: DetailedMesh::from_parts(levels, errors.clone(), bounds)?,
+                mesh: DetailedMesh::from_parts(levels, errors.clone(), bounds, size)?,
                 tint,
                 texture,
             });

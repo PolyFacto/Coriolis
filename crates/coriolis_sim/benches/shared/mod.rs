@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use coriolis_core::content::{
-    CollisionMesh, CollisionSettings, ContentPath, MaterialRun, ModelCollision, PlacedCollision,
+    CollisionMesh, CollisionSettings, ContentPath, Disappearance, MaterialRun, ModelCollision,
+    PlacedCollision,
 };
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Mat4, Vec3};
@@ -51,5 +52,6 @@ pub(crate) fn rolling_ground(corner: Vec3, size: (f32, f32), cells: (u16, u16)) 
             ModelCollision::new(Vec::new(), mesh, CollisionSettings::default()).unwrap(),
         ),
         identity: Fingerprint::of(b"ground"),
+        disappears: Disappearance::Auto,
     }
 }

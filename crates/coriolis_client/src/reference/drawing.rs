@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::image::Image;
-use coriolis_render::{DebugView, DeviceInfo, Frame, Renderer};
+use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Frame, Renderer};
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
 use coriolis_sim::character::MovementIntent;
@@ -93,6 +93,9 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
 }
 
 /// Draws one view after the warm-up of a replay, and gives its picture.
+/// Objects change level at once: a fade would still be under way after
+/// warm-up frames drawn without waiting for the display, and two drawings
+/// of the same view would differ.
 fn draw(
     stage: &mut Stage,
     clock: &mut Clock,
@@ -108,7 +111,10 @@ fn draw(
                 view.angles,
                 &[],
                 None,
-                stage.settings.value().rendering.level_error_pixels,
+                DetailSettings {
+                    fade_time: 0.0,
+                    ..stage.detail()
+                },
             )
         })?;
     }

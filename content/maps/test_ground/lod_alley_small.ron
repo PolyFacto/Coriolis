@@ -1,0 +1,15 @@
+// The LOD alley: a copy of the ice axe at a tenth of its size, 5 m from
+// where the alley is seen (-20, 20) at eye height, a little to the right.
+// At about 37 cm it is too small to hide a character, so it is left out
+// once it looks smaller than the angle of data/visibility.ron: back away
+// from it and it disappears, at about 180 m. Write
+// `disappears: Some(Never)` below to keep it at any distance.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/SM_Ice_Axe",
+    // Where its origin goes, in metres: X east, Y north, Z up. The origin
+    // is halfway up the axe, which stands on the ground.
+    position: (-18.8, 24.6, 0.186),
+    // A tenth of its size along each of its axes.
+    scale: (0.1, 0.1, 0.1),
+)

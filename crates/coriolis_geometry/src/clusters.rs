@@ -294,6 +294,24 @@ impl ClusteredMesh {
     }
 }
 
+/// The lowest and the highest corner of the box around every vertex.
+fn extent_of(vertices: &[Vertex]) -> (Vec3, Vec3) {
+    let positions = vertices
+        .iter()
+        .map(|vertex| Vec3::from_array(vertex.position));
+    positions.fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(low, high), position| (low.min(position), high.max(position)),
+    )
+}
+
+/// The size of the box around every vertex, along each axis; zero without
+/// a vertex.
+pub(crate) fn size_of_vertices(vertices: &[Vertex]) -> Vec3 {
+    let (low, high) = extent_of(vertices);
+    (high - low).max(Vec3::ZERO)
+}
+
 /// A ball around every vertex: centred in the middle of their extent.
 pub(crate) fn bounds_of(vertices: &[Vertex]) -> Sphere {
     let positions = || {
@@ -301,8 +319,7 @@ pub(crate) fn bounds_of(vertices: &[Vertex]) -> Sphere {
             .iter()
             .map(|vertex| Vec3::from_array(vertex.position))
     };
-    let low = positions().fold(Vec3::splat(f32::INFINITY), Vec3::min);
-    let high = positions().fold(Vec3::splat(f32::NEG_INFINITY), Vec3::max);
+    let (low, high) = extent_of(vertices);
     let center = (low + high) / 2.0;
     Sphere {
         center,

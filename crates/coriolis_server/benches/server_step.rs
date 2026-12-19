@@ -29,8 +29,9 @@ use coriolis_net::{
 };
 use coriolis_samples::{SampleScene, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, MOVEMENT_FILE,
-    NoRules, SHOOTING_FILE, SURFACE_TYPES_FILE, Scene, Server, ServerConfig, sample_scene,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
+    BUILT_IN_VISIBILITY, MOVEMENT_FILE, NoRules, SHOOTING_FILE, SURFACE_TYPES_FILE, Scene, Server,
+    ServerConfig, VISIBILITY_FILE, sample_scene,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::MovementIntent;
@@ -162,6 +163,10 @@ impl Raid {
                 surfaces: WatchedRecord::open(
                     data_file(SURFACE_TYPES_FILE),
                     parse_record(BUILT_IN_SURFACE_TYPES).unwrap(),
+                ),
+                visibility: WatchedRecord::open(
+                    data_file(VISIBILITY_FILE),
+                    parse_record(BUILT_IN_VISIBILITY).unwrap(),
                 ),
                 scene,
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,

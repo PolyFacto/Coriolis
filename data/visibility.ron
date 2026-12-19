@@ -1,0 +1,18 @@
+// What may be left out of the picture when it looks small and far. The rule
+// is the same for every player, so these are the server's values, sent to
+// its clients. Saving this file applies it to the running server and its
+// clients.
+(
+    // An object that looks smaller than this angle, in degrees, is not
+    // drawn: its largest dimension seen from its nearest point. 0.12 is
+    // about 2 pixels at 1080p with the vertical field of view of 60
+    // degrees: a can of 30 cm goes at about 140 m, a bottle of 10 cm at
+    // about 50 m. It is an angle, not pixels, so the rule is the same at
+    // every resolution. 0 leaves nothing out.
+    smallest_angle: 0.12,
+    // An object at least this large in its largest dimension, in metres,
+    // may hide a character, prone included: it is never left out. A model
+    // or a placed object can say otherwise with "disappears" (Never or
+    // Allowed).
+    cover_size: 0.5,
+)

@@ -69,7 +69,7 @@ Decided by the owner on 2026-12-19 while planning step 6b (`docs/plans/step-6b-p
 - The client no longer reads `data/surface_types.ron` itself: it uses the list its server sent, so the "surfaces" view, the type aimed at and the problems of material files follow the server. With the server inside the client, saving the file still shows at once. The "surfaces" view also tints the generated panels and plates with the colour of their type.
 - What material files declare (type and thickness) is part of the fingerprint compared with the server's: a client whose material file differs gets the "Content differs from the server's" mention.
 
-Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-automatic-levels-of-detail.md`). The first branch built `detail`, `lod_count`, `reduction` and `keep_seams`; `fade` and `disappears` come with the second branch, and a settings file that writes them is refused until then.
+Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-automatic-levels-of-detail.md`). The first branch built `detail`, `lod_count`, `reduction` and `keep_seams`; the second, `fade` (`true` by default) and `disappears` (`Auto` by default). Neither imports the model again. `disappears` is read by the server too and is part of the scenery compared with it, since what may be left out must be the same for everybody: a client and a server that disagree on it show "content differs". On a placed object they are written `fade: Some(false)` and `disappears: Some(Never)`.
 
 - Everything automatic keeps a setting to take it over (see `docs/decisions.md`). The settings file of a model gains, all optional: `detail` (a multiplier on the distance at which detail is kept), `lod_count` (how many levels are used), `reduction` (the share of triangles a level keeps from the one before), `keep_seams` (whether UV seams and hard edges are kept at every level), `fade` (cross-fade or change at once) and `disappears` (`Auto`, `Never` or `Allowed`).
 - A placed object can override `detail`, `lod_count`, `fade` and `disappears` for that copy only. `reduction` and `keep_seams` belong to the model, whose levels are generated once.
@@ -80,6 +80,7 @@ Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-aut
 
 ## Open questions
 
+- A dense model without a UCX_ volume makes characters collide with every drawn triangle, which can freeze a server: walking into the ice axe of the LOD alley (229,012 triangles) took up to 0.25 s per step of simulation, and into its copy at a tenth of the size up to 1.4 s. Until it is planned (for instance a convex hull made at import above a number of triangles, with a mention in the panel), `content/samples/SM_Ice_Axe.ron` sets the axe's movement channel to `Ignore`, at the owner's choice on 2026-12-19.
 - Removing from `imported/` the cache files of assets that no longer exist.
 - Asset database: stable identifiers, renaming or moving an asset without breaking what refers to it, cooking.
 - Generating simple collision when a model has no `UCX_` volume.

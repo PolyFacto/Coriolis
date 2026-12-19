@@ -3,7 +3,7 @@
 //! draw them. This module builds the tables in main memory; the renderer
 //! copies them to graphics memory.
 
-use coriolis_core::content::DEFAULT_DETAIL;
+use coriolis_core::content::{DEFAULT_DETAIL, Disappearance};
 use coriolis_core::math::{Mat4, Vec3, Vec4};
 use coriolis_geometry::{ClusteredMesh, DetailedMesh, MAX_DETAIL_LEVELS, Sphere};
 
@@ -11,9 +11,11 @@ use crate::culling::Placement;
 use crate::detail::instance_errors;
 use crate::error::RenderError;
 use crate::interface::{
-    CLUSTERS_PER_RUN, ClusterRecord, INSTANCE_IS_STRETCHED, InstanceRecord, MAX_CLUSTER_TRIANGLES,
-    MAX_CLUSTER_VERTICES, RUN_LEVEL_SHIFT, RUN_STARTS_INSTANCE, RunRecord, VertexRecord,
+    CLUSTERS_PER_RUN, ClusterRecord, INSTANCE_FADES, INSTANCE_IS_STRETCHED, INSTANCE_MAY_VANISH,
+    INSTANCE_NEVER_VANISHES, InstanceRecord, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES,
+    RUN_LEVEL_SHIFT, RUN_STARTS_INSTANCE, RunRecord, VertexRecord,
 };
+use crate::vanishing::placed_size;
 
 /// Number of values in a vector of four.
 const VECTOR_LANES: usize = 4;
@@ -30,7 +32,8 @@ pub struct MeshHandle(usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureHandle(pub(crate) u32);
 
-/// How one placed mesh takes over the choice of its level of detail.
+/// How one placed mesh takes over the choice of its level of detail and
+/// whether it is left out when it looks small.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LevelSettings {
     /// How much farther than the engine would choose it keeps each level:
@@ -38,6 +41,11 @@ pub struct LevelSettings {
     pub detail: f32,
     /// How many levels it uses, the full mesh included; all when none.
     pub lod_count: Option<u32>,
+    /// Whether it cross-fades between two levels; when not, it changes
+    /// level at once.
+    pub fade: bool,
+    /// Whether it may be left out when it looks small and far.
+    pub disappears: Disappearance,
 }
 
 impl Default for LevelSettings {
@@ -45,8 +53,21 @@ impl Default for LevelSettings {
         Self {
             detail: DEFAULT_DETAIL,
             lod_count: None,
+            fade: true,
+            disappears: Disappearance::Auto,
         }
     }
+}
+
+/// What a batch of instances draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchKind {
+    /// The scene, which stays where it is: each instance follows its own
+    /// settings.
+    Scene,
+    /// What moves, placed anew each frame: the characters, never left out
+    /// and never fading, since they have a single level.
+    Moving,
 }
 
 /// One mesh placed in the world.
@@ -95,6 +116,8 @@ struct MeshEntry {
     errors: Vec<f32>,
     /// A ball around its whole model.
     level_bounds: Sphere,
+    /// The size of the box around its whole model, along its own axes.
+    model_size: Vec3,
 }
 
 /// The geometry of every mesh, in the tables the shaders read.
@@ -152,6 +175,7 @@ impl Geometry {
             levels: Vec::with_capacity(levels.len()),
             errors: mesh.errors().to_vec(),
             level_bounds: mesh.bounds(),
+            model_size: mesh.size(),
         };
         for level in levels {
             entry.levels.push(LevelEntry {
@@ -279,11 +303,12 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    /// Lists what draws `instances`. `holds_texture` says whether the
-    /// renderer holds a texture at a place.
+    /// Lists what draws `instances`, of a batch of `kind`. `holds_texture`
+    /// says whether the renderer holds a texture at a place.
     pub(crate) fn new(
         geometry: &Geometry,
         instances: &[Instance],
+        kind: BatchKind,
         holds_texture: impl Fn(u32) -> bool,
     ) -> Result<Self, RenderError> {
         let mut batch = Self::default();
@@ -316,6 +341,21 @@ impl Batch {
                 *slot = error;
             }
             let (low, high) = errors.split_at(VECTOR_LANES);
+            let disappears = match kind {
+                BatchKind::Scene => instance.levels.disappears,
+                BatchKind::Moving => Disappearance::Never,
+            };
+            let mut flags = match disappears {
+                Disappearance::Auto => 0,
+                Disappearance::Never => INSTANCE_NEVER_VANISHES,
+                Disappearance::Allowed => INSTANCE_MAY_VANISH,
+            };
+            if placement.is_stretched() {
+                flags |= INSTANCE_IS_STRETCHED;
+            }
+            if instance.levels.fade && kind == BatchKind::Scene {
+                flags |= INSTANCE_FADES;
+            }
             batch.instances.push(InstanceRecord {
                 world_x_axis: x_axis,
                 world_y_axis: y_axis,
@@ -329,12 +369,9 @@ impl Batch {
                     .extend(mesh.level_bounds.radius)
                     .to_array(),
                 level_errors: [low, high].map(|lanes| Vec4::from_slice(lanes).to_array()),
+                model_size: [placed_size(mesh.model_size, &placement), 0.0, 0.0, 0.0],
                 texture,
-                flags: if placement.is_stretched() {
-                    INSTANCE_IS_STRETCHED
-                } else {
-                    0
-                },
+                flags,
                 level_count: table_place(level_count)?,
                 mesh_level_count: table_place(mesh_level_count)?,
             });
@@ -385,7 +422,7 @@ mod tests {
 
     /// A mesh without lighter levels.
     fn whole(mesh: &ClusteredMesh) -> DetailedMesh {
-        DetailedMesh::from_parts(vec![mesh.clone()], vec![0.0], mesh.bounds()).unwrap()
+        DetailedMesh::from_parts(vec![mesh.clone()], vec![0.0], mesh.bounds(), Vec3::ONE).unwrap()
     }
 
     fn instance(mesh: MeshHandle, world_from_local: Mat4) -> Instance {
@@ -453,7 +490,7 @@ mod tests {
             instance(cube_handle, Mat4::from_translation(Vec3::X)),
             instance(skip_handle, Mat4::from_scale(Vec3::new(1.0, 1.0, 2.0))),
         ];
-        let batch = Batch::new(&geometry, &instances, |place| place < 1).unwrap();
+        let batch = Batch::new(&geometry, &instances, BatchKind::Scene, |place| place < 1).unwrap();
 
         let skip_clusters = u32::try_from(skip.clusters().len()).unwrap();
         assert!(skip_clusters > CLUSTERS_PER_RUN);
@@ -490,7 +527,14 @@ mod tests {
             }
         );
         let flags: Vec<u32> = batch.instances.iter().map(|record| record.flags).collect();
-        assert_eq!(flags, [0, 0, INSTANCE_IS_STRETCHED]);
+        assert_eq!(
+            flags,
+            [
+                INSTANCE_FADES,
+                INSTANCE_FADES,
+                INSTANCE_FADES | INSTANCE_IS_STRETCHED
+            ]
+        );
         let placed = |place: usize| Vec4::from_array(batch.instances[place].translation_scale);
         assert!(placed(1).abs_diff_eq(Vec4::new(1.0, 0.0, 0.0, 1.0), 1e-6));
         assert!((placed(2).w - 2.0).abs() < 1e-6);
@@ -521,7 +565,9 @@ mod tests {
         // The handles of the meshes that stay still draw them.
         let runs = |geometry: &Geometry, meshes: [MeshHandle; 2]| {
             let instances = meshes.map(|mesh| instance(mesh, Mat4::IDENTITY));
-            Batch::new(geometry, &instances, |_| true).unwrap().runs
+            Batch::new(geometry, &instances, BatchKind::Scene, |_| true)
+                .unwrap()
+                .runs
         };
         assert_eq!(
             runs(&geometry, [first, last]),
@@ -529,7 +575,12 @@ mod tests {
         );
         // The handle of the removed mesh draws nothing any more.
         assert!(matches!(
-            Batch::new(&geometry, &[instance(removed, Mat4::IDENTITY)], |_| true),
+            Batch::new(
+                &geometry,
+                &[instance(removed, Mat4::IDENTITY)],
+                BatchKind::Scene,
+                |_| true
+            ),
             Err(RenderError::UnknownHandle)
         ));
         assert!(matches!(
@@ -558,7 +609,8 @@ mod tests {
             .unwrap();
         let unknown_mesh = instance(MeshHandle(5), Mat4::IDENTITY);
         assert!(matches!(
-            Batch::new(&geometry, &[unknown_mesh], |place| place < 1),
+            Batch::new(&geometry, &[unknown_mesh], BatchKind::Scene, |place| place
+                < 1),
             Err(RenderError::UnknownHandle)
         ));
         let unknown_texture = Instance {
@@ -566,12 +618,25 @@ mod tests {
             ..instance(barrel, Mat4::IDENTITY)
         };
         assert!(matches!(
-            Batch::new(&geometry, &[unknown_texture], |place| place < 3),
+            Batch::new(
+                &geometry,
+                &[unknown_texture],
+                BatchKind::Scene,
+                |place| place < 3
+            ),
             Err(RenderError::UnknownHandle)
         ));
-        assert!(Batch::new(&geometry, &[unknown_texture], |place| place < 4).is_ok());
         assert!(
-            Batch::new(&geometry, &[], |place| place < 1)
+            Batch::new(
+                &geometry,
+                &[unknown_texture],
+                BatchKind::Scene,
+                |place| place < 4
+            )
+            .is_ok()
+        );
+        assert!(
+            Batch::new(&geometry, &[], BatchKind::Scene, |place| place < 1)
                 .unwrap()
                 .runs
                 .is_empty()
@@ -598,9 +663,12 @@ mod tests {
             levels,
             ..instance(handle, Mat4::from_scale(Vec3::splat(scale)))
         };
-        let batch = Batch::new(&geometry, &[placed(LevelSettings::default(), 2.0)], |_| {
-            true
-        })
+        let batch = Batch::new(
+            &geometry,
+            &[placed(LevelSettings::default(), 2.0)],
+            BatchKind::Scene,
+            |_| true,
+        )
         .unwrap();
         let level_of = |run: &RunRecord| run.flags >> RUN_LEVEL_SHIFT;
         for (level, mesh) in detailed.levels().iter().enumerate() {
@@ -640,9 +708,11 @@ mod tests {
                 LevelSettings {
                     detail: 4.0,
                     lod_count: Some(2),
+                    ..LevelSettings::default()
                 },
                 2.0,
             )],
+            BatchKind::Scene,
             |_| true,
         )
         .unwrap();
@@ -650,5 +720,48 @@ mod tests {
         assert_eq!((record.level_count, record.mesh_level_count), (2, 2));
         assert!((record.level_errors[0][1] - 8.0 * detailed.errors()[1]).abs() < 1e-6);
         assert!(capped.runs.iter().all(|run| level_of(run) < 2));
+    }
+    #[test]
+    fn an_instance_says_whether_it_fades_and_whether_it_may_vanish() {
+        let mut geometry = Geometry::default();
+        let mesh = geometry
+            .add(&whole(&clustered(ObjectModel::Barrel)))
+            .unwrap();
+        let with = |fade, disappears| Instance {
+            levels: LevelSettings {
+                fade,
+                disappears,
+                ..LevelSettings::default()
+            },
+            ..instance(mesh, Mat4::from_scale(Vec3::new(0.5, 0.25, 0.25)))
+        };
+        let instances = [
+            with(true, Disappearance::Auto),
+            with(false, Disappearance::Never),
+            with(true, Disappearance::Allowed),
+        ];
+        let mask = INSTANCE_FADES | INSTANCE_NEVER_VANISHES | INSTANCE_MAY_VANISH;
+        let flags = |kind| {
+            Batch::new(&geometry, &instances, kind, |_| true)
+                .unwrap()
+                .instances
+                .iter()
+                .map(|record| record.flags & mask)
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(
+            flags(BatchKind::Scene),
+            [
+                INSTANCE_FADES,
+                INSTANCE_NEVER_VANISHES,
+                INSTANCE_FADES | INSTANCE_MAY_VANISH
+            ]
+        );
+        // What moves is never left out, whatever it says.
+        assert_eq!(flags(BatchKind::Moving), [INSTANCE_NEVER_VANISHES; 3]);
+        // The size of the model follows the scale along each of its axes:
+        // the mesh of the tests measures one metre each way.
+        let batch = Batch::new(&geometry, &instances, BatchKind::Scene, |_| true).unwrap();
+        assert!((batch.instances[0].model_size[0] - 0.5).abs() < 1e-6);
     }
 }

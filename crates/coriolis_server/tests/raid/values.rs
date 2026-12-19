@@ -1,13 +1,13 @@
-//! Movement and shooting values: the server reads them and hands them to
-//! its clients.
+//! Movement, shooting and visibility values: the server reads them and
+//! hands them to its clients.
 
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::data::parse_record;
-use coriolis_server::{BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING};
-use coriolis_sim::{MovementTuning, ShootingTuning};
+use coriolis_server::{BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_VISIBILITY};
+use coriolis_sim::{MovementTuning, ShootingTuning, VisibilityTuning};
 
 use crate::common::{NORTH, Player, Raid, facing, walking};
 
@@ -25,6 +25,10 @@ fn shipped() -> MovementTuning {
 
 fn shipped_shooting() -> ShootingTuning {
     parse_record(BUILT_IN_SHOOTING).unwrap()
+}
+
+fn shipped_visibility() -> VisibilityTuning {
+    parse_record(BUILT_IN_VISIBILITY).unwrap()
 }
 
 /// Steps the raid in real time until `done` holds; panics when it takes
@@ -156,4 +160,36 @@ fn a_bad_shooting_file_keeps_the_previous_values_everywhere() {
         (raid.server.shooting().gravity - 12.0).abs() < 1e-6
             && matches!(&player.shooting, Some((2, _)))
     });
+}
+
+#[test]
+fn saving_the_visibility_file_changes_what_every_client_leaves_out() {
+    let mut raid = Raid::new("visibility_changed");
+    let mut player = raid.join();
+    assert_eq!(player.visibility, Some((1, shipped_visibility())));
+    let stricter = BUILT_IN_VISIBILITY.replace("smallest_angle: 0.12", "smallest_angle: 0.3");
+    assert_ne!(stricter, BUILT_IN_VISIBILITY);
+    fs::write(&raid.visibility_path, stricter).unwrap();
+    step_until(
+        &mut raid,
+        &mut player,
+        |_, player| matches!(&player.visibility, Some((2, values)) if (values.smallest_angle - 0.3).abs() < 1e-6),
+    );
+    assert!((raid.server.visibility().smallest_angle - 0.3).abs() < 1e-6);
+
+    // A file that cannot be read keeps the values everywhere.
+    fs::write(
+        &raid.visibility_path,
+        "(smallest_angle: 90.0, cover_size: 0.5)",
+    )
+    .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        thread::sleep(POLL_INTERVAL);
+        raid.step(&mut [(&mut player, facing(NORTH))]);
+    }
+    assert!(raid.server.visibility_status().last_error.is_some());
+    assert!(matches!(&player.visibility, Some((2, _))));
+    // The other values were not sent again for that.
+    assert_eq!(player.tuning_messages, 1);
 }

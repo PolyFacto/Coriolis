@@ -11,8 +11,8 @@ use coriolis_net::{LinkConditions, MemoryNetwork, PeerAddress, PlayerId};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_samples::{SampleScene, TargetTrack, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BUILT_IN_TEST_GROUND, Scene,
-    Server, ServerConfig, ServerSettings, TestGroundRules,
+    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BUILT_IN_TEST_GROUND,
+    BUILT_IN_VISIBILITY, Scene, Server, ServerConfig, ServerSettings, TestGroundRules,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::{CharacterState, MovementIntent};
@@ -261,6 +261,10 @@ impl World {
                 surfaces: WatchedRecord::open(
                     data_file("surface_types", BUILT_IN_SURFACE_TYPES),
                     parse_record(BUILT_IN_SURFACE_TYPES).unwrap(),
+                ),
+                visibility: WatchedRecord::open(
+                    data_file("visibility", BUILT_IN_VISIBILITY),
+                    parse_record(BUILT_IN_VISIBILITY).unwrap(),
                 ),
                 raid_seed: RAID_SEED,
                 scene: Scene::new(
@@ -936,8 +940,8 @@ mod connecting {
     use std::sync::Arc;
 
     use coriolis_core::content::{
-        CollisionMesh, CollisionSettings, ContentPath, MaterialFiles, MaterialRun, ModelCollision,
-        PlacedCollision, scenery_fingerprint,
+        CollisionMesh, CollisionSettings, ContentPath, Disappearance, MaterialFiles, MaterialRun,
+        ModelCollision, PlacedCollision, scenery_fingerprint,
     };
     use coriolis_core::fingerprint::Fingerprint;
     use coriolis_core::math::Mat4;
@@ -1022,6 +1026,7 @@ mod connecting {
             world_from_local: Mat4::from_translation(Vec3::new(OPEN_GROUND_X, 30.0, 0.0)),
             collision: Arc::new(pyramid),
             identity: Fingerprint::of(b"pyramid"),
+            disappears: Disappearance::Auto,
         }];
         world
             .server

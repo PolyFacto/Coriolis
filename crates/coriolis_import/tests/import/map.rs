@@ -2,6 +2,9 @@
 
 use std::fs;
 
+use coriolis_core::content::{
+    Disappearance, MaterialFiles, load_map_collisions, scenery_fingerprint,
+};
 use coriolis_core::math::Vec3;
 use coriolis_import::{MapReader, MapUpdate};
 
@@ -301,4 +304,53 @@ fn a_placed_copy_takes_the_level_settings_of_its_model_unless_it_has_its_own() {
     let update = reader.read();
     assert_eq!(settings(&update), [(2.0, Some(4)), (3.0, Some(1))]);
     assert!(!update.problems.is_empty());
+}
+
+#[test]
+fn a_placed_copy_takes_the_fade_and_the_disappearance_of_its_model_unless_it_has_its_own() {
+    let project = Project::new("map_fade_and_disappearance");
+    project.write("crate.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/a.ron",
+        r#"(model: "crate", position: (1, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/b.ron",
+        r#"(model: "crate", position: (2, 0, 0), fade: Some(true), disappears: Some(Never))"#
+            .as_bytes(),
+    );
+    let mut reader = reader(&project);
+    let settings = |update: &MapUpdate| -> Vec<(bool, Disappearance, Disappearance)> {
+        update
+            .placed
+            .iter()
+            .zip(&update.collisions)
+            .map(|(placed, collision)| (placed.fade, placed.disappears, collision.disappears))
+            .collect()
+    };
+    let auto = Disappearance::Auto;
+    let never = Disappearance::Never;
+    let allowed = Disappearance::Allowed;
+    let first = reader.read();
+    assert_eq!(settings(&first), [(true, auto, auto), (true, never, never)]);
+
+    project.write("crate.ron", b"(fade: false, disappears: Allowed)");
+    let update = reader.read();
+    assert_eq!(
+        settings(&update),
+        [(false, allowed, allowed), (true, never, never)]
+    );
+    // Nothing was imported again for it, but what may be left out of the
+    // picture is part of what every program must agree on.
+    assert!(update.models.is_empty());
+    let no_materials = MaterialFiles::default();
+    assert_ne!(
+        scenery_fingerprint(&first.collisions, &no_materials),
+        scenery_fingerprint(&update.collisions, &no_materials)
+    );
+
+    // A server reads the same from the cache and the content.
+    let server = load_map_collisions(&project.folders(), "yard").unwrap();
+    let read: Vec<Disappearance> = server.iter().map(|placed| placed.disappears).collect();
+    assert_eq!(read, [allowed, never]);
 }

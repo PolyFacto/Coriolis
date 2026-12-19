@@ -125,6 +125,7 @@ fn placed(collision: ModelCollision, world_from_local: Mat4) -> PlacedCollision 
         world_from_local,
         collision: Arc::new(collision),
         identity: coriolis_core::fingerprint::Fingerprint::of(b"placed"),
+        disappears: coriolis_core::content::Disappearance::Auto,
     }
 }
 
@@ -437,6 +438,8 @@ fn a_placed_model_is_turned_and_scaled_for_both_collisions() {
         scale: (2.0, 1.0, 1.0),
         detail: None,
         lod_count: None,
+        fade: None,
+        disappears: None,
     };
     let world = floor_with(&[placed(collision, object.world_from_local())]);
     let heights = |along: Vec3| {
@@ -467,8 +470,9 @@ fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     let folders = sample_folders(project);
     let update = MapReader::new(folders.clone(), "test_ground").read();
     assert!(update.problems.is_empty(), "{:?}", update.problems);
-    // The three sample models and the seven ice axes of the LOD alley.
-    assert_eq!(update.collisions.len(), 10);
+    // The three sample models, the seven ice axes of the LOD alley and its
+    // copy at a tenth of the size.
+    assert_eq!(update.collisions.len(), 11);
     let files = MaterialFiles::of_placed(&folders.content, &update.collisions);
     (update.collisions, files)
 }

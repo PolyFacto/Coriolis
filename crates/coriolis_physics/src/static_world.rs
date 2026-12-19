@@ -834,7 +834,7 @@ impl CollisionWorld for StaticCollisionWorld {
 #[cfg(test)]
 mod tests {
     use coriolis_core::content::{
-        ChannelResponse, CollisionSettings, ContentPath, MaterialRun, ModelCollision,
+        ChannelResponse, CollisionSettings, ContentPath, Disappearance, MaterialRun, ModelCollision,
     };
     use coriolis_core::fingerprint::Fingerprint;
     use coriolis_core::math::Aabb;
@@ -948,6 +948,7 @@ mod tests {
             world_from_local,
             collision: Arc::new(collision),
             identity: Fingerprint::of(b"model"),
+            disappears: Disappearance::Auto,
         }
     }
 

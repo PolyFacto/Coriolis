@@ -135,5 +135,11 @@
         // models detailed farther; 1 is not seen. A model's own "detail"
         // setting multiplies the distance on top of this.
         level_error_pixels: 1.0,
+        // How long an object cross-fades between two levels of detail, in
+        // seconds: the old level disappears pixel by pixel while the new one
+        // appears in the holes. Until the temporal anti-aliasing to come, the
+        // fade shows as a grain on the object. 0 changes level at once; a
+        // model or a placed object can also say "fade: false".
+        fade_time: 0.25,
     ),
 )

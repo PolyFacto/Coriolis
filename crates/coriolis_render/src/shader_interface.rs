@@ -41,8 +41,17 @@ shader_interface! {
         MAX_DETAIL_LEVELS = 8;
         /// What the level of detail an instance showed is when it is not
         /// known yet: in a new scene, every level is judged on the
-        /// threshold alone.
+        /// threshold alone. Also what the level an instance fades from is
+        /// when it is not fading.
         LEVEL_UNKNOWN = 255;
+        /// Number of bits the level an instance fades from is shifted by
+        /// in the word that keeps its levels.
+        LEVEL_LEAVING_SHIFT = 8;
+        /// The bits of one level in that word.
+        LEVEL_MASK = 255;
+        /// Number of words of what an instance showed: its levels, then
+        /// when its fade started, in seconds, as the bits of a float.
+        LEVEL_STATE_WORDS = 2;
         /// Number of bits the level of detail of a run is shifted by in its
         /// flags.
         RUN_LEVEL_SHIFT = 8;
@@ -50,6 +59,14 @@ shader_interface! {
         /// Flag of an instance stretched more along one of its axes than
         /// along another: its clusters are not judged on the way they face.
         INSTANCE_IS_STRETCHED = 1;
+        /// Flag of an instance that cross-fades between two levels of
+        /// detail; without it, it changes level at once.
+        INSTANCE_FADES = 2;
+        /// Flag of an instance never left out for looking small.
+        INSTANCE_NEVER_VANISHES = 4;
+        /// Flag of an instance that may be left out for looking small even
+        /// when it is large enough to hide a character.
+        INSTANCE_MAY_VANISH = 8;
         /// Flag of the first run of a level of detail of an instance.
         RUN_STARTS_INSTANCE = 1;
 
@@ -59,6 +76,10 @@ shader_interface! {
         /// Flag of a draw call whose batch remembers, run by run, which
         /// clusters were visible in the previous frame.
         DRAW_REMEMBERS = 2;
+
+        /// Number of pixels along each side of the square of the pattern
+        /// of a fade.
+        DITHER_SIDE = 4;
 
         /// Counter of the instances left after culling.
         COUNTER_OBJECTS_LEFT = 0;
@@ -75,8 +96,13 @@ shader_interface! {
         /// First of the counters of the instances left after culling, one
         /// per level of detail they are drawn at.
         COUNTER_OBJECTS_AT_LEVEL = 6;
+        /// Counter of the instances left after culling that fade between
+        /// two levels of detail.
+        COUNTER_OBJECTS_FADING = 14;
+        /// Counter of the instances in view left out for looking small.
+        COUNTER_OBJECTS_VANISHED = 15;
         /// Number of counters.
-        COUNTER_COUNT = 14;
+        COUNTER_COUNT = 16;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -112,8 +138,9 @@ shader_interface! {
         /// per cluster of the run, set when the cluster was visible.
         VISIBILITY_BINDING = 2;
         /// Binding of the level of detail each instance of the batch
-        /// showed: two words per instance, one read by a frame and the
-        /// other written for the next, in turn.
+        /// showed and the fade it was in: two states per instance, of
+        /// `LEVEL_STATE_WORDS` each, one read by a frame and the other
+        /// written for the next, in turn.
         LEVELS_BINDING = 3;
 
         /// Binding of the level a level of the pyramid is built from.
@@ -157,9 +184,16 @@ shader_interface! {
         /// compared with the distance it is seen from, for the viewpoint
         /// culling judges from: a level fits when the product is no larger.
         /// Then what that product is multiplied by for a level lighter than
-        /// the one the instance showed, which must fit by a margin. The
-        /// last two are unused.
+        /// the one the instance showed, which must fit by a margin. Then
+        /// the time a fade between two levels lasts, in seconds, zero to
+        /// change at once. Then the time of the frame, in seconds, from
+        /// the creation of the renderer.
         level_choice: float4,
+        /// What leaves out an instance that looks small: the tangent of the
+        /// smallest angle it may look, zero to leave nothing out, then the
+        /// size in metres from which it may hide a character and is kept.
+        /// The last two are unused.
+        vanishing: float4,
         /// One of the view modes.
         view_mode: uint,
         /// Whether the shaders add to the counters; zero when they do not.
@@ -234,6 +268,9 @@ shader_interface! {
         /// between its surface and the full model, in metres, scaled as the
         /// instance is and multiplied by its `detail`.
         level_errors: [float4; 2],
+        /// The largest dimension of the whole model the mesh is a part of,
+        /// in metres, scaled as the instance is. The last three are unused.
+        model_size: float4,
         /// Place of its texture among the textures.
         texture: uint,
         /// Flags of the instance.

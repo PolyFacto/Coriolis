@@ -20,6 +20,7 @@ pub mod projectile;
 pub mod rewind;
 mod shooting_tuning;
 pub mod surface;
+mod visibility;
 pub mod weapon;
 mod zeroing;
 
@@ -31,3 +32,4 @@ pub use shooting_tuning::{
     FireMode, HitZoneShape, HitZonesTuning, Munition, MuzzleOffset, Shooting, ShootingTuning,
     WeaponTuning, ZeroingTuning,
 };
+pub use visibility::VisibilityTuning;

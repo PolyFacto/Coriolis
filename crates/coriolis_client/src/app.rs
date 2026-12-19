@@ -1,24 +1,24 @@
 //! The client's window, its event handling and its frame loop.
 
-use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fmt, io};
 
-use coriolis_core::data::DataError;
+use coriolis_core::data::{DataError, ReloadStatus};
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
 use coriolis_geometry::GeometryError;
 use coriolis_net::{LinkStats, RandomnessError};
 use coriolis_physics::PhysicsError;
 use coriolis_render::{
-    Camera, DebugOverlay, DebugView, Frame, FrameFigures, Instance, Line, Pacing, RenderError,
-    Renderer, SurfaceSize,
+    Camera, DebugOverlay, DebugView, DetailSettings, Frame, FrameFigures, Instance, Line, Pacing,
+    RenderError, Renderer, SurfaceSize,
 };
 use coriolis_server::{
     BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE, TargetMotion,
-    TestGroundNotice, TestGroundStatus,
+    TestGroundNotice, TestGroundStatus, VISIBILITY_FILE,
 };
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::collision::Capsule;
@@ -784,6 +784,7 @@ impl Session {
         let size = self.window.inner_size();
         let (tuning, shooting) = (self.stage.game.tuning(), self.stage.game.shooting());
         let surfaces = self.stage.game.surfaces();
+        let visibility = self.stage.game.visibility();
         PanelInfo {
             steps_per_second: self.stage.game.steps_per_second().get(),
             camera_position,
@@ -821,32 +822,34 @@ impl Session {
                     tally: self.stage.game.shots().tally(),
                 },
             ),
-            movement: tuning.map(|tuning| ServerValues {
-                values: &tuning.values,
-                revision: tuning.revision,
-                file: data_status.map(|status| DataFile {
-                    title: "Movement values",
-                    path: MOVEMENT_FILE,
-                    status: &status.movement,
-                }),
+            movement: tuning.map(|tuning| {
+                server_values(
+                    &tuning.values,
+                    tuning.revision,
+                    data_status,
+                    &MOVEMENT_VALUES,
+                )
             }),
-            shooting_values: shooting.map(|shooting| ServerValues {
-                values: shooting.values.tuning(),
-                revision: shooting.revision,
-                file: data_status.map(|status| DataFile {
-                    title: "Shooting values",
-                    path: SHOOTING_FILE,
-                    status: &status.shooting,
-                }),
+            shooting_values: shooting.map(|shooting| {
+                let values = shooting.values.tuning();
+                server_values(values, shooting.revision, data_status, &SHOOTING_VALUES)
             }),
-            surface_values: surfaces.map(|surfaces| ServerValues {
-                values: &surfaces.values,
-                revision: surfaces.revision,
-                file: data_status.map(|status| DataFile {
-                    title: "Surface types",
-                    path: SURFACE_TYPES_FILE,
-                    status: &status.surfaces,
-                }),
+            surface_values: surfaces.map(|surfaces| {
+                server_values(
+                    &surfaces.values,
+                    surfaces.revision,
+                    data_status,
+                    &SURFACE_VALUES,
+                )
+            }),
+            visibility_values: visibility.map(|visibility| {
+                let revision = visibility.revision;
+                server_values(
+                    &visibility.values,
+                    revision,
+                    data_status,
+                    &VISIBILITY_VALUES,
+                )
             }),
             content: self.stage.content.as_ref().map(SceneContent::status),
             surface: SurfaceInfo {
@@ -889,7 +892,7 @@ impl Session {
                 view.view,
                 &[],
                 None,
-                self.stage.settings.value().rendering.level_error_pixels,
+                self.stage.detail(),
             )
         })?;
         let memory = self.stage.renderer.memory_in_use()?;
@@ -1024,7 +1027,7 @@ impl Session {
                 view,
                 &lines,
                 Some(overlay),
-                self.stage.settings.value().rendering.level_error_pixels,
+                self.stage.detail(),
             )
         })?;
         self.note_figures(frame, panel_is_open)?;
@@ -1066,17 +1069,72 @@ impl Session {
     }
 }
 
+/// A file of tuning values the server reads, as the panel names it: its
+/// title, its path and where the internal server says how reading it went.
+struct ValuesFile {
+    title: &'static str,
+    path: &'static str,
+    status: fn(&DataStatus) -> &ReloadStatus,
+}
+
+/// The movement values.
+const MOVEMENT_VALUES: ValuesFile = ValuesFile {
+    title: "Movement values",
+    path: MOVEMENT_FILE,
+    status: |status| &status.movement,
+};
+
+/// The shooting values.
+const SHOOTING_VALUES: ValuesFile = ValuesFile {
+    title: "Shooting values",
+    path: SHOOTING_FILE,
+    status: |status| &status.shooting,
+};
+
+/// The list of surface types.
+const SURFACE_VALUES: ValuesFile = ValuesFile {
+    title: "Surface types",
+    path: SURFACE_TYPES_FILE,
+    status: |status| &status.surfaces,
+};
+
+/// What may be left out of the picture when it looks small.
+const VISIBILITY_VALUES: ValuesFile = ValuesFile {
+    title: "Visibility values",
+    path: VISIBILITY_FILE,
+    status: |status| &status.visibility,
+};
+
+/// What the panel says of a set of values the server sent, read from
+/// `file`; where the file is only when the server is the internal one,
+/// which gives `data_status`.
+fn server_values<'a>(
+    values: &'a dyn fmt::Debug,
+    revision: u32,
+    data_status: Option<&'a DataStatus>,
+    file: &ValuesFile,
+) -> ServerValues<'a> {
+    ServerValues {
+        values,
+        revision,
+        file: data_status.map(|status| DataFile {
+            title: file.title,
+            path: file.path,
+            status: (file.status)(status),
+        }),
+    }
+}
+
 /// A frame that shows the scene and `moving` from `position` along `view`,
-/// as they are and without counting what is culled, each object at the
-/// level of detail that differs from its full model by no more than
-/// `level_threshold` pixels.
+/// as they are and without counting what is culled, as detailed as
+/// `detail` says.
 pub(crate) fn frame_of<'a>(
     moving: &'a [Instance],
     position: Vec3,
     view: ViewAngles,
     lines: &'a [Line],
     overlay: Option<DebugOverlay>,
-    level_threshold: f32,
+    detail: DetailSettings,
 ) -> Frame<'a> {
     Frame {
         camera: Camera {
@@ -1089,7 +1147,7 @@ pub(crate) fn frame_of<'a>(
         lines,
         overlay,
         view: DebugView::Normal,
-        level_threshold,
+        detail,
         counts_culling: false,
         freezes_culling: false,
     }

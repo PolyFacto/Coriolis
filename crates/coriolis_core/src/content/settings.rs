@@ -1,6 +1,9 @@
 //! The settings of a model: the optional file beside its source, of the
 //! same name, which takes over what the engine decides by itself.
 
+use std::fs;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::bytes::ByteWriter;
@@ -43,6 +46,38 @@ fn keeps_seams() -> bool {
     true
 }
 
+fn fades() -> bool {
+    true
+}
+
+/// Whether a model may stop being drawn when it looks small and far: the
+/// rule is the server's and the same for every player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum Disappearance {
+    /// By the engine's rule: it goes when it looks smaller than the
+    /// server's angle, unless it is large enough to hide a character.
+    #[default]
+    Auto,
+    /// Never, however small it looks.
+    Never,
+    /// Even when it is large enough to hide a character: for what the
+    /// artist knows hides nobody, such as a cable, a thin pole or a
+    /// grating.
+    Allowed,
+}
+
+impl Disappearance {
+    /// A number that stands for it in a fingerprint.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Never => 1,
+            Self::Allowed => 2,
+        }
+    }
+}
+
 /// The settings of a model: the content of the optional file beside its
 /// source, of the same name. A model without that file has the defaults.
 ///
@@ -73,6 +108,13 @@ pub struct ModelSettings {
     /// lets a model with many islands of texture reduce further.
     #[serde(default = "keeps_seams")]
     pub keep_seams: bool,
+    /// Whether the model cross-fades between two levels of detail; when
+    /// not, it changes level at once. Unreal's Dithered LOD Transition.
+    #[serde(default = "fades")]
+    pub fade: bool,
+    /// Whether the model may stop being drawn when it looks small and far.
+    #[serde(default)]
+    pub disappears: Disappearance,
 }
 
 impl Default for ModelSettings {
@@ -83,6 +125,8 @@ impl Default for ModelSettings {
             lod_count: None,
             reduction: DEFAULT_REDUCTION,
             keep_seams: true,
+            fade: true,
+            disappears: Disappearance::Auto,
         }
     }
 }
@@ -92,6 +136,20 @@ impl ModelSettings {
     #[must_use]
     pub fn file_of(model: &ContentPath) -> ContentPath {
         model.with_extension(MODEL_SETTINGS_EXTENSION)
+    }
+
+    /// Reads the settings of `model` in the content folder `content`: the
+    /// defaults when it has no settings file, none when its file cannot be
+    /// read or holds settings that cannot be used. Importing the model
+    /// reports what is wrong with such a file.
+    #[must_use]
+    pub fn read(content: &Path, model: &ContentPath) -> Option<Self> {
+        match Self::file_of(model).locate(content) {
+            Ok(path) => fs::read_to_string(path)
+                .ok()
+                .and_then(|text| parse_record::<Self>(&text).ok()),
+            Err(_) => Some(Self::default()),
+        }
     }
 
     /// What tells apart two versions of a settings file whose difference
@@ -197,6 +255,14 @@ mod tests {
         assert_eq!(empty.lod_count, None);
         assert!((empty.reduction - DEFAULT_REDUCTION).abs() < f32::EPSILON);
         assert!(empty.keep_seams);
+        assert!(empty.fade);
+        assert_eq!(empty.disappears, Disappearance::Auto);
+        let taken_over: ModelSettings = parse_record("(fade: false, disappears: Never)").unwrap();
+        assert!(!taken_over.fade);
+        assert_eq!(taken_over.disappears, Disappearance::Never);
+        let allowed: ModelSettings = parse_record("(disappears: Allowed)").unwrap();
+        assert_eq!(allowed.disappears, Disappearance::Allowed);
+        assert!(parse_record::<ModelSettings>("(disappears: Sometimes)").is_err());
         let set: ModelSettings =
             parse_record("(detail: 2.0, lod_count: Some(3), reduction: 0.7, keep_seams: false)")
                 .unwrap();
@@ -224,6 +290,8 @@ mod tests {
         let same = [
             "(detail: 2.0)",
             "(lod_count: Some(1))",
+            "(fade: false)",
+            "(disappears: Allowed)",
             "(\n    // A comment changes nothing.\n)",
             "(reduction: 0.5, keep_seams: true)",
         ];

@@ -17,12 +17,12 @@ use coriolis_net::{
 use coriolis_samples::{SampleScene, TargetTrack};
 use coriolis_server::{
     BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
-    BUILT_IN_TEST_GROUND, NoRules, Rules, Scene, Server, ServerConfig, ServerSettings,
-    TestGroundRules, sample_scene,
+    BUILT_IN_TEST_GROUND, BUILT_IN_VISIBILITY, NoRules, Rules, Scene, Server, ServerConfig,
+    ServerSettings, TestGroundRules, sample_scene,
 };
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::surface::SurfaceTypes;
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning, ShootingTuning};
+use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning, ShootingTuning, VisibilityTuning};
 
 /// Duration of one simulation step.
 pub(crate) const STEP: Duration = Duration::from_nanos(1_000_000_000 / 60);
@@ -129,6 +129,7 @@ pub(crate) struct DataPaths {
     pub(crate) movement: PathBuf,
     pub(crate) shooting: PathBuf,
     pub(crate) surfaces: PathBuf,
+    pub(crate) visibility: PathBuf,
 }
 
 /// What a server of the tests is built from, with the paths of its data
@@ -144,6 +145,7 @@ pub(crate) fn server_config(
         movement: data_file(test, "movement", BUILT_IN_MOVEMENT),
         shooting: data_file(test, "shooting", shooting),
         surfaces: data_file(test, "surface_types", BUILT_IN_SURFACE_TYPES),
+        visibility: data_file(test, "visibility", BUILT_IN_VISIBILITY),
     };
     let config = ServerConfig {
         settings,
@@ -152,6 +154,10 @@ pub(crate) fn server_config(
         surfaces: WatchedRecord::open(
             &paths.surfaces,
             parse_record(BUILT_IN_SURFACE_TYPES).unwrap(),
+        ),
+        visibility: WatchedRecord::open(
+            &paths.visibility,
+            parse_record(BUILT_IN_VISIBILITY).unwrap(),
         ),
         scene,
         steps_per_second: DEFAULT_STEPS_PER_SECOND,
@@ -183,6 +189,9 @@ pub(crate) struct Player {
     pub(crate) shooting: Option<(u32, ShootingTuning)>,
     /// The latest list of surface types received, with its revision.
     pub(crate) surfaces: Option<(u32, SurfaceTypes)>,
+    /// The latest values of what may be left out of the picture, with
+    /// their revision.
+    pub(crate) visibility: Option<(u32, VisibilityTuning)>,
     /// Puts back together the values that arrive in several packets.
     assembly: TuningAssembly,
     /// Number of packets of surface types received.
@@ -217,6 +226,7 @@ impl Player {
                 revision(self.tuning.as_ref().map(|(revision, _)| *revision)),
                 revision(self.shooting.as_ref().map(|(revision, _)| *revision)),
                 revision(self.surfaces.as_ref().map(|(revision, _)| *revision)),
+                revision(self.visibility.as_ref().map(|(revision, _)| *revision)),
             ],
             return_requests: self.return_requests,
             events_received: self.inbox.received(),
@@ -275,7 +285,7 @@ impl Player {
                 match record {
                     TuningRecord::Movement => self.tuning_messages += 1,
                     TuningRecord::Surfaces => self.surface_packets += 1,
-                    TuningRecord::Shooting => {}
+                    TuningRecord::Shooting | TuningRecord::Visibility => {}
                 }
                 let Some(text) = self.assembly.take(part) else {
                     return;
@@ -289,6 +299,9 @@ impl Player {
                     }
                     TuningRecord::Surfaces => {
                         self.surfaces = Some((revision, parse_record(&text).unwrap()));
+                    }
+                    TuningRecord::Visibility => {
+                        self.visibility = Some((revision, parse_record(&text).unwrap()));
                     }
                 }
             }
@@ -331,6 +344,7 @@ pub(crate) struct Raid {
     pub(crate) movement_path: PathBuf,
     pub(crate) shooting_path: PathBuf,
     pub(crate) surfaces_path: PathBuf,
+    pub(crate) visibility_path: PathBuf,
 }
 
 impl Raid {
@@ -367,6 +381,7 @@ impl Raid {
             movement_path: paths.movement,
             shooting_path: paths.shooting,
             surfaces_path: paths.surfaces,
+            visibility_path: paths.visibility,
         }
     }
 
@@ -415,6 +430,7 @@ impl Raid {
             tuning: None,
             shooting: None,
             surfaces: None,
+            visibility: None,
             assembly: TuningAssembly::new(),
             surface_packets: 0,
             tuning_messages: 0,

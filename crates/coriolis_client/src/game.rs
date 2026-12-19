@@ -29,7 +29,7 @@ use coriolis_sim::hit_zones::HitZones;
 use coriolis_sim::surface::{SurfaceId, SurfaceTypes};
 use coriolis_sim::{
     DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, Shooting,
-    ShootingTuning,
+    ShootingTuning, VisibilityTuning,
 };
 
 use crate::input::turned_by_mouse;
@@ -73,6 +73,15 @@ pub(crate) struct ServerSurfaces {
     /// The surface types, with what each does to a round. A surface type
     /// the server names is its place in this list.
     pub(crate) values: SurfaceTypes,
+}
+
+/// What the server leaves out of the picture when it looks small and far.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ServerVisibility {
+    /// Number the server gave these values; it changes when they do.
+    pub(crate) revision: u32,
+    /// The values.
+    pub(crate) values: VisibilityTuning,
 }
 
 /// What rounds are flown with, once the server said all of it.
@@ -292,6 +301,7 @@ pub(crate) struct Game {
     tuning: Option<ServerTuning>,
     shooting: Option<ServerShooting>,
     surfaces: Option<ServerSurfaces>,
+    visibility: Option<ServerVisibility>,
     /// The sets of values that arrive in several packets, while they do.
     assembly: TuningAssembly,
     /// Revision of the latest values of each set that could not be read.
@@ -342,6 +352,7 @@ impl Game {
             tuning: None,
             shooting: None,
             surfaces: None,
+            visibility: None,
             assembly: TuningAssembly::new(),
             unreadable_tuning: [None; TuningRecord::ALL.len()],
             inbox: EventInbox::new(),
@@ -441,6 +452,12 @@ impl Game {
         self.surfaces.as_ref()
     }
 
+    /// What the server leaves out of the picture when it looks small and
+    /// far, once received.
+    pub(crate) fn visibility(&self) -> Option<&ServerVisibility> {
+        self.visibility.as_ref()
+    }
+
     /// The revision the client holds of a set of values; 0 before it
     /// holds any.
     fn held_revision(&self, record: TuningRecord) -> u32 {
@@ -448,6 +465,10 @@ impl Game {
             TuningRecord::Movement => self.tuning.as_ref().map(|tuning| tuning.revision),
             TuningRecord::Shooting => self.shooting.as_ref().map(|shooting| shooting.revision),
             TuningRecord::Surfaces => self.surfaces.as_ref().map(|surfaces| surfaces.revision),
+            TuningRecord::Visibility => self
+                .visibility
+                .as_ref()
+                .map(|visibility| visibility.revision),
         };
         revision.unwrap_or(0)
     }
@@ -820,6 +841,8 @@ impl Game {
             }),
             TuningRecord::Surfaces => parse_record(text)
                 .map(|values| self.surfaces = Some(ServerSurfaces { revision, values })),
+            TuningRecord::Visibility => parse_record(text)
+                .map(|values| self.visibility = Some(ServerVisibility { revision, values })),
         };
         if let Err(error) = outcome {
             // The server sends them again until they are acknowledged: one

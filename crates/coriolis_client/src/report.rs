@@ -109,6 +109,10 @@ pub(crate) struct CullingCounts {
     /// Instances left after culling, at each level of detail they were
     /// drawn at, the full one first.
     pub(crate) objects_at_level: [Count; DETAIL_LEVEL_COUNT],
+    /// Instances left after culling that faded between two levels.
+    pub(crate) objects_fading: Count,
+    /// Instances in view left out because they looked too small.
+    pub(crate) objects_vanished: Count,
 }
 
 impl CullingCounts {
@@ -128,6 +132,8 @@ impl CullingCounts {
             objects_at_level: std::array::from_fn(|level| {
                 Count::of(counted().map(|culling| culling.objects_at_level[level]))
             }),
+            objects_fading: count(|culling| culling.objects_fading),
+            objects_vanished: count(|culling| culling.objects_vanished),
         })
     }
 }
@@ -262,6 +268,8 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
          Clusters drawn: {}\n\
          Triangles drawn: {}\n\
          {levels}\
+         Objects fading between two levels: {}\n\
+         Objects left out as too small: {}\n\
          (Counted by the graphics card and read back a few frames late: the first view of\n\
          the flight stands in for its last few.)\n",
         culling.objects_left.text(),
@@ -270,6 +278,8 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
         culling.clusters_hidden.text(),
         culling.clusters_drawn.text(),
         culling.triangles_drawn.text(),
+        culling.objects_fading.text(),
+        culling.objects_vanished.text(),
     )
 }
 
@@ -320,6 +330,8 @@ mod tests {
                         clusters_drawn: u64::from(number) * 10,
                         triangles_drawn: u64::from(number) * 1000,
                         objects_at_level: [u64::from(number), u64::from(number), 0, 0, 0, 0, 0, 0],
+                        objects_fading: u64::from(number % 3),
+                        objects_vanished: 7,
                     }),
                 },
                 memory: u64::from(number) * 1_048_576,
@@ -350,6 +362,8 @@ mod tests {
         assert_eq!(culling.objects_left.peak, 400);
         assert_eq!(culling.objects_at_level[1].peak, 200);
         assert_eq!(culling.objects_at_level[2].peak, 0);
+        assert_eq!(culling.objects_fading.peak, 2);
+        assert_eq!(culling.objects_vanished.peak, 7);
         assert_eq!(culling.clusters_drawn.peak, 2000);
         assert_eq!(culling.clusters_facing_away.peak, 1000);
         assert_eq!(culling.clusters_hidden.peak, 600);
@@ -432,6 +446,8 @@ mod tests {
             "Clusters culled, hidden: mean 302, peak 600",
             "Clusters drawn: mean 1005, peak 2000",
             "Triangles drawn: mean 100500, peak 200000",
+            "Objects fading between two levels: mean 1, peak 2",
+            "Objects left out as too small: mean 7, peak 7",
             "Draw calls: mean 100, peak 200",
         ] {
             assert!(
