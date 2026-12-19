@@ -21,7 +21,7 @@ Coriolis is a custom game engine written in Rust, built for a first-person PvP/P
 - A plan is validated by asking the owner questions, one topic at a time. "Ok" means "next question", not "start coding".
 - Never create or modify project files without an explicit go-ahead from the owner for that piece of work.
 - Each coding task runs in its own conversation, never in one long conversation. A preparation conversation ends with a hand-off written under `docs/plans/`; the coding conversation starts by reading this file, `docs/roadmap.md` and that plan.
-- One branch per task; merge only when CI is green.
+- One branch per task; merge only when CI is green. A change made of Markdown files alone runs no CI.
 - Every milestone ends with something the owner can launch and judge.
 - End each piece of work with a plain report: what is done, what is tested, what is not, what remains.
 - Never add an external dependency without the owner's agreement. Approved ones are listed in `docs/domains/core.md`.
@@ -76,7 +76,7 @@ Invariants:
 
 ## Checks
 
-Run all of these before declaring work done; CI runs the same on Windows and Linux.
+Run all of these before declaring work done; CI runs the same on Windows and Linux, except on a change made of Markdown files alone.
 
 ```sh
 cargo fmt --all --check

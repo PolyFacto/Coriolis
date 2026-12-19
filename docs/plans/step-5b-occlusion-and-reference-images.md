@@ -133,6 +133,8 @@ Automatic reference images on CI, postponed (see below); making the district den
 
 ## Postponed: automatic reference images
 
+**Changed by the owner on 2026-12-19:** the reference images are drawn on the owner's PC, not by CI, because drawing in software on GitHub's machines would lengthen every run (see `docs/decisions.md`). "CI on Linux is the reference", the CI parts of "The six views on CI", "A CI job of its own" and "Replacing references" no longer hold. The six views, the tolerance, `png`, drawing without a window and the comparison remain the starting point of the plan.
+
 Not built by this step. Kept here so that the conversation that plans them again, before step 7 or step 8, starts from what was settled with the owner on 2026-12-18 and asks the owner whether it still holds.
 
 ### What was learnt on 2026-12-18
