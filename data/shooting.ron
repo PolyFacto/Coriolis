@@ -6,6 +6,9 @@
     gravity: 9.81,
     // Time after which a projectile that met nothing is removed. At most 10.
     max_flight_time: 5.0,
+    // Most times a round may bounce. One that has bounced that often goes
+    // through what it meets next, or stops there. 0 switches ricochets off.
+    max_bounces: 3,
     // What is fired. These starting values are those of a common assault
     // rifle round.
     munition: (
@@ -16,6 +19,13 @@
         drag: 0.00135,
         // Damage of a hit, before the multiplier of the zone that is hit.
         damage: 35.0,
+        // How well a round goes through matter. data/surface_types.ron gives
+        // the speed a round of penetration 1 loses per centimetre of each
+        // surface type; with a penetration of 2 it loses half as much.
+        penetration: 1.0,
+        // Speed under which a round that went through matter or bounced is
+        // spent: it stays where it is. Under the muzzle speed.
+        spent_speed: 100.0,
     ),
     // What fires it.
     weapon: (

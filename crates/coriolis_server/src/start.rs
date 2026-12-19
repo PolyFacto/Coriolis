@@ -9,14 +9,14 @@ use coriolis_core::content::{
 use coriolis_net::Transport;
 use coriolis_samples::{District, SampleScene, TargetTrack, TestGround};
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
-use coriolis_sim::surface::{MaterialSurfaces, SurfaceTypes};
+use coriolis_sim::surface::SurfaceTypes;
 use thiserror::Error;
 
 use crate::scene::{Scene, SceneError};
 use crate::server::{Server, ServerConfig, ServerError};
 use crate::settings::{
     BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BuiltInDataError, MOVEMENT_FILE,
-    SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings, read_data_file, watch_data_file,
+    SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings, watch_data_file,
 };
 use crate::test_ground::{BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundRules};
 
@@ -39,7 +39,8 @@ pub enum StartError {
     /// places, as the content has it now.
     #[error(transparent)]
     Content(#[from] ContentRefusal),
-    /// The operating system gave no random number to scatter shots with.
+    /// The operating system gave no random number to scatter shots and
+    /// draw ricochets with.
     #[error("the operating system gave no random number: {0}")]
     Randomness(#[from] getrandom::Error),
 }
@@ -74,35 +75,26 @@ impl fmt::Display for ContentRefusal {
 pub struct Scenery {
     /// What each placed model is collided against.
     pub placed: Vec<PlacedCollision>,
-    /// The surface type of their materials.
-    pub surfaces: MaterialSurfaces,
+    /// What the content says of the materials they wear: the surface
+    /// type each names and whether it is a sheet. A server resolves the
+    /// names against its list of surface types, again when that list
+    /// changes.
+    pub materials: MaterialFiles,
 }
 
 /// Reads from the cache of imported content what the map of the scene
-/// named `scene` places, converting nothing, and the surface type of each
-/// material from the content. Materials left without a type are logged.
+/// named `scene` places, converting nothing, and the file of each
+/// material they wear from the content.
 ///
 /// # Errors
 ///
-/// Fails when a file of the map cannot be read, when a model the map
-/// places was never imported or changed since, or when the built-in list
-/// of surface types is unusable.
+/// Fails when a file of the map cannot be read, or when a model the map
+/// places was never imported or changed since.
 pub fn imported_scenery(folders: &ContentFolders, scene: &str) -> Result<Scenery, StartError> {
     let placed =
         load_map_collisions(folders, scene).map_err(|problems| ContentRefusal { problems })?;
-    let types: SurfaceTypes = read_data_file(SURFACE_TYPES_FILE, BUILT_IN_SURFACE_TYPES)?;
-    let files = MaterialFiles::of_placed(&folders.content, &placed);
-    let surfaces = MaterialSurfaces::resolve(&files, &types);
-    for problem in &surfaces.problems {
-        tracing::warn!("{}: {}", problem.file, problem.reason);
-    }
-    if !surfaces.unset.is_empty() {
-        tracing::info!(
-            "materials without a surface type, which have the default one: {}",
-            surfaces.unset.join(", ")
-        );
-    }
-    Ok(Scenery { placed, surfaces })
+    let materials = MaterialFiles::of_placed(&folders.content, &placed);
+    Ok(Scenery { placed, materials })
 }
 
 /// A sample scene as a server simulates it, and where the targets its rules
@@ -149,7 +141,9 @@ pub fn named_scene(settings: &ServerSettings) -> Result<SampleScene, StartError>
 
 /// A server that simulates the sample scene `settings` names with
 /// `scenery` placed in it, and applies the rules of the test ground there,
-/// with the values of their data files, listening on `transport`.
+/// with the values of their data files, listening on `transport`. What is
+/// wrong with the surfaces of the scene is logged: materials left without
+/// a type, files that cannot be used, names the list does not have.
 ///
 /// # Errors
 ///
@@ -163,7 +157,9 @@ pub fn start_on_sample_scene(
     scenery: &Scenery,
 ) -> Result<Server, StartError> {
     let (mut scene, target_tracks) = sample_scene(named_scene(&settings)?)?;
-    scene.place(&scenery.placed, &scenery.surfaces)?;
+    let surfaces = watch_data_file::<SurfaceTypes>(SURFACE_TYPES_FILE, BUILT_IN_SURFACE_TYPES)?;
+    scene.place(&scenery.placed, &scenery.materials, surfaces.value())?;
+    scene.surface_report(surfaces.value()).log();
     let rules = TestGroundRules::new(
         watch_data_file(TEST_GROUND_FILE, BUILT_IN_TEST_GROUND)?,
         target_tracks,
@@ -174,10 +170,12 @@ pub fn start_on_sample_scene(
             settings,
             movement: watch_data_file(MOVEMENT_FILE, BUILT_IN_MOVEMENT)?,
             shooting: watch_data_file(SHOOTING_FILE, BUILT_IN_SHOOTING)?,
+            surfaces,
             scene,
             steps_per_second: DEFAULT_STEPS_PER_SECOND,
             rules: Box::new(rules),
             random_seed: getrandom::u64()?,
+            raid_seed: getrandom::u64()?,
         },
     )?)
 }

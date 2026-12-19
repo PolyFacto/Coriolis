@@ -1,10 +1,12 @@
 //! Cost of one simulation step of a server with sixteen players: reading
 //! what they sent, advancing their characters against the scenery and
 //! against each other, their weapons and the rounds in flight, and sending
-//! everyone the outcome. On the test ground, once with nobody firing and
-//! once with everybody firing on automatic; then on the district, whose
-//! scenery is thousands of collision boxes, with nobody firing. Every client says it displays the others
-//! a few steps in the past, so every round is judged back in time.
+//! everyone the outcome. On the test ground, once with nobody firing, once
+//! with everybody firing on automatic while walking around, and once with
+//! everybody firing on automatic into the test panels, whose rounds go
+//! through matter; then on the district, whose scenery is thousands of
+//! collision boxes, with nobody firing. Every client says it displays the
+//! others a few steps in the past, so every round is judged back in time.
 //!
 //! The clients are real connections over the in-memory transport. What they
 //! do between two steps is not measured.
@@ -19,15 +21,16 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use coriolis_core::data::{WatchedRecord, parse_record};
-use coriolis_core::math::ViewAngles;
+use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_net::{
     ClientConnection, ClientReport, ConnectionSettings, ConnectionState, EventInbox, IntentSender,
-    MAX_PLAYERS, MemoryNetwork, SentIntent, ServerMessage, ServerMoment, Version,
+    MAX_PLAYERS, MemoryNetwork, RaidEvent, SentIntent, ServerMessage, ServerMoment, TuningRecord,
+    Version,
 };
-use coriolis_samples::SampleScene;
+use coriolis_samples::{SampleScene, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, MOVEMENT_FILE, NoRules, SHOOTING_FILE,
-    Server, ServerConfig, sample_scene,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, MOVEMENT_FILE,
+    NoRules, SHOOTING_FILE, SURFACE_TYPES_FILE, Scene, Server, ServerConfig, sample_scene,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::MovementIntent;
@@ -43,6 +46,15 @@ const FIRE_MODE_STEPS: [usize; 2] = [20, 22];
 
 /// The seed the shots are scattered with.
 const RANDOM_SEED: u64 = 4;
+
+/// The seed the draws of the raid come from.
+const RAID_SEED: u64 = 6;
+
+/// How far in front of the test panels the players who fire into them
+/// stand, in metres, and how far behind the first row the second one is:
+/// sixteen players do not fit side by side in front of the panels.
+const PANEL_FIRING_DISTANCE: f32 = 10.0;
+const FIRING_ROW_GAP: f32 = 1.5;
 
 /// Number of intents repeated in each packet, as a client does.
 const INTENT_REPEATS: usize = 2;
@@ -69,6 +81,49 @@ const HEADING_SPREAD: f32 = 2.4;
 /// keeps moving instead of ending up pressed against the walls.
 const STEPS_BETWEEN_TURNS: usize = 240;
 
+/// What the players of a raid do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Play {
+    /// They walk around.
+    Walking,
+    /// They walk around holding the trigger, on automatic.
+    Firing,
+    /// They stand where they start and hold the trigger, on automatic,
+    /// looking straight ahead.
+    FiringAhead,
+}
+
+/// The test ground with its players starting in two rows in front of the
+/// test panels, each facing one.
+fn panel_range() -> Scene {
+    let ground = TestGround::generate();
+    let starts: Vec<StartPoint> = ground
+        .panels()
+        .iter()
+        .take(MAX_PLAYERS)
+        .enumerate()
+        .map(|(index, panel)| {
+            let behind = if index % 2 == 0 { 0.0 } else { FIRING_ROW_GAP };
+            StartPoint {
+                position: Vec3::new(
+                    panel.face.x,
+                    panel.face.y - PANEL_FIRING_DISTANCE - behind,
+                    0.0,
+                ),
+                angles: ViewAngles::default(),
+            }
+        })
+        .collect();
+    assert_eq!(starts.len(), MAX_PLAYERS);
+    Scene::new(
+        SampleScene::TestGround.name(),
+        ground.solids(),
+        starts,
+        ground.fall_limit(),
+    )
+    .unwrap()
+}
+
 /// A server with every place taken, and the clients that take them.
 struct Raid {
     server: Server,
@@ -76,12 +131,14 @@ struct Raid {
     now: Instant,
     step: Duration,
     steps_run: usize,
-    /// Whether every player holds the trigger, on automatic.
-    fires: bool,
+    play: Play,
+    /// Number of surfaces the server said rounds went through or bounced
+    /// off, as the first client heard it.
+    passages_told: usize,
 }
 
 impl Raid {
-    fn new(scene: SampleScene, fires: bool) -> Self {
+    fn new(scene: Scene, play: Play) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let server_address = transport.address();
@@ -102,10 +159,15 @@ impl Raid {
                     data_file(SHOOTING_FILE),
                     parse_record(BUILT_IN_SHOOTING).unwrap(),
                 ),
-                scene: sample_scene(scene).unwrap().0,
+                surfaces: WatchedRecord::open(
+                    data_file(SURFACE_TYPES_FILE),
+                    parse_record(BUILT_IN_SURFACE_TYPES).unwrap(),
+                ),
+                scene,
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,
                 rules: Box::new(NoRules),
                 random_seed: RANDOM_SEED,
+                raid_seed: RAID_SEED,
             },
         )
         .unwrap();
@@ -134,7 +196,8 @@ impl Raid {
             clients,
             now,
             steps_run: 0,
-            fires,
+            play,
+            passages_told: 0,
         };
         for _ in 0..WARM_UP_STEPS {
             raid.step();
@@ -153,18 +216,23 @@ impl Raid {
     fn step(&mut self) -> Duration {
         let is_turned_back = (self.steps_run / STEPS_BETWEEN_TURNS) % 2 == 1;
         let mut heading = if is_turned_back { PI } else { 0.0 };
-        let cycles_fire_mode = self.fires && FIRE_MODE_STEPS.contains(&self.steps_run);
+        let fires = self.play != Play::Walking;
+        let cycles_fire_mode = fires && FIRE_MODE_STEPS.contains(&self.steps_run);
         for (connection, sender, inbox, newest_step) in &mut self.clients {
             heading += HEADING_SPREAD;
+            let (forward, view) = match self.play {
+                Play::Walking | Play::Firing => (1.0, ViewAngles::new(heading, 0.0)),
+                Play::FiringAhead => (0.0, ViewAngles::default()),
+            };
             let intent = MovementIntent {
-                forward: 1.0,
-                view: ViewAngles::new(heading, 0.0),
-                fire: self.fires,
+                forward,
+                view,
+                fire: fires,
                 cycle_fire_mode: cycles_fire_mode,
                 ..MovementIntent::default()
             };
             let report = ClientReport {
-                tuning_revisions: [FIRST_TUNING_REVISION; 2],
+                tuning_revisions: [FIRST_TUNING_REVISION; TuningRecord::ALL.len()],
                 return_requests: 0,
                 events_received: inbox.received(),
             };
@@ -185,14 +253,21 @@ impl Raid {
         let spent = started.elapsed();
         // A client reads the answers of the server to be admitted, then to
         // report the events it received, as a real one does.
-        for (connection, _, inbox, newest_step) in &mut self.clients {
+        for (index, (connection, _, inbox, newest_step)) in self.clients.iter_mut().enumerate() {
             for message in connection.poll(self.now) {
                 match message {
                     ServerMessage::Events { oldest, events } => {
-                        inbox.take(oldest, events);
+                        let passages = inbox
+                            .take(oldest, events)
+                            .into_iter()
+                            .filter(|event| matches!(event, RaidEvent::Passage(_)))
+                            .count();
+                        if index == 0 {
+                            self.passages_told += passages;
+                        }
                     }
                     ServerMessage::Snapshot(snapshot) => *newest_step = Some(snapshot.step),
-                    ServerMessage::Tuning { .. } | ServerMessage::Characters { .. } => {}
+                    ServerMessage::Tuning(_) | ServerMessage::Characters { .. } => {}
                 }
             }
         }
@@ -202,24 +277,37 @@ impl Raid {
 
 fn server_step(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("server step");
-    for (name, scene, fires) in [
+    let sample = |scene: SampleScene| sample_scene(scene).unwrap().0;
+    for (name, scene, play) in [
         (
             "sixteen players walking around the room",
-            SampleScene::TestGround,
-            false,
+            sample(SampleScene::TestGround),
+            Play::Walking,
         ),
         (
             "sixteen players firing on automatic",
-            SampleScene::TestGround,
-            true,
+            sample(SampleScene::TestGround),
+            Play::Firing,
+        ),
+        (
+            "sixteen players firing on automatic into the panels",
+            panel_range(),
+            Play::FiringAhead,
         ),
         (
             "sixteen players walking around the district",
-            SampleScene::District,
-            false,
+            sample(SampleScene::District),
+            Play::Walking,
         ),
     ] {
-        let mut raid = Raid::new(scene, fires);
+        let mut raid = Raid::new(scene, play);
+        if play == Play::FiringAhead {
+            // Their rounds do go through the panels.
+            for _ in 0..WARM_UP_STEPS {
+                raid.step();
+            }
+            assert!(raid.passages_told > MAX_PLAYERS, "{}", raid.passages_told);
+        }
         group.bench_function(name, |bencher| {
             bencher.iter_custom(|iterations| (0..iterations).map(|_| raid.step()).sum());
         });

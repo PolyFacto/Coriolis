@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use coriolis_core::content::{
     COLLISION_KIND, CollisionMesh, CollisionSettings, ContentFolders, ContentPath, Dependency,
-    FileFingerprints, MaterialRun, ModelCollision, cache_file_bytes, scenery_fingerprint,
+    FileFingerprints, MaterialFiles, MaterialRun, ModelCollision, cache_file_bytes,
+    scenery_fingerprint,
 };
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
@@ -15,7 +16,9 @@ use coriolis_net::{MemoryNetwork, RaidEvent};
 use coriolis_samples::{SampleScene, TestGround};
 use coriolis_server::{Scenery, StartError, imported_scenery, start_on_sample_scene};
 
-use crate::common::{NORTH, Player, Raid, facing, shipped_settings, test_ground, walking};
+use crate::common::{
+    NORTH, Player, Raid, facing, shipped_settings, shipped_surfaces, test_ground, walking,
+};
 
 /// The model the maps of these tests place.
 const WALL: &str = "props/wall";
@@ -121,6 +124,16 @@ fn write_source(folders: &ContentFolders, bytes: &[u8]) -> Dependency {
     }
 }
 
+/// The fingerprint of a scenery, as a server tells it.
+fn fingerprint_of(scenery: &Scenery) -> Fingerprint {
+    scenery_fingerprint(&scenery.placed, &scenery.materials)
+}
+
+/// The fingerprint of a scene no model is placed in.
+fn empty_scenery() -> Fingerprint {
+    fingerprint_of(&Scenery::default())
+}
+
 /// What a server answers when asked to start on these folders.
 fn refusal(folders: &ContentFolders) -> String {
     match imported_scenery(folders, SampleScene::TestGround.name()) {
@@ -208,7 +221,10 @@ fn a_server_without_the_sources_trusts_the_cache_and_collides_against_it() {
     let scenery = imported_scenery(&folders, SampleScene::TestGround.name()).unwrap();
     assert_eq!(scenery.placed.len(), 1);
     // Nobody wrote a file for its material: it has the default type.
-    assert_eq!(scenery.surfaces.unset, ["M_Wall"]);
+    assert_eq!(
+        scenery.materials.materials,
+        [("M_Wall".to_owned(), Ok(None))]
+    );
 
     // A server with no map at all starts too: an empty scenery.
     let bare = folders_of("no_map");
@@ -219,33 +235,29 @@ fn a_server_without_the_sources_trusts_the_cache_and_collides_against_it() {
 
     let walked = |test: &str, scenery: &Scenery| {
         let mut scene = test_ground();
-        scene.place(&scenery.placed, &scenery.surfaces).unwrap();
-        assert_eq!(scene.scenery(), scenery_fingerprint(&scenery.placed));
+        scene
+            .place(&scenery.placed, &scenery.materials, &shipped_surfaces())
+            .unwrap();
+        assert_eq!(scene.scenery(), fingerprint_of(scenery));
         let mut raid = Raid::with(test, shipped_settings(), scene);
         let mut player = raid.join();
         let start = player.own().state.position;
         raid.run(&mut [(&mut player, walking(NORTH))], 3.0);
         // Every client is told what the server collides against.
-        assert_eq!(
-            sceneries_told(&player),
-            [scenery_fingerprint(&scenery.placed)]
-        );
+        assert_eq!(sceneries_told(&player), [fingerprint_of(scenery)]);
         player.own().state.position.y - start.y
     };
     let free = walked("delivery_free", &Scenery::default());
     let blocked = walked("delivery_blocked", &scenery);
     assert!(free > 2.0 * WALL_DISTANCE, "{free}");
     assert!(blocked < WALL_DISTANCE - WALL_HALF_SIZE.y, "{blocked}");
-    assert_ne!(
-        scenery_fingerprint(&scenery.placed),
-        scenery_fingerprint(&[])
-    );
+    assert_ne!(fingerprint_of(&scenery), empty_scenery());
 
     // The program starts the same way.
     let network = MemoryNetwork::new();
     let server =
         start_on_sample_scene(Box::new(network.endpoint()), shipped_settings(), &scenery).unwrap();
-    assert_eq!(server.scenery(), scenery_fingerprint(&scenery.placed));
+    assert_eq!(server.scenery(), fingerprint_of(&scenery));
 }
 
 #[test]
@@ -263,11 +275,11 @@ fn models_placed_between_two_steps_are_told_and_throw_nobody() {
         raid.step(&mut [(&mut player, walking(NORTH))]);
     }
     raid.run(&mut [(&mut player, facing(NORTH))], 0.5);
-    assert_eq!(sceneries_told(&player), [scenery_fingerprint(&[])]);
+    assert_eq!(sceneries_told(&player), [empty_scenery()]);
 
     // The wall appears around the character.
     raid.server
-        .place_models(&scenery.placed, &scenery.surfaces)
+        .place_models(&scenery.placed, &scenery.materials)
         .unwrap();
     let mut states = Vec::new();
     for yaw in [NORTH, 90.0, 180.0, -90.0] {
@@ -289,14 +301,13 @@ fn models_placed_between_two_steps_are_told_and_throw_nobody() {
     }
     assert_eq!(
         sceneries_told(&player),
-        [
-            scenery_fingerprint(&[]),
-            scenery_fingerprint(&scenery.placed)
-        ]
+        [empty_scenery(), fingerprint_of(&scenery)]
     );
 
     // And taken away again: the server says so, and the way is free.
-    raid.server.place_models(&[], &scenery.surfaces).unwrap();
+    raid.server
+        .place_models(&[], &MaterialFiles::default())
+        .unwrap();
     raid.run(&mut [(&mut player, walking(NORTH))], 3.0);
     assert_eq!(sceneries_told(&player).len(), 3);
     assert!(

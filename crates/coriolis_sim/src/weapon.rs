@@ -18,7 +18,7 @@ use coriolis_core::math::{Vec3, ViewAngles};
 
 use crate::character::{CharacterState, MovementIntent};
 use crate::prediction::Predictable;
-use crate::projectile::{Impact, Projectile, Surroundings};
+use crate::projectile::{Encounters, Impact, Projectile, Surroundings};
 use crate::shooting_tuning::{FireMode, Shooting, WeaponTuning};
 
 /// Farthest apart the times two weapons wait before their next round can
@@ -359,6 +359,8 @@ pub fn launch(aim: &Aim, muzzle_speed: f32, surroundings: &Surroundings<'_>) -> 
             distance: point.distance(aim.eye),
             flight_time: 0.0,
             speed: muzzle_speed,
+            depth: 0.0,
+            encounters: Encounters::default(),
         }),
     }
 }

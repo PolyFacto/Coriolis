@@ -11,14 +11,17 @@ use coriolis_net::{LinkConditions, MemoryNetwork, PeerAddress, PlayerId};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_samples::{SampleScene, TargetTrack, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_TEST_GROUND, Scene, Server, ServerConfig,
-    ServerSettings, TestGroundRules,
+    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BUILT_IN_TEST_GROUND, Scene,
+    Server, ServerConfig, ServerSettings, TestGroundRules,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::surface::SurfaceTypes;
 
+use crate::content::generated_scenery;
 use crate::game::Game;
 use crate::settings::{BUILT_IN_SETTINGS, ClientSettings};
+use crate::shots::MarkKind;
 
 /// Number of frames a client draws during one simulation step.
 const FRAMES_PER_STEP: u32 = 4;
@@ -42,6 +45,9 @@ pub(crate) const DEGRADED_TIER: LinkConditions = LinkConditions {
 
 /// The seed the shots of the tests are scattered with.
 const RANDOM_SEED: u64 = 4;
+
+/// The seed the draws of the raids of the tests come from.
+const RAID_SEED: u64 = 0x5EED_0FA4_A1D0;
 
 /// A start point on the floor, facing a direction given in degrees.
 pub(crate) fn start_at(x: f32, y: f32, yaw_degrees: f32) -> StartPoint {
@@ -252,6 +258,11 @@ impl World {
                     data_file("shooting", BUILT_IN_SHOOTING),
                     parse_record(BUILT_IN_SHOOTING).unwrap(),
                 ),
+                surfaces: WatchedRecord::open(
+                    data_file("surface_types", BUILT_IN_SURFACE_TYPES),
+                    parse_record(BUILT_IN_SURFACE_TYPES).unwrap(),
+                ),
+                raid_seed: RAID_SEED,
                 scene: Scene::new(
                     SampleScene::TestGround.name(),
                     ground.solids(),
@@ -339,9 +350,14 @@ impl World {
     }
 }
 
-/// What characters collide with on the test ground.
+/// What characters collide with on the test ground, its panels made of
+/// the surface types they name in the list the server ships with.
 fn test_ground_scenery() -> Box<StaticCollisionWorld> {
-    Box::new(StaticCollisionWorld::new(TestGround::generate().solids()).unwrap())
+    let generated = StaticCollisionWorld::new(TestGround::generate().solids()).unwrap();
+    let types: SurfaceTypes = parse_record(BUILT_IN_SURFACE_TYPES).unwrap();
+    let (scenery, problems) = generated_scenery(&generated, &types);
+    assert!(problems.is_empty(), "{problems:?}");
+    Box::new(scenery)
 }
 
 /// Farthest a character may be drawn from one frame to the next without it
@@ -920,13 +936,12 @@ mod connecting {
     use std::sync::Arc;
 
     use coriolis_core::content::{
-        CollisionMesh, CollisionSettings, ContentPath, MaterialRun, ModelCollision,
+        CollisionMesh, CollisionSettings, ContentPath, MaterialFiles, MaterialRun, ModelCollision,
         PlacedCollision, scenery_fingerprint,
     };
     use coriolis_core::fingerprint::Fingerprint;
     use coriolis_core::math::Mat4;
     use coriolis_net::{ConnectionFailure, ConnectionState, RefusalReason};
-    use coriolis_sim::surface::MaterialSurfaces;
 
     use crate::content::SceneryComparison;
 
@@ -986,7 +1001,7 @@ mod connecting {
         world.run(&mut [&mut client], 1.0);
         // A server that places nothing says so, and a client that places
         // nothing either has nothing to mention.
-        let nothing = scenery_fingerprint(&[]);
+        let nothing = scenery_fingerprint(&[], &MaterialFiles::default());
         assert_eq!(client.game.server_scenery(), Some(nothing));
         let mut comparison = SceneryComparison::default();
         comparison.set_local(nothing);
@@ -1010,12 +1025,12 @@ mod connecting {
         }];
         world
             .server
-            .place_models(&placed, &MaterialSurfaces::default())
+            .place_models(&placed, &MaterialFiles::default())
             .unwrap();
         world.run(&mut [&mut client], 1.0);
         assert_eq!(
             client.game.server_scenery(),
-            Some(scenery_fingerprint(&placed))
+            Some(scenery_fingerprint(&placed, &MaterialFiles::default()))
         );
         assert_ne!(client.game.server_scenery(), Some(nothing));
         // Its screen says so once the difference has lasted.
@@ -1165,7 +1180,7 @@ mod shooting {
                 .game
                 .shots()
                 .marks()
-                .map(|mark| mark.is_hit)
+                .map(|mark| mark.kind == MarkKind::Character)
                 .collect();
             assert_eq!(marks, [true]);
         }
@@ -1472,6 +1487,7 @@ mod fair_hits {
                             counted: shots,
                             refused: 0,
                             unannounced: 0,
+                            differing: 0,
                         },
                         "shot {shots} at {zone:?}: {hit:?}, {compensation:?}"
                     );
@@ -1586,7 +1602,7 @@ mod fair_hits {
             range.frame(HitZone::Torso);
             let shots = range.shooter.game.shots();
             (
-                shots.marks().any(|mark| mark.is_hit),
+                shots.marks().any(|mark| mark.kind == MarkKind::Character),
                 shots.own_hit().is_some(),
             )
         });
@@ -1667,7 +1683,7 @@ mod fair_hits {
         for client in [&shooter, &other] {
             let shots = client.game.shots();
             assert_eq!(shots.marks().count(), rounds);
-            assert!(shots.marks().all(|mark| !mark.is_hit));
+            assert!(shots.marks().all(|mark| mark.kind != MarkKind::Character));
             let length = world.settings.shooting.tracer_length;
             assert_eq!(shots.tracers(length).count(), 0);
         }
@@ -1685,5 +1701,154 @@ mod fair_hits {
             assert!(compensation.seconds < 0.15, "{compensation:?}");
             assert!(!compensation.is_cut);
         }
+    }
+}
+
+mod matter {
+    use coriolis_net::ShotOutcome;
+    use coriolis_sim::projectile::PassageKind;
+
+    use super::*;
+    use crate::shots::{HitTally, ServedShot};
+
+    /// How far in front of the panels the firing line is, in metres.
+    const FIRING_DISTANCE: f32 = 10.0;
+
+    /// How far in front of the middle of the plates rounds are fired at
+    /// them from, in metres: from between the panels and the plates.
+    const PLATE_FIRING_DISTANCE: f32 = 4.0;
+
+    /// Rounds fired at each plate: enough for the draw of a ricochet to
+    /// go both ways.
+    const ROUNDS_PER_PLATE: usize = 5;
+
+    /// How long a round is waited for after the trigger, in seconds: more
+    /// than it takes any of them to end on the test ground.
+    const FLIGHT_WAIT: f32 = 1.0;
+
+    /// Fires one round at each of `targets` from `start`. Returns each
+    /// round as the server flew it, and what the counters of the client
+    /// say once all are judged.
+    fn fired_at(
+        test: &str,
+        conditions: Option<LinkConditions>,
+        start: StartPoint,
+        targets: &[Vec3],
+    ) -> (Vec<ServedShot>, HitTally) {
+        let mut world = World::new(test, vec![start]);
+        let mut shooter = world.client(conditions);
+        world.run(&mut [&mut shooter], SETTLING_TIME);
+        let mut served: Vec<ServedShot> = Vec::new();
+        for target in targets {
+            shooter.aim_at(*target);
+            world.run(&mut [&mut shooter], 0.2);
+            shooter.keys.fire = true;
+            world.run(&mut [&mut shooter], 0.1);
+            shooter.keys.fire = false;
+            world.run(&mut [&mut shooter], FLIGHT_WAIT);
+            let last = shooter.game.shots().last_served().unwrap().clone();
+            // One pull, one round, and the server said how it ended.
+            assert!(
+                served
+                    .last()
+                    .is_none_or(|before| before.end.shot != last.end.shot),
+                "the round fired at {target:?} has not ended"
+            );
+            served.push(last);
+        }
+        (served, shooter.game.shots().tally())
+    }
+
+    fn crossed_something(shot: &ServedShot) -> bool {
+        shot.passages
+            .iter()
+            .any(|passage| matches!(passage.kind, PassageKind::Crossed { .. }))
+    }
+
+    fn bounced(shot: &ServedShot) -> bool {
+        shot.passages
+            .iter()
+            .any(|passage| matches!(passage.kind, PassageKind::Bounced { .. }))
+    }
+
+    fn stayed_in_matter(shot: &ServedShot) -> bool {
+        matches!(shot.end.outcome, ShotOutcome::Scenery { depth, .. } if depth > 0.0)
+    }
+
+    /// One round at each panel from the middle of the firing line: the
+    /// client flies every one of them through what the server flies its
+    /// own through.
+    fn check_the_panels(test: &str, conditions: Option<LinkConditions>) {
+        let ground = TestGround::generate();
+        let targets: Vec<Vec3> = ground.panels().iter().map(|panel| panel.face).collect();
+        let line = targets[0].y - FIRING_DISTANCE;
+        let (served, tally) = fired_at(test, conditions, start_at(0.0, line, NORTH), &targets);
+        assert_eq!(tally, HitTally::default());
+        // Panels of every row are crossed, and some hold their round. From
+        // the middle of the line the thickest ones are left through their
+        // side: what each row does square on is judged by the tests of
+        // the simulation.
+        let crossed = served.iter().filter(|shot| crossed_something(shot)).count();
+        let held = served.iter().filter(|shot| stayed_in_matter(shot)).count();
+        let rows = ground.panel_surfaces().len();
+        assert!(
+            crossed >= rows,
+            "{crossed} rounds of {} crossed",
+            served.len()
+        );
+        assert!(held >= 2, "{held} rounds of {} stayed in", served.len());
+    }
+
+    /// Several rounds at each plate, from in front of those of one side
+    /// then of the other: the draw of a ricochet falls the same way on
+    /// the client and on the server.
+    fn check_the_plates(test: &str, conditions: Option<LinkConditions>) {
+        let ground = TestGround::generate();
+        let mut all = Vec::new();
+        for (side, name) in [(-1.0, "west"), (1.0, "east")] {
+            let plates: Vec<Vec3> = ground
+                .plates()
+                .iter()
+                .map(|plate| plate.middle)
+                .filter(|middle| middle.x * side > 0.0)
+                .collect();
+            assert_eq!(plates.len(), 2);
+            let start = start_at(
+                f32::midpoint(plates[0].x, plates[1].x),
+                plates[0].y.min(plates[1].y) - PLATE_FIRING_DISTANCE,
+                NORTH,
+            );
+            let targets: Vec<Vec3> = plates
+                .iter()
+                .flat_map(|plate| [*plate; ROUNDS_PER_PLATE])
+                .collect();
+            let (served, tally) = fired_at(&format!("{test}_{name}"), conditions, start, &targets);
+            assert_eq!(tally, HitTally::default(), "{name}");
+            all.extend(served);
+        }
+        let bounces = all.iter().filter(|shot| bounced(shot)).count();
+        let held = all.iter().filter(|shot| stayed_in_matter(shot)).count();
+        assert!(bounces >= 2, "{bounces} rounds of {} bounced", all.len());
+        assert!(held >= 2, "{held} rounds of {} stayed in", all.len());
+    }
+
+    #[test]
+    fn with_no_latency_rounds_go_through_the_panels_as_on_the_server() {
+        check_the_panels("panels_direct", None);
+    }
+
+    #[test]
+    fn on_the_normal_tier_rounds_go_through_the_panels_as_on_the_server() {
+        check_the_panels("panels_normal", Some(NORMAL_TIER));
+    }
+
+    #[test]
+    fn with_no_latency_rounds_bounce_off_the_plates_as_on_the_server() {
+        check_the_plates("plates_direct", None);
+    }
+
+    #[test]
+    fn on_the_normal_tier_rounds_bounce_off_the_plates_as_on_the_server() {
+        check_the_plates("plates_normal", Some(NORMAL_TIER));
     }
 }

@@ -18,13 +18,15 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::hit_zones::HitZone;
+use coriolis_sim::projectile::{Passage, PassageKind};
+use coriolis_sim::surface::SurfaceId;
 use coriolis_sim::weapon::WeaponState;
 
 /// First bytes of every packet: "CORI" in ASCII.
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 6;
+const PROTOCOL_VERSION: u16 = 7;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -66,11 +68,20 @@ const EVENTS_ENVELOPE_SIZE: usize = 32;
 /// Most bytes the events of one packet take, each with its number.
 pub(crate) const EVENTS_BUDGET: usize = MAX_DATAGRAM_SIZE - EVENTS_ENVELOPE_SIZE;
 
-/// Room kept in a datagram for what surrounds the text of tuning values.
+/// Room kept in a datagram for what surrounds a part of the text of
+/// tuning values.
 const TUNING_ENVELOPE_SIZE: usize = 64;
 
-/// Longest text of tuning values that fits in one packet, in bytes.
-pub const MAX_TUNING_TEXT_LENGTH: usize = MAX_DATAGRAM_SIZE - TUNING_ENVELOPE_SIZE;
+/// Longest part of the text of tuning values one packet carries, in bytes.
+pub const MAX_TUNING_PART_LENGTH: usize = MAX_DATAGRAM_SIZE - TUNING_ENVELOPE_SIZE;
+
+/// Most parts the text of one set of tuning values is cut in. A list of
+/// as many surface types as there can be fits in them.
+pub const MAX_TUNING_PARTS: usize = 64;
+
+/// Longest text of tuning values a server can hand to its clients, in
+/// bytes.
+pub const MAX_TUNING_TEXT_LENGTH: usize = MAX_TUNING_PART_LENGTH * MAX_TUNING_PARTS;
 
 /// Duration one unit of the delay written in a packet header stands for.
 const ACK_DELAY_UNIT: Duration = Duration::from_micros(100);
@@ -100,6 +111,10 @@ const EVENT_NOTICE: u8 = 3;
 const EVENT_COMPENSATION: u8 = 4;
 const EVENT_JUDGED_TARGET: u8 = 5;
 const EVENT_SCENERY: u8 = 6;
+const EVENT_PASSAGE: u8 = 7;
+
+const PASSAGE_CROSSED: u8 = 0;
+const PASSAGE_BOUNCED: u8 = 1;
 
 /// Number of parts a simulation step is cut in to write a moment within
 /// it in a packet.
@@ -218,11 +233,13 @@ pub enum TuningRecord {
     Movement,
     /// The shooting values.
     Shooting,
+    /// The list of surface types, with what each does to a round.
+    Surfaces,
 }
 
 impl TuningRecord {
     /// Every set of values, in the order clients acknowledge them.
-    pub const ALL: [Self; 2] = [Self::Movement, Self::Shooting];
+    pub const ALL: [Self; 3] = [Self::Movement, Self::Shooting, Self::Surfaces];
 
     /// Where the set is in [`TuningRecord::ALL`], which is also the byte
     /// that stands for it in a packet.
@@ -231,6 +248,7 @@ impl TuningRecord {
         match self {
             Self::Movement => 0,
             Self::Shooting => 1,
+            Self::Surfaces => 2,
         }
     }
 
@@ -248,6 +266,7 @@ impl fmt::Display for TuningRecord {
         f.write_str(match self {
             Self::Movement => "movement",
             Self::Shooting => "shooting",
+            Self::Surfaces => "surface",
         })
     }
 }
@@ -551,6 +570,12 @@ pub struct Hit {
     pub speed: f32,
     /// Damage: that of the munition times the multiplier of the zone.
     pub damage: f32,
+    /// Number of surfaces of the scenery the round went through before.
+    pub crossings: u8,
+    /// Number of times it bounced before.
+    pub bounces: u8,
+    /// Speed it lost in matter and at bounces, in metres per second.
+    pub speed_lost: f32,
 }
 
 /// How the flight of a round ended.
@@ -558,10 +583,29 @@ pub struct Hit {
 pub enum ShotOutcome {
     /// It met nothing and was removed.
     Expired,
-    /// It stopped on the scenery.
-    Scenery,
+    /// It stopped on the scenery, or in it.
+    Scenery {
+        /// The surface type of what stopped it, as its place in the list
+        /// of surface types the server sent.
+        surface: SurfaceId,
+        /// How deep in matter it stopped, in metres; zero on a surface
+        /// nothing goes through.
+        depth: f32,
+    },
     /// It hit a character.
     Hit(Hit),
+}
+
+/// A surface of the scenery a round went through or bounced off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotPassage {
+    /// Whose weapon fired the round.
+    pub shooter: CharacterId,
+    /// Number of the round for that weapon.
+    pub shot: u32,
+    /// What happened, where and at which speeds. The surface type is its
+    /// place in the list of surface types the server sent.
+    pub passage: Passage,
 }
 
 /// The end of the flight of a round.
@@ -571,7 +615,8 @@ pub struct ShotEnd {
     pub shooter: CharacterId,
     /// Number of the round for that weapon.
     pub shot: u32,
-    /// Where it ended.
+    /// Where it ended: for a round that stayed in matter, where it went
+    /// in.
     pub point: Vec3,
     /// How.
     pub outcome: ShotOutcome,
@@ -625,6 +670,9 @@ pub enum RaidEvent {
     /// it changes. A client that finds another one for its own content
     /// does not collide against the same thing.
     Scenery(Fingerprint),
+    /// A round went through a surface of the scenery or bounced off it,
+    /// and flies on.
+    Passage(ShotPassage),
 }
 
 impl RaidEvent {
@@ -646,7 +694,11 @@ impl RaidEvent {
                 writer.vec3(end.point);
                 match end.outcome {
                     ShotOutcome::Expired => writer.u8(OUTCOME_EXPIRED),
-                    ShotOutcome::Scenery => writer.u8(OUTCOME_SCENERY),
+                    ShotOutcome::Scenery { surface, depth } => {
+                        writer.u8(OUTCOME_SCENERY);
+                        writer.u8(surface.place());
+                        writer.f32(depth);
+                    }
                     ShotOutcome::Hit(hit) => {
                         writer.u8(OUTCOME_HIT);
                         writer.u8(hit.target.0);
@@ -655,6 +707,9 @@ impl RaidEvent {
                         writer.f32(hit.flight_time);
                         writer.f32(hit.speed);
                         writer.f32(hit.damage);
+                        writer.u8(hit.crossings);
+                        writer.u8(hit.bounces);
+                        writer.f32(hit.speed_lost);
                     }
                 }
             }
@@ -680,6 +735,23 @@ impl RaidEvent {
             Self::Scenery(fingerprint) => {
                 writer.u8(EVENT_SCENERY);
                 writer.u64(fingerprint.number());
+            }
+            Self::Passage(passed) => {
+                let passage = &passed.passage;
+                let (kind, measure) = match passage.kind {
+                    PassageKind::Crossed { thickness } => (PASSAGE_CROSSED, thickness),
+                    PassageKind::Bounced { angle } => (PASSAGE_BOUNCED, angle),
+                };
+                writer.u8(EVENT_PASSAGE);
+                writer.u8(passed.shooter.0);
+                writer.u32(passed.shot);
+                writer.u8(kind);
+                writer.f32(measure);
+                writer.u8(passage.surface.place());
+                writer.vec3(passage.entry);
+                writer.vec3(passage.exit);
+                writer.f32(passage.speed_in);
+                writer.vec3(passage.velocity_out);
             }
         }
     }
@@ -707,7 +779,10 @@ impl RaidEvent {
                 point: reader.vec3()?,
                 outcome: match reader.u8()? {
                     OUTCOME_EXPIRED => ShotOutcome::Expired,
-                    OUTCOME_SCENERY => ShotOutcome::Scenery,
+                    OUTCOME_SCENERY => ShotOutcome::Scenery {
+                        surface: SurfaceId::at_place(reader.u8()?),
+                        depth: reader.f32()?,
+                    },
                     OUTCOME_HIT => ShotOutcome::Hit(Hit {
                         target: CharacterId(reader.u8()?),
                         zone: HitZone::decode(reader)?,
@@ -715,6 +790,9 @@ impl RaidEvent {
                         flight_time: reader.f32()?,
                         speed: reader.f32()?,
                         damage: reader.f32()?,
+                        crossings: reader.u8()?,
+                        bounces: reader.u8()?,
+                        speed_lost: reader.f32()?,
                     }),
                     _ => return Err(ByteError::Invalid("outcome of a shot")),
                 },
@@ -745,6 +823,29 @@ impl RaidEvent {
                 body_height: reader.f32()?,
             })),
             EVENT_SCENERY => Ok(Self::Scenery(Fingerprint::from_number(reader.u64()?))),
+            EVENT_PASSAGE => {
+                let shooter = CharacterId(reader.u8()?);
+                let shot = reader.u32()?;
+                let kind = reader.u8()?;
+                let measure = reader.f32()?;
+                let kind = match kind {
+                    PASSAGE_CROSSED => PassageKind::Crossed { thickness: measure },
+                    PASSAGE_BOUNCED => PassageKind::Bounced { angle: measure },
+                    _ => return Err(ByteError::Invalid("kind of passage")),
+                };
+                Ok(Self::Passage(ShotPassage {
+                    shooter,
+                    shot,
+                    passage: Passage {
+                        kind,
+                        surface: SurfaceId::at_place(reader.u8()?),
+                        entry: reader.vec3()?,
+                        exit: reader.vec3()?,
+                        speed_in: reader.f32()?,
+                        velocity_out: reader.vec3()?,
+                    },
+                }))
+            }
             _ => Err(ByteError::Invalid("event")),
         }
     }
@@ -819,21 +920,32 @@ pub struct Snapshot {
     pub players: Vec<PlayerSnapshot>,
 }
 
+/// A part of one set of tuning values, which travel as the text of a data
+/// file cut in as many parts as it needs packets. See
+/// [`crate::TuningAssembly`] for putting it back together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuningPart {
+    /// Which set of values.
+    pub record: TuningRecord,
+    /// Number of this version of the values; never zero.
+    pub revision: u32,
+    /// Which part of the text this is, from 0.
+    pub index: u8,
+    /// How many parts the text is cut in: at least one, at most
+    /// [`MAX_TUNING_PARTS`].
+    pub count: u8,
+    /// The bytes of the part, at most [`MAX_TUNING_PART_LENGTH`]. A part
+    /// may end in the middle of a character.
+    pub bytes: Vec<u8>,
+}
+
 /// What a server tells a client it admitted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
     /// Every player after a step.
     Snapshot(Snapshot),
-    /// One set of the tuning values in use, as the text of a data file of
-    /// at most [`MAX_TUNING_TEXT_LENGTH`] bytes.
-    Tuning {
-        /// Which set of values.
-        record: TuningRecord,
-        /// Number of this version of the values; never zero.
-        revision: u32,
-        /// The values.
-        text: String,
-    },
+    /// A part of one set of the tuning values in use.
+    Tuning(TuningPart),
     /// The characters that are not players, after a step.
     Characters {
         /// Number of the step, as in [`Snapshot::step`].
@@ -905,18 +1017,16 @@ impl ServerMessage {
                     event.encode(writer);
                 }
             }
-            Self::Tuning {
-                record,
-                revision,
-                text,
-            } => {
-                let text = text.as_bytes();
-                let text = text.get(..MAX_TUNING_TEXT_LENGTH).unwrap_or(text);
+            Self::Tuning(part) => {
+                let bytes = &part.bytes;
+                let bytes = bytes.get(..MAX_TUNING_PART_LENGTH).unwrap_or(bytes);
                 writer.u8(SERVER_TUNING);
-                writer.u8(u8::try_from(record.index()).unwrap_or(u8::MAX));
-                writer.u32(*revision);
-                writer.u16(u16::try_from(text.len()).unwrap_or(u16::MAX));
-                writer.raw(text);
+                writer.u8(u8::try_from(part.record.index()).unwrap_or(u8::MAX));
+                writer.u32(part.revision);
+                writer.u8(part.index);
+                writer.u8(part.count);
+                writer.u16(u16::try_from(bytes.len()).unwrap_or(u16::MAX));
+                writer.raw(bytes);
             }
         }
     }
@@ -1000,17 +1110,23 @@ impl ServerMessage {
             SERVER_TUNING => {
                 let record = TuningRecord::decode(reader)?;
                 let revision = reader.u32()?;
+                let index = reader.u8()?;
+                let count = reader.u8()?;
                 let length = usize::from(reader.u16()?);
-                if revision == 0 || length > MAX_TUNING_TEXT_LENGTH {
+                let is_possible = revision != 0
+                    && index < count
+                    && usize::from(count) <= MAX_TUNING_PARTS
+                    && length <= MAX_TUNING_PART_LENGTH;
+                if !is_possible {
                     return Err(ByteError::Invalid("tuning values"));
                 }
-                let text = std::str::from_utf8(reader.raw(length)?)
-                    .map_err(|_| ByteError::Invalid("tuning values"))?;
-                Ok(Self::Tuning {
+                Ok(Self::Tuning(TuningPart {
                     record,
                     revision,
-                    text: text.to_owned(),
-                })
+                    index,
+                    count,
+                    bytes: reader.raw(length)?.to_vec(),
+                }))
             }
             _ => Err(ByteError::Invalid("server message")),
         }
@@ -1032,11 +1148,13 @@ pub(crate) enum Packet {
     Challenge { client_salt: u64, server_salt: u64 },
     /// The client proves it.
     ChallengeResponse { token: u64 },
-    /// The server admits the client, and names the scene it simulates.
+    /// The server admits the client, names the scene it simulates and
+    /// gives the seed the draws of its raid come from.
     Accepted {
         token: u64,
         player: PlayerId,
         steps_per_second: u16,
+        raid_seed: u64,
         scene: String,
     },
     /// The server does not admit the client.
@@ -1095,12 +1213,14 @@ impl Packet {
                 token,
                 player,
                 steps_per_second,
+                raid_seed,
                 scene,
             } => {
                 writer.u8(ACCEPTED);
                 writer.u64(*token);
                 writer.u8(player.0);
                 writer.u16(*steps_per_second);
+                writer.u64(*raid_seed);
                 encode_text(&mut writer, scene, MAX_SCENE_NAME_LENGTH);
             }
             Self::Refused {
@@ -1171,6 +1291,7 @@ impl Packet {
                 token: reader.u64()?,
                 player: PlayerId(reader.u8()?),
                 steps_per_second: reader.u16()?,
+                raid_seed: reader.u64()?,
                 scene: decode_text(&mut reader, MAX_SCENE_NAME_LENGTH, "scene name")?,
             },
             REFUSED => Self::Refused {
@@ -1237,7 +1358,7 @@ mod tests {
                 count
             ],
             report: ClientReport {
-                tuning_revisions: [3, 8],
+                tuning_revisions: [3, 8, 2],
                 return_requests: 2,
                 events_received: 1_000,
             },
@@ -1272,6 +1393,31 @@ mod tests {
             flight_time: 0.41,
             speed: 600.0,
             damage: 140.0,
+            crossings: 2,
+            bounces: 1,
+            speed_lost: 250.5,
+        }
+    }
+
+    fn stopped_in_scenery() -> ShotOutcome {
+        ShotOutcome::Scenery {
+            surface: SurfaceId::at_place(u8::MAX),
+            depth: 0.03,
+        }
+    }
+
+    fn passage(kind: PassageKind) -> ShotPassage {
+        ShotPassage {
+            shooter: CharacterId(3),
+            shot: 4_000_000_000,
+            passage: Passage {
+                kind,
+                surface: SurfaceId::at_place(4),
+                entry: Vec3::new(1.0, 25.0, 1.5),
+                exit: Vec3::new(1.0, 25.1, 1.5),
+                speed_in: 880.0,
+                velocity_out: Vec3::new(0.0, 280.0, -0.5),
+            },
         }
     }
 
@@ -1376,6 +1522,7 @@ mod tests {
                 token: 3,
                 player: PlayerId(5),
                 steps_per_second: 60,
+                raid_seed: 0x8877_6655_4433_2211,
                 scene: "district".to_owned(),
             },
             Packet::Refused {
@@ -1412,11 +1559,13 @@ mod tests {
             Packet::FromServer {
                 token: 3,
                 header: HEADER,
-                message: ServerMessage::Tuning {
-                    record: TuningRecord::Shooting,
+                message: ServerMessage::Tuning(TuningPart {
+                    record: TuningRecord::Surfaces,
                     revision: 4,
-                    text: "(speed: 4.0)".to_owned(),
-                },
+                    index: 1,
+                    count: 3,
+                    bytes: b"(speed: 4.0)".to_vec(),
+                }),
             },
             Packet::FromServer {
                 token: 3,
@@ -1438,12 +1587,20 @@ mod tests {
                     events: vec![
                         (41, RaidEvent::Shot(shot())),
                         (42, RaidEvent::ShotEnded(shot_end(ShotOutcome::Hit(hit())))),
-                        (43, RaidEvent::ShotEnded(shot_end(ShotOutcome::Scenery))),
+                        (43, RaidEvent::ShotEnded(shot_end(stopped_in_scenery()))),
                         (44, RaidEvent::ShotEnded(shot_end(ShotOutcome::Expired))),
                         (45, RaidEvent::Notice(vec![7; MAX_NOTICE_LENGTH])),
                         (46, RaidEvent::Compensation(compensation())),
                         (47, RaidEvent::JudgedTarget(judged_target())),
                         (48, RaidEvent::Scenery(Fingerprint::of(b"scenery"))),
+                        (
+                            49,
+                            RaidEvent::Passage(passage(PassageKind::Crossed { thickness: 0.1 })),
+                        ),
+                        (
+                            50,
+                            RaidEvent::Passage(passage(PassageKind::Bounced { angle: 0.2 })),
+                        ),
                     ],
                 },
             },
@@ -1493,6 +1650,7 @@ mod tests {
             token: u64::MAX,
             player: PlayerId(u8::MAX),
             steps_per_second: u16::MAX,
+            raid_seed: u64::MAX,
             scene: "x".repeat(MAX_SCENE_NAME_LENGTH + 10),
         };
         assert!(longest_acceptance.encode().len() <= HANDSHAKE_SIZE);
@@ -1521,19 +1679,32 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_tuning_text_fits_in_one_datagram() {
-        let packet = Packet::FromServer {
+    fn the_longest_part_of_tuning_values_fits_in_one_datagram() {
+        let part = |index: u8, count: usize, length: usize| Packet::FromServer {
             token: 1,
             header: HEADER,
-            message: ServerMessage::Tuning {
-                record: TuningRecord::Movement,
-                revision: 1,
-                text: "x".repeat(MAX_TUNING_TEXT_LENGTH),
-            },
+            message: ServerMessage::Tuning(TuningPart {
+                record: TuningRecord::Surfaces,
+                revision: u32::MAX,
+                index,
+                count: u8::try_from(count).unwrap(),
+                bytes: vec![b'x'; length],
+            }),
         };
+        let last = u8::try_from(MAX_TUNING_PARTS - 1).unwrap();
+        let packet = part(last, MAX_TUNING_PARTS, MAX_TUNING_PART_LENGTH);
         let datagram = packet.encode();
         assert!(datagram.len() <= MAX_DATAGRAM_SIZE);
         assert_eq!(Packet::decode(&datagram), Ok(packet));
+        // A part that is not one of its text, or of a text in more parts
+        // than there can be, is refused.
+        for impossible in [
+            part(0, 0, 4),
+            part(3, 3, 4),
+            part(0, MAX_TUNING_PARTS + 1, 4),
+        ] {
+            assert!(Packet::decode(&impossible.encode()).is_err());
+        }
     }
 
     #[test]
@@ -1656,8 +1827,11 @@ mod tests {
     #[test]
     fn events_within_their_budget_fit_in_one_datagram() {
         // The longest event, as many times as the budget allows.
-        let longest = RaidEvent::Shot(shot());
+        let longest = RaidEvent::Passage(passage(PassageKind::Crossed { thickness: 0.1 }));
         for other in [
+            RaidEvent::Shot(shot()),
+            RaidEvent::Passage(passage(PassageKind::Bounced { angle: 0.2 })),
+            RaidEvent::ShotEnded(shot_end(stopped_in_scenery())),
             RaidEvent::ShotEnded(shot_end(ShotOutcome::Hit(hit()))),
             RaidEvent::Notice(vec![0; MAX_NOTICE_LENGTH]),
             RaidEvent::Compensation(compensation()),
@@ -1735,5 +1909,12 @@ mod tests {
             ..compensation()
         }));
         assert!(RaidEvent::decode(&mut ByteReader::new(&forwards)).is_err());
+        // The kind of a passage follows the event, the shooter and the
+        // number of the round.
+        let mut unknown_kind = encoded(RaidEvent::Passage(passage(PassageKind::Bounced {
+            angle: 0.2,
+        })));
+        unknown_kind[6] = 9;
+        assert!(RaidEvent::decode(&mut ByteReader::new(&unknown_kind)).is_err());
     }
 }

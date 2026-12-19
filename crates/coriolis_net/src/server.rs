@@ -35,6 +35,8 @@ pub struct EndpointSettings {
     /// The name of the scene, told to the clients: at most
     /// [`crate::MAX_SCENE_NAME_LENGTH`] bytes.
     pub scene: String,
+    /// The seed the draws of the raid come from, told to the clients.
+    pub raid_seed: u64,
 }
 
 /// Why a client is no longer connected.
@@ -348,6 +350,7 @@ impl ServerEndpoint {
             token: client.token,
             player: client.player,
             steps_per_second: self.settings.steps_per_second,
+            raid_seed: self.settings.raid_seed,
             scene: self.settings.scene.clone(),
         }
     }

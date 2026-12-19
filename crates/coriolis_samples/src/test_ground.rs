@@ -10,10 +10,19 @@
 //! The movement course, east of the room: straight ahead of the east door, a
 //! gentle ramp climbs to a platform with a steep ramp on its north side; to
 //! the north, two walls to climb; to the south, two low passages.
+//!
+//! The firing lane also holds what penetration and ricochets are judged
+//! on. Ten metres from the firing line, on either side of a band left
+//! clear down its middle, stand rows of test panels: one row per surface
+//! type, in growing thicknesses, each panel with a silhouette behind it
+//! that a round marks when it came through. Beyond them, plates inclined
+//! at several angles, each with a wall behind to catch what bounces. Far
+//! down the lane stands one more concrete panel, the same as one of the
+//! near ones, to see that distance counts.
 
 use coriolis_core::math::{Aabb, StartPoint, Vec3, ViewAngles};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
-use coriolis_core::solid::{Heading, Solid, Wedge};
+use coriolis_core::solid::{Heading, Solid, SurfacedSolid, Wedge};
 
 /// Half the side of the room, inside the walls.
 const ROOM_HALF_SIZE: f32 = 5.0;
@@ -126,6 +135,86 @@ const LANE_TARGETS: [(f32, (f32, f32), TargetPace); 3] = [
     (100.0, (-4.0, 6.0), TargetPace::Sprinting),
 ];
 
+/// Distance from the firing line to the near face of the test panels.
+const PANEL_DISTANCE: f32 = 10.0;
+
+/// Width of a test panel.
+const PANEL_WIDTH: f32 = 0.4;
+
+/// Height of a test panel.
+const PANEL_HEIGHT: f32 = 2.0;
+
+/// Distance between the middles of two neighbouring test panels.
+const PANEL_SPACING: f32 = 0.5;
+
+/// Half the width of the band the test panels leave clear down the middle
+/// of the lane: from the mouth of the corridor, the silhouettes and the
+/// targets are seen through it.
+const PANEL_CLEAR_HALF_WIDTH: f32 = 2.3;
+
+/// How far behind a test panel its silhouette stands.
+const PANEL_SILHOUETTE_GAP: f32 = 0.5;
+
+/// A row of test panels: the name of its surface type and the thickness
+/// of each panel, in metres.
+type PanelRow = (&'static str, &'static [f32]);
+
+/// The rows west of the middle of the lane, from the middle outwards. With
+/// the shipped values each row has panels a round fired from the firing
+/// line goes through and at least one that stops it.
+const WEST_PANEL_ROWS: [PanelRow; 3] = [
+    ("wood", &[0.02, 0.10, 0.40, 0.60]),
+    ("plasterboard", &[0.0125, 0.125, 1.0, 2.2]),
+    ("glass", &[0.006, 0.05, 1.0]),
+];
+
+/// The rows east of the middle of the lane, from the middle outwards.
+const EAST_PANEL_ROWS: [PanelRow; 2] = [
+    ("concrete", &[0.05, 0.10, 0.15, 0.20]),
+    ("metal", &[0.003, 0.006, 0.010, 0.015]),
+];
+
+/// Two thin boards one behind the other, as the two sides of a partition:
+/// their surface type, the thickness of each and the air between them.
+/// They stand after the last row east of the middle.
+const PANEL_PAIR: (&str, f32, f32) = ("plasterboard", 0.0125, 0.10);
+
+/// The panel that stands far down the lane, the same as one of the near
+/// ones: its surface type, its thickness, its distance from the firing
+/// line and its sideways offset from the middle of the lane. A round goes
+/// through it from near and not from the firing line.
+const FAR_PANEL: (&str, f32, f32, f32) = ("concrete", 0.10, 255.0, 6.9);
+
+/// The plates for ricochets: the surface type of each, its slope and the
+/// sideways offset of its middle from the middle of the lane. A level shot
+/// meets a plate at the angle of its slope; for each type one plate is
+/// under the angle the shipped values let a round bounce at, and one above.
+const PLATES: [(&str, f32, f32); 4] = [
+    ("metal", 15.0_f32.to_radians(), 4.4),
+    ("metal", 25.0_f32.to_radians(), 5.8),
+    ("concrete", 8.0_f32.to_radians(), -4.4),
+    ("concrete", 16.0_f32.to_radians(), -5.8),
+];
+
+/// Distance from the firing line to the low end of the plates.
+const PLATE_DISTANCE: f32 = 16.0;
+
+/// Width of a plate.
+const PLATE_WIDTH: f32 = 0.8;
+
+/// Height of the low end of a plate, which rests on a base: a level shot
+/// from a standing shooter meets the plate.
+const PLATE_BASE_HEIGHT: f32 = 1.2;
+
+/// Height a plate gains from its low end to its high end.
+const PLATE_RISE: f32 = 0.6;
+
+/// How far behind a plate the wall that catches what bounces stands, and
+/// the width and height of that wall.
+const PLATE_CATCH_GAP: f32 = 1.0;
+const PLATE_CATCH_WIDTH: f32 = 1.2;
+const PLATE_CATCH_HEIGHT: f32 = 4.5;
+
 /// Where the silhouette that stands inside the room is, on the floor.
 const ROOM_SILHOUETTE: (f32, f32) = (-2.0, 3.0);
 
@@ -235,11 +324,14 @@ pub enum BlockKind {
     Silhouette,
     /// A ramp.
     Ramp,
+    /// A test panel or a plate for ricochets: a block that names its
+    /// surface type.
+    Panel,
 }
 
 impl BlockKind {
     /// Every kind of block, in a fixed order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Ground,
         Self::Structure,
         Self::Stair,
@@ -248,6 +340,7 @@ impl BlockKind {
         Self::Marker,
         Self::Silhouette,
         Self::Ramp,
+        Self::Panel,
     ];
 }
 
@@ -281,19 +374,59 @@ pub struct Block {
     pub kind: BlockKind,
     /// The volume the block fills.
     pub solid: Solid,
+    /// The name of the surface type it is made of; none for the default
+    /// type.
+    pub surface: Option<&'static str>,
+}
+
+/// A test panel of the firing lane, which faces the firing line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TestPanel {
+    /// The name of its surface type.
+    pub surface: &'static str,
+    /// Its thickness, in metres.
+    pub thickness: f32,
+    /// How many boards of that thickness stand one behind the other: one,
+    /// or the two of a partition.
+    pub boards: u8,
+    /// The middle of the face it shows the firing line.
+    pub face: Vec3,
+    /// The middle of the face of the silhouette that stands behind it,
+    /// which a round that came through marks.
+    pub silhouette: Vec3,
+}
+
+/// A plate of the firing lane for ricochets: it climbs away from the
+/// firing line, so that a level shot meets it at the angle of its slope.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TestPlate {
+    /// The name of its surface type.
+    pub surface: &'static str,
+    /// Its slope, in radians.
+    pub slope: f32,
+    /// The middle of its sloped face.
+    pub middle: Vec3,
 }
 
 /// The grey test ground reused by the first steps of the roadmap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestGround {
     blocks: Vec<Block>,
+    panels: Vec<TestPanel>,
+    far_panel: Option<TestPanel>,
+    plates: Vec<TestPlate>,
 }
 
 impl TestGround {
     /// Builds the test ground.
     #[must_use]
     pub fn generate() -> Self {
-        let mut ground = Self { blocks: Vec::new() };
+        let mut ground = Self {
+            blocks: Vec::new(),
+            panels: Vec::new(),
+            far_panel: None,
+            plates: Vec::new(),
+        };
         ground.add_ground();
         ground.add_room();
         ground.add_terrace();
@@ -301,6 +434,8 @@ impl TestGround {
         ground.add_crates();
         ground.add_corridor();
         ground.add_firing_lane();
+        ground.add_test_panels();
+        ground.add_ricochet_plates();
         ground.add_climb_walls();
         ground.add_low_passages();
         ground.add_ramps();
@@ -313,9 +448,62 @@ impl TestGround {
         &self.blocks
     }
 
-    /// Every volume to collide against.
-    pub fn solids(&self) -> impl Iterator<Item = Solid> {
-        self.blocks.iter().map(|block| block.solid)
+    /// Every volume to collide against, with the surface type it names.
+    pub fn solids(&self) -> impl Iterator<Item = SurfacedSolid> {
+        self.blocks.iter().map(|block| SurfacedSolid {
+            solid: block.solid,
+            surface: block.surface,
+        })
+    }
+
+    /// The test panels near the firing line, row after row: the rows west
+    /// of the middle of the lane, then those east of it, each from the
+    /// middle outwards.
+    #[must_use]
+    pub fn panels(&self) -> &[TestPanel] {
+        &self.panels
+    }
+
+    /// The panel that stands far down the lane, the same as one of the
+    /// near ones.
+    #[must_use]
+    pub fn far_panel(&self) -> Option<TestPanel> {
+        self.far_panel
+    }
+
+    /// The plates for ricochets.
+    #[must_use]
+    pub fn plates(&self) -> &[TestPlate] {
+        &self.plates
+    }
+
+    /// The names of the surface types the panels and the plates are made
+    /// of, each once, in the order of the names.
+    #[must_use]
+    pub fn panel_surfaces(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self
+            .blocks
+            .iter()
+            .filter_map(|block| block.surface)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Builds one mesh out of every block made of the surface type named
+    /// `surface`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the blocks need more vertices than a mesh can index.
+    pub fn mesh_of_surface(&self, surface: &str) -> Result<Mesh, MeshTooLarge> {
+        Mesh::from_solids(
+            self.blocks
+                .iter()
+                .filter(|block| block.surface == Some(surface))
+                .map(|block| block.solid),
+        )
     }
 
     /// Where characters start: standing in the room in rows, facing north.
@@ -379,6 +567,7 @@ impl TestGround {
         self.blocks.push(Block {
             kind,
             solid: Solid::Box(Aabb::from_corners(a, b)),
+            surface: None,
         });
     }
 
@@ -386,7 +575,123 @@ impl TestGround {
         self.blocks.push(Block {
             kind: BlockKind::Ramp,
             solid: Solid::Wedge(Wedge::new(Aabb::from_corners(a, b), rise)),
+            surface: None,
         });
+    }
+
+    /// Adds a test panel whose near face has its foot at `foot`, and the
+    /// silhouette behind it.
+    fn add_panel(
+        &mut self,
+        surface: &'static str,
+        thickness: f32,
+        boards: u8,
+        foot: Vec3,
+    ) -> TestPanel {
+        let half_width = Vec3::X * (PANEL_WIDTH / 2.0);
+        let (_, _, air) = PANEL_PAIR;
+        let mut far = foot.y;
+        for board in 0..boards {
+            let near = foot.y + f32::from(board) * (thickness + air);
+            far = near + thickness;
+            self.blocks.push(Block {
+                kind: BlockKind::Panel,
+                solid: Solid::Box(Aabb::from_corners(
+                    Vec3::new(foot.x, near, 0.0) - half_width,
+                    Vec3::new(foot.x, far, PANEL_HEIGHT) + half_width,
+                )),
+                surface: Some(surface),
+            });
+        }
+        let behind = far + PANEL_SILHOUETTE_GAP;
+        self.add(
+            BlockKind::Silhouette,
+            Vec3::new(foot.x - SILHOUETTE_WIDTH / 2.0, behind, 0.0),
+            Vec3::new(
+                foot.x + SILHOUETTE_WIDTH / 2.0,
+                behind + SILHOUETTE_THICKNESS,
+                SILHOUETTE_HEIGHT,
+            ),
+        );
+        TestPanel {
+            surface,
+            thickness,
+            boards,
+            face: Vec3::new(foot.x, foot.y, PANEL_HEIGHT / 2.0),
+            silhouette: Vec3::new(foot.x, behind, SILHOUETTE_HEIGHT / 2.0),
+        }
+    }
+
+    /// The rows of test panels on either side of the middle of the lane,
+    /// and the panel far down the lane.
+    fn add_test_panels(&mut self) {
+        let near = lane_start() + PANEL_DISTANCE;
+        let (pair_surface, pair_thickness, _) = PANEL_PAIR;
+        for (side, rows, pairs) in [
+            (-1.0, &WEST_PANEL_ROWS[..], 0_u8),
+            (1.0, &EAST_PANEL_ROWS[..], 1),
+        ] {
+            let single = rows.iter().flat_map(|(surface, thicknesses)| {
+                thicknesses
+                    .iter()
+                    .map(move |thickness| (*surface, *thickness, 1_u8))
+            });
+            let paired = (0..pairs).map(|_| (pair_surface, pair_thickness, 2_u8));
+            let mut offset = PANEL_CLEAR_HALF_WIDTH + PANEL_SPACING / 2.0;
+            for (surface, thickness, boards) in single.chain(paired) {
+                let foot = Vec3::new(side * offset, near, 0.0);
+                let panel = self.add_panel(surface, thickness, boards, foot);
+                self.panels.push(panel);
+                offset += PANEL_SPACING;
+            }
+        }
+        let (surface, thickness, distance, offset) = FAR_PANEL;
+        let foot = Vec3::new(offset, lane_start() + distance, 0.0);
+        self.far_panel = Some(self.add_panel(surface, thickness, 1, foot));
+    }
+
+    /// The plates for ricochets: each a wedge of its surface type on a
+    /// base, with a wall behind it to catch what bounces.
+    fn add_ricochet_plates(&mut self) {
+        let low_end = lane_start() + PLATE_DISTANCE;
+        for (surface, slope, offset) in PLATES {
+            let high_end = low_end + PLATE_RISE / slope.tan();
+            let (west, east) = (offset - PLATE_WIDTH / 2.0, offset + PLATE_WIDTH / 2.0);
+            let top = PLATE_BASE_HEIGHT + PLATE_RISE;
+            self.add(
+                BlockKind::Structure,
+                Vec3::new(west, low_end, 0.0),
+                Vec3::new(east, high_end, PLATE_BASE_HEIGHT),
+            );
+            let plate = Aabb::from_corners(
+                Vec3::new(west, low_end, PLATE_BASE_HEIGHT),
+                Vec3::new(east, high_end, top),
+            );
+            self.blocks.push(Block {
+                kind: BlockKind::Panel,
+                solid: Solid::Wedge(Wedge::new(plate, Heading::North)),
+                surface: Some(surface),
+            });
+            let behind = high_end + PLATE_CATCH_GAP;
+            self.add(
+                BlockKind::Structure,
+                Vec3::new(offset - PLATE_CATCH_WIDTH / 2.0, behind, 0.0),
+                Vec3::new(
+                    offset + PLATE_CATCH_WIDTH / 2.0,
+                    behind + WALL_THICKNESS,
+                    PLATE_CATCH_HEIGHT,
+                ),
+            );
+            self.plates.push(TestPlate {
+                surface,
+                slope,
+                middle: Vec3::new(
+                    offset,
+                    f32::midpoint(low_end, high_end),
+                    f32::midpoint(PLATE_BASE_HEIGHT, top),
+                ),
+            });
+        }
     }
 
     fn add_ground(&mut self) {
@@ -782,8 +1087,11 @@ mod tests {
     fn silhouettes_stand_at_each_zeroing_distance_in_front_of_the_backstop() {
         let ground = TestGround::generate();
         let firing_line = blocks_of(&ground, BlockKind::Marker)[0].max().y;
+        // Those of the row along the west side: the others stand behind
+        // the test panels.
         let distances: Vec<f32> = blocks_of(&ground, BlockKind::Silhouette)
             .into_iter()
+            .filter(|silhouette| (silhouette.center().x - LANE_SILHOUETTE_OFFSET).abs() < TOLERANCE)
             .map(|silhouette| silhouette.max().y - firing_line)
             .filter(|distance| *distance > 0.0)
             .collect();
@@ -868,7 +1176,7 @@ mod tests {
         let ground = TestGround::generate();
         for kind in BlockKind::ALL {
             let mesh = ground.mesh_of(kind).unwrap();
-            let is_made_of_boxes = kind != BlockKind::Ramp;
+            let is_made_of_boxes = !matches!(kind, BlockKind::Ramp | BlockKind::Panel);
             assert!(!mesh.is_empty());
             if is_made_of_boxes {
                 assert_eq!(
@@ -885,6 +1193,7 @@ mod tests {
         let ramps: Vec<Wedge> = ground
             .blocks()
             .iter()
+            .filter(|block| block.kind == BlockKind::Ramp)
             .filter_map(|block| match block.solid {
                 Solid::Wedge(wedge) => Some(wedge),
                 Solid::Box(_) => None,
@@ -928,5 +1237,178 @@ mod tests {
         };
         assert!((headroom(CROUCH_PASSAGE.0) - 1.3).abs() < TOLERANCE);
         assert!((headroom(PRONE_PASSAGE.0) - 0.7).abs() < TOLERANCE);
+    }
+
+    /// Whether the straight way from `from` to `to` passes through a
+    /// block other than `but`.
+    fn is_blocked(ground: &TestGround, from: Vec3, to: Vec3, but: Option<Aabb>) -> bool {
+        let length = from.distance(to);
+        let direction = (to - from) / length;
+        ground.blocks().iter().any(|block| {
+            Some(block.solid.bounds()) != but
+                && block
+                    .solid
+                    .line_span(from, direction)
+                    .is_some_and(|(enters, leaves)| enters < length && leaves > 0.0)
+        })
+    }
+
+    #[test]
+    fn each_row_of_panels_grows_in_thickness_and_has_its_silhouettes() {
+        let ground = TestGround::generate();
+        let panels = ground.panels();
+        let single: Vec<&TestPanel> = panels.iter().filter(|panel| panel.boards == 1).collect();
+        for surface in ["wood", "plasterboard", "glass", "concrete", "metal"] {
+            let row: Vec<f32> = single
+                .iter()
+                .filter(|panel| panel.surface == surface)
+                .map(|panel| panel.thickness)
+                .collect();
+            assert!(row.len() >= 3, "{surface}");
+            assert!(row.is_sorted_by(|thin, thick| thin < thick), "{surface}");
+        }
+        assert_eq!(
+            ground.panel_surfaces(),
+            ["concrete", "glass", "metal", "plasterboard", "wood"]
+        );
+        // One partition of two boards.
+        let pairs: Vec<&TestPanel> = panels.iter().filter(|panel| panel.boards == 2).collect();
+        assert_eq!(pairs.len(), 1);
+
+        let near = lane_start() + PANEL_DISTANCE;
+        for panel in panels.iter().chain(&ground.far_panel()) {
+            let is_far = Some(*panel) == ground.far_panel();
+            assert!(is_far || (panel.face.y - near).abs() < TOLERANCE);
+            assert!(panel.face.x.abs() + PANEL_WIDTH / 2.0 < LANE_HALF_WIDTH);
+            // A level shot at the middle of the panel meets it first and,
+            // behind whatever it is made of, its silhouette.
+            let from = panel.face - Vec3::Y * 5.0;
+            let blocks: Vec<&Block> = ground
+                .blocks()
+                .iter()
+                .filter(|block| {
+                    block
+                        .solid
+                        .line_span(from, Vec3::Y)
+                        .is_some_and(|(enters, _)| enters > 0.0 && enters < 10.0)
+                })
+                .collect();
+            assert_eq!(blocks.len(), usize::from(panel.boards) + 1, "{panel:?}");
+            let (last, boards) = blocks.split_last().unwrap();
+            assert!(boards.iter().all(|board| board.kind == BlockKind::Panel
+                && board.surface == Some(panel.surface)
+                && (board.solid.bounds().size().y - panel.thickness).abs() < TOLERANCE));
+            assert_eq!(last.kind, BlockKind::Silhouette);
+            assert!((last.solid.bounds().min().y - panel.silhouette.y).abs() < TOLERANCE);
+        }
+        // The far panel is one of the near ones, far away.
+        let far = ground.far_panel().unwrap();
+        assert!(single.iter().any(|panel| {
+            panel.surface == far.surface && (panel.thickness - far.thickness).abs() < TOLERANCE
+        }));
+        assert!(far.face.y - lane_start() > 200.0 && far.face.y < lane_end());
+    }
+
+    #[test]
+    fn plates_climb_away_from_the_firing_line_at_their_slope() {
+        let ground = TestGround::generate();
+        assert_eq!(ground.plates().len(), PLATES.len());
+        for plate in ground.plates() {
+            let wedge = ground
+                .blocks()
+                .iter()
+                .find_map(|block| match block.solid {
+                    Solid::Wedge(wedge)
+                        if block.surface == Some(plate.surface)
+                            && wedge.bounds().center().abs_diff_eq(plate.middle, TOLERANCE) =>
+                    {
+                        Some(wedge)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(wedge.rise(), Heading::North);
+            assert!(((wedge.height() / wedge.run()).atan() - plate.slope).abs() < TOLERANCE);
+            // A level shot from a standing shooter meets the slope.
+            let bounds = wedge.bounds();
+            assert!(bounds.min().z < 1.5 && bounds.max().z > 1.6);
+            // What bounces off it, at twice the slope, is caught by the
+            // wall behind, wherever on the plate it bounced.
+            let catch = ground
+                .blocks()
+                .iter()
+                .map(|block| block.solid.bounds())
+                .find(|block| {
+                    block.min().y > bounds.max().y
+                        && block.min().y < bounds.max().y + 2.0 * PLATE_CATCH_GAP
+                        && block.min().x <= bounds.min().x
+                        && block.max().x >= bounds.max().x
+                })
+                .unwrap();
+            let climb = (2.0 * plate.slope).tan();
+            let highest = bounds.min().z + (catch.min().y - bounds.min().y) * climb;
+            assert!(highest < catch.max().z, "{plate:?}: {highest}");
+        }
+        // For each type, one plate on either side of the angle its
+        // shipped values let a round bounce under.
+        for (surface, bounces_under) in [("metal", 20.0_f32), ("concrete", 12.0)] {
+            let slopes: Vec<f32> = ground
+                .plates()
+                .iter()
+                .filter(|plate| plate.surface == surface)
+                .map(|plate| plate.slope.to_degrees())
+                .collect();
+            assert!(
+                slopes.iter().any(|slope| *slope < bounces_under),
+                "{surface}"
+            );
+            assert!(
+                slopes.iter().any(|slope| *slope > bounces_under),
+                "{surface}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lines_of_fire_down_the_lane_stay_clear() {
+        const EYE_HEIGHT: f32 = 1.6;
+        let ground = TestGround::generate();
+        // From anywhere across the mouth of the corridor, on the firing
+        // line.
+        for across in [-CORRIDOR_HALF_WIDTH, 0.0, CORRIDOR_HALF_WIDTH] {
+            let eye = Vec3::new(across, lane_start(), EYE_HEIGHT);
+            // The silhouettes along the west side.
+            for distance in LANE_SILHOUETTES {
+                let silhouette = ground
+                    .blocks()
+                    .iter()
+                    .map(|block| block.solid.bounds())
+                    .find(|block| {
+                        (block.max().y - lane_start() - distance).abs() < TOLERANCE
+                            && (block.center().x - LANE_SILHOUETTE_OFFSET).abs() < TOLERANCE
+                    })
+                    .unwrap();
+                for side in [-0.2, 0.0, 0.2] {
+                    let target = silhouette.center() + Vec3::X * side;
+                    assert!(
+                        !is_blocked(&ground, eye, target, Some(silhouette)),
+                        "{across} to the silhouette at {distance} m"
+                    );
+                }
+            }
+            // The targets, wherever they are on their way, from head to
+            // knee.
+            for track in ground.target_tracks() {
+                for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    for height in [0.5, 1.0, 1.7] {
+                        let target = track.from.lerp(track.to, share) + Vec3::Z * height;
+                        assert!(
+                            !is_blocked(&ground, eye, target, None),
+                            "{across} to {target}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

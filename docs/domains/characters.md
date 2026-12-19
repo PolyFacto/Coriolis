@@ -67,6 +67,8 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 
 ## Status
 
+Step 6b built on 2026-12-19, checked and approved by the owner in game the same day: a round still stops in the first character it meets, after whatever scenery it went through or bounced off, and the hit tells the rules how many surfaces it crossed, how many times it bounced and the speed it lost. Headless tests: a character behind a panel is hit in the same step as the panel is crossed; the hit event of a round that came through a panel carries those figures to every client and to the rules.
+
 Step 4b built on 2026-12-18, checked by the owner the same day: the record of past states and the shared blending function, with headless tests (blending between steps, the break at a placement, bounded memory) and the smoothing tests of step 3b passing unchanged on it.
 
 Step 4a built on 2026-12-18: hit zones, the test weapon with its fire modes, muzzle point and zeroing, each with headless tests (every zone in every stance and during transitions, rates of fire, bursts, the height of the impact at each zeroing distance). Step 3a built: movement in `coriolis_sim::character`, with headless tests of every behaviour on the test ground, and characters blocking each other, with headless tests of face-to-face contact, sliding around, doorways, landing on players, vaulting near players and crowded corners. Movement runs on the server only; the client draws what the server says. No body, no animation yet. The other topics get a detailed plan validated with the owner before any code.

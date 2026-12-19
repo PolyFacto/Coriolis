@@ -13,16 +13,23 @@ use coriolis_core::math::StartPoint;
 use coriolis_net::{CharacterId, Hit, MAX_NOTICE_LENGTH, RaidEvent};
 use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::projectile::Passage;
 
 use crate::simulation::{self, Simulation};
 
-/// A character hit by a round, as the server judged it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A character hit by a round, as the server judged it. The engine
+/// reports what the round went through on its way and decides nothing
+/// about what that does to damage: that is the game's.
+#[derive(Debug, Clone, PartialEq)]
 pub struct HitEvent {
     /// Whose weapon fired the round.
     pub shooter: CharacterId,
     /// Who was hit, where, from how far, how fast and how hard.
     pub hit: Hit,
+    /// Every surface of the scenery the round went through or bounced off
+    /// before it hit, in order, each with its surface type, the matter
+    /// crossed or the angle, and the speeds.
+    pub passages: Vec<Passage>,
 }
 
 /// The rules a game adds to a server.

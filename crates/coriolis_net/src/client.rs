@@ -53,6 +53,10 @@ pub enum ConnectionState {
         player: PlayerId,
         /// The server's simulation rate.
         steps_per_second: u16,
+        /// The seed the draws of the raid come from, the same for the
+        /// server and every client: see
+        /// [`coriolis_sim::penetration::round_seed`].
+        raid_seed: u64,
         /// The name of the scene the server simulates.
         scene: String,
     },
@@ -255,12 +259,14 @@ impl ClientConnection {
                 token,
                 player,
                 steps_per_second,
+                raid_seed,
                 scene,
             } if is_connecting && self.handshake == (Handshake::Proving { token }) => {
                 self.session = Some((token, Channel::new(now)));
                 self.state = ConnectionState::Connected {
                     player,
                     steps_per_second,
+                    raid_seed,
                     scene,
                 };
             }
@@ -300,6 +306,7 @@ mod tests {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
     const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
     const SCENE: &str = "somewhere";
+    const RAID_SEED: u64 = 0x0123_4567_89AB_CDEF;
 
     fn connection_settings() -> ConnectionSettings {
         ConnectionSettings {
@@ -332,6 +339,7 @@ mod tests {
                         steps_per_second: 60,
                         version: Version::current(),
                         scene: SCENE.to_owned(),
+                        raid_seed: RAID_SEED,
                     },
                 ),
                 network,
@@ -401,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_is_admitted_and_told_its_number_the_step_rate_and_the_scene() {
+    fn a_client_is_admitted_and_told_its_number_the_step_rate_the_seed_and_the_scene() {
         let mut bench = Bench::with_places(4);
         let mut client = bench.client();
         assert_eq!(*client.state(), ConnectionState::Connecting);
@@ -411,6 +419,7 @@ mod tests {
             ConnectionState::Connected {
                 player: PlayerId(0),
                 steps_per_second: 60,
+                raid_seed: RAID_SEED,
                 scene: SCENE.to_owned(),
             }
         );

@@ -17,7 +17,7 @@ use coriolis_physics::StaticCollisionWorld;
 use coriolis_samples::TestGround;
 use coriolis_sim::character::{CharacterState, Locomotion, MovementIntent, step_character};
 use coriolis_sim::collision::CollisionWorld;
-use coriolis_sim::surface::SurfaceId;
+use coriolis_sim::surface::MaterialSurface;
 use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, MovementTuning};
 use criterion::{Criterion, criterion_group, criterion_main};
 
@@ -90,7 +90,7 @@ fn character_step(criterion: &mut Criterion) {
     assert!(model.collision.mesh().triangles().len() > 100_000);
     let world = StaticCollisionWorld::new(TestGround::generate().solids()).unwrap();
     let with_model = world
-        .with_models(&[model], &|_| SurfaceId::DEFAULT)
+        .with_models(&[model], &|_| MaterialSurface::default())
         .unwrap();
     let on_triangles = GROUND_CORNER
         + Vec3::new(

@@ -15,4 +15,6 @@ pub use district::{
 };
 pub use prototype_texture::prototype_grid_texture;
 pub use scene::SampleScene;
-pub use test_ground::{Block, BlockKind, START_POINT_COUNT, TargetPace, TargetTrack, TestGround};
+pub use test_ground::{
+    Block, BlockKind, START_POINT_COUNT, TargetPace, TargetTrack, TestGround, TestPanel, TestPlate,
+};

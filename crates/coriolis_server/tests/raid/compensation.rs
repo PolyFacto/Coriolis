@@ -151,7 +151,7 @@ impl Duel {
             .filter_map(|event| match event {
                 RaidEvent::ShotEnded(end) => match end.outcome {
                     ShotOutcome::Hit(hit) => Some(hit),
-                    ShotOutcome::Scenery | ShotOutcome::Expired => None,
+                    ShotOutcome::Scenery { .. } | ShotOutcome::Expired => None,
                 },
                 _ => None,
             })

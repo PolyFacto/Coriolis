@@ -20,12 +20,13 @@ use coriolis_net::{
     CharacterId, CharacterSnapshot, ClientConnection, ClientReport, ConnectionSettings,
     ConnectionState, EventInbox, IntentSender, LinkConditions, LinkStats, PeerAddress, PlayerId,
     PlayerSnapshot, RaidEvent, RandomnessError, SentIntent, ServerMessage, ServerMoment,
-    ServerStats, SimulatedTransport, SimulatorControl, Snapshot, Transport, TuningRecord,
+    ServerStats, SimulatedTransport, SimulatorControl, Snapshot, Transport, TuningAssembly,
+    TuningRecord,
 };
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 use coriolis_sim::hit_zones::HitZones;
-use coriolis_sim::surface::SurfaceId;
+use coriolis_sim::surface::{SurfaceId, SurfaceTypes};
 use coriolis_sim::{
     DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, Shooting,
     ShootingTuning,
@@ -36,7 +37,7 @@ use crate::pace::Pacer;
 use crate::predicted::{Armed, CorrectionStats, Drawn, Predicted, StepContext};
 use crate::remote::{DrawnOther, Playback, RemotePlayer, Sight};
 use crate::settings::{ClientSettings, ImpactTiming};
-use crate::shots::{OwnStep, Shots};
+use crate::shots::{OwnStep, RoundValues, Shots};
 
 /// Most intents remembered between the moment the client is admitted and
 /// the moment the server first describes its character.
@@ -62,6 +63,29 @@ pub(crate) struct ServerShooting {
     pub(crate) revision: u32,
     /// The values, with what is worked out from them once.
     pub(crate) values: Shooting,
+}
+
+/// The list of surface types the server uses.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServerSurfaces {
+    /// Number the server gave this list; it changes when the list does.
+    pub(crate) revision: u32,
+    /// The surface types, with what each does to a round. A surface type
+    /// the server names is its place in this list.
+    pub(crate) values: SurfaceTypes,
+}
+
+/// What rounds are flown with, once the server said all of it.
+fn round_values<'a>(
+    shooting: Option<&'a ServerShooting>,
+    surfaces: Option<&'a ServerSurfaces>,
+    raid_seed: Option<u64>,
+) -> Option<RoundValues<'a>> {
+    Some(RoundValues {
+        shooting: shooting?.values.tuning(),
+        surfaces: &surfaces?.values,
+        raid_seed: raid_seed?,
+    })
 }
 
 /// What the server says of the client's own character besides where it is.
@@ -267,6 +291,9 @@ pub(crate) struct Game {
     server_scenery: Option<Fingerprint>,
     tuning: Option<ServerTuning>,
     shooting: Option<ServerShooting>,
+    surfaces: Option<ServerSurfaces>,
+    /// The sets of values that arrive in several packets, while they do.
+    assembly: TuningAssembly,
     /// Revision of the latest values of each set that could not be read.
     unreadable_tuning: [Option<u32>; TuningRecord::ALL.len()],
     /// The events of the server, each taken once.
@@ -314,6 +341,8 @@ impl Game {
             server_scenery: None,
             tuning: None,
             shooting: None,
+            surfaces: None,
+            assembly: TuningAssembly::new(),
             unreadable_tuning: [None; TuningRecord::ALL.len()],
             inbox: EventInbox::new(),
             shots: Shots::default(),
@@ -347,6 +376,14 @@ impl Game {
             return None;
         };
         Some((*player, NonZeroU32::new(u32::from(*steps_per_second))?))
+    }
+
+    /// The seed the draws of the raid come from, once connected.
+    fn raid_seed(&self) -> Option<u64> {
+        match self.connection.state() {
+            ConnectionState::Connected { raid_seed, .. } => Some(*raid_seed),
+            _ => None,
+        }
     }
 
     /// The name of the scene the server simulates, once connected.
@@ -397,6 +434,22 @@ impl Game {
     /// The shooting values the server uses, once received.
     pub(crate) fn shooting(&self) -> Option<&ServerShooting> {
         self.shooting.as_ref()
+    }
+
+    /// The list of surface types the server uses, once received.
+    pub(crate) fn surfaces(&self) -> Option<&ServerSurfaces> {
+        self.surfaces.as_ref()
+    }
+
+    /// The revision the client holds of a set of values; 0 before it
+    /// holds any.
+    fn held_revision(&self, record: TuningRecord) -> u32 {
+        let revision = match record {
+            TuningRecord::Movement => self.tuning.as_ref().map(|tuning| tuning.revision),
+            TuningRecord::Shooting => self.shooting.as_ref().map(|shooting| shooting.revision),
+            TuningRecord::Surfaces => self.surfaces.as_ref().map(|surfaces| surfaces.revision),
+        };
+        revision.unwrap_or(0)
     }
 
     /// What is shown of shooting.
@@ -539,10 +592,15 @@ impl Game {
     ) -> FrameAdvance {
         self.simulator.set_time(now);
         self.receive(settings, now);
-        if let (Some(shooting), Some(scenery)) = (&self.shooting, &self.scenery) {
+        let values = round_values(
+            self.shooting.as_ref(),
+            self.surfaces.as_ref(),
+            self.raid_seed(),
+        );
+        if let (Some(values), Some(scenery)) = (values, &self.scenery) {
             let displayed = self.raid.as_ref().and_then(|raid| raid.playback.position());
             self.shots.advance(
-                shooting.values.tuning(),
+                &values,
                 scenery.as_ref(),
                 &settings.shooting,
                 displayed,
@@ -593,12 +651,7 @@ impl Game {
             intent
         };
         let report = ClientReport {
-            tuning_revisions: [
-                self.tuning.as_ref().map_or(0, |tuning| tuning.revision),
-                self.shooting
-                    .as_ref()
-                    .map_or(0, |shooting| shooting.revision),
-            ],
+            tuning_revisions: TuningRecord::ALL.map(|record| self.held_revision(record)),
             return_requests: self.return_requests,
             events_received: self.inbox.received(),
         };
@@ -613,9 +666,22 @@ impl Game {
         self.connection.send(message, now);
         self.pacer.note_sent(number, self.pace);
 
-        if let (Some(raid), Some(tuning), Some(shooting), Some(scenery)) =
-            (&mut self.raid, &self.tuning, &self.shooting, &self.scenery)
-        {
+        let admitted = self.admission().zip(self.raid_seed());
+        if let (
+            Some(raid),
+            Some(tuning),
+            Some(shooting),
+            Some(surfaces),
+            Some(scenery),
+            Some(((own_id, _), raid_seed)),
+        ) = (
+            &mut self.raid,
+            &self.tuning,
+            &self.shooting,
+            &self.surfaces,
+            &self.scenery,
+            admitted,
+        ) {
             raid.gather_obstacles(&mut self.obstacles, &tuning.values, seconds, settings, now);
             let context = StepContext {
                 tuning: &tuning.values,
@@ -652,6 +718,9 @@ impl Game {
                     view: intent.view,
                     weapon: raid.own.weapon(),
                     shooting: &shooting.values,
+                    surfaces: &surfaces.values,
+                    raid_seed,
+                    shooter: own_id.into(),
                     scenery: scenery.as_ref(),
                     others: &self.body_owners,
                     body: &body,
@@ -673,11 +742,16 @@ impl Game {
     fn receive(&mut self, settings: &ClientSettings, now: Instant) {
         for message in self.connection.poll(now) {
             match message {
-                ServerMessage::Tuning {
-                    record,
-                    revision,
-                    text,
-                } => self.receive_tuning(record, revision, &text),
+                ServerMessage::Tuning(part) => {
+                    let (record, revision) = (part.record, part.revision);
+                    // The server sends a set again until it hears the
+                    // client holds it: what is held is not read twice.
+                    if self.held_revision(record) != revision
+                        && let Some(text) = self.assembly.take(part)
+                    {
+                        self.receive_tuning(record, revision, &text);
+                    }
+                }
                 ServerMessage::Snapshot(snapshot) => {
                     self.receive_snapshot(&snapshot, settings, now);
                 }
@@ -686,10 +760,11 @@ impl Game {
                 }
                 ServerMessage::Events { oldest, events } => {
                     let own = self.admission().map(|(player, _)| player.into());
-                    let shooting = self
-                        .shooting
-                        .as_ref()
-                        .map(|shooting| shooting.values.tuning());
+                    let values = round_values(
+                        self.shooting.as_ref(),
+                        self.surfaces.as_ref(),
+                        self.raid_seed(),
+                    );
                     let seconds = self.clock.step().as_secs_f32();
                     for event in self.inbox.take(oldest, events) {
                         if let RaidEvent::Scenery(scenery) = event {
@@ -703,7 +778,7 @@ impl Game {
                             _ => None,
                         };
                         self.shots
-                            .take(event, own, shooting, seconds, shown_from, now);
+                            .take(event, own, values, seconds, shown_from, now);
                     }
                 }
             }
@@ -743,6 +818,8 @@ impl Game {
                 self.shooting = Some(ServerShooting { revision, values });
                 Ok(())
             }),
+            TuningRecord::Surfaces => parse_record(text)
+                .map(|values| self.surfaces = Some(ServerSurfaces { revision, values })),
         };
         if let Err(error) = outcome {
             // The server sends them again until they are acknowledged: one
@@ -797,11 +874,13 @@ impl Game {
 
     fn receive_snapshot(&mut self, snapshot: &Snapshot, settings: &ClientSettings, now: Instant) {
         // Without the movement values nothing says how tall a character is,
-        // without the shooting values nothing says how its weapon fires, and
-        // without the scenery nothing says what stops it.
-        let (Some(tuning), Some(shooting), Some(scenery), Some((own_id, _))) = (
+        // without the shooting values nothing says how its weapon fires,
+        // without the surface types nothing says what its rounds go
+        // through, and without the scenery nothing says what stops it.
+        let (Some(tuning), Some(shooting), Some(_), Some(scenery), Some((own_id, _))) = (
             &self.tuning,
             &self.shooting,
+            &self.surfaces,
             &self.scenery,
             self.admission(),
         ) else {

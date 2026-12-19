@@ -14,6 +14,7 @@ pub mod collision;
 mod fixed_step;
 pub mod hit_zones;
 mod movement_tuning;
+pub mod penetration;
 pub mod prediction;
 pub mod projectile;
 pub mod rewind;

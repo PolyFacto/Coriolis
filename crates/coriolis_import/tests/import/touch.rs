@@ -14,11 +14,13 @@ use coriolis_core::solid::Solid;
 use coriolis_import::{ImportOutcome, ImportProblem, MapReader, SourceProblem};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_samples::TestGround;
-use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, Locomotion, MovementIntent, step_character};
 use coriolis_sim::collision::CollisionWorld;
-use coriolis_sim::projectile::{Struck, Surroundings};
-use coriolis_sim::surface::{MaterialSurfaces, SurfaceId, SurfaceTypes};
+use coriolis_sim::projectile::{
+    Impact, Passage, PassageKind, Projectile, ProjectileStep, Struck, Surroundings, step_projectile,
+};
+use coriolis_sim::surface::{MaterialSurface, MaterialSurfaces, SurfaceId, SurfaceTypes};
+use coriolis_sim::{MovementTuning, ShootingTuning};
 
 use crate::common::{
     GltfBuilder, Project, VOLUME_HIGH, VOLUME_LOW, box_volume, path, square, two_material_model,
@@ -63,6 +65,41 @@ fn shipped_types() -> SurfaceTypes {
     load_record(&repository().join("data/surface_types.ron")).unwrap()
 }
 
+fn shipped_shooting() -> ShootingTuning {
+    load_record(&repository().join("data/shooting.ron")).unwrap()
+}
+
+/// Most steps a round of these tests is flown for: more than its life.
+const MAX_FLIGHT_STEPS: usize = 600;
+
+/// Flies a round that leaves `origin` at `velocity` through `world` with
+/// the values shipped with the engine. Returns what it went through, and
+/// where it stopped if it did.
+fn fly(
+    world: &dyn CollisionWorld,
+    types: &SurfaceTypes,
+    origin: Vec3,
+    velocity: Vec3,
+) -> (Vec<Passage>, Option<Impact>) {
+    let tuning = shipped_shooting();
+    let flight = tuning.flight(f32::NEG_INFINITY, types);
+    let surroundings = Surroundings {
+        world,
+        bodies: &[],
+        shooter: None,
+    };
+    let mut round = Projectile::fired(origin, velocity);
+    let mut passages = Vec::new();
+    for _ in 0..MAX_FLIGHT_STEPS {
+        match step_projectile(&round, &flight, &surroundings, STEP, &mut passages) {
+            ProjectileStep::Flying(next) => round = next,
+            ProjectileStep::Stopped(impact) => return (passages, Some(impact)),
+            ProjectileStep::Expired => break,
+        }
+    }
+    (passages, None)
+}
+
 /// A floor whose top is at height 0.
 fn floor() -> StaticCollisionWorld {
     let floor = Aabb::from_corners(Vec3::new(-50.0, -50.0, -1.0), Vec3::new(50.0, 50.0, 0.0));
@@ -99,7 +136,7 @@ fn at(x: f32, y: f32, z: f32) -> Mat4 {
 /// surface type.
 fn floor_with(models: &[PlacedCollision]) -> StaticCollisionWorld {
     floor()
-        .with_models(models, &|_| SurfaceId::DEFAULT)
+        .with_models(models, &|_| MaterialSurface::default())
         .unwrap()
 }
 
@@ -291,6 +328,7 @@ fn shots_meet_what_is_drawn_and_movement_meets_the_volume() {
     let named = |surface: &str| {
         Ok(Some(MaterialSettings {
             surface: surface.to_owned(),
+            sheet_thickness_cm: None,
         }))
     };
     let surfaces = MaterialSurfaces::resolve(
@@ -421,23 +459,40 @@ fn a_placed_model_is_turned_and_scaled_for_both_collisions() {
     assert!(near(heights(other_diagonal * 0.8), (LIFT + 1.0, LIFT)));
 }
 
-/// The test ground with what its map places, read as the client reads it.
-fn test_ground_with_its_map(project: &Project) -> (StaticCollisionWorld, SurfaceTypes) {
+/// What the map of the test ground places, read as the client reads it,
+/// and what the content says of the materials it wears.
+fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     let folders = sample_folders(project);
     let update = MapReader::new(folders.clone(), "test_ground").read();
     assert!(update.problems.is_empty(), "{:?}", update.problems);
     assert_eq!(update.collisions.len(), 3);
-    let types = shipped_types();
     let files = MaterialFiles::of_placed(&folders.content, &update.collisions);
-    let surfaces = MaterialSurfaces::resolve(&files, &types);
+    (update.collisions, files)
+}
+
+/// The test ground with `placed` on it, their materials as `files` set
+/// them.
+fn test_ground_with(
+    placed: &[PlacedCollision],
+    files: &MaterialFiles,
+    types: &SurfaceTypes,
+) -> StaticCollisionWorld {
+    let surfaces = MaterialSurfaces::resolve(files, types);
     // Every sample material has its file, and names a type of the list.
     assert!(surfaces.unset.is_empty(), "{:?}", surfaces.unset);
     assert!(surfaces.problems.is_empty(), "{:?}", surfaces.problems);
-    let world = StaticCollisionWorld::new(TestGround::generate().solids())
+    StaticCollisionWorld::new(TestGround::generate().solids())
         .unwrap()
-        .with_models(&update.collisions, &|material| surfaces.of(material))
-        .unwrap();
-    (world, types)
+        .with_solid_surfaces(&|name| types.id_of(name).unwrap())
+        .with_models(placed, &|material| surfaces.of(material))
+        .unwrap()
+}
+
+/// The test ground with what its map places.
+fn test_ground_with_its_map(project: &Project) -> (StaticCollisionWorld, SurfaceTypes) {
+    let (placed, files) = test_ground_map(project);
+    let types = shipped_types();
+    (test_ground_with(&placed, &files, &types), types)
 }
 
 #[test]
@@ -507,6 +562,52 @@ fn the_sample_crate_is_stood_on_and_names_its_wood() {
 }
 
 #[test]
+fn a_round_goes_through_both_planks_of_the_sample_crate_unless_its_wood_is_solid() {
+    let project = Project::new("touch_crate_planks");
+    let (placed, mut files) = test_ground_map(&project);
+    let types = shipped_types();
+    let wood = types.id_of("wood").unwrap();
+    let (origin, velocity) = (Vec3::new(10.0, 5.0, 1.0), Vec3::Y * 900.0);
+
+    // The material of the crate is a sheet 2 cm thick: the round goes
+    // through the plank it meets at Y = 9.1, flies inside the crate and
+    // goes through the plank at Y = 10.9, each for 2 cm of wood.
+    let world = test_ground_with(&placed, &files, &types);
+    let (passages, _) = fly(&world, &types, origin, velocity);
+    let planks: Vec<&Passage> = passages
+        .iter()
+        .filter(|passage| passage.surface == wood)
+        .collect();
+    assert_eq!(planks.len(), 2, "{passages:?}");
+    for (plank, y) in planks.iter().zip([9.1, 10.9]) {
+        assert!((plank.entry.y - y).abs() < TOLERANCE, "{plank:?}");
+        let PassageKind::Crossed { thickness } = plank.kind else {
+            panic!("the round bounced: {plank:?}");
+        };
+        assert!((thickness - 0.02).abs() < 1e-4, "{plank:?}");
+        // 15 m/s lost per centimetre of wood: 30 m/s for each plank.
+        let lost = plank.speed_in - plank.velocity_out.length();
+        assert!((lost - 30.0).abs() < 0.1, "{lost}");
+    }
+
+    // Without that line of its file the same shell is 1.8 m of solid
+    // wood, which no round comes out of.
+    for (material, read) in &mut files.materials {
+        if material == "M_Cube" {
+            let settings = read.as_mut().unwrap().as_mut().unwrap();
+            assert!(settings.sheet_thickness_cm.take().is_some());
+        }
+    }
+    let world = test_ground_with(&placed, &files, &types);
+    let (passages, stopped) = fly(&world, &types, origin, velocity);
+    assert!(passages.is_empty(), "{passages:?}");
+    let stopped = stopped.unwrap();
+    assert_eq!(stopped.struck, Struck::Scenery(wood));
+    assert!((stopped.point.y - 9.1).abs() < TOLERANCE, "{stopped:?}");
+    assert!(stopped.depth > 0.3 && stopped.depth < 1.0, "{stopped:?}");
+}
+
+#[test]
 fn the_sample_without_a_volume_is_walked_on_its_triangles_and_names_two_types() {
     let project = Project::new("touch_two_materials");
     let (world, types) = test_ground_with_its_map(&project);
@@ -547,7 +648,9 @@ fn a_character_caught_in_geometry_that_appears_neither_falls_nor_is_thrown() {
         let mut state = CharacterState::standing_at(Vec3::new(0.0, 0.0, 0.0));
         run(&empty, &mut state, &MovementIntent::default(), 0.5);
         let world = empty
-            .with_models(std::slice::from_ref(&appearing), &|_| SurfaceId::DEFAULT)
+            .with_models(std::slice::from_ref(&appearing), &|_| {
+                MaterialSurface::default()
+            })
             .unwrap();
         let mut states = run(&world, &mut state, &MovementIntent::default(), 1.0);
         for yaw in [NORTH, WEST, 180.0, -90.0] {

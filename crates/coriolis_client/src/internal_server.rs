@@ -48,6 +48,8 @@ pub(crate) struct DataStatus {
     pub(crate) movement: ReloadStatus,
     /// The shooting file.
     pub(crate) shooting: ReloadStatus,
+    /// The list of surface types.
+    pub(crate) surfaces: ReloadStatus,
 }
 
 /// A server running inside the client. Dropping it stops the server.
@@ -111,7 +113,7 @@ impl InternalServer {
                         // Between two steps: no step sees half a scene.
                         for scenery in new_sceneries.try_iter() {
                             if let Err(error) =
-                                server.place_models(&scenery.placed, &scenery.surfaces)
+                                server.place_models(&scenery.placed, &scenery.materials)
                             {
                                 tracing::error!(
                                     "the internal server keeps the models it had: {error}"
@@ -121,6 +123,7 @@ impl InternalServer {
                         let mut status = data_status.lock().unwrap_or_else(PoisonError::into_inner);
                         status.movement.clone_from(server.movement_status());
                         status.shooting.clone_from(server.shooting_status());
+                        status.surfaces.clone_from(server.surfaces_status());
                     });
                 })?
         };

@@ -638,3 +638,33 @@ Reason: decided by the owner while planning step 6b. Generated panels have exact
 
 The list of surface types is followed by the server while it runs and sent to its clients like movement and shooting values; a client uses its server's list.
 Reason: agreed with the owner while planning step 6b, so that penetration is tuned by saving a file and shooting again, against a dedicated server too. The shooter's client flies its own rounds ahead of the server and must use the same values.
+
+## 2026-12-19 — What a round does where the plan of step 6b was silent
+
+A bounce that would leave a round under its spent speed does not happen: the round tries to go through instead. Matter with no way out within what the round can still cross stops it. Volumes that overlap or touch are one stretch of matter, and one of a type that is never crossed closes the way. A round that stays in matter is reported where it went in, with its depth. A sheet at an angle costs at most ten times its thickness, and a round meets at most 12 surfaces. The time spent in matter is not counted.
+Reason: settled by the assistant while building step 6b and told to the owner in its report. Each is the simplest rule the server and the clients compute alike from what both know; none is a tuning value, and each has a test.
+
+## 2026-12-19 — Thicknesses are written in centimetres
+
+A sheet's thickness and the loss of a surface type are written per centimetre in files, with the unit in the name of the field (`sheet_thickness_cm`, `SpeedLossPerCm`). Lengths stay in metres in memory and everywhere else.
+Reason: announced to the owner before coding step 6b. Planks and sheet metal are thought of in centimetres and millimetres, and a unit in the name cannot be misread.
+
+## 2026-12-19 — Tuning values travel in parts
+
+Each set of tuning values is sent in as many packets as its text needs, at most 64, and put together by the client. This serves the three sets, so movement and shooting values may outgrow one packet too.
+Reason: the list of surface types no longer fits one packet once each type carries its values, and the plan of step 6b asked for this to be solved rather than the list shortened. Announced to the owner before coding.
+
+## 2026-12-19 — A client uses no surface list but its server's
+
+The client no longer reads `data/surface_types.ron`. It waits for the list of its server before it loads the scene, and resolves its generated scenery and its material files against it.
+Reason: settled while building step 6b, as the consequence of "surface values are the server's". A client's own rounds must fly through the same matter as the server's; two lists would be two truths, and a type travels as its place in the server's list. With the server inside the client, saving the file still shows at once.
+
+## 2026-12-19 — The fingerprint of the scenery covers what material files declare
+
+The fingerprint a client compares with its server's also changes when a material file names another surface type or another thickness.
+Reason: settled while building step 6b. A crate that is a sheet on one side and solid on the other sends rounds through on one side only, which is exactly what the "content differs" mention is for.
+
+## 2026-12-19 — The seed of a raid is not the seed of the spread
+
+The server draws two numbers when it starts: one for the spread, which stays secret, and one for the draws of ricochets, which it tells its clients.
+Reason: settled while building step 6b. The owner accepted that a client can compute whether a shot bounces; telling the spread's seed would let a cheat cancel the spread.

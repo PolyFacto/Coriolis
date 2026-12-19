@@ -10,7 +10,9 @@ use std::fmt;
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
 use serde::{Deserialize, Serialize};
 
-use crate::projectile::{Ballistics, FlightLimits};
+use crate::penetration::Penetration;
+use crate::projectile::{Ballistics, Flight, FlightLimits};
+use crate::surface::SurfaceTypes;
 use crate::zeroing;
 
 /// Longest time a projectile may be left to fly, in seconds. With the rate
@@ -41,6 +43,9 @@ pub struct ShootingTuning {
     pub gravity: f32,
     /// Seconds after which a projectile that met nothing is removed.
     pub max_flight_time: f32,
+    /// Most times a round may bounce; one that has bounced that often
+    /// goes through what it meets next, or stops there.
+    pub max_bounces: u8,
     /// What is fired.
     pub munition: Munition,
     /// What fires it.
@@ -60,6 +65,12 @@ pub struct Munition {
     pub drag: f32,
     /// Damage of a hit before the multiplier of the zone.
     pub damage: f32,
+    /// How well a round goes through matter: with twice the penetration
+    /// it loses half as much speed in the same matter.
+    pub penetration: f32,
+    /// Speed, in metres per second, under which a round that crossed
+    /// matter or bounced is spent: it stays where it is.
+    pub spent_speed: f32,
 }
 
 /// What belongs to the weapon that fires.
@@ -171,6 +182,29 @@ impl ShootingTuning {
         }
     }
 
+    /// Everything that decides the flight of a round of the weapon's
+    /// munition, in a scene whose lowest useful height is `fall_limit` and
+    /// whose surface types are `surfaces`.
+    #[must_use]
+    pub fn flight<'a>(&self, fall_limit: f32, surfaces: &'a SurfaceTypes) -> Flight<'a> {
+        Flight {
+            ballistics: self.ballistics(),
+            limits: self.flight_limits(fall_limit),
+            penetration: self.penetration(),
+            max_bounces: self.max_bounces,
+            surfaces,
+        }
+    }
+
+    /// What the weapon's munition brings to an impact.
+    #[must_use]
+    pub fn penetration(&self) -> Penetration {
+        Penetration {
+            power: self.munition.penetration,
+            spent_speed: self.munition.spent_speed,
+        }
+    }
+
     /// When a projectile that met nothing is removed, in a scene whose
     /// lowest useful height is `fall_limit`.
     #[must_use]
@@ -249,6 +283,13 @@ impl Record for ShootingTuning {
         require_positive(self.munition.muzzle_speed, "munition.muzzle_speed")?;
         require_not_negative(self.munition.drag, "munition.drag")?;
         require_not_negative(self.munition.damage, "munition.damage")?;
+        require_positive(self.munition.penetration, "munition.penetration")?;
+        require(
+            self.munition.spent_speed >= 0.0
+                && self.munition.spent_speed < self.munition.muzzle_speed,
+            "munition.spent_speed",
+            "be zero or more and under the muzzle speed",
+        )?;
 
         let weapon = &self.weapon;
         require(

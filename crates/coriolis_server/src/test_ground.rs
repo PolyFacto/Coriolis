@@ -261,7 +261,7 @@ impl Rules for TestGroundRules {
 
     fn judge(&mut self, hits: &[HitEvent], raid: &mut RaidControl<'_>) {
         let full_life = self.tuning.value().life;
-        for HitEvent { shooter, hit } in hits {
+        for HitEvent { shooter, hit, .. } in hits {
             let life = self.lives.entry(hit.target).or_insert(full_life);
             *life -= hit.damage;
             if *life > 0.0 {

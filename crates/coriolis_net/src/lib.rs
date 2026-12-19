@@ -23,6 +23,7 @@ mod packet;
 mod server;
 mod simulator;
 mod transport;
+mod tuning;
 
 pub use channel::LinkStats;
 pub use client::{
@@ -33,10 +34,12 @@ pub use intents::IntentSender;
 pub use packet::{
     CharacterId, CharacterSnapshot, ClientMessage, ClientReport, Compensation, Hit, IntentAck,
     JudgedTarget, MAX_INTENTS_PER_PACKET, MAX_NOTICE_LENGTH, MAX_OTHER_CHARACTERS, MAX_PLAYERS,
-    MAX_SCENE_NAME_LENGTH, MAX_STATUS_LENGTH, MAX_TUNING_TEXT_LENGTH, Placement, PlayerId,
-    PlayerSnapshot, RaidEvent, RefusalReason, SentIntent, ServerMessage, ServerMoment, ServerStats,
-    ShotEnd, ShotEvent, ShotOutcome, Snapshot, TuningRecord, Version,
+    MAX_SCENE_NAME_LENGTH, MAX_STATUS_LENGTH, MAX_TUNING_PART_LENGTH, MAX_TUNING_PARTS,
+    MAX_TUNING_TEXT_LENGTH, Placement, PlayerId, PlayerSnapshot, RaidEvent, RefusalReason,
+    SentIntent, ServerMessage, ServerMoment, ServerStats, ShotEnd, ShotEvent, ShotOutcome,
+    ShotPassage, Snapshot, TuningPart, TuningRecord, Version,
 };
 pub use server::{EndpointSettings, LeaveReason, ServerEndpoint, ServerEvent};
 pub use simulator::{LinkConditions, SimulatedTransport, SimulatorControl};
 pub use transport::{MemoryNetwork, MemoryTransport, PeerAddress, Transport, UdpTransport};
+pub use tuning::TuningAssembly;
