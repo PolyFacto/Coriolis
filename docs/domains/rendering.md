@@ -140,9 +140,10 @@ Decided by the owner on 2026-12-18 while planning step 5b (`docs/plans/step-5b-o
 - F6 freezes the culling, on foot or from the free camera. The frozen field of view is drawn as a pyramid of lines and a mention on screen says the culling is frozen. What was left out stays absent; there is no ghost view.
 - The figures panel and the flight report gain the clusters culled because hidden.
 - Step 5b proves that occlusion leaves out nothing visible on the owner's PC: six fixed views are captured before and after and compared pixel by pixel, as step 5a did with three.
-- Postponed, to be planned before step 7. Changed by the owner on 2026-12-19: reference images are drawn by the owner's graphics card with one command, without a window, and compared with PNG files committed in the repository. The assistant runs it at the end of every step that touches the picture and shows the owner the reference, the new image and their difference for each view that differs; the owner validates new images. CI draws none: in software on GitHub's machines it would lengthen every run.
-- The six views: the avenue, the overview, the street and a room of the district, the firing lane of the test ground, and the overview with coloured clusters.
-- A view will fail when more than a few pixels differ visibly; the two thresholds are values of a data file.
+- Postponed, then planned with the owner on 2026-12-19 (`docs/plans/reference-images-on-the-owners-pc.md`), to be built before step 7. Reference images are drawn by the owner's graphics card with one command, without a window, and compared with PNG files committed in the repository. CI draws none: in software on GitHub's machines it would lengthen every run.
+- Seven views at 1920 by 1080: the six of step 5b (the avenue, the overview, the street and a room of the district, the firing lane of the test ground, the overview with coloured clusters) and the owner's sample models on the test ground, at eye level. In them the targets of the firing lane stand at a fixed point of their track.
+- A view differs as soon as one pixel differs; the two thresholds are values of a data file, at zero.
+- The assistant runs the command at the end of every change to code or content, a rule written in `CLAUDE.md`. A local page under `reports/` shows the reference, the new image and their difference for each view that differs, and says at its top when the card or driver differs from the one that drew the references. The owner validates new images view by view.
 - The district is not made denser for this step. A second flight, entirely on foot, is replayed before and after occlusion beside the first one: `data/flights/district_on_foot.ron`, recorded by the owner on 2026-12-18, 6,189 views, up the avenue, into a street and a building, up to its second storey and through its rooms.
 - The step is built in one branch: occlusion, the freeze, the figures and the reports.
 
@@ -176,7 +177,7 @@ Decided by the owner on 2026-12-18 while planning step 6a (`docs/plans/step-6a-m
 - Whether the district should be made denser now that it is drawn in half a millisecond on the owner's card: the gain of each later step will be hard to read in frame time. Not for step 5b nor for step 6a, the owner's decisions of 2026-12-18: the generated district stays as it is so that reports compare. Asked again at step 7, which needs a scene dense with the owner's models to judge levels of detail.
 - The new renderer was run on one card only, a GeForce RTX 4070 Ti. Nothing is known of Radeon or Intel cards, nor of the message a card without mesh shaders gets, which no machine at hand could show.
 - The occlusion rules of the shader and those tested on the CPU are two writings of the same formulas; only the captured views tie them together, and nothing automatic does until the reference images exist.
-- The firing lane cannot be compared pixel for pixel where its targets move; a view of the test ground without moving targets, or a way to stop them, would close that gap.
+- The firing lane cannot be compared pixel for pixel where its targets move. Planned on 2026-12-19: the reference images hold them at a fixed point of their track.
 - A change of the window's colour format while running (for instance moving to an HDR display) stops the client with an error instead of being handled.
 - Whether automatic occlusion is enough inside real buildings: to be measured once they exist.
 - How the engine is told that an object can hide a character, so that it is never left out at a distance.

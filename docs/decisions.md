@@ -678,3 +678,13 @@ Reason: decided by the owner on 2026-12-19, when the reference images came up ag
 
 CI ignores pushes and pull requests whose changed files are all Markdown (`paths-ignore` on `**.md`). Any other file in the change runs all of CI.
 Reason: asked by the owner on 2026-12-19 so that plans and documentation do not wait for builds, tests and benchmarks they cannot affect; no code reads a Markdown file. It holds because no check is required to merge into `main`: if one ever is, a skipped workflow leaves it waiting, and the skip has to move into the jobs.
+
+## 2026-12-19 — Seven reference views at 1920 by 1080, with no tolerance
+
+The six views of step 5b and a seventh at eye level on the owner's sample models of the test ground, drawn at 1920 by 1080. A view differs as soon as one pixel differs; the two thresholds stay values of a data file, at zero. In the reference images the targets of the firing lane stand at a fixed point of their track; in game they keep moving. This replaces the size and the tolerance of "Six reference views at 1280 by 720, with a small tolerance".
+Reason: decided by the owner on 2026-12-19 while planning the reference images (`docs/plans/reference-images-on-the-owners-pc.md`). No view watched imported models, which steps 7 and 8 change. The owner's card drew the same view twice with no pixel differing in step 5b, and a difference only means it is shown to the owner; the tolerance existed for software Vulkan on CI. The size is what is seen in game, where a distant defect is still several pixels wide; about 5 MB per validation of the seven is acceptable. Targets left out of the comparison, as in step 5b, would leave a defect of the targets unseen.
+
+## 2026-12-19 — Reference images are drawn after every change to code or content
+
+The assistant runs the reference images at the end of every piece of work that changes code or content, not only steps that touch rendering, and the rule is written in `CLAUDE.md`. Differences are shown on a local page under `reports/`: the reference, the new image and the difference side by side, with the count of pixels changed. Each reference remembers the card and driver that drew it, and the page says so at its top when the comparing machine differs. The owner validates new images view by view in the conversation; only those views are replaced.
+Reason: decided by the owner on 2026-12-19 while planning the reference images. Judging whether a change touches the picture is the kind of oversight the images exist to prevent, and the command takes seconds. Without the card and driver, a driver update would look like a regression. Validating all views at once could record an accidental breakage together with a wanted change.
