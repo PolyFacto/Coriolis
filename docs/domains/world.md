@@ -52,6 +52,15 @@ Built by the second branch of step 6a (2026-12-19), where the plan left the deta
 - A placement that squashes a model flat is refused where the world is built; the map file already refuses a scale of zero.
 - The sample models rest on the ground of the test ground since this branch (the stairs at height 0, the two-material object slightly sunk) so that they can be walked on.
 
+Decided by the owner on 2026-12-19 while planning step 6b (`docs/plans/step-6b-penetration-and-ricochets.md`). Not built yet.
+
+- A round no longer stops at the first surface: it crosses matter and loses speed in it, stays inside, or ricochets, according to the surface type, the thickness and the speed it has left.
+- Thickness is measured on the complex collision, between the face a round enters and the face it leaves, for a material that is solid, which is the default. A material declared a sheet of a given thickness in its file costs that thickness at each face crossed. A solid material with no way out (the ground, a plane, an open mesh) stops the round.
+- The rule for whoever models: a solid wall has its two faces; whatever is hollow or thin (a crate, sheet metal, a pane, a partition) wears a sheet material. The sample crate becomes a sheet of wood.
+- The default surface type is never crossed and never ricochets: generated scenery behaves as before unless it names a type.
+- Generated scenery can name a surface type. The firing lane gains rows of test panels per type in growing thicknesses, each with a silhouette behind, and inclined plates for ricochets.
+- **Provisional:** glass is crossed without breaking and plasterboard without a hole; both come with destruction. The decision above ("a bullet passes through intact glass, loses a little energy and breaks it") stands, its first half arriving with step 6b.
+
 ## Open questions
 
 - Panel size and data layout for destructible walls; debris.
@@ -62,10 +71,12 @@ Built by the second branch of step 6a (2026-12-19), where the plan left the deta
 - Budget for networked dynamic bodies.
 - Collision performance of Rapier on a full-size map: to be measured.
 - Walking on visible triangles costs about fifteen times a step on boxes or hulls (about 52 µs against 3.5 µs per character step on a model of a hundred thousand triangles, on the owner's PC). It is sound in the tests, but anything walked on a lot should get `UCX_` volumes; whether to require them is the owner's decision, to take when real maps exist.
-- Thin and open meshes stop a bullet but have no thickness, which penetration (step 6b) needs. Of the sample models the crate is closed, with panels set back 10 cm in their frame; to be looked at when 6b is planned.
+- A hollow shell that wears a solid material (a room modelled as a box without wall thickness) is closed, so nothing warns about it and it counts as full of matter. Planned as such in step 6b; to be judged on real maps.
 - All placed triangles are rebuilt into one mesh at each reimport: instant for three models, to be measured on a full map, where streaming will split it anyway.
 
 ## Status
+
+Step 6b (penetration and ricochets) planned with the owner on 2026-12-19; nothing built. The question of thin and open meshes left by step 6a is answered by the sheet materials above.
 
 Step 4a built on 2026-12-18, accepted by the owner the same day: the ray query, the 300 m lane, the moving targets and the rules of the test ground. Step 3a built: static collision against the test ground and collision between characters' capsules, through `coriolis_physics`. The test ground has 16 start points, in a 4 by 4 grid one metre apart behind the firing line, the first one being where a lone player has always started. The other topics get a detailed plan validated with the owner before any code. Collisions of imported models, channels and maps were planned with the owner on 2026-12-18 for step 6a. Its first branch, built on 2026-12-19, reads maps and draws their objects in the client (see `editor.md`); nothing collided with them and the server did not know them until the second branch.
 

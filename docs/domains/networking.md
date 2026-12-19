@@ -73,6 +73,13 @@ Server model, protocol, replays and anti-cheat.
 - Anti-cheat has three layers: the authoritative, filtering server; statistical detection with reports and replays; a commercial anti-cheat in standard mode. No BIOS-level requirement.
 - Only the backend talks to the database.
 
+Planned with the owner on 2026-12-19 for step 6b (`docs/plans/step-6b-penetration-and-ricochets.md`). Not built yet.
+
+- A round may cross matter or ricochet before it ends. The server decides; the clients fly the same rounds with the same function, against the same scenery and with the same surface values, so the tracer a shooter sees at once carries on as the server's round does.
+- The chance of a ricochet is not drawn in secret: it is computed from a seed of the raid the server tells, the shooter, the number of the shot and the number of the impact. Accepted by the owner: a modified client can know in advance whether a shot bounces, and gains almost nothing by it. Spread is not treated that way.
+- Protocol version 7: an event per crossing and per bounce, the surface and depth where a round ends on the scenery, what a round went through in a hit, the seed of the raid, and the list of surface types as a third set of tuning values.
+- A third counter in the debug panel compares the crossings and bounces of the client's own rounds with the server's.
+
 ## Open questions
 
 - Delta compression, sending less often than every step, encryption and authentication with Steam tickets.
@@ -83,7 +90,7 @@ Server model, protocol, replays and anti-cheat.
 - A dedicated server only stops when its terminal is closed, without telling its clients; they notice after the silence timeout.
 - Events are sent to every client, whatever it can perceive. Filtering comes with the visibility and hearing rules.
 - A client that stays silent while 4096 events pile up misses the oldest ones; it then never shows those shots. Not met in tests; to be revisited with reconnection.
-- Shooting values that outgrow one packet, as for movement values.
+- Shooting values that outgrow one packet, as for movement values. The list of surface types meets that limit in step 6b, whose plan asks for it to be solved there.
 - Load-test bots.
 - The display delay of the other players and the reserve of intents add about 100 ms to what lag compensation has to cover, whatever the ping. Objective after step 4b: on a good connection they tighten by themselves towards 30 to 40 ms.
 - The value of `max_rewind`: 0.2 s, kept by the owner after the check of step 4b on 2026-12-18. At that value the promise of the normal tier (shots at 150 ms count without leading for the latency) does not hold until the display delay and the reserve of intents are tightened.
@@ -99,6 +106,8 @@ Server model, protocol, replays and anti-cheat.
 - Whether to allow Proton, given weaker anti-cheat on Linux.
 
 ## Status
+
+Step 6b planned with the owner on 2026-12-19; nothing built.
 
 Second branch of step 6a built on 2026-12-19: protocol version 6, the `Scenery` event, the server's reading of imported content. Headless tests with a real server: it refuses to start when a placed model was never imported, when its source changed since, when the cache file cannot be read and when a map file cannot be read, each with the expected message; it trusts the cache when the content holds no source and a player is then stopped by the placed wall; every client is told the fingerprint when it arrives and again when models are placed or removed between two steps; a wall placed around a standing player throws nobody; a real game receives the fingerprint and the mention follows after the wait; clients of protocol 5 are refused. Benchmark: a server step did not move (0.25 ms for sixteen players walking, 0.32 ms firing). Not tested: a dedicated server and a client on two machines with different content, which is the owner's check on one PC.
 
