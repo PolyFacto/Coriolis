@@ -668,3 +668,13 @@ Reason: settled while building step 6b. A crate that is a sheet on one side and 
 
 The server draws two numbers when it starts: one for the spread, which stays secret, and one for the draws of ricochets, which it tells its clients.
 Reason: settled while building step 6b. The owner accepted that a client can compute whether a shot bounces; telling the spread's seed would let a cheat cancel the spread.
+
+## 2026-12-19 — Reference images are drawn on the owner's PC, not by CI
+
+Fixed views of the sample scenes are drawn by the owner's graphics card with one command and compared with images the owner validated. The assistant runs it at the end of every step that touches the picture, before calling the work done, and shows the owner the views that differ with their difference. A wanted change replaces the references once the owner has validated it. CI draws no images. This replaces the choice of 2026-12-18, kept in `docs/plans/step-5b-occlusion-and-reference-images.md`, that made CI on Linux the reference.
+Reason: decided by the owner on 2026-12-19, when the reference images came up again before step 7. GitHub's machines have no graphics card: they would draw six views of 13.7 million triangles in software on every change, for a time never measured but likely long. The owner's card draws them in seconds. What is given up: nothing blocks a merge on its own, so the check rests on the method; and a driver update may move pixels, which means validating the images again.
+
+## 2026-12-19 — A change made of Markdown files alone runs no CI
+
+CI ignores pushes and pull requests whose changed files are all Markdown (`paths-ignore` on `**.md`). Any other file in the change runs all of CI.
+Reason: asked by the owner on 2026-12-19 so that plans and documentation do not wait for builds, tests and benchmarks they cannot affect; no code reads a Markdown file. It holds because no check is required to merge into `main`: if one ever is, a skipped workflow leaves it waiting, and the skip has to move into the jobs.

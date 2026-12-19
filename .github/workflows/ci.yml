@@ -1,9 +1,12 @@
 name: CI
 
+# A change made of Markdown files alone runs nothing: no code reads them.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   pull_request:
+    paths-ignore: ["**.md"]
 
 permissions:
   contents: read
