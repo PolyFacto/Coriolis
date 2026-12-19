@@ -12,5 +12,6 @@ mod connections;
 mod district;
 mod integrity;
 mod movement;
+mod scenery;
 mod shooting;
 mod values;

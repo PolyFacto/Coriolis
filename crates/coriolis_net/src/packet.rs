@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
 use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
+use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::hit_zones::HitZone;
@@ -23,7 +24,7 @@ use coriolis_sim::weapon::WeaponState;
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 5;
+const PROTOCOL_VERSION: u16 = 6;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -98,6 +99,7 @@ const EVENT_SHOT_END: u8 = 2;
 const EVENT_NOTICE: u8 = 3;
 const EVENT_COMPENSATION: u8 = 4;
 const EVENT_JUDGED_TARGET: u8 = 5;
+const EVENT_SCENERY: u8 = 6;
 
 /// Number of parts a simulation step is cut in to write a moment within
 /// it in a packet.
@@ -618,6 +620,11 @@ pub enum RaidEvent {
     /// Where the character one of the receiver's own rounds hit was judged
     /// to be.
     JudgedTarget(JudgedTarget),
+    /// What the server collides against besides the generated scenery, as
+    /// one fingerprint: told to a client when it arrives, and again when
+    /// it changes. A client that finds another one for its own content
+    /// does not collide against the same thing.
+    Scenery(Fingerprint),
 }
 
 impl RaidEvent {
@@ -669,6 +676,10 @@ impl RaidEvent {
                 writer.u8(judged.target.0);
                 writer.vec3(judged.bottom);
                 writer.f32(judged.body_height);
+            }
+            Self::Scenery(fingerprint) => {
+                writer.u8(EVENT_SCENERY);
+                writer.u64(fingerprint.number());
             }
         }
     }
@@ -733,6 +744,7 @@ impl RaidEvent {
                 bottom: reader.vec3()?,
                 body_height: reader.f32()?,
             })),
+            EVENT_SCENERY => Ok(Self::Scenery(Fingerprint::from_number(reader.u64()?))),
             _ => Err(ByteError::Invalid("event")),
         }
     }
@@ -1431,6 +1443,7 @@ mod tests {
                         (45, RaidEvent::Notice(vec![7; MAX_NOTICE_LENGTH])),
                         (46, RaidEvent::Compensation(compensation())),
                         (47, RaidEvent::JudgedTarget(judged_target())),
+                        (48, RaidEvent::Scenery(Fingerprint::of(b"scenery"))),
                     ],
                 },
             },

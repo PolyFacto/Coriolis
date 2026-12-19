@@ -3,5 +3,5 @@
     // The model, as its path in content/ without extension.
     model: "samples/SM_Stairs",
     // Where its origin goes, in metres: X east, Y north, Z up.
-    position: (25.0, 10.0, 3.0),
+    position: (25.0, 10.0, 0.0),
 )

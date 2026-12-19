@@ -32,6 +32,14 @@ pub const SHOOTING_FILE: &str = "data/shooting.ron";
 /// the file cannot be.
 pub const BUILT_IN_SHOOTING: &str = include_str!("../../../data/shooting.ron");
 
+/// The list of surface types, relative to the directory a program is
+/// started in.
+pub const SURFACE_TYPES_FILE: &str = "data/surface_types.ron";
+
+/// The list of surface types as it was when the program was built, used
+/// when the file cannot be.
+pub const BUILT_IN_SURFACE_TYPES: &str = include_str!("../../../data/surface_types.ron");
+
 /// The copy of a data file built into the program is unusable.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("the built-in copy of {file} is unusable: {error}")]

@@ -588,3 +588,18 @@ Reason: chosen while building the first branch of step 6a, the plan leaving the 
 
 Meshes and textures of models that are replaced or no longer placed leave graphics memory as soon as the scene stops drawing them. The tables the shaders read are closed up and sent again.
 Reason: required by the plan of step 6a: an artist exports the same model dozens of times in a session, and memory that only grows would end the session. Closing the tables up keeps the shaders and the culling unchanged, which the unchanged flight reports confirm; the price is a short hitch at each reimport.
+
+## 2026-12-19 — A model's collision is its own cache file, readable without the importer
+
+`imported/models/<asset>.collision` holds the corner points of the simple volumes, the visible triangles with a run per material, and the channel responses of the model's settings file. `coriolis_core::content` reads it; the convex shapes and the triangle mesh are built by `coriolis_physics` when a world is made.
+Reason: chosen while building the second branch of step 6a. The server must collide against exactly what was imported without compiling anything that converts assets, and the file must not depend on the version of the physics library, which is behind our own interface so that it can be replaced.
+
+## 2026-12-19 — Placed triangles are baked into one mesh per channel; a world is replaced, never edited
+
+The static world holds the generated solids, the hulls of the placed models, and one triangle mesh for movement and one for shots, each holding every placed model's triangles in world space. Changing the placed models builds a new world from the previous one, off the main thread in the client.
+Reason: found while building the second branch of step 6a. Parry refuses a compound that holds triangle meshes, and one mesh per channel keeps a query to three parts whatever the number of models. A world that is never edited can be handed between threads and to the internal server between two steps without anyone seeing half a scene. To revisit with streaming, which will want a mesh per zone.
+
+## 2026-12-19 — A shot's hit is its own type, and the scenery fingerprint travels as an event
+
+`cast_shot_ray` returns a `ShotHit` (the ray hit and its surface type) and movement has its own ray query, instead of one `RayHit` gaining a surface type. The fingerprint of what a server collides against is a reliable event sent on arrival and on change, instead of a field of the answer that admits a client.
+Reason: both depart from the plan of step 6a, for reasons found while building. Movement rays and rays against a character's capsule have no surface type to give, and two queries make it impossible to ask the wrong channel. The server inside a client receives new collisions while its client is connected, so the fingerprint must be able to change after admission; an event covers arrival and change with the mechanism that already delivers exactly once.

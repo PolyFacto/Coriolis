@@ -6,23 +6,26 @@ use std::mem;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+use coriolis_core::content::PlacedCollision;
 use coriolis_core::data::{
     DataError, InvalidValue, Record, ReloadStatus, WatchedRecord, record_text,
 };
 use coriolis_core::ecs::{Entity, Schedule, World};
+use coriolis_core::fingerprint::Fingerprint;
 use coriolis_net::{
     CharacterId, CharacterSnapshot, ClientMessage, EndpointSettings, EventOutbox, LeaveReason,
-    MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot, ServerEndpoint, ServerEvent, ServerMessage,
-    ServerStats, Snapshot, Transport, TuningRecord, Version,
+    MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot, RaidEvent, ServerEndpoint, ServerEvent,
+    ServerMessage, ServerStats, Snapshot, Transport, TuningRecord, Version,
 };
 use coriolis_sim::character::CharacterState;
+use coriolis_sim::surface::MaterialSurfaces;
 use coriolis_sim::weapon::WeaponState;
 use coriolis_sim::{FixedStepClock, MovementTuning, Shooting, ShootingTuning};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::rules::Rules;
-use crate::scene::Scene;
+use crate::scene::{Scene, SceneError};
 use crate::settings::ServerSettings;
 use crate::simulation::{
     self, IntentQueue, Link, Placed, RewindLimits, Simulation, SimulationParts, View,
@@ -128,6 +131,14 @@ impl SharedValues {
         self.text = text;
         self.revision = self.revision.wrapping_add(1).max(1);
     }
+}
+
+/// The events of a player who just arrived: what the server collides
+/// against, which every client is told first.
+fn scenery_told(scenery: Fingerprint) -> EventOutbox {
+    let mut events = EventOutbox::new();
+    events.push(RaidEvent::Scenery(scenery));
+    events
 }
 
 /// What the server remembers of a player besides its character.
@@ -337,6 +348,33 @@ impl Server {
             .get(simulation::entity_of(&self.world, character)?)
     }
 
+    /// Places `placed` in the scene, in place of the models that were
+    /// there, and tells every client that what is collided against
+    /// changed. Called between two steps.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the models cannot be collided against; the scene then
+    /// keeps the models it had.
+    pub fn place_models(
+        &mut self,
+        placed: &[PlacedCollision],
+        surfaces: &MaterialSurfaces,
+    ) -> Result<(), SceneError> {
+        self.simulation.scene.place(placed, surfaces)?;
+        let scenery = self.simulation.scene.scenery;
+        for seat in self.seats.values_mut() {
+            seat.events.push(RaidEvent::Scenery(scenery));
+        }
+        Ok(())
+    }
+
+    /// What tells the models placed in the scene from any other set.
+    #[must_use]
+    pub fn scenery(&self) -> Fingerprint {
+        self.simulation.scene.scenery
+    }
+
     /// Tells the server how late it was woken up for the step it is about
     /// to run, for the summary line.
     pub fn note_lateness(&mut self, lateness: Duration) {
@@ -405,7 +443,7 @@ impl Server {
                         entity,
                         tuning_acked: [0; TuningRecord::ALL.len()],
                         tuning_sent: [None; TuningRecord::ALL.len()],
-                        events: EventOutbox::new(),
+                        events: scenery_told(self.simulation.scene.scenery),
                         return_requests: None,
                     },
                 );

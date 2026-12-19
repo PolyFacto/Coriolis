@@ -487,6 +487,9 @@ version = "0.1.0"
 dependencies = [
  "coriolis_core",
  "coriolis_geometry",
+ "coriolis_physics",
+ "coriolis_samples",
+ "coriolis_sim",
  "criterion",
  "gltf",
  "png",

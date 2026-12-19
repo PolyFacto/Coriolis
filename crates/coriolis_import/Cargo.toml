@@ -16,6 +16,10 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+coriolis_physics.workspace = true
+coriolis_samples.workspace = true
+coriolis_sim.workspace = true
+
 criterion.workspace = true
 
 [[bench]]

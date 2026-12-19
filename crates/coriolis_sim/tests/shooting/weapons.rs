@@ -7,6 +7,7 @@ use coriolis_physics::StaticCollisionWorld;
 use coriolis_sim::character::{CharacterState, MovementIntent, step_character};
 use coriolis_sim::hit_zones::HitZone;
 use coriolis_sim::projectile::{Struck, Surroundings};
+use coriolis_sim::surface::SurfaceId;
 use coriolis_sim::weapon::{Shot, WeaponState, aim, launch, step_weapon};
 use coriolis_sim::{FireMode, WeaponTuning};
 
@@ -314,7 +315,7 @@ fn what_stands_between_the_eye_and_the_muzzle_takes_the_bullet() {
     };
     let blocked = launch(&aim_over_wall, 900.0, &surroundings);
     let obstruction = blocked.obstruction.unwrap();
-    assert_eq!(obstruction.struck, Struck::Scenery);
+    assert_eq!(obstruction.struck, Struck::Scenery(SurfaceId::DEFAULT));
     assert_near(obstruction.point.y, 0.5, 1e-3);
     assert_eq!(blocked.projectile.origin, eye);
 

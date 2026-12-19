@@ -7,7 +7,9 @@
 //! dedicated server needs too: it reads no source format.
 
 mod cache;
+mod collision;
 mod map;
+mod material;
 mod path;
 mod placed;
 
@@ -18,7 +20,17 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use cache::{CacheError, CacheFile, CacheKind, Dependency, cache_file_bytes, read_cache_file};
+pub use collision::{
+    COLLISION_EXTENSION, COLLISION_KIND, CachedCollision, ChannelResponse, CollisionMesh,
+    CollisionSettings, CollisionUnavailable, InvalidCollision, MIN_HULL_POINTS,
+    MODEL_SETTINGS_EXTENSION, MODELS_DIRECTORY, MaterialRun, ModelCollision, ModelSettings,
+    MovementShape, PlacedCollision, load_map_collisions, scenery_fingerprint,
+};
 pub use map::{MAPS_DIRECTORY, MapFile, MapFiles, PLACED_OBJECT_EXTENSION, read_map};
+pub use material::{
+    MATERIAL_EXTENSION, MATERIALS_DIRECTORY, MaterialFiles, MaterialSettings, material_file,
+    read_material,
+};
 pub use path::{ContentPath, InvalidContentPath, LocateError, PATH_SEPARATOR, file_name_problem};
 pub use placed::PlacedObject;
 

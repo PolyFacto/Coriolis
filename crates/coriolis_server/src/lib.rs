@@ -15,7 +15,10 @@
 //! [`Rules`] in. The rules of the engine's test ground are an example.
 //!
 //! A server simulates one scene and tells its name to each client it
-//! admits, so that every client collides against the same place.
+//! admits, so that every client collides against the same place. The
+//! models a map places there are read from the cache of imported content:
+//! a server converts nothing, and tells its clients one fingerprint of
+//! what it collides against.
 //!
 //! Step 3a limit, accepted by the owner: every client receives every
 //! player, instead of only those it can perceive. The filtering rules do
@@ -35,10 +38,14 @@ pub use runner::run;
 pub use scene::{Scene, SceneError};
 pub use server::{Server, ServerConfig, ServerError, TuningError};
 pub use settings::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BuiltInDataError, MOVEMENT_FILE,
-    SETTINGS_FILE, SHOOTING_FILE, ServerSettings, read_data_file, watch_data_file,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
+    BuiltInDataError, MOVEMENT_FILE, SETTINGS_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE,
+    ServerSettings, read_data_file, watch_data_file,
 };
-pub use start::{StartError, sample_scene, start_on_sample_scene};
+pub use start::{
+    ContentRefusal, Scenery, StartError, imported_scenery, named_scene, sample_scene,
+    start_on_sample_scene,
+};
 pub use test_ground::{
     BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundNotice, TestGroundRules, TestGroundStatus,
     TestGroundTuning,

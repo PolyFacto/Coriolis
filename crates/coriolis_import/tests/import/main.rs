@@ -13,3 +13,4 @@ mod map;
 mod reading;
 mod samples;
 mod textures;
+mod touch;

@@ -7,8 +7,8 @@ use coriolis_core::content::LocateError;
 use coriolis_import::{ImportError, ImportProblem, SourceProblem};
 
 use crate::common::{
-    GltfBuilder, LINES, Primitive, Project, SQUARE, TRIANGLES, exported, glb_of, path, square,
-    two_material_model,
+    GltfBuilder, LINES, Primitive, Project, SQUARE, TRIANGLES, VOLUME_HIGH, VOLUME_LOW, box_volume,
+    exported, glb_of, path, square, two_material_model,
 };
 
 /// Imports a file that must be refused, and says why it was.
@@ -223,7 +223,7 @@ fn a_material_whose_name_cannot_be_a_file_name_is_refused() {
 fn a_model_with_nothing_to_draw_or_no_source_is_refused() {
     let project = Project::new("nothing");
     let mut gltf = GltfBuilder::default();
-    let primitive = square(&mut gltf, None);
+    let primitive = box_volume(&mut gltf, VOLUME_LOW, VOLUME_HIGH);
     let mesh = gltf.mesh("Hull", &[primitive]);
     gltf.node("UCX_only", mesh, "");
     project.write("hull.glb", &gltf.glb());

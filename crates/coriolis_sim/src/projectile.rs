@@ -17,6 +17,7 @@ use coriolis_core::math::{Vec3, WORLD_UP};
 
 use crate::collision::CollisionWorld;
 use crate::hit_zones::{HitZone, HitZones};
+use crate::surface::SurfaceId;
 
 /// Shortest stretch of flight, in metres, that is tested for an impact.
 /// Below it a direction cannot be told.
@@ -140,8 +141,8 @@ pub struct Surroundings<'a> {
 /// What stopped a projectile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Struck {
-    /// The scenery.
-    Scenery,
+    /// The scenery, on a surface of this type.
+    Scenery(SurfaceId),
     /// A character.
     Body {
         /// Where the character is in [`Surroundings::bodies`].
@@ -190,8 +191,8 @@ impl Surroundings<'_> {
         let direction = way / length;
         let mut nearest = self
             .world
-            .cast_ray(from, direction, length)
-            .map(|hit| (hit.distance, Struck::Scenery));
+            .cast_shot_ray(from, direction, length)
+            .map(|shot| (shot.hit.distance, Struck::Scenery(shot.surface)));
         for (index, body) in self.bodies.iter().enumerate() {
             if self.shooter == Some(index) || !body.may_be_crossed(from, direction, length) {
                 continue;

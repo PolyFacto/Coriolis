@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use coriolis_core::counter::is_later;
 use coriolis_core::data::{DataError, parse_record};
-use coriolis_core::math::ViewAngles;
+use coriolis_core::fingerprint::Fingerprint;
+use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_net::{
     CharacterId, CharacterSnapshot, ClientConnection, ClientReport, ConnectionSettings,
     ConnectionState, EventInbox, IntentSender, LinkConditions, LinkStats, PeerAddress, PlayerId,
@@ -24,6 +25,7 @@ use coriolis_net::{
 use coriolis_sim::character::{CharacterState, MovementIntent};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 use coriolis_sim::hit_zones::HitZones;
+use coriolis_sim::surface::SurfaceId;
 use coriolis_sim::{
     DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, Shooting,
     ShootingTuning,
@@ -260,6 +262,9 @@ pub(crate) struct Game {
     /// What the local character collides with: the server's scenery, once
     /// the server named its scene and that scene was loaded.
     scenery: Option<Box<dyn CollisionWorld>>,
+    /// What the server said it collides against besides the generated
+    /// scenery, as one fingerprint.
+    server_scenery: Option<Fingerprint>,
     tuning: Option<ServerTuning>,
     shooting: Option<ServerShooting>,
     /// Revision of the latest values of each set that could not be read.
@@ -306,6 +311,7 @@ impl Game {
             sender: IntentSender::new(),
             simulator,
             scenery: None,
+            server_scenery: None,
             tuning: None,
             shooting: None,
             unreadable_tuning: [None; TuningRecord::ALL.len()],
@@ -356,6 +362,26 @@ impl Game {
     /// is not kept; it says it again at every step.
     pub(crate) fn set_scenery(&mut self, scenery: Box<dyn CollisionWorld>) {
         self.scenery = Some(scenery);
+    }
+
+    /// What the server said it collides against besides the generated
+    /// scenery, once it said so.
+    pub(crate) fn server_scenery(&self) -> Option<Fingerprint> {
+        self.server_scenery
+    }
+
+    /// What the first surface a shot would meet from `origin` along the
+    /// unit vector `direction`, within `reach`, is made of.
+    pub(crate) fn aimed_surface(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        reach: f32,
+    ) -> Option<SurfaceId> {
+        self.scenery
+            .as_ref()?
+            .cast_shot_ray(origin, direction, reach)
+            .map(|shot| shot.surface)
     }
 
     /// What is known of the link to the server.
@@ -666,6 +692,10 @@ impl Game {
                         .map(|shooting| shooting.values.tuning());
                     let seconds = self.clock.step().as_secs_f32();
                     for event in self.inbox.take(oldest, events) {
+                        if let RaidEvent::Scenery(scenery) = event {
+                            self.server_scenery = Some(scenery);
+                            continue;
+                        }
                         let shown_from = match (&event, &self.raid) {
                             (RaidEvent::Shot(shot), Some(raid)) => {
                                 raid.shown_from(shot.step, shot.moment)

@@ -4,7 +4,8 @@
 use coriolis_net::{ConnectionState, MAX_SCENE_NAME_LENGTH};
 use coriolis_samples::{District, SampleScene};
 use coriolis_server::{
-    BUILT_IN_SETTINGS, Scene, SceneError, ServerSettings, StartError, start_on_sample_scene,
+    BUILT_IN_SETTINGS, Scene, SceneError, Scenery, ServerSettings, StartError,
+    start_on_sample_scene,
 };
 
 use crate::common::{
@@ -77,7 +78,8 @@ fn a_server_refuses_to_start_on_a_scene_that_does_not_exist() {
         scene: "nowhere".to_owned(),
         ..coriolis_core::data::parse_record(BUILT_IN_SETTINGS).unwrap()
     };
-    let outcome = start_on_sample_scene(Box::new(network.endpoint()), settings);
+    let outcome =
+        start_on_sample_scene(Box::new(network.endpoint()), settings, &Scenery::default());
     assert!(matches!(outcome, Err(StartError::UnknownScene(name)) if name == "nowhere"));
 }
 
@@ -89,7 +91,8 @@ fn a_server_starts_on_each_sample_scene_and_names_it() {
             scene: scene.name().to_owned(),
             ..shipped_settings()
         };
-        let server = start_on_sample_scene(Box::new(network.endpoint()), settings);
+        let server =
+            start_on_sample_scene(Box::new(network.endpoint()), settings, &Scenery::default());
         assert!(server.is_ok(), "{scene}");
     }
 }

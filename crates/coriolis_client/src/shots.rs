@@ -367,6 +367,9 @@ impl Shots {
                 }
             }
             RaidEvent::Notice(notice) => self.notice = Some((notice, now)),
+            // What the server collides against is the game's to follow,
+            // and shows nothing of shooting.
+            RaidEvent::Scenery(_) => {}
             RaidEvent::Compensation(compensation) => self.compensation = Some(compensation),
             RaidEvent::JudgedTarget(JudgedTarget {
                 bottom,
@@ -612,7 +615,7 @@ impl Shots {
         now: Instant,
     ) {
         let target = match impact.struck {
-            Struck::Scenery => None,
+            Struck::Scenery(_) => None,
             Struck::Body { index, zone } => owners.get(index).map(|owner| (*owner, zone)),
         };
         let is_marked = target.is_none() || marks_characters;

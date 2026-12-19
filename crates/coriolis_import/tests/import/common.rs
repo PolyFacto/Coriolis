@@ -368,6 +368,44 @@ pub(crate) fn triangle(gltf: &mut GltfBuilder, material: Option<usize>) -> Primi
     }
 }
 
+/// The corners of the collision volume of the test models, in Blender's
+/// axes: a box standing on the square, as high as the triangle.
+pub(crate) const VOLUME_LOW: [f32; 3] = [-1.0, -1.0, 0.0];
+pub(crate) const VOLUME_HIGH: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// The triangles of a box, as places among its corners: corner `n` is at
+/// the high end of X when bit 0 of `n` is set, of Y for bit 1, of Z for
+/// bit 2.
+const BOX_INDICES: [u16; 36] = [
+    0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3,
+    5, 3, 7, 5,
+];
+
+/// Adds a box primitive between two corners to a builder: what a simple
+/// collision volume is made of.
+pub(crate) fn box_volume(gltf: &mut GltfBuilder, low: [f32; 3], high: [f32; 3]) -> Primitive {
+    let corners: Vec<[f32; 3]> = (0..8)
+        .map(|corner| {
+            let pick = |axis: usize| {
+                if corner >> axis & 1 == 1 {
+                    high[axis]
+                } else {
+                    low[axis]
+                }
+            };
+            exported([pick(0), pick(1), pick(2)])
+        })
+        .collect();
+    Primitive {
+        positions: gltf.vec3s(&corners),
+        normals: None,
+        uvs: None,
+        indices: Some(gltf.indices(&BOX_INDICES)),
+        material: None,
+        mode: TRIANGLES,
+    }
+}
+
 /// A model of two materials: a wooden square and a metal triangle, with a
 /// collision volume that must not be drawn.
 pub(crate) fn two_material_model() -> GltfBuilder {
@@ -380,7 +418,7 @@ pub(crate) fn two_material_model() -> GltfBuilder {
     ];
     let body = gltf.mesh("Body", &primitives);
     gltf.node("Crate", body, "");
-    let volume = [square(&mut gltf, None)];
+    let volume = [box_volume(&mut gltf, VOLUME_LOW, VOLUME_HIGH)];
     let hull = gltf.mesh("Hull", &volume);
     gltf.node("UCX_Crate", hull, "");
     gltf
