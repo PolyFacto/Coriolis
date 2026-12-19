@@ -35,9 +35,9 @@ The owner's words: everything automatic in the engine keeps automatic as its def
 
 ### Models to judge on
 
-- The owner's three sample models have too few triangles to show anything. The owner models a quick mid-poly object of 10,000 to 200,000 triangles and accepts that it is public: it goes in `content/samples/`, since the reference images that watch it are committed. Its name is the owner's; ask for it if the first branch starts before it is in the repository, and do not build the alley without it.
+- The owner's three sample models have too few triangles to show anything. The owner modelled a quick mid-poly object and accepts that it is public: `samples/SM_Ice_Axe` (`content/samples/SM_Ice_Axe.glb`), committed with this plan, since the reference images that watch it are committed. One object of 229,012 triangles with four materials (`M_Ice_Axe_Red`, `M_Ice_Axe_Grey`, `M_Ice_Axe_Plastic`, `M_Ice_Axe_Handle`), normals but no UVs and no texture: it exercises borders between materials and hard edges, not UV seams, which the headless tests cover. Its four material files (surface types) are written by the first branch. No map places it yet.
 - The owner may also put private models in `content/local/` (git ignores any folder named `local` under `content/`) to judge by eye; nothing committed depends on them.
-- **The LOD alley**: a row of copies of the owner's model on the test ground, placed by files of `content/maps/test_ground/`, at 5, 10, 20, 40, 80, 160 and 300 m from a viewpoint, so that every change of level shows in one look. Where it goes on the test ground is chosen while coding, clear of the firing lane and of the lines of fire of step 4a.
+- **The LOD alley**: a row of copies of `SM_Ice_Axe` on the test ground, placed by files of `content/maps/test_ground/`, at 5, 10, 20, 40, 80, 160 and 300 m from a viewpoint, so that every change of level shows in one look. Where it goes on the test ground is chosen while coding, clear of the firing lane and of the lines of fire of step 4a.
 - The district stays as it is, without being made denser, so that its flight report compares with the previous steps. This closes the open question of `rendering.md` about a denser district: the gain on dense imported content is judged on the alley.
 
 ### How levels are generated
