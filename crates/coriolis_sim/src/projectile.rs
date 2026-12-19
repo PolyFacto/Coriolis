@@ -1,12 +1,17 @@
-//! Projectiles: points that fly under gravity and air drag, and stop at the
-//! first thing they meet.
+//! Projectiles: points that fly under gravity and air drag, go through
+//! matter or bounce off it, and stop in what they cannot cross.
 //!
 //! Everything that is fired goes through here. A projectile is a position
 //! and a velocity, advanced step by step; each step tests the whole stretch
 //! travelled against the scenery and the hit zones of the characters, so
-//! nothing is ever flown through, whatever the speed. It is not a physics
-//! body. A bullet and, later, a rocket differ by their values and by what
-//! happens when they stop, not by how they fly.
+//! nothing is ever flown through unnoticed, whatever the speed. It is not a
+//! physics body. A bullet and, later, a rocket differ by their values and
+//! by what happens when they stop, not by how they fly.
+//!
+//! At each surface of the scenery a round bounces, goes through or stops,
+//! by the laws of [`crate::penetration`], and flies what is left of the
+//! step from where that leaves it. The first character it meets still
+//! stops it: going through a body comes with the real body and its armour.
 //!
 //! Air drag is one value: a projectile is slowed by `drag × speed ×
 //! velocity`, so on a flat shot its speed falls as `exp(-drag × distance)`.
@@ -15,13 +20,22 @@
 
 use coriolis_core::math::{Vec3, WORLD_UP};
 
-use crate::collision::CollisionWorld;
+use crate::collision::{CollisionWorld, SURFACE_SKIN, ShotHit};
 use crate::hit_zones::{HitZone, HitZones};
-use crate::surface::SurfaceId;
+use crate::penetration::{
+    Crossed, Penetration, bounce, impact_angle, impact_draw, mirrored, sheet_path,
+};
+use crate::surface::{Crossing, Matter, SurfaceId, SurfaceTypes};
 
 /// Shortest stretch of flight, in metres, that is tested for an impact.
 /// Below it a direction cannot be told.
 const MIN_TESTED_LENGTH: f32 = 1e-6;
+
+/// Most surfaces of the scenery a round may go through or bounce off in
+/// its life, both together; it stops on the next one. A row of panes costs
+/// a round almost no speed: this is what bounds the cost of a step and the
+/// number of events a round sends.
+pub const MAX_SCENERY_IMPACTS: u8 = 12;
 
 /// What bends the flight of a projectile.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +55,40 @@ pub struct FlightLimits {
     pub fall_limit: f32,
 }
 
+/// Everything that decides the flight of a round of one munition.
+#[derive(Debug, Clone, Copy)]
+pub struct Flight<'a> {
+    /// What bends its flight.
+    pub ballistics: Ballistics,
+    /// When it is removed for having met nothing.
+    pub limits: FlightLimits,
+    /// What it brings to an impact.
+    pub penetration: Penetration,
+    /// Most times it may bounce.
+    pub max_bounces: u8,
+    /// What each surface type does to it.
+    pub surfaces: &'a SurfaceTypes,
+}
+
+/// What a round went through since it was fired.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Encounters {
+    /// Number of surfaces of the scenery it went through.
+    pub crossings: u8,
+    /// Number of times it bounced.
+    pub bounces: u8,
+    /// Speed it lost in matter and at bounces, in metres per second.
+    pub speed_lost: f32,
+}
+
+impl Encounters {
+    /// Number of surfaces of the scenery it went through or bounced off.
+    #[must_use]
+    pub fn impacts(self) -> u8 {
+        self.crossings.saturating_add(self.bounces)
+    }
+}
+
 /// A projectile in flight.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Projectile {
@@ -52,6 +100,10 @@ pub struct Projectile {
     pub velocity: Vec3,
     /// Seconds since it was fired.
     pub flight_time: f32,
+    /// What it went through so far.
+    pub encounters: Encounters,
+    /// The seed of its draws, see [`crate::penetration::round_seed`].
+    pub seed: u64,
 }
 
 impl Projectile {
@@ -63,7 +115,15 @@ impl Projectile {
             position: origin,
             velocity,
             flight_time: 0.0,
+            encounters: Encounters::default(),
+            seed: 0,
         }
+    }
+
+    /// The same projectile with `seed` as the seed of its draws.
+    #[must_use]
+    pub fn with_seed(self, seed: u64) -> Self {
+        Self { seed, ..self }
     }
 
     /// The projectile after `seconds` more of free flight.
@@ -83,10 +143,10 @@ impl Projectile {
             speed * seconds
         };
         Self {
-            origin: self.origin,
             position: self.position + direction * travelled,
             velocity: direction * (speed / slowing) + half_fall,
             flight_time: self.flight_time + seconds,
+            ..*self
         }
     }
 
@@ -155,7 +215,8 @@ pub enum Struck {
 /// Where and how a projectile stopped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Impact {
-    /// Where it stopped.
+    /// Where it met what stopped it: for a round that stayed in matter,
+    /// where it went in.
     pub point: Vec3,
     /// What stopped it.
     pub struck: Struck,
@@ -165,12 +226,51 @@ pub struct Impact {
     pub flight_time: f32,
     /// Its speed when it stopped, in metres per second.
     pub speed: f32,
+    /// How deep in the matter of the scenery it stopped, in metres; zero
+    /// on a surface nothing goes through and in a character.
+    pub depth: f32,
+    /// What it went through before it stopped.
+    pub encounters: Encounters,
+}
+
+/// What a surface of the scenery did to a round that did not stop there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PassageKind {
+    /// The round went through this much matter, in metres.
+    Crossed {
+        /// Matter crossed along the way of the round, in metres.
+        thickness: f32,
+    },
+    /// The round bounced off the surface, which it met at this angle, in
+    /// radians: 0 is grazing.
+    Bounced {
+        /// Angle between the round and the surface, in radians.
+        angle: f32,
+    },
+}
+
+/// A surface of the scenery a round went through or bounced off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Passage {
+    /// What happened.
+    pub kind: PassageKind,
+    /// What the surface is made of.
+    pub surface: SurfaceId,
+    /// Where the round met the surface.
+    pub entry: Vec3,
+    /// Where it left the matter; where it met the surface, for a bounce
+    /// and for a sheet.
+    pub exit: Vec3,
+    /// Its speed as it met the surface, in metres per second.
+    pub speed_in: f32,
+    /// Its velocity as it left, in metres per second.
+    pub velocity_out: Vec3,
 }
 
 /// Outcome of one step of a projectile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProjectileStep {
-    /// It met nothing and flies on.
+    /// It flies on.
     Flying(Projectile),
     /// It stopped.
     Stopped(Impact),
@@ -178,11 +278,18 @@ pub enum ProjectileStep {
     Expired,
 }
 
+/// What a round touches first on a stretch of its way.
+#[derive(Clone, Copy)]
+enum Touched {
+    Scenery(ShotHit),
+    Body { index: usize, zone: HitZone },
+}
+
 impl Surroundings<'_> {
-    /// The first thing met on the straight way from `from` to `to`, and
-    /// how far along that way, as a share of it. The scenery wins a tie.
-    #[must_use]
-    pub fn first_met(&self, from: Vec3, to: Vec3) -> Option<(f32, Struck)> {
+    /// The first thing touched on the straight way from `from` to `to`:
+    /// how far along that way, the unit vector of the way, and what. The
+    /// scenery wins a tie.
+    fn first_touched(&self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, Touched)> {
         let way = to - from;
         let length = way.length();
         if length < MIN_TESTED_LENGTH {
@@ -192,7 +299,7 @@ impl Surroundings<'_> {
         let mut nearest = self
             .world
             .cast_shot_ray(from, direction, length)
-            .map(|shot| (shot.hit.distance, Struck::Scenery(shot.surface)));
+            .map(|shot| (shot.hit.distance, Touched::Scenery(shot)));
         for (index, body) in self.bodies.iter().enumerate() {
             if self.shooter == Some(index) || !body.may_be_crossed(from, direction, length) {
                 continue;
@@ -205,40 +312,199 @@ impl Surroundings<'_> {
                 if let Some(hit) = hit
                     && hit.distance < reach
                 {
-                    nearest = Some((hit.distance, Struck::Body { index, zone }));
+                    nearest = Some((hit.distance, Touched::Body { index, zone }));
                 }
             }
         }
-        nearest.map(|(distance, struck)| (distance / length, struck))
+        nearest.map(|(distance, touched)| (distance / length, direction, touched))
+    }
+
+    /// The first thing met on the straight way from `from` to `to`, and
+    /// how far along that way, as a share of it. The scenery wins a tie.
+    #[must_use]
+    pub fn first_met(&self, from: Vec3, to: Vec3) -> Option<(f32, Struck)> {
+        self.first_touched(from, to).map(|(share, _, touched)| {
+            let struck = match touched {
+                Touched::Scenery(shot) => Struck::Scenery(shot.surface),
+                Touched::Body { index, zone } => Struck::Body { index, zone },
+            };
+            (share, struck)
+        })
+    }
+}
+
+/// A round as it meets a surface of the scenery.
+#[derive(Clone, Copy)]
+struct Meeting {
+    /// Where.
+    point: Vec3,
+    /// The unit vector it flies along.
+    direction: Vec3,
+    /// Its speed, in metres per second.
+    speed: f32,
+    /// The surface.
+    shot: ShotHit,
+}
+
+/// What a surface of the scenery does to a round.
+enum Met {
+    /// The round flies on from `position`.
+    Passed { passage: Passage, position: Vec3 },
+    /// The round stops, this deep in the matter.
+    Stopped { depth: f32 },
+}
+
+impl Flight<'_> {
+    /// What the surface a round meets does to it: it bounces when the
+    /// angle, the bounces it has left and its draw allow; otherwise it
+    /// goes through when the matter ends within what it can still cross;
+    /// otherwise it stops.
+    fn meet(&self, round: &Projectile, meeting: Meeting, world: &dyn CollisionWorld) -> Met {
+        let Meeting {
+            point,
+            direction,
+            speed,
+            shot,
+        } = meeting;
+        let impacts = round.encounters.impacts();
+        if impacts >= MAX_SCENERY_IMPACTS {
+            return Met::Stopped { depth: 0.0 };
+        }
+        let surface = self.surfaces.get(shot.surface);
+        // The side of the surface the round comes from.
+        let normal = if shot.hit.normal.dot(direction) > 0.0 {
+            -shot.hit.normal
+        } else {
+            shot.hit.normal
+        };
+        let passed = |kind, exit: Vec3, velocity_out, position| Met::Passed {
+            passage: Passage {
+                kind,
+                surface: shot.surface,
+                entry: point,
+                exit,
+                speed_in: speed,
+                velocity_out,
+            },
+            position,
+        };
+
+        if round.encounters.bounces < self.max_bounces {
+            let angle = impact_angle(direction, normal);
+            let draw = impact_draw(round.seed, impacts);
+            if let Some(speed_kept) = bounce(surface.ricochet, angle, draw)
+                && speed * speed_kept >= self.penetration.spent_speed
+            {
+                return passed(
+                    PassageKind::Bounced { angle },
+                    point,
+                    mirrored(direction, normal) * (speed * speed_kept),
+                    point + normal * SURFACE_SKIN,
+                );
+            }
+        }
+
+        let (Crossing::SpeedLossPerCm(loss), Some(reach)) = (
+            surface.crossing,
+            self.penetration.reach(surface.crossing, speed),
+        ) else {
+            return Met::Stopped { depth: 0.0 };
+        };
+        let (thickness, exit) = match shot.matter {
+            // A sheet has no other side to find: the round leaves from
+            // where it met it.
+            Matter::Sheet { thickness } => (sheet_path(thickness, direction, normal), point),
+            Matter::Solid => {
+                let is_crossed = |id: SurfaceId| self.surfaces.get(id).crossing != Crossing::Never;
+                match world.solid_exit(point, direction, reach, &is_crossed) {
+                    Some(thickness) => (thickness, point + direction * thickness),
+                    None => return Met::Stopped { depth: reach },
+                }
+            }
+        };
+        match self.penetration.crossed(loss, speed, thickness) {
+            Crossed::Through(speed_out) => passed(
+                PassageKind::Crossed { thickness },
+                exit,
+                direction * speed_out,
+                exit + direction * SURFACE_SKIN,
+            ),
+            Crossed::Stuck(depth) => Met::Stopped { depth },
+        }
     }
 }
 
 /// Advances a projectile by one simulation step of `seconds`: it flies,
-/// then the whole stretch it travelled is tested.
+/// and the whole stretch it travelled is tested. A round that goes through
+/// a surface of the scenery or bounces off it flies what is left of the
+/// step from there, and may do so several times in one step; each time is
+/// added to `passages`, in order.
 #[must_use]
 pub fn step_projectile(
     projectile: &Projectile,
-    ballistics: Ballistics,
-    limits: FlightLimits,
+    flight: &Flight<'_>,
     surroundings: &Surroundings<'_>,
     seconds: f32,
+    passages: &mut Vec<Passage>,
 ) -> ProjectileStep {
-    let next = projectile.advanced(ballistics, seconds);
-    if let Some((share, struck)) = surroundings.first_met(projectile.position, next.position) {
-        let point = projectile.position.lerp(next.position, share);
-        let (speed_before, speed_after) = (projectile.velocity.length(), next.velocity.length());
-        return ProjectileStep::Stopped(Impact {
+    let mut round = *projectile;
+    let mut seconds_left = seconds;
+    loop {
+        let next = round.advanced(flight.ballistics, seconds_left);
+        let Some((share, direction, touched)) =
+            surroundings.first_touched(round.position, next.position)
+        else {
+            let limits = flight.limits;
+            return if next.flight_time >= limits.max_flight_time
+                || next.position.z < limits.fall_limit
+            {
+                ProjectileStep::Expired
+            } else {
+                ProjectileStep::Flying(next)
+            };
+        };
+        let point = round.position.lerp(next.position, share);
+        let (speed_before, speed_after) = (round.velocity.length(), next.velocity.length());
+        let speed = speed_before + (speed_after - speed_before) * share;
+        let flight_time = round.flight_time + seconds_left * share;
+        let stopped = |struck, depth| {
+            ProjectileStep::Stopped(Impact {
+                point,
+                struck,
+                distance: point.distance(round.origin),
+                flight_time,
+                speed,
+                depth,
+                encounters: round.encounters,
+            })
+        };
+        let shot = match touched {
+            Touched::Body { index, zone } => return stopped(Struck::Body { index, zone }, 0.0),
+            Touched::Scenery(shot) => shot,
+        };
+        let meeting = Meeting {
             point,
-            struck,
-            distance: point.distance(projectile.origin),
-            flight_time: projectile.flight_time + seconds * share,
-            speed: speed_before + (speed_after - speed_before) * share,
-        });
-    }
-    if next.flight_time >= limits.max_flight_time || next.position.z < limits.fall_limit {
-        ProjectileStep::Expired
-    } else {
-        ProjectileStep::Flying(next)
+            direction,
+            speed,
+            shot,
+        };
+        match flight.meet(&round, meeting, surroundings.world) {
+            Met::Stopped { depth } => return stopped(Struck::Scenery(shot.surface), depth),
+            Met::Passed { passage, position } => {
+                let encounters = &mut round.encounters;
+                match passage.kind {
+                    PassageKind::Crossed { .. } => encounters.crossings += 1,
+                    PassageKind::Bounced { .. } => encounters.bounces += 1,
+                }
+                encounters.speed_lost += speed - passage.velocity_out.length();
+                round.position = position;
+                round.velocity = passage.velocity_out;
+                // The time spent in matter is not counted.
+                round.flight_time = flight_time;
+                seconds_left *= 1.0 - share;
+                passages.push(passage);
+            }
+        }
     }
 }
 

@@ -4,4 +4,14 @@
 (
     // Its surface type, one of data/surface_types.ron. A crate.
     surface: "wood",
+    // The crate is modelled as a closed shell, which would count as a metre
+    // of solid wood. This line makes the material a sheet: each face a round
+    // crosses costs this many centimetres of wood, more at an angle. A round
+    // goes through one plank, flies inside the crate and goes through the
+    // other. Without this line a material is solid: its thickness is
+    // measured on the model, between the face a round enters and the face it
+    // leaves. The rule: a solid wall is modelled with its two faces; whatever
+    // is hollow or thin (a crate, sheet metal, a pane, a partition) wears a
+    // sheet material.
+    sheet_thickness_cm: 2.0,
 )

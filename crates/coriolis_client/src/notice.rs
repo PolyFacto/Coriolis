@@ -70,6 +70,7 @@ mod tests {
         let connected = ConnectionState::Connected {
             player: PlayerId(0),
             steps_per_second: 60,
+            raid_seed: 0,
             scene: "test_ground".to_owned(),
         };
         assert_eq!(notice(&connected, SERVER, true), None);

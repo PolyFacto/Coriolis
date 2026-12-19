@@ -6,7 +6,7 @@
 //! are drawn. Its settings say, for each channel, whether the model blocks
 //! or is ignored. A dedicated server reads nothing else of a model.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::bytes::{ByteError, ByteReader, ByteWriter};
 use crate::content::{
     CacheKind, ContentFolders, ContentPath, ContentProblem, Dependency, FileFingerprints,
-    LocateError, find_model_source, read_cache_file, read_map,
+    LocateError, MaterialFiles, find_model_source, read_cache_file, read_map,
 };
 use crate::data::{InvalidValue, Record};
 use crate::fingerprint::Fingerprint;
@@ -195,6 +195,59 @@ impl CollisionMesh {
     #[must_use]
     pub fn materials(&self) -> &[MaterialRun] {
         &self.materials
+    }
+
+    /// The materials worn by a triangle with an edge no other triangle
+    /// shares, each once, in the order of the names: the mesh is open
+    /// there, a plane or a shell with a hole, and encloses nothing a
+    /// thickness could be measured through. Corners at the same place
+    /// count as one, however the triangles name them.
+    #[must_use]
+    pub fn open_materials(&self) -> Vec<&str> {
+        let mut places: HashMap<[u32; 3], u32> = HashMap::new();
+        let mut welded = |vertex: u32| {
+            // Adding zero makes the two zeros one.
+            let position = self
+                .vertices
+                .get(vertex as usize)
+                .copied()
+                .unwrap_or_default();
+            let key = (position + Vec3::ZERO).to_array().map(f32::to_bits);
+            let next = u32::try_from(places.len()).unwrap_or(u32::MAX);
+            *places.entry(key).or_insert(next)
+        };
+        let corners: Vec<[u32; TRIANGLE_CORNERS]> = self
+            .triangles
+            .iter()
+            .map(|triangle| triangle.map(&mut welded))
+            .collect();
+        let edges_of = |triangle: [u32; TRIANGLE_CORNERS]| {
+            let [a, b, c] = triangle;
+            [(a, b), (b, c), (c, a)]
+                .into_iter()
+                .filter(|(from, to)| from != to)
+                .map(|(from, to)| (from.min(to), from.max(to)))
+        };
+        let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+        for triangle in &corners {
+            for edge in edges_of(*triangle) {
+                *uses.entry(edge).or_default() += 1;
+            }
+        }
+        let mut open = BTreeSet::new();
+        let mut start = 0;
+        for run in &self.materials {
+            let end = start + run.triangle_count as usize;
+            let worn = corners.get(start..end).unwrap_or_default();
+            let is_open = worn
+                .iter()
+                .any(|triangle| edges_of(*triangle).any(|edge| uses.get(&edge) == Some(&1)));
+            if is_open {
+                open.insert(run.material.as_str());
+            }
+            start = end;
+        }
+        open.into_iter().collect()
     }
 
     /// Whether the mesh has no triangle.
@@ -479,11 +532,13 @@ pub struct PlacedCollision {
 }
 
 /// One fingerprint for everything a map adds to what is collided against:
-/// it changes when a model is placed, moved or removed, and when the
-/// collision of a placed model changes. Two programs that find the same
-/// one collide against the same thing.
+/// it changes when a model is placed, moved or removed, when the
+/// collision of a placed model changes, and when the file of one of
+/// `materials`, those the placed models wear, names another surface type
+/// or another thickness. Two programs that find the same one collide
+/// against the same thing, and their rounds cross the same matter.
 #[must_use]
-pub fn scenery_fingerprint(placed: &[PlacedCollision]) -> Fingerprint {
+pub fn scenery_fingerprint(placed: &[PlacedCollision], materials: &MaterialFiles) -> Fingerprint {
     let mut objects: Vec<Fingerprint> = placed
         .iter()
         .map(|object| {
@@ -498,6 +553,18 @@ pub fn scenery_fingerprint(placed: &[PlacedCollision]) -> Fingerprint {
         .collect();
     // The order of the files of a map says nothing about the world.
     objects.sort_unstable();
+    // A material without a file that can be used has the default type and
+    // is solid, whatever the reason: it adds nothing.
+    let set = materials.materials.iter().filter_map(|(name, read)| {
+        let settings = read.as_ref().ok()?.as_ref()?;
+        let mut writer = ByteWriter::new();
+        writer.text(name);
+        writer.text(&settings.surface);
+        writer.bool(settings.sheet_thickness_cm.is_some());
+        writer.f32(settings.sheet_thickness_cm.unwrap_or_default());
+        Some(Fingerprint::of(writer.as_slice()))
+    });
+    objects.extend(set);
     Fingerprint::of_all(objects)
 }
 
@@ -566,6 +633,7 @@ mod tests {
     use crate::data::parse_record;
 
     use super::*;
+    use crate::content::MaterialSettings;
 
     fn tetrahedron() -> Vec<Vec3> {
         vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z]
@@ -676,6 +744,54 @@ mod tests {
     }
 
     #[test]
+    fn the_materials_of_an_open_mesh_are_those_with_an_edge_nothing_shares() {
+        // A tetrahedron whose faces each name corners of their own, as an
+        // exported model does: twelve vertices at four places.
+        let places = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let faces = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+        let vertices: Vec<Vec3> = faces.iter().flatten().map(|place| places[*place]).collect();
+        let triangles: Vec<[u32; 3]> = (0..4)
+            .map(|face| [0, 1, 2].map(|corner| face * 3 + corner))
+            .collect();
+        let run = |material: &str, triangle_count: u32| MaterialRun {
+            material: material.to_owned(),
+            triangle_count,
+        };
+        let closed = CollisionMesh::new(
+            vertices.clone(),
+            triangles.clone(),
+            vec![run("M_Stone", 3), run("M_Base", 1)],
+        )
+        .unwrap();
+        assert!(closed.open_materials().is_empty());
+
+        // Without its base, the three other faces each have an edge left
+        // alone; with a plane beside it, the plane is open and it is not.
+        let without_base = CollisionMesh::new(
+            vertices.clone(),
+            triangles[..3].to_vec(),
+            vec![run("M_Stone", 3)],
+        )
+        .unwrap();
+        assert_eq!(without_base.open_materials(), ["M_Stone"]);
+        let mut with_plane = vertices;
+        with_plane.extend([
+            Vec3::splat(5.0),
+            Vec3::new(6.0, 5.0, 5.0),
+            Vec3::new(5.0, 6.0, 5.0),
+        ]);
+        let mut all = triangles;
+        all.push([12, 13, 14]);
+        let beside_a_plane = CollisionMesh::new(
+            with_plane,
+            all,
+            vec![run("M_Stone", 3), run("M_Base", 1), run("M_Plane", 1)],
+        )
+        .unwrap();
+        assert_eq!(beside_a_plane.open_materials(), ["M_Plane"]);
+    }
+
+    #[test]
     fn the_fingerprint_of_a_scenery_follows_what_is_placed() {
         let object = |x: f32, identity: &[u8]| PlacedCollision {
             model: ContentPath::new("samples/crate").unwrap(),
@@ -683,23 +799,47 @@ mod tests {
             collision: Arc::new(collision(CollisionSettings::default())),
             identity: Fingerprint::of(identity),
         };
+        let of =
+            |placed: &[PlacedCollision]| scenery_fingerprint(placed, &MaterialFiles::default());
         let scenery = [object(1.0, b"a"), object(2.0, b"a")];
         let same_in_another_order = [object(2.0, b"a"), object(1.0, b"a")];
-        assert_eq!(
-            scenery_fingerprint(&scenery),
-            scenery_fingerprint(&same_in_another_order)
-        );
+        assert_eq!(of(&scenery), of(&same_in_another_order));
         let moved = [object(1.0, b"a"), object(2.5, b"a")];
-        assert_ne!(scenery_fingerprint(&scenery), scenery_fingerprint(&moved));
+        assert_ne!(of(&scenery), of(&moved));
         let exported_again = [object(1.0, b"a"), object(2.0, b"b")];
-        assert_ne!(
-            scenery_fingerprint(&scenery),
-            scenery_fingerprint(&exported_again)
-        );
-        assert_ne!(
-            scenery_fingerprint(&scenery),
-            scenery_fingerprint(&scenery[..1])
-        );
-        assert_ne!(scenery_fingerprint(&scenery), scenery_fingerprint(&[]));
+        assert_ne!(of(&scenery), of(&exported_again));
+        assert_ne!(of(&scenery), of(&scenery[..1]));
+        assert_ne!(of(&scenery), of(&[]));
+    }
+
+    #[test]
+    fn the_fingerprint_of_a_scenery_follows_what_its_materials_are() {
+        let files = |surface: &str, sheet_thickness_cm: Option<f32>| MaterialFiles {
+            materials: vec![
+                (
+                    "M_Crate".to_owned(),
+                    Ok(Some(MaterialSettings {
+                        surface: surface.to_owned(),
+                        sheet_thickness_cm,
+                    })),
+                ),
+                ("M_Unset".to_owned(), Ok(None)),
+            ],
+        };
+        let of = |materials: &MaterialFiles| scenery_fingerprint(&[], materials);
+        let solid_wood = of(&files("wood", None));
+        assert_eq!(solid_wood, of(&files("wood", None)));
+        // A material that becomes a sheet, a sheet of another thickness
+        // and a material of another type are each another scenery.
+        let sheet = of(&files("wood", Some(2.0)));
+        assert_ne!(solid_wood, sheet);
+        assert_ne!(sheet, of(&files("wood", Some(3.0))));
+        assert_ne!(solid_wood, of(&files("metal", None)));
+        // A material without a file is what it is with no material at all.
+        let unset = MaterialFiles {
+            materials: vec![("M_Unset".to_owned(), Ok(None))],
+        };
+        assert_eq!(of(&unset), of(&MaterialFiles::default()));
+        assert_ne!(solid_wood, of(&unset));
     }
 }

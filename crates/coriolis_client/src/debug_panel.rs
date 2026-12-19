@@ -11,15 +11,19 @@ use std::time::Duration;
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_core::math::Vec3;
-use coriolis_net::{Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats};
+use coriolis_net::{
+    Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
+};
 use coriolis_render::{DebugView, FrameFigures};
 use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
+use coriolis_sim::projectile::{Passage, PassageKind};
+use coriolis_sim::surface::{CENTIMETRES_PER_METRE, SurfaceTypes};
 
 use crate::app::ViewMode;
 use crate::content::ContentStatus;
 use crate::game::NetcodeStats;
-use crate::shots::HitTally;
+use crate::shots::{HitTally, ServedShot};
 
 /// How far back the frame statistics go.
 const STATISTICS_SPAN: Duration = Duration::from_secs(1);
@@ -44,9 +48,6 @@ const BYTES_PER_KILOBYTE: f32 = 1000.0;
 
 /// What multiplies a share to display it as a percentage.
 const PERCENT: f32 = 100.0;
-
-/// Centimetres in a metre, to display the size of corrections.
-const CENTIMETRES_PER_METRE: f32 = 100.0;
 
 /// Durations of the frames of the last second.
 #[derive(Debug, Default)]
@@ -119,10 +120,13 @@ pub(crate) struct ShootingInfo<'a> {
     pub(crate) projectiles: u16,
     /// The latest hit of the user's own rounds.
     pub(crate) last_hit: Option<&'a Hit>,
+    /// The latest of the user's own rounds the server said the end of,
+    /// as the server flew it, with the server's list of surface types.
+    pub(crate) last_shot: Option<(&'a ServedShot, &'a SurfaceTypes)>,
     /// How far back the server judged the latest of the user's rounds.
     pub(crate) compensation: Option<&'a Compensation>,
     /// How often the client and the server agreed on what the user's
-    /// rounds hit.
+    /// rounds hit and went through.
     pub(crate) tally: HitTally,
 }
 
@@ -194,6 +198,8 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) movement: Option<ServerValues<'a>>,
     /// The shooting values, once the server sent them.
     pub(crate) shooting_values: Option<ServerValues<'a>>,
+    /// The list of surface types, once the server sent it.
+    pub(crate) surface_values: Option<ServerValues<'a>>,
     /// Where the imported content of the scene stands, once it is read.
     pub(crate) content: Option<&'a ContentStatus>,
     /// What the scene is made of where the centre of the screen aims.
@@ -310,6 +316,26 @@ fn content_text(status: &ContentStatus) -> String {
     )
 }
 
+/// What the panel says of the solid materials worn by an open mesh.
+fn open_materials_text(materials: &[String]) -> String {
+    let shown: Vec<&str> = materials
+        .iter()
+        .take(MAX_SHOWN_PROBLEMS)
+        .map(String::as_str)
+        .collect();
+    let hidden = materials.len() - shown.len();
+    let more = if hidden > 0 {
+        format!(" and {hidden} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "Solid materials on an open mesh, which stops every round (close the mesh, or give \
+         the material a sheet thickness): {}{more}",
+        shown.join(", ")
+    )
+}
+
 /// Shows the imported content of the scene: what the map places, whether
 /// it follows its files, and everything that is wrong with it.
 fn show_content(ui: &mut egui::Ui, status: Option<&ContentStatus>) {
@@ -343,6 +369,9 @@ fn show_content(ui: &mut egui::Ui, status: Option<&ContentStatus>) {
             "Materials without a surface type, the default one in use: {}{more}",
             shown.join(", ")
         ));
+    }
+    if !status.open_materials.is_empty() {
+        ui.colored_label(ERROR_COLOR, open_materials_text(&status.open_materials));
     }
     for problem in status.problems.iter().take(MAX_SHOWN_PROBLEMS) {
         ui.colored_label(ERROR_COLOR, format!("{}: {}", problem.file, problem.reason));
@@ -498,8 +527,17 @@ fn show_values(ui: &mut egui::Ui, name: &str, values: Option<&ServerValues<'_>>)
 
 /// What the panel says of a hit.
 fn hit_text(hit: &Hit) -> String {
+    let through = if hit.crossings == 0 && hit.bounces == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {:.0} m/s lost on the way (crossings: {}, ricochets: {})",
+            hit.speed_lost, hit.crossings, hit.bounces
+        )
+    };
     format!(
-        "Last hit: {}, {}, {:.1} m away, {:.0} damage, after {:.0} ms of flight, at {:.0} m/s",
+        "Last hit: {}, {}, {:.1} m away, {:.0} damage, after {:.0} ms of flight, at {:.0} \
+         m/s{through}",
         hit.target,
         hit.zone,
         hit.distance,
@@ -507,6 +545,54 @@ fn hit_text(hit: &Hit) -> String {
         hit.flight_time * MILLISECONDS_PER_SECOND,
         hit.speed
     )
+}
+
+/// What the panel says of a surface a round went through or bounced off.
+fn passage_text(passage: &Passage, types: &SurfaceTypes) -> String {
+    let surface = &types.get(passage.surface).name;
+    let speeds = format!(
+        "{:.0} to {:.0} m/s",
+        passage.speed_in,
+        passage.velocity_out.length()
+    );
+    match passage.kind {
+        PassageKind::Crossed { thickness } => format!(
+            "{surface}, {:.1} cm: {speeds}",
+            thickness * CENTIMETRES_PER_METRE
+        ),
+        PassageKind::Bounced { angle } => format!(
+            "ricochet on {surface} at {:.0} degrees: {speeds}",
+            angle.to_degrees()
+        ),
+    }
+}
+
+/// What the panel says of the latest of the user's rounds the server said
+/// the end of: what happened to it, in order, one line per thing.
+fn served_shot_lines(shot: &ServedShot, types: &SurfaceTypes) -> Vec<String> {
+    let mut lines: Vec<String> = shot
+        .passages
+        .iter()
+        .map(|passage| passage_text(passage, types))
+        .collect();
+    lines.push(match &shot.end.outcome {
+        ShotOutcome::Expired => "flew on until it was removed".to_owned(),
+        ShotOutcome::Hit(hit) => {
+            format!("hit {}, {}, at {:.0} m/s", hit.target, hit.zone, hit.speed)
+        }
+        ShotOutcome::Scenery { surface, depth } => {
+            let surface = &types.get(*surface).name;
+            if *depth > 0.0 {
+                format!(
+                    "stopped in {surface} after {:.1} cm",
+                    depth * CENTIMETRES_PER_METRE
+                )
+            } else {
+                format!("stopped on {surface}")
+            }
+        }
+    });
+    lines
 }
 
 /// Shows shooting: the weapon, the projectiles in flight and the latest
@@ -530,6 +616,12 @@ fn show_shooting(ui: &mut egui::Ui, shooting: Option<&ShootingInfo<'_>>) {
             .compensation
             .map_or_else(|| "Last shot: none yet".to_owned(), compensation_text),
     );
+    if let Some((shot, types)) = shooting.last_shot {
+        ui.label("Last shot, as the server flew it:");
+        for line in served_shot_lines(shot, types) {
+            ui.label(format!("    {line}"));
+        }
+    }
     ui.label(tally_text(shooting.tally));
 }
 
@@ -546,11 +638,13 @@ fn compensation_text(compensation: &Compensation) -> String {
     )
 }
 
-/// How often the client and the server agreed on hits, in words.
+/// How often the client and the server agreed on hits and on what rounds
+/// went through, in words.
 fn tally_text(tally: HitTally) -> String {
     format!(
-        "Hits counted: {}    shown but not counted: {}    counted but not shown: {}",
-        tally.counted, tally.refused, tally.unannounced
+        "Hits counted: {}    shown but not counted: {}    counted but not shown: {}    rounds \
+         through other surfaces than the server's: {}",
+        tally.counted, tally.refused, tally.unannounced, tally.differing
     )
 }
 
@@ -678,6 +772,7 @@ pub(crate) fn show(
             ui.separator();
             show_values(ui, "Movement", info.movement.as_ref());
             show_values(ui, "Shooting", info.shooting_values.as_ref());
+            show_values(ui, "Surface", info.surface_values.as_ref());
             show_data_file(ui, &info.settings_file);
             show_content(ui, info.content);
             show_surface(ui, &info.surface);
@@ -858,17 +953,84 @@ mod tests {
 
     #[test]
     fn a_hit_is_told_with_who_where_and_how_hard() {
-        let text = hit_text(&Hit {
+        let hit = Hit {
             target: coriolis_net::CharacterId(17),
             zone: coriolis_sim::hit_zones::HitZone::Head,
             distance: 99.96,
             flight_time: 0.1195,
             speed: 786.4,
             damage: 140.0,
-        });
+            crossings: 0,
+            bounces: 0,
+            speed_lost: 0.0,
+        };
         assert_eq!(
-            text,
+            hit_text(&hit),
             "Last hit: character 17, head, 100.0 m away, 140 damage, after 120 ms of flight, at 786 m/s"
+        );
+        let through = Hit {
+            crossings: 2,
+            bounces: 1,
+            speed_lost: 113.6,
+            ..hit
+        };
+        assert!(
+            hit_text(&through)
+                .ends_with("at 786 m/s, 114 m/s lost on the way (crossings: 2, ricochets: 1)"),
+            "{}",
+            hit_text(&through)
+        );
+    }
+
+    #[test]
+    fn the_last_shot_is_told_in_the_order_things_happened_to_it() {
+        use coriolis_core::data::parse_record;
+        use coriolis_net::{CharacterId, ShotEnd};
+
+        let types: SurfaceTypes = parse_record(coriolis_server::BUILT_IN_SURFACE_TYPES).unwrap();
+        let surface = |name: &str| types.id_of(name).unwrap();
+        let passage = |kind, name: &str, speed_in: f32, speed_out: f32| Passage {
+            kind,
+            surface: surface(name),
+            entry: Vec3::ZERO,
+            exit: Vec3::ZERO,
+            speed_in,
+            velocity_out: Vec3::Y * speed_out,
+        };
+        let shot = ServedShot {
+            passages: vec![
+                passage(
+                    PassageKind::Crossed { thickness: 0.05 },
+                    "wood",
+                    870.0,
+                    795.0,
+                ),
+                passage(
+                    PassageKind::Bounced {
+                        angle: 12.0_f32.to_radians(),
+                    },
+                    "metal",
+                    795.0,
+                    556.4,
+                ),
+            ],
+            end: ShotEnd {
+                shooter: CharacterId(0),
+                shot: 3,
+                point: Vec3::ZERO,
+                outcome: ShotOutcome::Scenery {
+                    surface: surface("concrete"),
+                    depth: 0.031,
+                },
+            },
+        };
+        assert_eq!(
+            served_shot_lines(&shot, &types),
+            [
+                "wood, 5.0 cm: 870 to 795 m/s",
+                "ricochet on metal at 12 degrees: 795 to 556 m/s",
+                "stopped in concrete after 3.1 cm",
+            ]
         );
     }
 

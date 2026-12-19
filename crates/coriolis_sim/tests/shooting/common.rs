@@ -10,7 +10,10 @@ use coriolis_core::solid::Solid;
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_sim::character::CharacterState;
 use coriolis_sim::hit_zones::HitZones;
-use coriolis_sim::projectile::{Impact, Projectile, ProjectileStep, Surroundings, step_projectile};
+use coriolis_sim::projectile::{
+    Impact, Passage, Projectile, ProjectileStep, Surroundings, step_projectile,
+};
+use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::{MovementTuning, Shooting, ShootingTuning};
 
 /// Duration of one simulation step, in seconds.
@@ -44,6 +47,16 @@ pub(crate) fn shooting_text() -> String {
 /// The shooting values shipped with the engine.
 pub(crate) fn shipped_shooting() -> ShootingTuning {
     parse_record(&shooting_text()).unwrap()
+}
+
+/// The text of the list of surface types shipped with the engine.
+pub(crate) fn surfaces_text() -> String {
+    fs::read_to_string(data_file("surface_types.ron")).unwrap()
+}
+
+/// The surface types shipped with the engine.
+pub(crate) fn shipped_surfaces() -> SurfaceTypes {
+    parse_record(&surfaces_text()).unwrap()
 }
 
 /// The shipped shooting values with one piece of their text replaced,
@@ -95,24 +108,31 @@ impl End {
     }
 }
 
-/// Flies a projectile step by step until it ends.
+/// Flies a projectile step by step until it ends, with the shipped
+/// surface types.
 pub(crate) fn fly(
-    mut projectile: Projectile,
+    projectile: Projectile,
     tuning: &ShootingTuning,
     surroundings: &Surroundings<'_>,
 ) -> End {
+    fly_among(projectile, tuning, &shipped_surfaces(), surroundings).0
+}
+
+/// Flies a projectile step by step until it ends: how it ended and every
+/// surface it went through or bounced off, in order.
+pub(crate) fn fly_among(
+    mut projectile: Projectile,
+    tuning: &ShootingTuning,
+    surfaces: &SurfaceTypes,
+    surroundings: &Surroundings<'_>,
+) -> (End, Vec<Passage>) {
+    let flight = tuning.flight(FALL_LIMIT, surfaces);
+    let mut passages = Vec::new();
     loop {
-        let step = step_projectile(
-            &projectile,
-            tuning.ballistics(),
-            tuning.flight_limits(FALL_LIMIT),
-            surroundings,
-            STEP,
-        );
-        match step {
+        match step_projectile(&projectile, &flight, surroundings, STEP, &mut passages) {
             ProjectileStep::Flying(next) => projectile = next,
-            ProjectileStep::Stopped(impact) => return End::Stopped(impact),
-            ProjectileStep::Expired => return End::Expired,
+            ProjectileStep::Stopped(impact) => return (End::Stopped(impact), passages),
+            ProjectileStep::Expired => return (End::Expired, passages),
         }
     }
 }

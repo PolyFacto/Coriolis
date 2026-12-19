@@ -51,6 +51,21 @@
         // and the time it stays.
         impact_mark_size: 0.08,
         impact_mark_time: 20.0,
+        // The colour of that cross, as red, green and blue from 0 to 1,
+        // for each thing a round does to what it meets.
+        mark_colours: (
+            // It stopped on a character.
+            character: (1.0, 0.1, 0.1),
+            // It stopped on a surface nothing goes through.
+            scenery: (1.0, 1.0, 1.0),
+            // It went into matter it came out of, and where it came out.
+            entry: (0.2, 1.0, 0.3),
+            exit: (0.2, 0.6, 1.0),
+            // It bounced.
+            ricochet: (1.0, 0.9, 0.1),
+            // It went into matter and stayed there.
+            stopped_in_matter: (1.0, 0.3, 1.0),
+        ),
         // Time the whole path of a round stays drawn after the round ended,
         // to see how it flew. 0 draws no path.
         trajectory_time: 3.0,

@@ -7,7 +7,15 @@
 
 use coriolis_core::math::Vec3;
 
-use crate::surface::SurfaceId;
+use crate::surface::{Matter, SurfaceId};
+
+/// How far from a surface it just met a round is put back in flight, in
+/// metres: beyond it when it went through, off it when it bounced. Without
+/// it the round would meet the same surface again. Faces closer together
+/// than this count as one place: two volumes that touch are one stretch of
+/// matter. It is well above what a position can tell apart at the far end
+/// of the largest map.
+pub const SURFACE_SKIN: f32 = 1e-3;
 
 /// An upright capsule: a cylinder closed by two half spheres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,6 +63,9 @@ pub struct ShotHit {
     pub hit: RayHit,
     /// What the surface that is touched is made of.
     pub surface: SurfaceId,
+    /// Whether matter fills what the surface encloses, or the surface
+    /// stands for a sheet.
+    pub matter: Matter,
 }
 
 /// The static scenery and the other characters, as seen by what moves among
@@ -114,6 +125,28 @@ pub trait CollisionWorld {
     /// Follows a ray from `origin` along the unit vector `direction` and
     /// reports the first surface within `max_distance` that stops shots.
     fn cast_shot_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<ShotHit>;
+
+    /// How far a round that enters solid matter at `entry`, flying along
+    /// the unit vector `direction`, goes before it is out of it, when that
+    /// is within `reach`.
+    ///
+    /// `entry` is where [`CollisionWorld::cast_shot_ray`] met a solid
+    /// surface. Solid volumes overlap and touch in real scenes: the way out
+    /// is where the round is out of all of them, found by counting the faces
+    /// entered and left along the way. `is_crossed` says whether a round can
+    /// go through a surface type; a volume of a type that is not, met on the
+    /// way, leaves no way out.
+    ///
+    /// Nothing when the matter does not end within `reach`, as under the
+    /// ground, or when the faces do not add up: a mesh that is open or met
+    /// from its back, a round that starts inside matter.
+    fn solid_exit(
+        &self,
+        entry: Vec3,
+        direction: Vec3,
+        reach: f32,
+        is_crossed: &dyn Fn(SurfaceId) -> bool,
+    ) -> Option<f32>;
 
     /// The same question as [`CollisionWorld::cast_shot_ray`], asked about one
     /// capsule instead of the scenery. A ray that starts inside the capsule

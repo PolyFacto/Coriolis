@@ -11,14 +11,17 @@ use coriolis_core::random::SeededRandom;
 use coriolis_net::{
     CharacterId, Compensation, Hit, IntentAck, JudgedTarget, MAX_OTHER_CHARACTERS, MAX_PLAYERS,
     Placement, PlayerId, RaidEvent, SentIntent, ServerMoment, ShotEnd, ShotEvent, ShotOutcome,
+    ShotPassage,
 };
 use coriolis_sim::character::{CharacterState, MovementIntent, Stance, step_character};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 use coriolis_sim::hit_zones::HitZones;
+use coriolis_sim::penetration::round_seed;
 use coriolis_sim::projectile::{
-    Impact, Projectile, ProjectileStep, Struck, Surroundings, step_projectile,
+    Impact, Passage, PassageKind, Projectile, ProjectileStep, Struck, Surroundings, step_projectile,
 };
 use coriolis_sim::rewind::{BlendedBody, StateHistory};
+use coriolis_sim::surface::{SurfaceId, SurfaceTypes};
 use coriolis_sim::weapon::{Shot, WeaponState, step_held_weapon};
 use coriolis_sim::{MovementTuning, Shooting};
 
@@ -238,8 +241,34 @@ impl Component for Character {
     type Storage = DenseStorage<Self>;
 }
 
+/// How a round goes by the characters during a step.
+#[derive(Debug, Clone, Copy)]
+struct GoingBy<'a> {
+    /// The round as the step starts.
+    round: &'a Projectile,
+    /// Seconds it flies during the step.
+    seconds: f32,
+    /// Whether it leaves its free path during the step by bouncing: the
+    /// characters it can touch are then anywhere it can reach, not only
+    /// along that path.
+    turns: bool,
+}
+
+impl GoingBy<'_> {
+    /// Whether the round stays farther than `BODY_REACH` from a sphere.
+    fn is_far_from(self, middle: Vec3, radius: f32) -> bool {
+        let clearance = radius + BODY_REACH;
+        if self.turns {
+            let reach = self.round.velocity.length() * self.seconds;
+            self.round.position.distance(middle) > reach + clearance
+        } else {
+            self.round.passing(middle, self.seconds).distance > clearance
+        }
+    }
+}
+
 /// A round in flight.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Flight {
     projectile: Projectile,
     /// Whose weapon fired it, and its number for that weapon.
@@ -251,6 +280,9 @@ pub(crate) struct Flight {
     /// Seconds the next step advances it by: what was left of the step it
     /// was fired in, then a whole step each time.
     seconds_due: f32,
+    /// The surfaces of the scenery it went through or bounced off so far,
+    /// in order.
+    passages: Vec<Passage>,
 }
 
 impl Component for Flight {
@@ -277,6 +309,8 @@ impl Component for Placed {
 pub(crate) struct Simulation {
     pub(crate) tuning: MovementTuning,
     pub(crate) shooting: Shooting,
+    /// The list of surface types in use, with what each does to a round.
+    pub(crate) surfaces: SurfaceTypes,
     pub(crate) scene: Scene,
     /// Duration of one step, in seconds.
     pub(crate) seconds: f32,
@@ -300,6 +334,11 @@ pub(crate) struct Simulation {
     hits: Vec<HitEvent>,
     /// Draws where each shot goes within the spread of its weapon.
     random: SeededRandom,
+    /// What the draws of ricochets come from, which clients are told.
+    raid_seed: u64,
+    /// What a round went through during the step being flown, reused from
+    /// one round to the next.
+    passages: Vec<Passage>,
     /// The volumes of the other characters, rebuilt for each character.
     others: Vec<PlacedCapsule>,
     /// What a projectile can hit of each character but its shooter, where
@@ -318,6 +357,7 @@ pub(crate) struct Simulation {
 pub(crate) struct SimulationParts {
     pub(crate) movement: MovementTuning,
     pub(crate) shooting: Shooting,
+    pub(crate) surfaces: SurfaceTypes,
     pub(crate) scene: Scene,
     /// Duration of one step, in seconds.
     pub(crate) seconds: f32,
@@ -326,6 +366,8 @@ pub(crate) struct SimulationParts {
     pub(crate) rules: Box<dyn Rules>,
     /// What the spread of shots is drawn from.
     pub(crate) random_seed: u64,
+    /// What the draws of ricochets come from.
+    pub(crate) raid_seed: u64,
     /// How far back in time shots are judged.
     pub(crate) limits: RewindLimits,
     /// Whether shooters are told where the characters they hit were judged
@@ -338,6 +380,7 @@ impl Simulation {
         Self {
             tuning: parts.movement,
             shooting: parts.shooting,
+            surfaces: parts.surfaces,
             scene: parts.scene,
             seconds: parts.seconds,
             intent_repeat_limit: parts.intent_repeat_limit,
@@ -349,6 +392,8 @@ impl Simulation {
             tells_judgements: parts.tells_judgements,
             hits: Vec::new(),
             random: SeededRandom::new(parts.random_seed),
+            raid_seed: parts.raid_seed,
+            passages: Vec::new(),
             others: Vec::new(),
             bodies: Vec::new(),
             body_owners: Vec::new(),
@@ -377,27 +422,25 @@ impl Simulation {
 
     /// Fills `bodies` with what a round of `shooter` can hit of every
     /// other character, each where it was `rewind` steps before the step
-    /// being run. With `passing`, a round and the seconds it flies during
-    /// the step, each is where it was when that round went by rather than
-    /// at the end of the step: a character that sprints covers a hand's
-    /// width in one step. A character that cannot be found there, because
-    /// it was placed or arrived since, is left out: it cannot be hit
-    /// through its past.
+    /// being run. With `passing`, a round that flies during the step,
+    /// each is where it was when that round went by on its free path
+    /// rather than at the end of the step: a character that sprints covers
+    /// a hand's width in one step. A character that cannot be found there,
+    /// because it was placed or arrived since, is left out: it cannot be
+    /// hit through its past.
     fn gather_bodies(
         &mut self,
         world: &World,
         shooter: CharacterId,
         rewind: f32,
-        passing: Option<(&Projectile, f32)>,
+        passing: Option<GoingBy<'_>>,
     ) {
         self.bodies.clear();
         self.body_owners.clear();
         self.body_places.clear();
         // Most rounds in flight are far from everybody: one look says so.
         let is_far_from = |(middle, radius): (Vec3, f32)| {
-            passing.is_some_and(|(projectile, seconds)| {
-                projectile.passing(middle, seconds).distance > radius + BODY_REACH
-            })
+            passing.is_some_and(|passing| passing.is_far_from(middle, radius))
         };
         if self.crowd.is_none_or(is_far_from) {
             return;
@@ -412,14 +455,17 @@ impl Simulation {
             };
             let body = match passing {
                 None => history.body(rewind, &self.tuning),
-                Some((projectile, seconds)) => {
+                Some(passing) => {
                     // Far from everywhere the character has been lately:
                     // not worth finding where exactly it was.
                     if is_far_from((span.middle, span.radius)) {
                         continue;
                     }
                     history.body(rewind, &self.tuning).and_then(|body| {
-                        let earlier = projectile.passing(body.bottom, seconds).time_left;
+                        let earlier = passing
+                            .round
+                            .passing(body.bottom, passing.seconds)
+                            .time_left;
                         history.body(rewind + earlier / self.seconds, &self.tuning)
                     })
                 }
@@ -462,9 +508,14 @@ impl Simulation {
         rewind: Rewind,
     ) -> Option<Flight> {
         let scatter = [self.random.unit(), self.random.unit()];
-        let launch = self
+        let mut launch = self
             .shooting
             .fire(eye, view, weapon, scatter, &self.surroundings());
+        launch.projectile = launch.projectile.with_seed(round_seed(
+            self.raid_seed,
+            u32::from(shooter.0),
+            shot.number,
+        ));
         if shooter.player().is_some() {
             self.own_events.push((
                 shooter,
@@ -484,7 +535,7 @@ impl Simulation {
             velocity: launch.projectile.velocity,
         }));
         if let Some(impact) = launch.obstruction {
-            self.end_flight(shooter, shot.number, &impact);
+            self.end_flight(shooter, shot.number, &impact, Vec::new());
             return None;
         }
         // The round leaves during the step and flies the rest of it at
@@ -500,12 +551,20 @@ impl Simulation {
             shot: shot.number,
             rewind: (rewind.steps - seconds_due / self.seconds).max(0.0),
             seconds_due,
+            passages: Vec::new(),
         })
     }
 
-    /// Records that a round stopped on something: every client learns it,
-    /// and the rules too when it is a character.
-    fn end_flight(&mut self, shooter: CharacterId, shot: u32, impact: &Impact) {
+    /// Records that a round stopped on something, after going through
+    /// `passages`: every client learns it, and the rules too when it is a
+    /// character.
+    fn end_flight(
+        &mut self,
+        shooter: CharacterId,
+        shot: u32,
+        impact: &Impact,
+        passages: Vec<Passage>,
+    ) {
         let hit = match impact.struck {
             Struck::Scenery(_) => None,
             Struck::Body { index, zone } => self.body_owners.get(index).map(|target| Hit {
@@ -515,10 +574,23 @@ impl Simulation {
                 flight_time: impact.flight_time,
                 speed: impact.speed,
                 damage: self.shooting.tuning().damage(zone),
+                crossings: impact.encounters.crossings,
+                bounces: impact.encounters.bounces,
+                speed_lost: impact.encounters.speed_lost,
             }),
         };
+        let stopped_on = match impact.struck {
+            Struck::Scenery(surface) => surface,
+            // A character that is no longer among those gathered: the
+            // round ends as on the scenery, on the default type.
+            Struck::Body { .. } => SurfaceId::DEFAULT,
+        };
         if let Some(hit) = hit {
-            self.hits.push(HitEvent { shooter, hit });
+            self.hits.push(HitEvent {
+                shooter,
+                hit,
+                passages,
+            });
         }
         if let (Struck::Body { index, .. }, Some(hit), true) =
             (impact.struck, hit, self.tells_judgements)
@@ -539,7 +611,13 @@ impl Simulation {
             shooter,
             shot,
             point: impact.point,
-            outcome: hit.map_or(ShotOutcome::Scenery, ShotOutcome::Hit),
+            outcome: hit.map_or(
+                ShotOutcome::Scenery {
+                    surface: stopped_on,
+                    depth: impact.depth,
+                },
+                ShotOutcome::Hit,
+            ),
         }));
     }
 
@@ -717,58 +795,77 @@ fn fire_weapons(world: &mut World, simulation: &mut Simulation) {
 /// Advances every round in flight, the ones just fired by what was left of
 /// the step when they left. Each is tested against the scenery as it is and
 /// against the other characters where they were as far back as when it was
-/// fired: that is what its shooter sees it fly among.
+/// fired: that is what its shooter sees it fly among. What a round goes
+/// through or bounces off on its way is told to every client.
 fn advance_projectiles(world: &mut World, simulation: &mut Simulation) {
-    let (ballistics, limits) = {
-        let tuning = simulation.shooting.tuning();
-        (
-            tuning.ballistics(),
-            tuning.flight_limits(simulation.scene.fall_limit),
-        )
-    };
+    let mut passages = mem::take(&mut simulation.passages);
     for entity in world.entities_with::<Flight>() {
-        let Some(flight) = world.get::<Flight>(entity).copied() else {
+        let Some(flight) = world.get::<Flight>(entity) else {
             continue;
         };
-        simulation.gather_bodies(
-            world,
-            flight.shooter,
-            flight.rewind,
-            Some((&flight.projectile, flight.seconds_due)),
-        );
-        let outcome = step_projectile(
-            &flight.projectile,
-            ballistics,
-            limits,
-            &simulation.surroundings(),
-            flight.seconds_due,
-        );
+        let (round, shooter, shot) = (flight.projectile, flight.shooter, flight.shot);
+        let (rewind, seconds) = (flight.rewind, flight.seconds_due);
+        let fly = |simulation: &mut Simulation, passages: &mut Vec<Passage>, turns: bool| {
+            let going_by = GoingBy {
+                round: &round,
+                seconds,
+                turns,
+            };
+            simulation.gather_bodies(world, shooter, rewind, Some(going_by));
+            passages.clear();
+            let tuning = simulation.shooting.tuning();
+            step_projectile(
+                &round,
+                &tuning.flight(simulation.scene.fall_limit, &simulation.surfaces),
+                &simulation.surroundings(),
+                seconds,
+                passages,
+            )
+        };
+        let mut outcome = fly(simulation, &mut passages, false);
+        let bounced = |passage: &Passage| matches!(passage.kind, PassageKind::Bounced { .. });
+        if passages.iter().any(bounced) {
+            // The characters were gathered along the free path of the
+            // round, which it left: the step is flown again among those
+            // it can reach anywhere.
+            outcome = fly(simulation, &mut passages, true);
+        }
+        for passage in &passages {
+            simulation.events.push(RaidEvent::Passage(ShotPassage {
+                shooter,
+                shot,
+                passage: *passage,
+            }));
+        }
         match outcome {
             ProjectileStep::Flying(projectile) => {
-                world.insert(
-                    entity,
-                    Flight {
-                        projectile,
-                        seconds_due: simulation.seconds,
-                        ..flight
-                    },
-                );
+                if let Some(flight) = world.get_mut::<Flight>(entity) {
+                    flight.projectile = projectile;
+                    flight.seconds_due = simulation.seconds;
+                    flight.passages.extend_from_slice(&passages);
+                }
             }
             ProjectileStep::Stopped(impact) => {
+                let mut all = world
+                    .get_mut::<Flight>(entity)
+                    .map(|flight| mem::take(&mut flight.passages))
+                    .unwrap_or_default();
+                all.extend_from_slice(&passages);
                 world.despawn(entity);
-                simulation.end_flight(flight.shooter, flight.shot, &impact);
+                simulation.end_flight(shooter, shot, &impact, all);
             }
             ProjectileStep::Expired => {
                 world.despawn(entity);
                 simulation.events.push(RaidEvent::ShotEnded(ShotEnd {
-                    shooter: flight.shooter,
-                    shot: flight.shot,
-                    point: flight.projectile.position,
+                    shooter,
+                    shot,
+                    point: round.position,
                     outcome: ShotOutcome::Expired,
                 }));
             }
         }
     }
+    simulation.passages = passages;
 }
 
 /// Tells the rules who was hit during the step.

@@ -35,7 +35,7 @@ mod test_ground;
 
 pub use rules::{HitEvent, NoRules, RaidControl, Rules};
 pub use runner::run;
-pub use scene::{Scene, SceneError};
+pub use scene::{Scene, SceneError, SurfaceReport};
 pub use server::{Server, ServerConfig, ServerError, TuningError};
 pub use settings::{
     BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,

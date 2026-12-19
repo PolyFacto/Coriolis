@@ -181,7 +181,9 @@ fn changing_the_speed_or_the_drag_of_the_munition_changes_the_angles() {
 fn a_distance_the_munition_cannot_reach_refuses_the_file() {
     // At 50 m/s the bullet takes more than its 5 seconds to fly 300 m, and
     // 100 m already takes raising the barrel more than a zeroing can.
-    let text = shooting_text().replace("muzzle_speed: 900.0", "muzzle_speed: 50.0");
+    let text = shooting_text()
+        .replace("muzzle_speed: 900.0", "muzzle_speed: 50.0")
+        .replace("spent_speed: 100.0", "spent_speed: 10.0");
     let refused = parse_record::<ShootingTuning>(&text);
     let Err(DataError::OutOfRange {
         field, requirement, ..
@@ -219,6 +221,31 @@ fn files_with_values_that_make_no_sense_are_refused() {
             "munition.muzzle_speed",
         ),
         ("drag: 0.00135", "drag: -0.1", "munition.drag"),
+        (
+            "penetration: 1.0",
+            "penetration: 0.0",
+            "munition.penetration",
+        ),
+        (
+            "penetration: 1.0",
+            "penetration: -2.0",
+            "munition.penetration",
+        ),
+        (
+            "spent_speed: 100.0",
+            "spent_speed: 900.0",
+            "munition.spent_speed",
+        ),
+        (
+            "spent_speed: 100.0",
+            "spent_speed: -1.0",
+            "munition.spent_speed",
+        ),
+        (
+            "spent_speed: 100.0",
+            "spent_speed: NaN",
+            "munition.spent_speed",
+        ),
         (
             "rounds_per_minute: 600.0",
             "rounds_per_minute: 0.0",

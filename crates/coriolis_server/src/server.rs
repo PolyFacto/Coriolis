@@ -6,7 +6,7 @@ use std::mem;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use coriolis_core::content::PlacedCollision;
+use coriolis_core::content::{MaterialFiles, PlacedCollision};
 use coriolis_core::data::{
     DataError, InvalidValue, Record, ReloadStatus, WatchedRecord, record_text,
 };
@@ -14,11 +14,12 @@ use coriolis_core::ecs::{Entity, Schedule, World};
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_net::{
     CharacterId, CharacterSnapshot, ClientMessage, EndpointSettings, EventOutbox, LeaveReason,
-    MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot, RaidEvent, ServerEndpoint, ServerEvent,
-    ServerMessage, ServerStats, Snapshot, Transport, TuningRecord, Version,
+    MAX_TUNING_PARTS, MAX_TUNING_TEXT_LENGTH, PlayerId, PlayerSnapshot, RaidEvent, ServerEndpoint,
+    ServerEvent, ServerMessage, ServerStats, Snapshot, Transport, TuningPart, TuningRecord,
+    Version,
 };
 use coriolis_sim::character::CharacterState;
-use coriolis_sim::surface::MaterialSurfaces;
+use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::weapon::WeaponState;
 use coriolis_sim::{FixedStepClock, MovementTuning, Shooting, ShootingTuning};
 use serde::Serialize;
@@ -65,6 +66,10 @@ pub enum ServerError {
     /// The simulation rate does not fit what a packet can tell a client.
     #[error("{0} steps per second is more than a client can be told")]
     StepRate(NonZeroU32),
+    /// The scene cannot be collided against with the surface types of the
+    /// list.
+    #[error(transparent)]
+    Scene(#[from] SceneError),
 }
 
 /// Reason tuning values cannot be used or handed to clients.
@@ -81,8 +86,8 @@ pub enum TuningError {
     /// They could not be written as text.
     #[error(transparent)]
     Unwritable(#[from] DataError),
-    /// Their text does not fit in one packet.
-    #[error("their text is {0} bytes long, more than one packet carries")]
+    /// Their text does not fit in the packets that carry a set of values.
+    #[error("their text is {0} bytes long, more than {MAX_TUNING_PARTS} packets carry")]
     TooLong(usize),
 }
 
@@ -103,6 +108,9 @@ pub struct ServerConfig {
     pub movement: WatchedRecord<MovementTuning>,
     /// The shooting values and the file they are kept in step with.
     pub shooting: WatchedRecord<ShootingTuning>,
+    /// The list of surface types, with what each does to a round, and the
+    /// file it is kept in step with.
+    pub surfaces: WatchedRecord<SurfaceTypes>,
     /// The place to simulate.
     pub scene: Scene,
     /// Simulation rate.
@@ -112,11 +120,17 @@ pub struct ServerConfig {
     /// What the spread of shots is drawn from: the same seed gives the same
     /// shots.
     pub random_seed: u64,
+    /// What the draws of ricochets come from, told to every client so that
+    /// each computes them as the server does. It is another number than
+    /// `random_seed`, which no client may know.
+    pub raid_seed: u64,
 }
 
 /// One set of tuning values as clients are sent it.
 #[derive(Debug)]
 struct SharedValues {
+    /// The text of the values, of at most [`MAX_TUNING_TEXT_LENGTH`]
+    /// bytes: see [`tuning_text`].
     text: String,
     /// Number of this version of the values; never zero.
     revision: u32,
@@ -130,6 +144,12 @@ impl SharedValues {
     fn replace(&mut self, text: String) {
         self.text = text;
         self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    /// The packets that carry the values to a client.
+    fn parts(&self, record: TuningRecord) -> Vec<TuningPart> {
+        // The text was measured when it was made: it is always cut.
+        TuningPart::cut(record, self.revision, &self.text).unwrap_or_default()
     }
 }
 
@@ -208,6 +228,7 @@ pub struct Server {
     settings: ServerSettings,
     movement: WatchedRecord<MovementTuning>,
     shooting: WatchedRecord<ShootingTuning>,
+    surfaces: WatchedRecord<SurfaceTypes>,
     /// The tuning values in use as sent to clients, in the order of
     /// [`TuningRecord::ALL`].
     shared: [SharedValues; TuningRecord::ALL.len()],
@@ -228,8 +249,10 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Fails when tuning values cannot be used or sent to clients, or when
-    /// the simulation rate is beyond what the protocol can express.
+    /// Fails when tuning values cannot be used or sent to clients, when
+    /// the simulation rate is beyond what the protocol can express, or
+    /// when the scene cannot be collided against with the surface types
+    /// of the list.
     pub fn new(transport: Box<dyn Transport>, config: ServerConfig) -> Result<Self, ServerError> {
         let steps_per_second = u16::try_from(config.steps_per_second.get())
             .map_err(|_| ServerError::StepRate(config.steps_per_second))?;
@@ -241,6 +264,10 @@ impl Server {
             tuning_text(config.shooting.value()).map_err(unusable(TuningRecord::Shooting))?;
         let shooting = Shooting::new(config.shooting.value().clone())
             .map_err(|error| unusable(TuningRecord::Shooting)(error.into()))?;
+        let surfaces = config.surfaces.value().clone();
+        let surfaces_text = tuning_text(&surfaces).map_err(unusable(TuningRecord::Surfaces))?;
+        let mut scene = config.scene;
+        scene.resolve(&surfaces)?;
         let endpoint = ServerEndpoint::new(
             transport,
             EndpointSettings {
@@ -248,7 +275,8 @@ impl Server {
                 silence_timeout: config.settings.silence_timeout(),
                 steps_per_second,
                 version: Version::current(),
-                scene: config.scene.name.clone(),
+                scene: scene.name.clone(),
+                raid_seed: config.raid_seed,
             },
         );
         Ok(Self {
@@ -258,11 +286,13 @@ impl Server {
             simulation: Simulation::new(SimulationParts {
                 movement,
                 shooting,
-                scene: config.scene,
+                surfaces,
+                scene,
                 seconds: step_duration.as_secs_f32(),
                 intent_repeat_limit: config.settings.intent_repeat_limit,
                 rules: config.rules,
                 random_seed: config.random_seed,
+                raid_seed: config.raid_seed,
                 limits: RewindLimits {
                     max_rewind: config.settings.max_rewind,
                     max_display_delay: config.settings.max_display_delay,
@@ -274,9 +304,11 @@ impl Server {
             settings: config.settings,
             movement: config.movement,
             shooting: config.shooting,
+            surfaces: config.surfaces,
             shared: [
                 SharedValues::new(movement_text),
                 SharedValues::new(shooting_text),
+                SharedValues::new(surfaces_text),
             ],
             had_other_characters: false,
             step_duration,
@@ -329,6 +361,18 @@ impl Server {
         self.shooting.status()
     }
 
+    /// The list of surface types in use.
+    #[must_use]
+    pub fn surfaces(&self) -> &SurfaceTypes {
+        &self.simulation.surfaces
+    }
+
+    /// Outcome of the latest attempts to read the file of surface types.
+    #[must_use]
+    pub fn surfaces_status(&self) -> &ReloadStatus {
+        self.surfaces.status()
+    }
+
     /// The weapon of a player.
     #[must_use]
     pub fn weapon(&self, player: PlayerId) -> Option<&WeaponState> {
@@ -350,7 +394,9 @@ impl Server {
 
     /// Places `placed` in the scene, in place of the models that were
     /// there, and tells every client that what is collided against
-    /// changed. Called between two steps.
+    /// changed. `materials` is what the content says of the materials
+    /// the models wear; their surface types are those of the list in use.
+    /// Called between two steps.
     ///
     /// # Errors
     ///
@@ -359,9 +405,11 @@ impl Server {
     pub fn place_models(
         &mut self,
         placed: &[PlacedCollision],
-        surfaces: &MaterialSurfaces,
+        materials: &MaterialFiles,
     ) -> Result<(), SceneError> {
-        self.simulation.scene.place(placed, surfaces)?;
+        self.simulation
+            .scene
+            .place(placed, materials, &self.simulation.surfaces)?;
         let scenery = self.simulation.scene.scenery;
         for seat in self.seats.values_mut() {
             seat.events.push(RaidEvent::Scenery(scenery));
@@ -428,6 +476,23 @@ impl Server {
                     "the new shooting values are not used: {}",
                     TuningError::from(error)
                 ),
+            }
+        }
+        if let Some(text) = reloaded(&mut self.surfaces, TuningRecord::Surfaces) {
+            let surfaces = self.surfaces.value().clone();
+            // A list with other names gives other types to what is
+            // collided against, which is built again from what the scene
+            // holds; other values alone rebuild nothing.
+            match self.simulation.scene.resolve(&surfaces) {
+                Ok(is_rebuilt) => {
+                    if is_rebuilt {
+                        tracing::info!("the surface types of the scene were resolved again");
+                        self.simulation.scene.surface_report(&surfaces).log();
+                    }
+                    self.simulation.surfaces = surfaces;
+                    self.shared[TuningRecord::Surfaces.index()].replace(text);
+                }
+                Err(error) => tracing::error!("the new surface values are not used: {error}"),
             }
         }
     }
@@ -554,12 +619,10 @@ impl Server {
                     });
                 if needs_tuning {
                     seat.tuning_sent[index] = Some((shared.revision, now));
-                    let tuning = ServerMessage::Tuning {
-                        record,
-                        revision: shared.revision,
-                        text: shared.text.clone(),
-                    };
-                    self.endpoint.send(*player, tuning, now);
+                    for part in shared.parts(record) {
+                        self.endpoint
+                            .send(*player, ServerMessage::Tuning(part), now);
+                    }
                 }
             }
 

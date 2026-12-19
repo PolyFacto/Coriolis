@@ -9,6 +9,7 @@ use coriolis_samples::{TargetPace, TargetTrack, TestGround};
 use coriolis_server::{BUILT_IN_SHOOTING, Scene, TestGroundNotice, TestGroundStatus};
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::hit_zones::HitZone;
+use coriolis_sim::surface::SurfaceId;
 
 use crate::common::{
     HAND_MADE_SCENE, NORTH, Player, Raid, STEP, WEST, facing, lone_platform, shipped_settings,
@@ -183,7 +184,13 @@ fn a_shot_is_told_to_every_client_with_where_it_ends() {
     let ended = ends(&shooter);
     assert_eq!(ended.len(), 1);
     assert_eq!((ended[0].shooter, ended[0].shot), (shot.shooter, 1));
-    assert_eq!(ended[0].outcome, ShotOutcome::Scenery);
+    assert_eq!(
+        ended[0].outcome,
+        ShotOutcome::Scenery {
+            surface: SurfaceId::DEFAULT,
+            depth: 0.0
+        }
+    );
     assert!(
         (ended[0].point.y - BACKSTOP_Y).abs() < 0.01,
         "{:?}",

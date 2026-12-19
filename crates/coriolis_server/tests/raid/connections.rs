@@ -180,9 +180,9 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// Versions of the packet formats before snapshots acknowledged
     /// intents (step 3a), before shooting (step 3b), before intents said
     /// which moment the client displays (step 4a), before the server named
-    /// its scene (step 4b), then before it said what it collides against
-    /// (step 5a).
-    const EARLIER_PROTOCOLS: [u16; 5] = [1, 2, 3, 4, 5];
+    /// its scene (step 4b), before it said what it collides against
+    /// (step 5a), then before rounds went through matter (step 6a).
+    const EARLIER_PROTOCOLS: [u16; 6] = [1, 2, 3, 4, 5, 6];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {

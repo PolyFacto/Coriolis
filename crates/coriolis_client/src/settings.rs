@@ -5,9 +5,11 @@
 use std::time::Duration;
 
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
+use coriolis_core::math::Vec3;
 use coriolis_net::{ConnectionSettings, LinkConditions, MAX_INTENTS_PER_PACKET, Version};
 use serde::Deserialize;
 
+use crate::shots::MarkKind;
 use crate::smoothing::Glide;
 
 /// The client settings, relative to the directory the client is started in.
@@ -115,6 +117,9 @@ pub(crate) struct ShotDisplaySettings {
     pub(crate) impact_mark_size: f32,
     /// Time, in seconds, that cross stays.
     pub(crate) impact_mark_time: f32,
+    /// The colour of that cross, for each thing a round does to what it
+    /// meets.
+    pub(crate) mark_colours: MarkColours,
     /// Time, in seconds, the whole path of a round stays drawn after the
     /// round ended. Zero draws no path.
     pub(crate) trajectory_time: f32,
@@ -132,6 +137,57 @@ pub(crate) struct ShotDisplaySettings {
     /// path of the user's rounds as the server flew them, and the targets
     /// where it judged them.
     pub(crate) server_view_time: f32,
+}
+
+/// A colour as its file writes it: red, green and blue, from 0 to 1.
+type Colour = (f32, f32, f32);
+
+/// The colour of the cross a round leaves, for each thing it does to
+/// what it meets.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MarkColours {
+    /// Where it stopped on a character.
+    pub(crate) character: Colour,
+    /// Where it stopped on a surface nothing goes through.
+    pub(crate) scenery: Colour,
+    /// Where it went into matter it came out of.
+    pub(crate) entry: Colour,
+    /// Where it came out of matter.
+    pub(crate) exit: Colour,
+    /// Where it bounced.
+    pub(crate) ricochet: Colour,
+    /// Where it went into matter and stayed.
+    pub(crate) stopped_in_matter: Colour,
+}
+
+impl MarkColours {
+    /// Each colour with the name of its field.
+    fn all(&self) -> [(Colour, &'static str); 6] {
+        [
+            (self.character, "shooting.mark_colours.character"),
+            (self.scenery, "shooting.mark_colours.scenery"),
+            (self.entry, "shooting.mark_colours.entry"),
+            (self.exit, "shooting.mark_colours.exit"),
+            (self.ricochet, "shooting.mark_colours.ricochet"),
+            (
+                self.stopped_in_matter,
+                "shooting.mark_colours.stopped_in_matter",
+            ),
+        ]
+    }
+
+    /// The colour of the cross of a kind of mark.
+    pub(crate) fn of(&self, kind: MarkKind) -> Vec3 {
+        Vec3::from(match kind {
+            MarkKind::Character => self.character,
+            MarkKind::Scenery => self.scenery,
+            MarkKind::Entry => self.entry,
+            MarkKind::Exit => self.exit,
+            MarkKind::Ricochet => self.ricochet,
+            MarkKind::StoppedInMatter => self.stopped_in_matter,
+        })
+    }
 }
 
 /// When the impact of one of the user's own rounds on a character is
@@ -237,6 +293,15 @@ impl Record for ClientSettings {
         require_positive(shooting.tracer_length, "shooting.tracer_length")?;
         require_positive(shooting.impact_mark_size, "shooting.impact_mark_size")?;
         require_not_negative(shooting.impact_mark_time, "shooting.impact_mark_time")?;
+        for ((red, green, blue), field) in shooting.mark_colours.all() {
+            require(
+                [red, green, blue]
+                    .iter()
+                    .all(|value| (0.0..=1.0).contains(value)),
+                field,
+                "be three numbers between 0 and 1",
+            )?;
+        }
         require_not_negative(shooting.trajectory_time, "shooting.trajectory_time")?;
         require_positive(shooting.dot_radius, "shooting.dot_radius")?;
         require_not_negative(shooting.hit_mark_time, "shooting.hit_mark_time")?;
@@ -316,6 +381,9 @@ mod tests {
         assert_eq!(refused_field(&text), Some("shooting.tracer_length"));
         let text = BUILT_IN_SETTINGS.replace("hit_mark_time: 0.25", "hit_mark_time: -1.0");
         assert_eq!(refused_field(&text), Some("shooting.hit_mark_time"));
+        let text =
+            BUILT_IN_SETTINGS.replace("ricochet: (1.0, 0.9, 0.1)", "ricochet: (1.0, 9.0, 0.1)");
+        assert_eq!(refused_field(&text), Some("shooting.mark_colours.ricochet"));
     }
 
     #[test]

@@ -11,15 +11,17 @@ use coriolis_core::solid::Solid;
 use coriolis_net::{
     CharacterSnapshot, ClientConnection, ClientMessage, ClientReport, ConnectionSettings,
     ConnectionState, EventInbox, IntentSender, MemoryNetwork, PeerAddress, PlayerId,
-    PlayerSnapshot, RaidEvent, SentIntent, ServerMessage, ServerMoment, Snapshot, TuningRecord,
-    Version,
+    PlayerSnapshot, RaidEvent, SentIntent, ServerMessage, ServerMoment, Snapshot, TuningAssembly,
+    TuningRecord, Version,
 };
 use coriolis_samples::{SampleScene, TargetTrack};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_TEST_GROUND, NoRules, Rules,
-    Scene, Server, ServerConfig, ServerSettings, TestGroundRules, sample_scene,
+    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
+    BUILT_IN_TEST_GROUND, NoRules, Rules, Scene, Server, ServerConfig, ServerSettings,
+    TestGroundRules, sample_scene,
 };
 use coriolis_sim::character::MovementIntent;
+use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning, ShootingTuning};
 
 /// Duration of one simulation step.
@@ -38,6 +40,11 @@ pub(crate) const EAST: f32 = -90.0;
 /// The settings shipped with the engine.
 pub(crate) fn shipped_settings() -> ServerSettings {
     parse_record(BUILT_IN_SETTINGS).unwrap()
+}
+
+/// The list of surface types shipped with the engine.
+pub(crate) fn shipped_surfaces() -> SurfaceTypes {
+    parse_record(BUILT_IN_SURFACE_TYPES).unwrap()
 }
 
 /// How the clients of the tests connect.
@@ -93,6 +100,9 @@ pub(crate) fn lone_platform() -> Scene {
 /// The seed the shots of the tests are scattered with.
 const RANDOM_SEED: u64 = 4;
 
+/// The seed the ricochets of the tests are drawn from.
+pub(crate) const RAID_SEED: u64 = 0x5EED_0FA4_A1D0;
+
 /// A data file of its own for a test, holding `text`. `kind` tells apart
 /// the files of one test.
 pub(crate) fn data_file(test: &str, kind: &str, content: &str) -> PathBuf {
@@ -114,27 +124,42 @@ pub(crate) fn test_ground_rules(test: &str, tracks: Vec<TargetTrack>) -> Box<dyn
     ))
 }
 
-/// What a server of the tests is built from, with the paths of its movement
-/// and shooting files. `shooting` is the text of the latter.
+/// The paths of the data files a server of the tests follows.
+pub(crate) struct DataPaths {
+    pub(crate) movement: PathBuf,
+    pub(crate) shooting: PathBuf,
+    pub(crate) surfaces: PathBuf,
+}
+
+/// What a server of the tests is built from, with the paths of its data
+/// files. `shooting` is the text of its shooting file.
 pub(crate) fn server_config(
     test: &str,
     settings: ServerSettings,
     scene: Scene,
     rules: Box<dyn Rules>,
     shooting: &str,
-) -> (ServerConfig, PathBuf, PathBuf) {
-    let movement_path = data_file(test, "movement", BUILT_IN_MOVEMENT);
-    let shooting_path = data_file(test, "shooting", shooting);
+) -> (ServerConfig, DataPaths) {
+    let paths = DataPaths {
+        movement: data_file(test, "movement", BUILT_IN_MOVEMENT),
+        shooting: data_file(test, "shooting", shooting),
+        surfaces: data_file(test, "surface_types", BUILT_IN_SURFACE_TYPES),
+    };
     let config = ServerConfig {
         settings,
-        movement: WatchedRecord::open(&movement_path, parse_record(BUILT_IN_MOVEMENT).unwrap()),
-        shooting: WatchedRecord::open(&shooting_path, parse_record(BUILT_IN_SHOOTING).unwrap()),
+        movement: WatchedRecord::open(&paths.movement, parse_record(BUILT_IN_MOVEMENT).unwrap()),
+        shooting: WatchedRecord::open(&paths.shooting, parse_record(BUILT_IN_SHOOTING).unwrap()),
+        surfaces: WatchedRecord::open(
+            &paths.surfaces,
+            parse_record(BUILT_IN_SURFACE_TYPES).unwrap(),
+        ),
         scene,
         steps_per_second: DEFAULT_STEPS_PER_SECOND,
         rules,
         random_seed: RANDOM_SEED,
+        raid_seed: RAID_SEED,
     };
-    (config, movement_path, shooting_path)
+    (config, paths)
 }
 
 /// A client as the tests drive it.
@@ -156,6 +181,12 @@ pub(crate) struct Player {
     pub(crate) tuning: Option<(u32, MovementTuning)>,
     /// The latest shooting values received, with their revision.
     pub(crate) shooting: Option<(u32, ShootingTuning)>,
+    /// The latest list of surface types received, with its revision.
+    pub(crate) surfaces: Option<(u32, SurfaceTypes)>,
+    /// Puts back together the values that arrive in several packets.
+    assembly: TuningAssembly,
+    /// Number of packets of surface types received.
+    pub(crate) surface_packets: usize,
     /// Number of times movement values were received.
     pub(crate) tuning_messages: usize,
     /// Whether the client tells the server which values it received.
@@ -185,6 +216,7 @@ impl Player {
             tuning_revisions: [
                 revision(self.tuning.as_ref().map(|(revision, _)| *revision)),
                 revision(self.shooting.as_ref().map(|(revision, _)| *revision)),
+                revision(self.surfaces.as_ref().map(|(revision, _)| *revision)),
             ],
             return_requests: self.return_requests,
             events_received: self.inbox.received(),
@@ -238,19 +270,28 @@ impl Player {
                     self.snapshot = Some(snapshot);
                 }
             }
-            ServerMessage::Tuning {
-                record: TuningRecord::Movement,
-                revision,
-                text,
-            } => {
-                self.tuning_messages += 1;
-                self.tuning = Some((revision, parse_record(&text).unwrap()));
+            ServerMessage::Tuning(part) => {
+                let (record, revision) = (part.record, part.revision);
+                match record {
+                    TuningRecord::Movement => self.tuning_messages += 1,
+                    TuningRecord::Surfaces => self.surface_packets += 1,
+                    TuningRecord::Shooting => {}
+                }
+                let Some(text) = self.assembly.take(part) else {
+                    return;
+                };
+                match record {
+                    TuningRecord::Movement => {
+                        self.tuning = Some((revision, parse_record(&text).unwrap()));
+                    }
+                    TuningRecord::Shooting => {
+                        self.shooting = Some((revision, parse_record(&text).unwrap()));
+                    }
+                    TuningRecord::Surfaces => {
+                        self.surfaces = Some((revision, parse_record(&text).unwrap()));
+                    }
+                }
             }
-            ServerMessage::Tuning {
-                record: TuningRecord::Shooting,
-                revision,
-                text,
-            } => self.shooting = Some((revision, parse_record(&text).unwrap())),
             ServerMessage::Characters { step, characters } => {
                 if step >= self.others.0 {
                     self.others = (step, characters);
@@ -289,6 +330,7 @@ pub(crate) struct Raid {
     pub(crate) now: Instant,
     pub(crate) movement_path: PathBuf,
     pub(crate) shooting_path: PathBuf,
+    pub(crate) surfaces_path: PathBuf,
 }
 
 impl Raid {
@@ -315,16 +357,16 @@ impl Raid {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let server_address = transport.address();
-        let (config, movement_path, shooting_path) =
-            server_config(test, settings, scene, rules, shooting);
+        let (config, paths) = server_config(test, settings, scene, rules, shooting);
         let server = Server::new(Box::new(transport), config).unwrap();
         Self {
             network,
             server,
             server_address,
             now: Instant::now(),
-            movement_path,
-            shooting_path,
+            movement_path: paths.movement,
+            shooting_path: paths.shooting,
+            surfaces_path: paths.surfaces,
         }
     }
 
@@ -372,6 +414,9 @@ impl Raid {
             event_messages: 0,
             tuning: None,
             shooting: None,
+            surfaces: None,
+            assembly: TuningAssembly::new(),
+            surface_packets: 0,
             tuning_messages: 0,
             acknowledges_tuning: true,
             return_requests: 0,
