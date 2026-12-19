@@ -17,7 +17,7 @@
     // back. In game they keep moving.
     target_points: [0.0, 0.3, 0.7],
     // Each view: its name, which names its image; the scene; what the scene
-    // is drawn as (normal, clusters, objects or surfaces); where the eye
+    // is drawn as (normal, clusters, objects, lods or surfaces); where the eye
     // is, in metres (X east, Y north, Z up); where it looks, yaw and pitch
     // in radians (yaw 0 looks north, pitch below 0 looks down).
     views: [
@@ -36,5 +36,10 @@
         // The models exported from Blender that the map of the test ground
         // places: the cube, the object with two materials and the stairs.
         (name: "sample_models", scene: "test_ground", mode: "normal", position: (26.0, 0.0, 1.7), yaw: 0.45, pitch: -0.05),
+        // The LOD alley: the ice axe from 5 to 300 m, as it looks, then in
+        // the colour of the level of detail each copy is drawn at. A level
+        // that changes too early or too late changes these.
+        (name: "lod_alley", scene: "test_ground", mode: "normal", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "lod_alley_lods", scene: "test_ground", mode: "lods", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
     ],
 )

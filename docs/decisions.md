@@ -713,3 +713,23 @@ Reason: decided by the owner over changing level at once until step 9: the fade 
 
 An object at least 50 cm in its largest dimension is never left out for being small and distant; smaller ones are left out below an angle of about 0.12 degree. Both values are the server's and are sent to its clients. A model or a placed object can say `Never` or `Allowed` instead.
 Reason: decided by the owner while planning step 7. A rule by size cannot be forgotten by an artist, where a flag to set by hand would let a piece of cover vanish for everybody without warning; an angle rather than pixels keeps the rule the same at every resolution.
+
+## 2026-12-19 — The level of detail is chosen in the task shader, without a compute pass
+
+Each run of clusters of an object works out the object's level from the same values and draws only if it belongs to that level; the level an object showed is kept in two words, one read by a frame and the other written for the next.
+Reason: decided while coding the first branch of step 7. The plan suggested a compute pass before drawing; the task shader already reads every value needed and its passes already exist, so nothing new runs between them. The price is that the runs of every level are started: about 0.03 ms on the light district. Worth reconsidering if a denser scene shows it.
+
+## 2026-12-19 — The error of a level is measured as well as reported
+
+A level's error is the larger of meshoptimizer's figure and the farthest distance measured between the level and the full model.
+Reason: on the owner's ice axe meshoptimizer's figure was up to 1.8 times smaller than the distance, its error being a mix of position and attributes; a level could then show more than the 1-pixel threshold.
+
+## 2026-12-19 — `detail` multiplies the error
+
+A model at `detail` 2 keeps each level twice as far, as the plan's example says; its wording "the threshold times `detail`" would have done the opposite and is not followed.
+Reason: found while coding the first branch of step 7.
+
+## 2026-12-19 — Import makes the levels of detail, and its benchmark starts over
+
+Importing a model of 100,000 triangles takes about twice as long since step 7 (0.24 s instead of 0.12 s on GitHub's machine), because import now makes its levels of detail. The import benchmark was renamed to say so, so that the comparison starts over from this cost; the levels alone are watched by `coriolis_geometry`'s `levels` benchmark, now compared by CI too.
+Reason: accepted by the owner on 2026-12-19 rather than speeding up the generation first. It only costs at import, never in game: the owner's ice axe (229,012 triangles) takes about 2 s more to show after an export. Most of that time goes to measuring the real error of each level; speeding it up stays possible if it gets in the way.

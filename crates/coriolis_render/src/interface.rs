@@ -53,3 +53,10 @@ include!("shader_interface.rs");
 // The shaders are compiled for clusters of the size the geometry crate cuts.
 const _: () = assert!(MAX_CLUSTER_VERTICES as usize == coriolis_geometry::MAX_CLUSTER_VERTICES);
 const _: () = assert!(MAX_CLUSTER_TRIANGLES as usize == coriolis_geometry::MAX_CLUSTER_TRIANGLES);
+
+// Every level of detail of a mesh has a place among the errors of its
+// instance, a colour in the view of the levels and a counter, and the
+// level it showed always tells apart from the unknown one.
+const _: () = assert!(MAX_DETAIL_LEVELS as usize == coriolis_geometry::MAX_DETAIL_LEVELS);
+const _: () = assert!(MAX_DETAIL_LEVELS <= LEVEL_UNKNOWN);
+const _: () = assert!(COUNTER_OBJECTS_AT_LEVEL + MAX_DETAIL_LEVELS == COUNTER_COUNT);

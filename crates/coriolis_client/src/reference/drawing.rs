@@ -102,7 +102,14 @@ fn draw(
         clock.step(stage, view.mode)?;
         stage.renderer.draw(Frame {
             view: view.mode,
-            ..frame_of(&stage.moving, view.position, view.angles, &[], None)
+            ..frame_of(
+                &stage.moving,
+                view.position,
+                view.angles,
+                &[],
+                None,
+                stage.settings.value().rendering.level_error_pixels,
+            )
         })?;
     }
     Ok(stage.renderer.picture()?)

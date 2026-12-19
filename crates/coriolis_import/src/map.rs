@@ -5,10 +5,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use std::fs;
+
 use coriolis_core::content::{
-    ContentFolders, ContentPath, ContentProblem, ModelCollision, PlacedCollision, PlacedObject,
-    read_map,
+    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, ModelCollision, ModelSettings,
+    PlacedCollision, PlacedObject, read_map,
 };
+use coriolis_core::data::parse_record;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_core::math::Mat4;
@@ -23,6 +26,12 @@ pub struct PlacedModel {
     pub model: ContentPath,
     /// Takes the model's own space to the world.
     pub world_from_local: Mat4,
+    /// How much farther than the engine would choose this copy keeps each
+    /// level of detail: its own setting, else its model's.
+    pub detail: f32,
+    /// How many levels of detail this copy uses, the full model included:
+    /// its own setting, else its model's; all when neither says.
+    pub lod_count: Option<u32>,
 }
 
 /// What reading a map found, compared with the reading before: what is
@@ -70,6 +79,9 @@ pub struct MapReader {
     placements: BTreeMap<ContentPath, PlacedObject>,
     models: HashMap<ContentPath, HandedOver>,
     textures: HashSet<Fingerprint>,
+    /// The settings of each placed model as last read when they could be:
+    /// what is read when a model is drawn needs no import.
+    settings: HashMap<ContentPath, ModelSettings>,
 }
 
 impl MapReader {
@@ -82,6 +94,7 @@ impl MapReader {
             placements: BTreeMap::new(),
             models: HashMap::new(),
             textures: HashSet::new(),
+            settings: HashMap::new(),
         }
     }
 
@@ -125,6 +138,7 @@ impl MapReader {
 
         let mut placed_models = HashSet::new();
         let placements = std::mem::take(&mut self.placements);
+        self.read_settings(placements.values());
         for (file, object) in &placements {
             let Ok(model) = object.model_path() else {
                 continue;
@@ -141,9 +155,17 @@ impl MapReader {
             // A model that broke or went away stays as it last worked.
             if let Some(known) = self.models.get(&model) {
                 let world_from_local = object.world_from_local();
+                let settings = self.settings.get(&model);
                 update.placed.push(PlacedModel {
                     model: model.clone(),
                     world_from_local,
+                    detail: object
+                        .detail
+                        .or(settings.map(|settings| settings.detail))
+                        .unwrap_or(DEFAULT_DETAIL),
+                    lod_count: object
+                        .lod_count
+                        .or(settings.and_then(|settings| settings.lod_count)),
                 });
                 update.collisions.push(PlacedCollision {
                     model: model.clone(),
@@ -157,6 +179,8 @@ impl MapReader {
         self.placements = placements;
 
         self.models.retain(|model, _| placed_models.contains(model));
+        self.settings
+            .retain(|model, _| placed_models.contains(model));
         let worn: HashSet<Fingerprint> = self
             .models
             .values()
@@ -198,6 +222,28 @@ impl MapReader {
             }
         }
         self.placements = placements;
+    }
+
+    /// Reads the settings of each model placed by `placements`. A file that
+    /// cannot be read keeps the settings it gave before: importing the
+    /// model reports what is wrong with it.
+    fn read_settings<'a>(&mut self, placements: impl Iterator<Item = &'a PlacedObject>) {
+        let content = self.importer.folders().content.clone();
+        for object in placements {
+            let Ok(model) = object.model_path() else {
+                continue;
+            };
+            let file = ModelSettings::file_of(&model);
+            let read = match file.locate(&content) {
+                Ok(path) => fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| parse_record::<ModelSettings>(&text).ok()),
+                Err(_) => Some(ModelSettings::default()),
+            };
+            if let Some(settings) = read {
+                self.settings.insert(model, settings);
+            }
+        }
     }
 
     /// Adds a model to an update, with the textures it wears, unless that

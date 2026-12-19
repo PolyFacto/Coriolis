@@ -16,8 +16,15 @@ use crate::fingerprint::Fingerprint;
 const MAGIC_LENGTH: usize = 8;
 
 /// Fewest bytes a dependency takes in a cache file: the length of its
-/// path, whether the file existed, and its fingerprint.
-const DEPENDENCY_MIN_BYTES: usize = 8 + 1 + 8;
+/// path, how it is read, whether the file existed, and its fingerprint.
+const DEPENDENCY_MIN_BYTES: usize = 8 + 1 + 1 + 8;
+
+/// How a cache file says that a dependency counts by all its bytes.
+const READ_WHOLE: u8 = 0;
+
+/// How a cache file says that a dependency counts by the settings import
+/// reads in it.
+const READ_IMPORT_SETTINGS: u8 = 1;
 
 /// A kind of cache file and the version of its format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,13 +35,27 @@ pub struct CacheKind {
     pub version: u32,
 }
 
+/// What of a file something imported from it depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyReading {
+    /// All its bytes: any change is a change.
+    Whole,
+    /// The settings of a model that import reads: a change to a setting
+    /// read only when the model is drawn changes nothing.
+    ImportSettings,
+}
+
 /// A file of the content something was imported from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
     /// The file.
     pub file: ContentPath,
-    /// Its fingerprint when it was read, or none when the content held no
-    /// such file: an optional file that appears later is a change too.
+    /// What of it counts.
+    pub reading: DependencyReading,
+    /// The fingerprint of what of it counts when it was read, or none when
+    /// the content held no such file: an optional file that appears later
+    /// is a change too. A settings file that is missing counts as the
+    /// default settings, whose fingerprint is never none.
     pub fingerprint: Option<Fingerprint>,
 }
 
@@ -75,6 +96,10 @@ pub fn cache_file_bytes(kind: CacheKind, dependencies: &[Dependency], body: &[u8
     writer.count(dependencies.len());
     for dependency in dependencies {
         writer.text(dependency.file.as_str());
+        writer.u8(match dependency.reading {
+            DependencyReading::Whole => READ_WHOLE,
+            DependencyReading::ImportSettings => READ_IMPORT_SETTINGS,
+        });
         writer.bool(dependency.fingerprint.is_some());
         writer.u64(dependency.fingerprint.map_or(0, Fingerprint::number));
     }
@@ -106,10 +131,16 @@ pub fn read_cache_file(bytes: &[u8], kind: CacheKind) -> Result<CacheFile<'_>, C
     for _ in 0..count {
         let file = ContentPath::new(reader.text()?)
             .map_err(|_| ByteError::Invalid("path of a dependency"))?;
+        let reading = match reader.u8()? {
+            READ_WHOLE => DependencyReading::Whole,
+            READ_IMPORT_SETTINGS => DependencyReading::ImportSettings,
+            _ => return Err(ByteError::Invalid("reading of a dependency").into()),
+        };
         let exists = reader.bool()?;
         let fingerprint = Fingerprint::from_number(reader.u64()?);
         dependencies.push(Dependency {
             file,
+            reading,
             fingerprint: exists.then_some(fingerprint),
         });
     }
@@ -134,10 +165,12 @@ mod tests {
         vec![
             Dependency {
                 file: ContentPath::new("samples/crate.glb").unwrap(),
+                reading: DependencyReading::Whole,
                 fingerprint: Some(Fingerprint::of(b"crate")),
             },
             Dependency {
                 file: ContentPath::new("samples/crate.ron").unwrap(),
+                reading: DependencyReading::ImportSettings,
                 fingerprint: None,
             },
         ]

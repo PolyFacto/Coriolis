@@ -11,8 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use coriolis_core::content::{
-    ContentPath, Dependency, FileFingerprints, LocateError, find_model_source, list_files,
-    list_model_sources, read_map,
+    ContentPath, Dependency, DependencyReading, FileFingerprints, LocateError, find_model_source,
+    list_files, list_model_sources, read_map,
 };
 use coriolis_core::data::DataError;
 use coriolis_core::fingerprint::Fingerprint;
@@ -181,10 +181,12 @@ fn a_fingerprint_follows_the_content_of_its_file() {
     let dependencies = [
         Dependency {
             file: file.clone(),
+            reading: DependencyReading::Whole,
             fingerprint: first,
         },
         Dependency {
             file: settings.clone(),
+            reading: DependencyReading::Whole,
             fingerprint: None,
         },
     ];
@@ -198,6 +200,34 @@ fn a_fingerprint_follows_the_content_of_its_file() {
     // An optional file that appears is a change too.
     fs::write(settings.under(&content), "()").unwrap();
     assert!(!fingerprints.are_current(&content, &dependencies));
+
+    // A settings file counts by what import reads in it.
+    let read_by_import = |fingerprints: &mut FileFingerprints| {
+        let fingerprint = fingerprints
+            .of_content_read(&content, &settings, DependencyReading::ImportSettings)
+            .unwrap();
+        [
+            dependencies[0].clone(),
+            Dependency {
+                fingerprint,
+                reading: DependencyReading::ImportSettings,
+                ..dependencies[1].clone()
+            },
+        ]
+    };
+    let imported = read_by_import(&mut fingerprints);
+    assert!(fingerprints.are_current(&content, &imported));
+    // No settings file is the default settings.
+    fs::remove_file(settings.under(&content)).unwrap();
+    assert!(fingerprints.are_current(&content, &imported));
+    fs::write(
+        settings.under(&content),
+        "(detail: 2.0, lod_count: Some(2))",
+    )
+    .unwrap();
+    assert!(fingerprints.are_current(&content, &imported));
+    fs::write(settings.under(&content), "(reduction: 0.7)").unwrap();
+    assert!(!fingerprints.are_current(&content, &imported));
     fs::remove_file(settings.under(&content)).unwrap();
     fs::remove_file(file.under(&content)).unwrap();
     assert!(!fingerprints.are_current(&content, &dependencies));

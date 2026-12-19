@@ -21,5 +21,9 @@ criterion.workspace = true
 name = "clustering"
 harness = false
 
+[[bench]]
+name = "levels"
+harness = false
+
 [lints]
 workspace = true

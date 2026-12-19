@@ -295,7 +295,7 @@ impl ClusteredMesh {
 }
 
 /// A ball around every vertex: centred in the middle of their extent.
-fn bounds_of(vertices: &[Vertex]) -> Sphere {
+pub(crate) fn bounds_of(vertices: &[Vertex]) -> Sphere {
     let positions = || {
         vertices
             .iter()

@@ -129,4 +129,11 @@
         // changes wait until this is set back to true.
         auto_reimport: true,
     ),
+    rendering: (
+        // How many pixels a level of detail (LOD) may differ from the full
+        // model on screen before a more detailed one is drawn. Lower keeps
+        // models detailed farther; 1 is not seen. A model's own "detail"
+        // setting multiplies the distance on top of this.
+        level_error_pixels: 1.0,
+    ),
 )

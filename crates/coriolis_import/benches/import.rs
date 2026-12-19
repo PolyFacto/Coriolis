@@ -1,6 +1,8 @@
-//! Cost of importing one model of the size an artist authors, and of
-//! decoding one of the largest textures a model may wear: what an export
-//! from Blender waits for before it shows in the running client.
+//! Cost of importing one model of the size an artist authors, its levels
+//! of detail included, and of decoding one of the largest textures a model
+//! may wear: what an export from Blender waits for before it shows in the
+//! running client. The levels alone are measured by `coriolis_geometry`'s
+//! `levels` benchmark.
 
 use std::fs;
 use std::hint::black_box;
@@ -127,7 +129,7 @@ fn import(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("import");
     group.sample_size(SAMPLE_COUNT);
     group.bench_function(
-        "import a model of a hundred thousand triangles",
+        "import a model of a hundred thousand triangles with its levels of detail",
         |bencher| {
             bencher.iter_batched(
                 || {

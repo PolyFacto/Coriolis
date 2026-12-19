@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
-use coriolis_render::{CullingFigures, DeviceInfo, SurfaceSize};
+use coriolis_render::{CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, SurfaceSize};
 use coriolis_samples::SampleScene;
 
 use crate::flight::MeasuredFrame;
@@ -106,6 +106,9 @@ pub(crate) struct CullingCounts {
     pub(crate) clusters_drawn: Count,
     /// Triangles of the clusters drawn.
     pub(crate) triangles_drawn: Count,
+    /// Instances left after culling, at each level of detail they were
+    /// drawn at, the full one first.
+    pub(crate) objects_at_level: [Count; DETAIL_LEVEL_COUNT],
 }
 
 impl CullingCounts {
@@ -122,6 +125,9 @@ impl CullingCounts {
             clusters_hidden: count(|culling| culling.clusters_hidden),
             clusters_drawn: count(|culling| culling.clusters_drawn),
             triangles_drawn: count(|culling| culling.triangles_drawn),
+            objects_at_level: std::array::from_fn(|level| {
+                Count::of(counted().map(|culling| culling.objects_at_level[level]))
+            }),
         })
     }
 }
@@ -233,6 +239,21 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
     let Some(culling) = culling else {
         return "Culling: not counted\n".to_owned();
     };
+    // Levels no object was drawn at, beyond the last one used, are left
+    // out; the full level always shows.
+    let used = culling
+        .objects_at_level
+        .iter()
+        .rposition(|count| count.peak > 0)
+        .map_or(1, |last| last + 1);
+    let mut levels = String::new();
+    for (level, count) in culling.objects_at_level[..used].iter().enumerate() {
+        let _ = writeln!(
+            levels,
+            "Objects drawn at level of detail {level}: {}",
+            count.text()
+        );
+    }
     format!(
         "Objects left after culling: {}\n\
          Clusters culled, out of view: {}\n\
@@ -240,6 +261,7 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
          Clusters culled, hidden: {}\n\
          Clusters drawn: {}\n\
          Triangles drawn: {}\n\
+         {levels}\
          (Counted by the graphics card and read back a few frames late: the first view of\n\
          the flight stands in for its last few.)\n",
         culling.objects_left.text(),
@@ -297,6 +319,7 @@ mod tests {
                         clusters_hidden: u64::from(number) * 3,
                         clusters_drawn: u64::from(number) * 10,
                         triangles_drawn: u64::from(number) * 1000,
+                        objects_at_level: [u64::from(number), u64::from(number), 0, 0, 0, 0, 0, 0],
                     }),
                 },
                 memory: u64::from(number) * 1_048_576,
@@ -325,6 +348,8 @@ mod tests {
         assert_eq!(culling.triangles_drawn.peak, 200_000);
         assert!((culling.triangles_drawn.mean - 100_500.0).abs() < 1e-6);
         assert_eq!(culling.objects_left.peak, 400);
+        assert_eq!(culling.objects_at_level[1].peak, 200);
+        assert_eq!(culling.objects_at_level[2].peak, 0);
         assert_eq!(culling.clusters_drawn.peak, 2000);
         assert_eq!(culling.clusters_facing_away.peak, 1000);
         assert_eq!(culling.clusters_hidden.peak, 600);

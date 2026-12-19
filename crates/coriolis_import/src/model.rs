@@ -5,9 +5,11 @@ use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 use coriolis_core::content::CacheKind;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
+use coriolis_core::mesh::Mesh;
 use coriolis_core::mesh::Vertex;
 use coriolis_geometry::{
-    Cluster, ClusteredMesh, ClusteredMeshParts, GeometryError, NormalCone, Sphere,
+    Cluster, ClusteredMesh, ClusteredMeshParts, DetailedMesh, GeometryError, MAX_DETAIL_LEVELS,
+    NormalCone, ReductionSettings, Sphere,
 };
 use thiserror::Error;
 
@@ -17,7 +19,7 @@ use crate::source::{PartTexture, SourcePart};
 /// what import produces does, which makes every model import again.
 pub const DRAWING_KIND: CacheKind = CacheKind {
     magic: *b"CORIDRAW",
-    version: 2,
+    version: 3,
 };
 
 /// Bytes a vertex takes in a drawing file: position, normal and texture
@@ -32,6 +34,10 @@ const CLUSTER_BYTES: usize = 4 * size_of::<u32>() + 11 * size_of::<f32>();
 
 /// Fewest bytes a part takes in a drawing file.
 const PART_MIN_BYTES: usize = size_of::<u64>();
+
+/// Fewest bytes a level of a part takes in a drawing file: its count of
+/// vertices.
+const LEVEL_MIN_BYTES: usize = size_of::<u64>();
 
 /// Fewest bytes a warning takes in a drawing file: its length.
 const WARNING_MIN_BYTES: usize = size_of::<u64>();
@@ -56,13 +62,14 @@ pub enum DrawingError {
     Mesh(#[from] GeometryError),
 }
 
-/// The triangles of a model that share a material, cut into clusters.
+/// The triangles of a model that share a material, with their levels of
+/// detail, each cut into clusters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelPart {
     /// The name of the material, as in Blender.
     pub material: String,
-    /// The triangles, in the model's own space.
-    pub mesh: ClusteredMesh,
+    /// The triangles, in the model's own space, and their lighter levels.
+    pub mesh: DetailedMesh,
     /// Linear colour multiplied with the texture.
     pub tint: Vec3,
     /// What the part is textured with.
@@ -79,23 +86,36 @@ pub struct ImportedModel {
 }
 
 impl ImportedModel {
-    /// Cuts the parts of a model into clusters.
+    /// Makes the levels of detail of the parts of a model, and cuts each
+    /// into clusters.
     pub(crate) fn build(
         parts: Vec<SourcePart>,
         warnings: Vec<String>,
+        settings: ReductionSettings,
     ) -> Result<Self, (String, GeometryError)> {
+        if parts.is_empty() {
+            return Ok(Self {
+                parts: Vec::new(),
+                warnings,
+            });
+        }
+        let meshes: Vec<Mesh> = parts.iter().map(|part| part.mesh.clone()).collect();
+        let detailed = DetailedMesh::build_model(&meshes, settings).map_err(|(place, error)| {
+            let material = parts
+                .get(place)
+                .map_or_else(String::new, |part| part.material.clone());
+            (material, error)
+        })?;
         let parts = parts
             .into_iter()
-            .map(|part| match ClusteredMesh::build(&part.mesh) {
-                Ok(mesh) => Ok(ModelPart {
-                    material: part.material,
-                    mesh,
-                    tint: part.tint,
-                    texture: part.texture,
-                }),
-                Err(error) => Err((part.material, error)),
+            .zip(detailed)
+            .map(|(part, mesh)| ModelPart {
+                material: part.material,
+                mesh,
+                tint: part.tint,
+                texture: part.texture,
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         Ok(Self { parts, warnings })
     }
 
@@ -115,13 +135,21 @@ impl ImportedModel {
         textures
     }
 
-    /// Number of triangles of the model.
+    /// Number of triangles of the full model.
     #[must_use]
     pub fn triangle_count(&self) -> usize {
         self.parts
             .iter()
-            .map(|part| part.mesh.triangle_count())
+            .map(|part| part.mesh.full().triangle_count())
             .sum()
+    }
+
+    /// Number of levels of detail of the model, the full model included.
+    #[must_use]
+    pub fn level_count(&self) -> usize {
+        self.parts
+            .first()
+            .map_or(0, |part| part.mesh.errors().len())
     }
 
     /// The body of the drawing file of the model.
@@ -139,8 +167,20 @@ impl ImportedModel {
             };
             writer.u8(kind);
             writer.u64(fingerprint);
-            write_mesh(&mut writer, &part.mesh);
+            writer.count(part.mesh.levels().len());
+            for level in part.mesh.levels() {
+                write_mesh(&mut writer, level);
+            }
         }
+        // Every part of a model shares its errors and its ball.
+        let (errors, bounds) = self.parts.first().map_or((&[][..], NO_BALL), |part| {
+            (part.mesh.errors(), part.mesh.bounds())
+        });
+        writer.count(errors.len());
+        for error in errors {
+            writer.f32(*error);
+        }
+        write_sphere(&mut writer, bounds);
         writer.count(self.warnings.len());
         for warning in &self.warnings {
             writer.text(warning);
@@ -158,7 +198,7 @@ impl ImportedModel {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DrawingError> {
         let mut reader = ByteReader::new(bytes);
         let part_count = reader.count(PART_MIN_BYTES)?;
-        let mut parts = Vec::with_capacity(part_count);
+        let mut read_parts = Vec::with_capacity(part_count);
         for _ in 0..part_count {
             let material = reader.text()?.to_owned();
             let tint = reader.vec3()?;
@@ -169,9 +209,27 @@ impl ImportedModel {
                 TEXTURE_UNUSABLE => PartTexture::Unusable,
                 _ => return Err(ByteError::Invalid("kind of texture").into()),
             };
+            let level_count = reader.count(LEVEL_MIN_BYTES)?;
+            if level_count > MAX_DETAIL_LEVELS {
+                return Err(ByteError::Invalid("number of levels").into());
+            }
+            let mut levels = Vec::with_capacity(level_count);
+            for _ in 0..level_count {
+                levels.push(read_mesh(&mut reader)?);
+            }
+            read_parts.push((material, levels, tint, texture));
+        }
+        let error_count = reader.count(size_of::<f32>())?;
+        let mut errors = Vec::with_capacity(error_count);
+        for _ in 0..error_count {
+            errors.push(reader.f32()?);
+        }
+        let bounds = read_sphere(&mut reader)?;
+        let mut parts = Vec::with_capacity(read_parts.len());
+        for (material, levels, tint, texture) in read_parts {
             parts.push(ModelPart {
                 material,
-                mesh: read_mesh(&mut reader)?,
+                mesh: DetailedMesh::from_parts(levels, errors.clone(), bounds)?,
                 tint,
                 texture,
             });
@@ -185,6 +243,12 @@ impl ImportedModel {
         Ok(Self { parts, warnings })
     }
 }
+
+/// The ball a drawing file holds for a model without parts.
+const NO_BALL: Sphere = Sphere {
+    center: Vec3::ZERO,
+    radius: 0.0,
+};
 
 fn write_sphere(writer: &mut ByteWriter, sphere: Sphere) {
     writer.vec3(sphere.center);

@@ -3,7 +3,7 @@
 use glam::EulerRot;
 use serde::{Deserialize, Serialize};
 
-use crate::content::ContentPath;
+use crate::content::{ContentPath, validate_detail, validate_lod_count};
 use crate::data::{InvalidValue, Record, require};
 use crate::math::{Mat4, Quat, Vec3};
 
@@ -35,6 +35,16 @@ pub struct PlacedObject {
     /// size when left out.
     #[serde(default = "unit_scale")]
     pub scale: Triplet,
+    /// The `detail` of the model's settings for this copy only, as an
+    /// override of one instance in Unreal: one copy looked at closely can
+    /// stay detailed without touching the others. The model's when left
+    /// out.
+    #[serde(default)]
+    pub detail: Option<f32>,
+    /// The `lod_count` of the model's settings for this copy only. The
+    /// model's when left out.
+    #[serde(default)]
+    pub lod_count: Option<u32>,
 }
 
 impl PlacedObject {
@@ -87,7 +97,14 @@ impl Record for PlacedObject {
             is_finite(self.scale) && x > 0.0 && y > 0.0 && z > 0.0,
             "scale",
             "be three numbers greater than zero (mirrored placement is not supported yet)",
-        )
+        )?;
+        if let Some(detail) = self.detail {
+            validate_detail(detail, "detail")?;
+        }
+        if let Some(count) = self.lod_count {
+            validate_lod_count(count, "lod_count")?;
+        }
+        Ok(())
     }
 }
 
@@ -114,6 +131,7 @@ mod tests {
         assert_eq!(placed.model_path().unwrap().as_str(), "samples/crate");
         assert_eq!(placed.rotation, (0.0, 0.0, 0.0));
         assert_eq!(placed.scale, (1.0, 1.0, 1.0));
+        assert_eq!((placed.detail, placed.lod_count), (None, None));
         let moved = placed.world_from_local().transform_point3(Vec3::ZERO);
         assert!(moved.abs_diff_eq(Vec3::new(1.0, 2.0, 0.5), TOLERANCE));
     }
@@ -136,6 +154,17 @@ mod tests {
             refused_field("(model: \"../crate\", position: (0, 0, 0))"),
             Some("model")
         );
+        assert_eq!(refused_field(&with("detail: Some(0.0)")), Some("detail"));
+        assert_eq!(
+            refused_field(&with("lod_count: Some(0)")),
+            Some("lod_count")
+        );
+        let overridden: PlacedObject =
+            parse_record(&with("detail: Some(2.0), lod_count: Some(1)")).unwrap();
+        assert_eq!(
+            (overridden.detail, overridden.lod_count),
+            (Some(2.0), Some(1))
+        );
         assert!(matches!(
             parse_record::<PlacedObject>("(model: \"samples/crate\")"),
             Err(DataError::Syntax { .. })
@@ -150,6 +179,8 @@ mod tests {
                 position: (0.0, 0.0, 0.0),
                 rotation,
                 scale: UNIT_SCALE,
+                detail: None,
+                lod_count: None,
             }
             .world_from_local()
         };
@@ -180,6 +211,8 @@ mod tests {
             position: (10.0, 0.0, 0.0),
             rotation: (0.0, 0.0, 90.0),
             scale: (2.0, 1.0, 1.0),
+            detail: None,
+            lod_count: None,
         };
         let corner = placed.world_from_local().transform_point3(Vec3::X);
         assert!(corner.abs_diff_eq(Vec3::new(10.0, 2.0, 0.0), TOLERANCE));

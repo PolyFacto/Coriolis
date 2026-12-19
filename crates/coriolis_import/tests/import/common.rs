@@ -349,6 +349,71 @@ pub(crate) fn square(gltf: &mut GltfBuilder, material: Option<usize>) -> Primiti
     }
 }
 
+/// Quads along each side of the wavy grid of the tests: about seven
+/// thousand triangles, enough for several levels of detail.
+const WAVY_QUADS: u16 = 60;
+
+/// Distance between two neighbouring vertices of the wavy grid, and the
+/// height and span of its waves, in metres.
+const WAVY_STEP: f32 = 0.05;
+const WAVY_HEIGHT: f32 = 0.2;
+const WAVY_SPAN: f32 = 0.4;
+
+/// Adds a wavy square grid wearing `material` to a builder: a model with
+/// enough triangles to have levels of detail.
+pub(crate) fn wavy_grid(gltf: &mut GltfBuilder, material: Option<usize>) -> Primitive {
+    let side = WAVY_QUADS + 1;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    for row in 0..side {
+        for column in 0..side {
+            let (x, y) = (f32::from(column) * WAVY_STEP, f32::from(row) * WAVY_STEP);
+            let (along_x, along_y) = (x / WAVY_SPAN, y / WAVY_SPAN);
+            let height = WAVY_HEIGHT * along_x.sin() * along_y.cos();
+            positions.push(exported([x, y, height]));
+            // The slopes of the waves along X and Y give the normal.
+            let slope_x = WAVY_HEIGHT / WAVY_SPAN * along_x.cos() * along_y.cos();
+            let slope_y = -WAVY_HEIGHT / WAVY_SPAN * along_x.sin() * along_y.sin();
+            let normal = Vec3::new(-slope_x, -slope_y, 1.0).normalize();
+            normals.push(exported(normal.to_array()));
+            uvs.push([x, y]);
+        }
+    }
+    let mut indices = Vec::new();
+    for row in 0..WAVY_QUADS {
+        for column in 0..WAVY_QUADS {
+            let corner = row * side + column;
+            indices.extend([
+                corner,
+                corner + 1,
+                corner + side + 1,
+                corner,
+                corner + side + 1,
+                corner + side,
+            ]);
+        }
+    }
+    Primitive {
+        positions: gltf.vec3s(&positions),
+        normals: Some(gltf.vec3s(&normals)),
+        uvs: Some(gltf.vec2s(&uvs)),
+        indices: Some(gltf.indices(&indices)),
+        material,
+        mode: TRIANGLES,
+    }
+}
+
+/// A model of one wavy grid wearing one material.
+pub(crate) fn wavy_model() -> GltfBuilder {
+    let mut gltf = GltfBuilder::default();
+    let material = gltf.material("ground", [1.0; 3], None);
+    let primitive = wavy_grid(&mut gltf, Some(material));
+    let mesh = gltf.mesh("Ground", &[primitive]);
+    gltf.node("Ground", mesh, "");
+    gltf
+}
+
 /// Adds a triangle primitive wearing `material` to a builder.
 pub(crate) fn triangle(gltf: &mut GltfBuilder, material: Option<usize>) -> Primitive {
     Primitive {

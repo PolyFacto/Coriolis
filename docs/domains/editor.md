@@ -69,18 +69,21 @@ Decided by the owner on 2026-12-19 while planning step 6b (`docs/plans/step-6b-p
 - The client no longer reads `data/surface_types.ron` itself: it uses the list its server sent, so the "surfaces" view, the type aimed at and the problems of material files follow the server. With the server inside the client, saving the file still shows at once. The "surfaces" view also tints the generated panels and plates with the colour of their type.
 - What material files declare (type and thickness) is part of the fingerprint compared with the server's: a client whose material file differs gets the "Content differs from the server's" mention.
 
-Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-automatic-levels-of-detail.md`). Not built yet.
+Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-automatic-levels-of-detail.md`). The first branch built `detail`, `lod_count`, `reduction` and `keep_seams`; `fade` and `disappears` come with the second branch, and a settings file that writes them is refused until then.
 
 - Everything automatic keeps a setting to take it over (see `docs/decisions.md`). The settings file of a model gains, all optional: `detail` (a multiplier on the distance at which detail is kept), `lod_count` (how many levels are used), `reduction` (the share of triangles a level keeps from the one before), `keep_seams` (whether UV seams and hard edges are kept at every level), `fade` (cross-fade or change at once) and `disappears` (`Auto`, `Never` or `Allowed`).
 - A placed object can override `detail`, `lod_count`, `fade` and `disappears` for that copy only. `reduction` and `keep_seams` belong to the model, whose levels are generated once.
 - Levels of detail are stored in the cache with the model; `reduction` and `keep_seams` trigger a reimport, the others are read when drawing.
 - The owner models a quick public mid-poly sample in `content/samples/` for the LOD alley; private models to judge by eye go in `content/local/`.
+- Built: `reduction` is between 0.1 and 0.9 (0.5 by default), `detail` positive (1 by default), `lod_count` from 1 to 8 (all by default). The cache records which way it read the settings file: by the fields import uses (collision, `reduction`, `keep_seams`) only, so changing `detail` or `lod_count`, adding a comment, or writing a file of the defaults where there was none imports nothing again; the next reading of the map applies them. A settings file that cannot be read keeps the last good draw settings. The drawing file of the cache moved to version 3 (each part stores its levels, the model their errors and its ball), the collision file to version 2; older caches are rebuilt by themselves.
+- The four materials of `SM_Ice_Axe` have their file: `M_Ice_Axe_Red`, `M_Ice_Axe_Grey` and `M_Ice_Axe_Handle` are metal, `M_Ice_Axe_Plastic` is wood, the list having no plastic.
 
 ## Open questions
 
 - Removing from `imported/` the cache files of assets that no longer exist.
 - Asset database: stable identifiers, renaming or moving an asset without breaking what refers to it, cooking.
 - Generating simple collision when a model has no `UCX_` volume.
+- Making levels of detail faster at import: the ice axe takes about 2 s, mostly to measure the real error of each level (see `docs/decisions.md`).
 - Integration of `egui` with the Vulkan renderer.
 - Storage tool for game assets (Perforce or self-hosted Git with large files), to decide when the first artist joins.
 - Terrain, shader graph, animation graph and effects editors.

@@ -45,7 +45,7 @@ fn a_model_sits_in_the_engine_as_it_does_in_blender() {
     project.write("axes.glb", &gltf.glb());
 
     let model = project.import("axes.glb");
-    let [found] = triangles_of(&model.parts[0].mesh)[..] else {
+    let [found] = triangles_of(model.parts[0].mesh.full())[..] else {
         panic!("one triangle expected");
     };
     let offset = Vec3::new(10.0, 20.0, 30.0);
@@ -77,6 +77,7 @@ fn the_transforms_of_parents_reach_their_children() {
     let model = project.import("hierarchy.glb");
     let low = model.parts[0]
         .mesh
+        .full()
         .vertices()
         .iter()
         .map(|vertex| Vec3::from_array(vertex.position))
@@ -106,7 +107,7 @@ fn a_mirrored_or_stretched_object_keeps_its_triangles_facing_out() {
         let file = format!("{name}.glb");
         project.write(&file, &gltf.glb());
         let model = project.import(&file);
-        let triangles = triangles_of(&model.parts[0].mesh);
+        let triangles = triangles_of(model.parts[0].mesh.full());
         assert_eq!(triangles.len(), 3);
         for found in triangles {
             for corner in found {
@@ -136,7 +137,7 @@ fn a_mesh_without_normals_is_shaded_flat() {
     gltf.node("Object", mesh, "");
     project.write("flat.glb", &gltf.glb());
     let model = project.import("flat.glb");
-    let triangles = triangles_of(&model.parts[0].mesh);
+    let triangles = triangles_of(model.parts[0].mesh.full());
     assert_eq!(triangles.len(), 2);
     for corner in triangles.iter().flatten() {
         assert!(Vec3::from_array(corner.normal).abs_diff_eq(UP.into(), TOLERANCE));
@@ -158,7 +159,7 @@ fn a_model_is_cut_into_one_part_per_material() {
     let parts: Vec<(&str, usize)> = model
         .parts
         .iter()
-        .map(|part| (part.material.as_str(), part.mesh.triangle_count()))
+        .map(|part| (part.material.as_str(), part.mesh.full().triangle_count()))
         .collect();
     // Every drawn triangle is in exactly one part; the collision volume is
     // in none.

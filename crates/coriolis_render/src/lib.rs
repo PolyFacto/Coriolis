@@ -16,6 +16,7 @@ mod buffer;
 mod cluster_pipeline;
 pub mod culling;
 mod depth_pyramid;
+pub mod detail;
 mod error;
 mod gpu;
 mod image_target;
@@ -32,7 +33,7 @@ mod texture;
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
 pub use renderer::{
-    Camera, CullingFigures, DebugOverlay, DebugView, Frame, FrameFigures, Lighting, Line, Pacing,
-    Renderer, SurfaceSize,
+    Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, Frame, FrameFigures,
+    Lighting, Line, Pacing, Renderer, SurfaceSize,
 };
-pub use scene::{Instance, MeshHandle, TextureHandle};
+pub use scene::{Instance, LevelSettings, MeshHandle, TextureHandle};

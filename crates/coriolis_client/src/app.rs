@@ -883,7 +883,14 @@ impl Session {
         let figures = self.stage.renderer.draw(Frame {
             view: drawn_as,
             counts_culling: true,
-            ..frame_of(&self.stage.moving, view.position, view.view, &[], None)
+            ..frame_of(
+                &self.stage.moving,
+                view.position,
+                view.view,
+                &[],
+                None,
+                self.stage.settings.value().rendering.level_error_pixels,
+            )
         })?;
         let memory = self.stage.renderer.memory_in_use()?;
         if let Some(run) = &mut self.replay {
@@ -1017,6 +1024,7 @@ impl Session {
                 view,
                 &lines,
                 Some(overlay),
+                self.stage.settings.value().rendering.level_error_pixels,
             )
         })?;
         self.note_figures(frame, panel_is_open)?;
@@ -1059,13 +1067,16 @@ impl Session {
 }
 
 /// A frame that shows the scene and `moving` from `position` along `view`,
-/// as they are and without counting what is culled.
+/// as they are and without counting what is culled, each object at the
+/// level of detail that differs from its full model by no more than
+/// `level_threshold` pixels.
 pub(crate) fn frame_of<'a>(
     moving: &'a [Instance],
     position: Vec3,
     view: ViewAngles,
     lines: &'a [Line],
     overlay: Option<DebugOverlay>,
+    level_threshold: f32,
 ) -> Frame<'a> {
     Frame {
         camera: Camera {
@@ -1078,6 +1089,7 @@ pub(crate) fn frame_of<'a>(
         lines,
         overlay,
         view: DebugView::Normal,
+        level_threshold,
         counts_culling: false,
         freezes_culling: false,
     }

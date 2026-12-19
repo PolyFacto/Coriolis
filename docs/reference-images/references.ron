@@ -12,6 +12,16 @@
             driver: "NVIDIA 616.92",
             validated: "2026-12-19",
         ),
+        "lod_alley": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
+        "lod_alley_lods": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-19",
+        ),
         "overview": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",

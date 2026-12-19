@@ -33,11 +33,24 @@ shader_interface! {
         VIEW_CLUSTERS = 1;
         /// View mode: each instance in a colour of its own.
         VIEW_OBJECTS = 2;
+        /// View mode: each instance in the colour of the level of detail
+        /// it is drawn at.
+        VIEW_LODS = 3;
+
+        /// Most levels of detail a mesh has, the full mesh included.
+        MAX_DETAIL_LEVELS = 8;
+        /// What the level of detail an instance showed is when it is not
+        /// known yet: in a new scene, every level is judged on the
+        /// threshold alone.
+        LEVEL_UNKNOWN = 255;
+        /// Number of bits the level of detail of a run is shifted by in its
+        /// flags.
+        RUN_LEVEL_SHIFT = 8;
 
         /// Flag of an instance stretched more along one of its axes than
         /// along another: its clusters are not judged on the way they face.
         INSTANCE_IS_STRETCHED = 1;
-        /// Flag of the first run of an instance.
+        /// Flag of the first run of a level of detail of an instance.
         RUN_STARTS_INSTANCE = 1;
 
         /// Flag of a draw call of the early pass: it draws what is
@@ -59,8 +72,11 @@ shader_interface! {
         COUNTER_TRIANGLES_DRAWN = 4;
         /// Counter of the clusters culled because hidden behind something.
         COUNTER_CLUSTERS_HIDDEN = 5;
+        /// First of the counters of the instances left after culling, one
+        /// per level of detail they are drawn at.
+        COUNTER_OBJECTS_AT_LEVEL = 6;
         /// Number of counters.
-        COUNTER_COUNT = 6;
+        COUNTER_COUNT = 14;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -95,6 +111,10 @@ shader_interface! {
         /// Binding of what the batch remembers: one word per run, one bit
         /// per cluster of the run, set when the cluster was visible.
         VISIBILITY_BINDING = 2;
+        /// Binding of the level of detail each instance of the batch
+        /// showed: two words per instance, one read by a frame and the
+        /// other written for the next, in turn.
+        LEVELS_BINDING = 3;
 
         /// Binding of the level a level of the pyramid is built from.
         PYRAMID_SOURCE_BINDING = 0;
@@ -133,6 +153,13 @@ shader_interface! {
         sun_radiance: float4,
         /// Light received by every surface, whatever its orientation.
         ambient_radiance: float4,
+        /// What the error of a level, in metres, is multiplied by to be
+        /// compared with the distance it is seen from, for the viewpoint
+        /// culling judges from: a level fits when the product is no larger.
+        /// Then what that product is multiplied by for a level lighter than
+        /// the one the instance showed, which must fit by a margin. The
+        /// last two are unused.
+        level_choice: float4,
         /// One of the view modes.
         view_mode: uint,
         /// Whether the shaders add to the counters; zero when they do not.
@@ -143,12 +170,14 @@ shader_interface! {
         depth_height: uint,
         /// Number of levels of the pyramid of depths.
         pyramid_level_count: uint,
+        /// Which of its two words for each instance a frame reads the level
+        /// it showed from: 0 or 1. It writes the other.
+        level_parity: uint,
+        /// Whether the levels of detail are chosen anew; zero while the
+        /// culling is frozen, when each instance keeps the level it showed.
+        chooses_levels: uint,
         /// Unused.
         padding_0: uint,
-        /// Unused.
-        padding_1: uint,
-        /// Unused.
-        padding_2: uint,
     }
 
     /// One vertex of a mesh.
@@ -197,17 +226,27 @@ shader_interface! {
         /// Centre, then radius, of a ball that contains the mesh, in the
         /// mesh's own space.
         bounds: float4,
+        /// Centre, then radius, of a ball that contains the whole model the
+        /// mesh is a part of, in its own space: every part chooses its level
+        /// of detail from it, so that they all change together.
+        level_bounds: float4,
+        /// For each level of detail of the model, a bound of the distance
+        /// between its surface and the full model, in metres, scaled as the
+        /// instance is and multiplied by its `detail`.
+        level_errors: [float4; 2],
         /// Place of its texture among the textures.
         texture: uint,
         /// Flags of the instance.
         flags: uint,
-        /// Unused.
-        padding_0: uint,
-        /// Unused.
-        padding_1: uint,
+        /// Number of levels of detail of the model the instance may show.
+        level_count: uint,
+        /// Number of levels of the mesh: a part with fewer levels than its
+        /// model stays on its last.
+        mesh_level_count: uint,
     }
 
-    /// Up to `CLUSTERS_PER_RUN` clusters in a row of one instance.
+    /// Up to `CLUSTERS_PER_RUN` clusters in a row of one level of detail of
+    /// one instance.
     struct RunRecord {
         /// Place of the instance in its batch.
         instance: uint,
@@ -215,7 +254,8 @@ shader_interface! {
         first_cluster: uint,
         /// Number of clusters.
         cluster_count: uint,
-        /// Flags of the run.
+        /// Flags of the run, then its level of detail, shifted by
+        /// `RUN_LEVEL_SHIFT`.
         flags: uint,
     }
 

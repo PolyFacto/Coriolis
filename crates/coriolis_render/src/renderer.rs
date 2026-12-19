@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ash::vk;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Mat4, Vec3};
-use coriolis_geometry::ClusteredMesh;
+use coriolis_geometry::DetailedMesh;
 use egui_ash_renderer::allocator::GpuAllocator;
 use egui_ash_renderer::{DynamicRendering, Options, RenderMode};
 use gpu_allocator::MemoryLocation;
@@ -13,18 +13,20 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::buffer::Buffer;
 use crate::cluster_pipeline::{
-    ClusterPipeline, DRAW_CONSTANT_STAGES, GeometryTables, MAX_TEXTURES,
+    ClusterPipeline, DRAW_CONSTANT_STAGES, GeometryTables, MAX_TEXTURES, Remembered,
 };
 use crate::culling::Frustum;
 use crate::depth_pyramid::{DepthPyramid, PyramidPipeline};
+use crate::detail::{DetailProjection, HYSTERESIS};
 use crate::error::RenderError;
 use crate::gpu::{DEPTH_FORMAT, DeviceInfo, Gpu, IMAGE_FORMAT};
 use crate::image_target::ImageTarget;
 use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
-    COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_OBJECTS_LEFT, COUNTER_TRIANGLES_DRAWN,
-    DRAW_IS_EARLY, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
-    InstanceRecord, RunRecord, VIEW_CLUSTERS, VIEW_NORMAL, VIEW_OBJECTS,
+    COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_LEFT,
+    COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY, DRAW_REMEMBERS, DrawConstants, FRAME_SET,
+    FrameUniforms, GEOMETRY_SET, InstanceRecord, LEVEL_UNKNOWN, MAX_DETAIL_LEVELS, RunRecord,
+    VIEW_CLUSTERS, VIEW_LODS, VIEW_NORMAL, VIEW_OBJECTS,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::occlusion::{GridSize, ScreenProjection};
@@ -68,8 +70,16 @@ const TRANSFER: vk::PipelineStageFlags = vk::PipelineStageFlags::TRANSFER;
 /// How the renderer draws, in the words of a flight report.
 const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by the graphics \
                            card when out of view, facing away or hidden behind what the \
-                           previous frame showed, in two passes around a pyramid of depths \
-                           (step 5b)";
+                           previous frame showed, in two passes around a pyramid of depths, \
+                           each object at the level of detail the graphics card chose for it \
+                           (step 7)";
+
+/// Number of levels of detail the figures count objects at.
+pub const DETAIL_LEVEL_COUNT: usize = MAX_DETAIL_LEVELS as usize;
+
+/// Number of words that keep the level of detail each instance showed: one
+/// read by a frame, one written for the next.
+const LEVEL_WORDS: usize = 2;
 
 /// Number of passes that draw a batch that remembers what was visible: the
 /// early one and the late one.
@@ -171,6 +181,10 @@ pub enum DebugView {
     Clusters,
     /// Each instance in a colour of its own.
     Objects,
+    /// Each instance in the colour of the level of detail it is drawn at,
+    /// as Unreal's LOD Coloration: white for the full model, then red,
+    /// green, blue, yellow, magenta, cyan and orange.
+    Lods,
     /// Each surface in the colour of what it is made of. The renderer
     /// knows no surface type: the program gives it the scene tinted that
     /// way while this view is chosen, and it is drawn as the normal view
@@ -180,7 +194,13 @@ pub enum DebugView {
 
 impl DebugView {
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 4] = [Self::Normal, Self::Clusters, Self::Objects, Self::Surfaces];
+    pub const ALL: [Self; 5] = [
+        Self::Normal,
+        Self::Clusters,
+        Self::Objects,
+        Self::Lods,
+        Self::Surfaces,
+    ];
 
     /// The name of the view in the debug panel and in data files.
     #[must_use]
@@ -189,6 +209,7 @@ impl DebugView {
             Self::Normal => "normal",
             Self::Clusters => "clusters",
             Self::Objects => "objects",
+            Self::Lods => "lods",
             Self::Surfaces => "surfaces",
         }
     }
@@ -205,6 +226,7 @@ impl DebugView {
             Self::Normal | Self::Surfaces => VIEW_NORMAL,
             Self::Clusters => VIEW_CLUSTERS,
             Self::Objects => VIEW_OBJECTS,
+            Self::Lods => VIEW_LODS,
         }
     }
 }
@@ -226,6 +248,9 @@ pub struct CullingFigures {
     pub clusters_drawn: u64,
     /// Number of triangles of the clusters drawn.
     pub triangles_drawn: u64,
+    /// Number of instances left after culling, at each level of detail
+    /// they are drawn at, the full one first.
+    pub objects_at_level: [u64; DETAIL_LEVEL_COUNT],
 }
 
 /// What drawing the scene of one frame took. The debug lines and the
@@ -236,7 +261,8 @@ pub struct FrameFigures {
     pub draw_calls: u64,
     /// Number of instances in the scene, the moving ones included.
     pub objects: u64,
-    /// Number of clusters of those instances.
+    /// Number of clusters of those instances, each at its full level of
+    /// detail.
     pub clusters: u64,
     /// Number of triangles of those clusters.
     pub triangles: u64,
@@ -306,15 +332,18 @@ pub struct Frame<'a> {
     pub overlay: Option<DebugOverlay>,
     /// What the scene is drawn as.
     pub view: DebugView,
+    /// How many pixels a level of detail may differ from the full model on
+    /// screen: the larger, the nearer objects go to lighter levels.
+    pub level_threshold: f32,
     /// Whether the graphics card counts what it leaves out and draws.
     /// Counting has a cost: it is asked for while the figures are looked
     /// at, not in normal play.
     pub counts_culling: bool,
     /// Whether what is drawn stays what the latest frame that did not ask
     /// for this saw: the graphics card keeps judging from where the camera
-    /// was then, against what was drawn then, while the scene is drawn
-    /// from the camera of this frame. A development tool, to fly around
-    /// what was left out.
+    /// was then, against what was drawn then, and each object keeps the
+    /// level of detail it showed, while the scene is drawn from the camera
+    /// of this frame. A development tool, to fly around what was left out.
     pub freezes_culling: bool,
 }
 
@@ -338,6 +367,8 @@ struct CullingView {
     clip_from_viewpoint_relative: Mat4,
     /// Size of the depth buffer.
     depth_size: GridSize,
+    /// How the error of a level of detail becomes pixels.
+    detail: DetailProjection,
 }
 
 /// The geometry of every mesh in graphics memory.
@@ -393,6 +424,8 @@ struct SceneBatch {
     _runs: Buffer,
     /// Which clusters of each run were visible in the previous frame.
     _visibility: Buffer,
+    /// The level of detail each instance showed.
+    _levels: Buffer,
     run_count: u32,
     totals: Totals,
 }
@@ -505,7 +538,7 @@ impl FrameSlot {
         )?;
         let moving_set = pipeline.create_batch_set()?;
         // Instances that move have no place to remember from: all of them
-        // are judged in the late pass.
+        // are judged in the late pass, and they have no levels of detail.
         pipeline.write_batch(
             moving_set,
             moving_instances.handle(),
@@ -573,7 +606,12 @@ impl FrameSlot {
                 .and_then(|place| counted.get(place))
                 .map_or(0, |count| u64::from(*count))
         };
+        let mut objects_at_level = [0; DETAIL_LEVEL_COUNT];
+        for (level, count) in (COUNTER_OBJECTS_AT_LEVEL..).zip(&mut objects_at_level) {
+            *count = read(level);
+        }
         figures.culling = Some(CullingFigures {
+            objects_at_level,
             objects_left: read(COUNTER_OBJECTS_LEFT),
             clusters_out_of_view: read(COUNTER_CLUSTERS_OUT_OF_VIEW),
             clusters_facing_away: read(COUNTER_CLUSTERS_FACING_AWAY),
@@ -624,6 +662,9 @@ struct FrameContent {
     culling: CullingView,
     /// Whether that is where an earlier frame saw the scene from.
     is_frozen: bool,
+    /// Which word of each instance the frame reads the level it showed
+    /// from.
+    level_parity: u32,
 }
 
 /// What the passes of a frame draw to.
@@ -728,6 +769,9 @@ pub struct Renderer {
     /// Where the latest frame that was not frozen judged culling from,
     /// while the pyramid of depths still holds what it drew.
     culling: Option<CullingView>,
+    /// Which word of each instance the next frame reads the level it
+    /// showed from: the one the latest frame that was not frozen wrote.
+    level_parity: u32,
     output: Output,
     /// Counts the swapchains or images created so far.
     output_generation: u64,
@@ -829,6 +873,7 @@ impl Renderer {
             pyramid_generation: 0,
             pyramid_pipeline,
             culling: None,
+            level_parity: 0,
             output,
             output_generation: 0,
             output_is_stale: true,
@@ -910,14 +955,14 @@ impl Renderer {
         self.gpu.memory_budget()
     }
 
-    /// Adds a mesh to what the renderer can draw. It reaches graphics
-    /// memory with the next frame.
+    /// Adds a mesh and its levels of detail to what the renderer can draw.
+    /// It reaches graphics memory with the next frame.
     ///
     /// # Errors
     ///
     /// Fails when the mesh is empty or too large, or holds a cluster larger
     /// than the renderer draws.
-    pub fn add_mesh(&mut self, mesh: &ClusteredMesh) -> Result<MeshHandle, RenderError> {
+    pub fn add_mesh(&mut self, mesh: &DetailedMesh) -> Result<MeshHandle, RenderError> {
         let handle = self.geometry.add(mesh)?;
         self.geometry_is_stale = true;
         Ok(handle)
@@ -1050,19 +1095,26 @@ impl Renderer {
         let instances = table("scene instances", bytemuck::cast_slice(&batch.instances))?;
         let runs = table("scene runs", bytemuck::cast_slice(&batch.runs))?;
         // Nothing is remembered of a new scene: its first frame judges
-        // everything in the late pass.
+        // everything in the late pass, and chooses every level on the
+        // threshold alone.
         let nothing_visible = vec![0_u32; batch.runs.len()];
         let visibility = table("scene visibility", bytemuck::cast_slice(&nothing_visible))?;
+        let no_level = vec![LEVEL_UNKNOWN; batch.instances.len() * LEVEL_WORDS];
+        let levels = table("scene levels", bytemuck::cast_slice(&no_level))?;
         self.pipeline.write_batch(
             self.scene_set,
             instances.handle(),
             runs.handle(),
-            Some(visibility.handle()),
+            Some(Remembered {
+                visibility: visibility.handle(),
+                levels: levels.handle(),
+            }),
         );
         self.scene = Some(SceneBatch {
             _instances: instances,
             _runs: runs,
             _visibility: visibility,
+            _levels: levels,
             run_count: table_place(batch.runs.len())?,
             totals: batch.totals,
         });
@@ -1113,10 +1165,15 @@ impl Renderer {
             frozen
         } else {
             self.refresh_pyramid(surface)?;
+            let depth_size = grid_size(surface.extent);
             CullingView {
                 position: frame.camera.position,
                 clip_from_viewpoint_relative: clip_from_camera_relative,
-                depth_size: grid_size(surface.extent),
+                depth_size,
+                detail: DetailProjection::new(
+                    &ScreenProjection::new(clip_from_camera_relative, depth_size),
+                    frame.level_threshold,
+                ),
             }
         };
         let content = FrameContent {
@@ -1125,6 +1182,7 @@ impl Renderer {
             clip_from_camera_relative,
             culling,
             is_frozen: frozen.is_some(),
+            level_parity: self.level_parity,
         };
 
         let slot_index = self.next_frame;
@@ -1135,8 +1193,12 @@ impl Renderer {
         let (resources, figures) = self.fill_slot(slot_index, &frame, &content)?;
         self.record_and_submit(slot_index, surface, destination, resources, &frame)?;
         self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
-        // The pyramid of depths now holds what this frame drew.
+        // The pyramid of depths now holds what this frame drew, and the
+        // levels it chose are in the other word.
         self.culling = Some(culling);
+        if frozen.is_none() {
+            self.level_parity = 1 - self.level_parity;
+        }
         Ok(if frame.counts_culling {
             self.counted
         } else {
@@ -1277,6 +1339,8 @@ impl Renderer {
             frame,
             content.clip_from_camera_relative,
             &content.culling,
+            content.level_parity,
+            content.is_frozen,
         )))?;
         slot.moving_instances
             .write(bytemuck::cast_slice(&moving.instances))?;
@@ -1910,11 +1974,15 @@ fn grid_size(extent: vk::Extent2D) -> GridSize {
 }
 
 /// The shader values of a frame drawn through `clip_from_camera_relative`
-/// and culled from `culling`.
+/// and culled from `culling`, whose levels of detail are read from the
+/// word `level_parity` of each instance, and chosen anew unless the
+/// culling `is_frozen`.
 fn frame_uniforms(
     frame: &Frame<'_>,
     clip_from_camera_relative: Mat4,
     culling: &CullingView,
+    level_parity: u32,
+    is_frozen: bool,
 ) -> FrameUniforms {
     let lighting = &frame.lighting;
     let screen = ScreenProjection::new(culling.clip_from_viewpoint_relative, culling.depth_size);
@@ -1933,14 +2001,15 @@ fn frame_uniforms(
             .to_array(),
         sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
         ambient_radiance: lighting.ambient_radiance.extend(0.0).to_array(),
+        level_choice: [culling.detail.error_scale(), 1.0 + HYSTERESIS, 0.0, 0.0],
         view_mode: frame.view.mode(),
         counts_culling: u32::from(frame.counts_culling),
         depth_width: culling.depth_size.width,
         depth_height: culling.depth_size.height,
         pyramid_level_count: culling.depth_size.pyramid_level_count(),
+        level_parity,
+        chooses_levels: u32::from(!is_frozen),
         padding_0: 0,
-        padding_1: 0,
-        padding_2: 0,
     }
 }
 
@@ -1982,6 +2051,7 @@ mod tests {
             lines: &[],
             overlay: None,
             view: DebugView::Clusters,
+            level_threshold: 1.0,
             counts_culling: true,
             freezes_culling: false,
         }
@@ -1997,6 +2067,13 @@ mod tests {
             position: camera.position,
             clip_from_viewpoint_relative: clip_from_camera_relative(camera, EXTENT),
             depth_size: grid_size(EXTENT),
+            detail: DetailProjection::new(
+                &ScreenProjection::new(
+                    clip_from_camera_relative(camera, EXTENT),
+                    grid_size(EXTENT),
+                ),
+                1.0,
+            ),
         }
     }
 
@@ -2012,6 +2089,8 @@ mod tests {
             &frame(camera),
             clip_from_camera_relative(&camera, EXTENT),
             &culling_from(&camera),
+            0,
+            false,
         );
         assert_eq!(uniforms.culling_position[..3], far_away.to_array());
         assert_eq!(uniforms.camera_position[..3], far_away.to_array());
@@ -2036,15 +2115,32 @@ mod tests {
             forward: WORLD_FORWARD,
             vertical_fov: 1.0,
         };
-        let uniforms = frame_uniforms(&frame(camera), Mat4::IDENTITY, &culling_from(&camera));
+        let uniforms = frame_uniforms(
+            &frame(camera),
+            Mat4::IDENTITY,
+            &culling_from(&camera),
+            1,
+            false,
+        );
         assert_eq!(uniforms.view_mode, VIEW_CLUSTERS);
         assert_eq!(uniforms.counts_culling, 1);
+        // The levels are chosen anew, read from the word the previous frame
+        // wrote, and a lighter level must fit by the margin.
+        assert_eq!((uniforms.level_parity, uniforms.chooses_levels), (1, 1));
+        assert!((uniforms.level_choice[1] - (1.0 + HYSTERESIS)).abs() < TOLERANCE);
+        assert!(uniforms.level_choice[0] > 0.0);
         // The sun direction reaches the shader normalised.
         assert!((uniforms.direction_to_sun[2] - 1.0).abs() < TOLERANCE);
         let modes = DebugView::ALL.map(DebugView::mode);
         assert_eq!(
             modes,
-            [VIEW_NORMAL, VIEW_CLUSTERS, VIEW_OBJECTS, VIEW_NORMAL]
+            [
+                VIEW_NORMAL,
+                VIEW_CLUSTERS,
+                VIEW_OBJECTS,
+                VIEW_LODS,
+                VIEW_NORMAL
+            ]
         );
     }
 
@@ -2061,7 +2157,15 @@ mod tests {
             vertical_fov: 1.0,
         };
         let drawn_through = clip_from_camera_relative(&flying, EXTENT);
-        let uniforms = frame_uniforms(&frame(flying), drawn_through, &culling_from(&frozen_at));
+        let uniforms = frame_uniforms(
+            &frame(flying),
+            drawn_through,
+            &culling_from(&frozen_at),
+            0,
+            true,
+        );
+        // Each object keeps the level of detail it showed.
+        assert_eq!(uniforms.chooses_levels, 0);
         // The scene is drawn from the flying camera.
         assert_eq!(uniforms.camera_position[..3], flying.position.to_array());
         let ahead_of_flying = Mat4::from_cols_array(&uniforms.clip_from_camera_relative)

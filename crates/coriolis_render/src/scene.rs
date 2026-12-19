@@ -3,15 +3,20 @@
 //! draw them. This module builds the tables in main memory; the renderer
 //! copies them to graphics memory.
 
-use coriolis_core::math::{Mat4, Vec3};
-use coriolis_geometry::{ClusteredMesh, Sphere};
+use coriolis_core::content::DEFAULT_DETAIL;
+use coriolis_core::math::{Mat4, Vec3, Vec4};
+use coriolis_geometry::{ClusteredMesh, DetailedMesh, MAX_DETAIL_LEVELS, Sphere};
 
 use crate::culling::Placement;
+use crate::detail::instance_errors;
 use crate::error::RenderError;
 use crate::interface::{
     CLUSTERS_PER_RUN, ClusterRecord, INSTANCE_IS_STRETCHED, InstanceRecord, MAX_CLUSTER_TRIANGLES,
-    MAX_CLUSTER_VERTICES, RUN_STARTS_INSTANCE, RunRecord, VertexRecord,
+    MAX_CLUSTER_VERTICES, RUN_LEVEL_SHIFT, RUN_STARTS_INSTANCE, RunRecord, VertexRecord,
 };
+
+/// Number of values in a vector of four.
+const VECTOR_LANES: usize = 4;
 
 /// Number of bits a corner of a triangle takes in the word that packs the
 /// three corners, as the mesh shader unpacks them.
@@ -25,6 +30,25 @@ pub struct MeshHandle(usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureHandle(pub(crate) u32);
 
+/// How one placed mesh takes over the choice of its level of detail.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LevelSettings {
+    /// How much farther than the engine would choose it keeps each level:
+    /// at 2 it stays detailed twice as far.
+    pub detail: f32,
+    /// How many levels it uses, the full mesh included; all when none.
+    pub lod_count: Option<u32>,
+}
+
+impl Default for LevelSettings {
+    fn default() -> Self {
+        Self {
+            detail: DEFAULT_DETAIL,
+            lod_count: None,
+        }
+    }
+}
+
 /// One mesh placed in the world.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Instance {
@@ -37,10 +61,22 @@ pub struct Instance {
     /// Placement of the mesh in the world. It may move, rotate and scale
     /// the mesh along its own axes, but not skew or mirror it.
     pub world_from_local: Mat4,
+    /// How it takes over the choice of its level of detail.
+    pub levels: LevelSettings,
 }
 
-/// Where a mesh is in the tables of the geometry.
+/// Where one level of detail of a mesh is among the clusters of the mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct LevelEntry {
+    /// Place of its first cluster, from the first cluster of the mesh.
+    first_cluster: u32,
+    cluster_count: u32,
+    triangle_count: u32,
+}
+
+/// Where a mesh is in the tables of the geometry: every level of detail,
+/// one after the other. Counts are those of every level together.
+#[derive(Debug, Clone, PartialEq)]
 struct MeshEntry {
     first_vertex: u32,
     vertex_count: u32,
@@ -50,7 +86,15 @@ struct MeshEntry {
     first_cluster: u32,
     cluster_count: u32,
     triangle_count: u32,
+    /// A ball around the full mesh.
     bounds: Sphere,
+    /// Its levels, the full mesh first.
+    levels: Vec<LevelEntry>,
+    /// For each level of its model, a bound of the distance in metres
+    /// between its surface and the full model.
+    errors: Vec<f32>,
+    /// A ball around its whole model.
+    level_bounds: Sphere,
 }
 
 /// The geometry of every mesh, in the tables the shaders read.
@@ -69,38 +113,63 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    /// Adds a mesh to the tables.
-    pub(crate) fn add(&mut self, mesh: &ClusteredMesh) -> Result<MeshHandle, RenderError> {
-        if mesh.clusters().is_empty() {
+    /// Adds a mesh and its levels of detail to the tables.
+    pub(crate) fn add(&mut self, mesh: &DetailedMesh) -> Result<MeshHandle, RenderError> {
+        let levels = mesh.levels();
+        if levels.iter().any(|level| level.clusters().is_empty()) {
             return Err(RenderError::EmptyResource);
         }
         let fits = |cluster: &coriolis_geometry::Cluster| {
             cluster.vertex_count <= MAX_CLUSTER_VERTICES
                 && cluster.triangle_count <= MAX_CLUSTER_TRIANGLES
         };
-        if !mesh.clusters().iter().all(fits) {
+        if !levels.iter().all(|level| level.clusters().iter().all(fits)) {
             return Err(RenderError::ClusterTooLarge);
         }
+        let total = |count: fn(&ClusteredMesh) -> usize| levels.iter().map(count).sum::<usize>();
+        let (vertex_count, cluster_vertex_count, triangle_count, cluster_count) = (
+            total(|level| level.vertices().len()),
+            total(|level| level.cluster_vertices().len()),
+            total(ClusteredMesh::triangle_count),
+            total(|level| level.clusters().len()),
+        );
+        // The tables must stay addressable once the mesh is in them.
+        table_place(self.vertices.len() + vertex_count)?;
+        table_place(self.cluster_vertices.len() + cluster_vertex_count)?;
+        table_place(self.cluster_triangles.len() + triangle_count)?;
+        table_place(self.clusters.len() + cluster_count)?;
+        let first_cluster = table_place(self.clusters.len())?;
+        let mut entry = MeshEntry {
+            first_vertex: table_place(self.vertices.len())?,
+            vertex_count: table_place(vertex_count)?,
+            first_cluster_vertex: table_place(self.cluster_vertices.len())?,
+            cluster_vertex_count: table_place(cluster_vertex_count)?,
+            first_triangle: table_place(self.cluster_triangles.len())?,
+            first_cluster,
+            cluster_count: table_place(cluster_count)?,
+            triangle_count: table_place(triangle_count)?,
+            bounds: mesh.full().bounds(),
+            levels: Vec::with_capacity(levels.len()),
+            errors: mesh.errors().to_vec(),
+            level_bounds: mesh.bounds(),
+        };
+        for level in levels {
+            entry.levels.push(LevelEntry {
+                first_cluster: table_place(self.clusters.len())? - first_cluster,
+                cluster_count: table_place(level.clusters().len())?,
+                triangle_count: table_place(level.triangle_count())?,
+            });
+            self.push_level(level)?;
+        }
+        self.meshes.push(Some(entry));
+        Ok(MeshHandle(self.meshes.len() - 1))
+    }
+
+    /// Adds one level of a mesh at the end of the tables.
+    fn push_level(&mut self, mesh: &ClusteredMesh) -> Result<(), RenderError> {
         let first_vertex = table_place(self.vertices.len())?;
         let first_cluster_vertex = table_place(self.cluster_vertices.len())?;
         let first_triangle = table_place(self.cluster_triangles.len())?;
-        let entry = MeshEntry {
-            first_vertex,
-            vertex_count: table_place(mesh.vertices().len())?,
-            first_cluster_vertex,
-            cluster_vertex_count: table_place(mesh.cluster_vertices().len())?,
-            first_triangle,
-            first_cluster: table_place(self.clusters.len())?,
-            cluster_count: table_place(mesh.clusters().len())?,
-            triangle_count: table_place(mesh.triangle_count())?,
-            bounds: mesh.bounds(),
-        };
-        // The tables must stay addressable once the mesh is in them.
-        table_place(self.vertices.len() + mesh.vertices().len())?;
-        table_place(self.cluster_vertices.len() + mesh.cluster_vertices().len())?;
-        table_place(self.cluster_triangles.len() + mesh.cluster_triangles().len())?;
-        table_place(self.clusters.len() + mesh.clusters().len())?;
-
         self.vertices.extend(mesh.vertices().iter().map(|vertex| {
             VertexRecord {
                 position_u: Vec3::from_array(vertex.position)
@@ -135,8 +204,7 @@ impl Geometry {
                 triangle_count: cluster.triangle_count,
             }
         }));
-        self.meshes.push(Some(entry));
-        Ok(MeshHandle(self.meshes.len() - 1))
+        Ok(())
     }
 
     /// Takes a mesh out of the tables. What follows it moves up to close
@@ -188,7 +256,8 @@ impl Geometry {
     }
 }
 
-/// What a batch of instances amounts to, before any culling.
+/// What a batch of instances amounts to, before any culling, with every
+/// instance at its full level of detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Totals {
     /// Number of instances.
@@ -203,8 +272,8 @@ pub(crate) struct Totals {
 #[derive(Debug, Default)]
 pub(crate) struct Batch {
     pub(crate) instances: Vec<InstanceRecord>,
-    /// Every cluster of every instance, in runs a task shader judges at
-    /// once.
+    /// Every cluster of every level of detail of every instance, in runs
+    /// a task shader judges at once.
     pub(crate) runs: Vec<RunRecord>,
     pub(crate) totals: Totals,
 }
@@ -233,6 +302,20 @@ impl Batch {
             let place = table_place(batch.instances.len())?;
             let placement = Placement::new(instance.world_from_local);
             let [x_axis, y_axis, z_axis] = placement.axes().map(|axis| axis.extend(0.0).to_array());
+            let cap = instance.levels.lod_count.map_or(usize::MAX, |count| {
+                usize::try_from(count).unwrap_or(usize::MAX)
+            });
+            let level_count = mesh.errors.len().min(cap).max(1);
+            let mesh_level_count = mesh.levels.len().min(level_count);
+            let mut errors = [0.0; MAX_DETAIL_LEVELS];
+            for (slot, error) in errors.iter_mut().zip(instance_errors(
+                &mesh.errors,
+                &placement,
+                instance.levels.detail,
+            )) {
+                *slot = error;
+            }
+            let (low, high) = errors.split_at(VECTOR_LANES);
             batch.instances.push(InstanceRecord {
                 world_x_axis: x_axis,
                 world_y_axis: y_axis,
@@ -240,29 +323,39 @@ impl Batch {
                 translation_scale: placement.translation().extend(placement.scale()).to_array(),
                 tint: instance.tint.extend(1.0).to_array(),
                 bounds: mesh.bounds.center.extend(mesh.bounds.radius).to_array(),
+                level_bounds: mesh
+                    .level_bounds
+                    .center
+                    .extend(mesh.level_bounds.radius)
+                    .to_array(),
+                level_errors: [low, high].map(|lanes| Vec4::from_slice(lanes).to_array()),
                 texture,
                 flags: if placement.is_stretched() {
                     INSTANCE_IS_STRETCHED
                 } else {
                     0
                 },
-                padding_0: 0,
-                padding_1: 0,
+                level_count: table_place(level_count)?,
+                mesh_level_count: table_place(mesh_level_count)?,
             });
-            let mut done = 0;
-            while done < mesh.cluster_count {
-                let cluster_count = (mesh.cluster_count - done).min(CLUSTERS_PER_RUN);
-                batch.runs.push(RunRecord {
-                    instance: place,
-                    first_cluster: mesh.first_cluster + done,
-                    cluster_count,
-                    flags: if done == 0 { RUN_STARTS_INSTANCE } else { 0 },
-                });
-                done += cluster_count;
+            for (level, entry) in mesh.levels.iter().take(mesh_level_count).enumerate() {
+                let level_flags = table_place(level)? << RUN_LEVEL_SHIFT;
+                let mut done = 0;
+                while done < entry.cluster_count {
+                    let cluster_count = (entry.cluster_count - done).min(CLUSTERS_PER_RUN);
+                    batch.runs.push(RunRecord {
+                        instance: place,
+                        first_cluster: mesh.first_cluster + entry.first_cluster + done,
+                        cluster_count,
+                        flags: level_flags | if done == 0 { RUN_STARTS_INSTANCE } else { 0 },
+                    });
+                    done += cluster_count;
+                }
             }
+            let full = mesh.levels[0];
             batch.totals.objects += 1;
-            batch.totals.clusters += u64::from(mesh.cluster_count);
-            batch.totals.triangles += u64::from(mesh.triangle_count);
+            batch.totals.clusters += u64::from(full.cluster_count);
+            batch.totals.triangles += u64::from(full.triangle_count);
         }
         table_place(batch.runs.len())?;
         Ok(batch)
@@ -279,8 +372,9 @@ pub(crate) fn table_place(place: usize) -> Result<u32, RenderError> {
 
 #[cfg(test)]
 mod tests {
-    use coriolis_core::math::{Aabb, Vec4};
+    use coriolis_core::math::Aabb;
     use coriolis_core::mesh::Mesh;
+    use coriolis_geometry::ReductionSettings;
     use coriolis_samples::ObjectModel;
 
     use super::*;
@@ -289,12 +383,18 @@ mod tests {
         ClusteredMesh::build(&model.mesh().unwrap()).unwrap()
     }
 
+    /// A mesh without lighter levels.
+    fn whole(mesh: &ClusteredMesh) -> DetailedMesh {
+        DetailedMesh::from_parts(vec![mesh.clone()], vec![0.0], mesh.bounds()).unwrap()
+    }
+
     fn instance(mesh: MeshHandle, world_from_local: Mat4) -> Instance {
         Instance {
             mesh,
             texture: None,
             tint: Vec3::ONE,
             world_from_local,
+            levels: LevelSettings::default(),
         }
     }
 
@@ -303,8 +403,8 @@ mod tests {
         let (barrel, skip) = (clustered(ObjectModel::Barrel), clustered(ObjectModel::Skip));
         let mut geometry = Geometry::default();
         assert!(geometry.is_empty());
-        let first = geometry.add(&barrel).unwrap();
-        let second = geometry.add(&skip).unwrap();
+        let first = geometry.add(&whole(&barrel)).unwrap();
+        let second = geometry.add(&whole(&skip)).unwrap();
         assert_ne!(first, second);
         assert!(!geometry.is_empty());
         assert_eq!(
@@ -344,8 +444,10 @@ mod tests {
             .unwrap();
         let cube = ClusteredMesh::build(&cube).unwrap();
         let mut geometry = Geometry::default();
-        let (skip_handle, cube_handle) =
-            (geometry.add(&skip).unwrap(), geometry.add(&cube).unwrap());
+        let (skip_handle, cube_handle) = (
+            geometry.add(&whole(&skip)).unwrap(),
+            geometry.add(&whole(&cube)).unwrap(),
+        );
         let instances = [
             instance(skip_handle, Mat4::IDENTITY),
             instance(cube_handle, Mat4::from_translation(Vec3::X)),
@@ -402,15 +504,15 @@ mod tests {
             clustered(ObjectModel::Bench),
         );
         let mut geometry = Geometry::default();
-        let first = geometry.add(&barrel).unwrap();
-        let removed = geometry.add(&skip).unwrap();
-        let last = geometry.add(&bench).unwrap();
+        let first = geometry.add(&whole(&barrel)).unwrap();
+        let removed = geometry.add(&whole(&skip)).unwrap();
+        let last = geometry.add(&whole(&bench)).unwrap();
         geometry.remove(removed).unwrap();
 
         let mut expected = Geometry::default();
         let (expected_first, expected_last) = (
-            expected.add(&barrel).unwrap(),
-            expected.add(&bench).unwrap(),
+            expected.add(&whole(&barrel)).unwrap(),
+            expected.add(&whole(&bench)).unwrap(),
         );
         assert_eq!(geometry.vertices, expected.vertices);
         assert_eq!(geometry.cluster_vertices, expected.cluster_vertices);
@@ -436,12 +538,12 @@ mod tests {
         ));
 
         // A mesh added afterwards goes at the end, as always.
-        let added = geometry.add(&skip).unwrap();
+        let added = geometry.add(&whole(&skip)).unwrap();
         assert_ne!(added, removed);
         geometry.remove(first).unwrap();
         geometry.remove(last).unwrap();
         let mut only_skip = Geometry::default();
-        only_skip.add(&skip).unwrap();
+        only_skip.add(&whole(&skip)).unwrap();
         assert_eq!(geometry.clusters, only_skip.clusters);
         assert_eq!(geometry.cluster_vertices, only_skip.cluster_vertices);
         geometry.remove(added).unwrap();
@@ -451,7 +553,9 @@ mod tests {
     #[test]
     fn a_batch_refuses_what_the_renderer_does_not_hold() {
         let mut geometry = Geometry::default();
-        let barrel = geometry.add(&clustered(ObjectModel::Barrel)).unwrap();
+        let barrel = geometry
+            .add(&whole(&clustered(ObjectModel::Barrel)))
+            .unwrap();
         let unknown_mesh = instance(MeshHandle(5), Mat4::IDENTITY);
         assert!(matches!(
             Batch::new(&geometry, &[unknown_mesh], |place| place < 1),
@@ -472,5 +576,79 @@ mod tests {
                 .runs
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn each_level_of_an_instance_has_its_runs_and_the_totals_count_the_full_mesh() {
+        let mesh = ObjectModel::Skip.mesh().unwrap();
+        let detailed = DetailedMesh::build_model(&[mesh], ReductionSettings::default())
+            .unwrap()
+            .remove(0);
+        assert!(detailed.levels().len() > 2);
+        let mut geometry = Geometry::default();
+        let handle = geometry.add(&detailed).unwrap();
+        let stored: usize = detailed
+            .levels()
+            .iter()
+            .map(|level| level.clusters().len())
+            .sum();
+        assert_eq!(geometry.clusters.len(), stored);
+
+        let placed = |levels: LevelSettings, scale: f32| Instance {
+            levels,
+            ..instance(handle, Mat4::from_scale(Vec3::splat(scale)))
+        };
+        let batch = Batch::new(&geometry, &[placed(LevelSettings::default(), 2.0)], |_| {
+            true
+        })
+        .unwrap();
+        let level_of = |run: &RunRecord| run.flags >> RUN_LEVEL_SHIFT;
+        for (level, mesh) in detailed.levels().iter().enumerate() {
+            let runs: Vec<&RunRecord> = batch
+                .runs
+                .iter()
+                .filter(|run| level_of(run) == u32::try_from(level).unwrap())
+                .collect();
+            let clusters: u32 = runs.iter().map(|run| run.cluster_count).sum();
+            assert_eq!(clusters as usize, mesh.clusters().len());
+            let starts = runs
+                .iter()
+                .filter(|run| run.flags & RUN_STARTS_INSTANCE != 0)
+                .count();
+            assert_eq!(starts, 1);
+        }
+        assert_eq!(
+            batch.totals.triangles,
+            u64::try_from(detailed.full().triangle_count()).unwrap()
+        );
+        let record = batch.instances[0];
+        let level_count = detailed.errors().len();
+        assert_eq!(record.level_count as usize, level_count);
+        assert_eq!(record.mesh_level_count as usize, detailed.levels().len());
+        let errors: Vec<f32> = record.level_errors.iter().flatten().copied().collect();
+        for (stored, error) in errors.iter().zip(detailed.errors()) {
+            // Twice as large, twice the error.
+            assert!((stored - 2.0 * error).abs() < 1e-6);
+        }
+        assert!(errors[level_count..].iter().all(|error| *error == 0.0));
+
+        // `detail` multiplies the errors; `lod_count` leaves out the runs of the
+        // levels the instance may not use.
+        let capped = Batch::new(
+            &geometry,
+            &[placed(
+                LevelSettings {
+                    detail: 4.0,
+                    lod_count: Some(2),
+                },
+                2.0,
+            )],
+            |_| true,
+        )
+        .unwrap();
+        let record = capped.instances[0];
+        assert_eq!((record.level_count, record.mesh_level_count), (2, 2));
+        assert!((record.level_errors[0][1] - 8.0 * detailed.errors()[1]).abs() < 1e-6);
+        assert!(capped.runs.iter().all(|run| level_of(run) < 2));
     }
 }

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use coriolis_core::content::{
     COLLISION_KIND, CollisionMesh, CollisionSettings, ContentFolders, ContentPath, Dependency,
-    FileFingerprints, MaterialFiles, MaterialRun, ModelCollision, cache_file_bytes,
-    scenery_fingerprint,
+    DependencyReading, FileFingerprints, MaterialFiles, MaterialRun, ModelCollision,
+    cache_file_bytes, scenery_fingerprint,
 };
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
@@ -121,6 +121,7 @@ fn write_source(folders: &ContentFolders, bytes: &[u8]) -> Dependency {
     Dependency {
         fingerprint: Some(FileFingerprints::default().of(&path).unwrap()),
         file,
+        reading: DependencyReading::Whole,
     }
 }
 
@@ -216,6 +217,7 @@ fn a_server_without_the_sources_trusts_the_cache_and_collides_against_it() {
         &[Dependency {
             file: ContentPath::new(&format!("{WALL}.glb")).unwrap(),
             fingerprint: Some(Fingerprint::of(b"what it was imported from")),
+            reading: DependencyReading::Whole,
         }],
     );
     let scenery = imported_scenery(&folders, SampleScene::TestGround.name()).unwrap();
