@@ -728,3 +728,8 @@ Reason: on the owner's ice axe meshoptimizer's figure was up to 1.8 times smalle
 
 A model at `detail` 2 keeps each level twice as far, as the plan's example says; its wording "the threshold times `detail`" would have done the opposite and is not followed.
 Reason: found while coding the first branch of step 7.
+
+## 2026-12-19 — Import makes the levels of detail, and its benchmark starts over
+
+Importing a model of 100,000 triangles takes about twice as long since step 7 (0.24 s instead of 0.12 s on GitHub's machine), because import now makes its levels of detail. The import benchmark was renamed to say so, so that the comparison starts over from this cost; the levels alone are watched by `coriolis_geometry`'s `levels` benchmark, now compared by CI too.
+Reason: accepted by the owner on 2026-12-19 rather than speeding up the generation first. It only costs at import, never in game: the owner's ice axe (229,012 triangles) takes about 2 s more to show after an export. Most of that time goes to measuring the real error of each level; speeding it up stays possible if it gets in the way.

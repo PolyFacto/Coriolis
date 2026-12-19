@@ -83,6 +83,7 @@ Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-aut
 - Removing from `imported/` the cache files of assets that no longer exist.
 - Asset database: stable identifiers, renaming or moving an asset without breaking what refers to it, cooking.
 - Generating simple collision when a model has no `UCX_` volume.
+- Making levels of detail faster at import: the ice axe takes about 2 s, mostly to measure the real error of each level (see `docs/decisions.md`).
 - Integration of `egui` with the Vulkan renderer.
 - Storage tool for game assets (Perforce or self-hosted Git with large files), to decide when the first artist joins.
 - Terrain, shader graph, animation graph and effects editors.

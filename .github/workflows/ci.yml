@@ -85,6 +85,7 @@ jobs:
         coriolis_core/ecs
         coriolis_server/server_step
         coriolis_geometry/clustering
+        coriolis_geometry/levels
         coriolis_import/import
     steps:
       - uses: actions/checkout@v7
