@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use coriolis_core::content::{ContentFolders, ContentPath};
+use coriolis_core::image::Image;
 use coriolis_core::math::Vec3;
 use coriolis_core::mesh::Vertex;
 use coriolis_geometry::ClusteredMesh;
@@ -317,15 +318,7 @@ pub(crate) fn glb_of(json: &str, bin: &[u8]) -> Vec<u8> {
 
 /// A PNG file of one colour.
 pub(crate) fn png_of(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().unwrap();
-    let pixels: Vec<u8> = (0..width * height).flat_map(|_| color).collect();
-    writer.write_image_data(&pixels).unwrap();
-    writer.finish().unwrap();
-    bytes
+    coriolis_import::encode_png(&Image::plain(width, height, color)).unwrap()
 }
 
 /// The corners of a square of side 2 lying on Blender's ground, with its

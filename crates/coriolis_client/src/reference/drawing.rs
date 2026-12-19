@@ -1,0 +1,163 @@
+//! Drawing the views without a window, through the code a game runs: the
+//! client loads each scene from the server it runs inside itself, with
+//! its content, and draws each view after the warm-up of a replay.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use coriolis_core::image::Image;
+use coriolis_render::{DebugView, DeviceInfo, Frame, Renderer};
+use coriolis_samples::SampleScene;
+use coriolis_server::TargetMotion;
+use coriolis_sim::character::MovementIntent;
+
+use super::ReferenceError;
+use super::views::ReferenceView;
+use crate::app::{ClientError, frame_of, replay_size};
+use crate::arguments::ServerChoice;
+use crate::flight::WARM_UP_FRAMES;
+use crate::stage::Stage;
+
+/// Pause between two frames while a scene loads and settles: the server
+/// steps meanwhile, and nothing is drawn.
+const LOADING_PAUSE: Duration = Duration::from_millis(5);
+
+/// Longest a scene may take to load, its content imported if need be.
+pub(super) const LOADING_PATIENCE: Duration = Duration::from_mins(5);
+
+/// How long a loaded scene is left before its first view is drawn: the
+/// targets land where they are held, and the client shows them there.
+const SETTLING_TIME: Duration = Duration::from_secs(2);
+
+/// The pictures of the views and the card and driver that drew them.
+pub(crate) struct Drawn {
+    /// Each view's name and picture, in the order the views were given.
+    pub(crate) pictures: Vec<(String, Image)>,
+    /// The card and driver that drew them.
+    pub(crate) device: DeviceInfo,
+}
+
+/// Runs what one frame of a game owes its raid, without anyone at the
+/// keys: what the server sent is read, the scene is followed as it loads
+/// and the other characters are listed.
+struct Clock {
+    last_frame: Instant,
+}
+
+impl Clock {
+    fn step(&mut self, stage: &mut Stage, mode: DebugView) -> Result<(), ClientError> {
+        let now = Instant::now();
+        let frame_time = now.duration_since(self.last_frame);
+        self.last_frame = now;
+        stage
+            .game
+            .frame(frame_time, stage.settings.value(), now, |view| {
+                MovementIntent {
+                    view,
+                    ..MovementIntent::default()
+                }
+            });
+        stage.follow_scene(mode)?;
+        stage.list_other_characters(now);
+        Ok(())
+    }
+}
+
+/// Whether the scene is loaded and its map read.
+fn is_loaded(stage: &Stage) -> bool {
+    stage.scene.is_some()
+        && stage
+            .content
+            .as_ref()
+            .is_some_and(|content| content.status().last_read.is_some())
+}
+
+/// Runs frames until `scene` is loaded, then lets it settle.
+fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), ReferenceError> {
+    let started = Instant::now();
+    let mut loaded_at = None;
+    loop {
+        clock.step(stage, DebugView::Normal)?;
+        match loaded_at {
+            None if is_loaded(stage) => loaded_at = Some(Instant::now()),
+            None if started.elapsed() > LOADING_PATIENCE => {
+                return Err(ReferenceError::Loading { scene });
+            }
+            Some(loaded) if Instant::now().duration_since(loaded) >= SETTLING_TIME => {
+                return Ok(());
+            }
+            _ => {}
+        }
+        thread::sleep(LOADING_PAUSE);
+    }
+}
+
+/// Draws one view after the warm-up of a replay, and gives its picture.
+fn draw(
+    stage: &mut Stage,
+    clock: &mut Clock,
+    view: &ReferenceView,
+) -> Result<Image, ReferenceError> {
+    for _ in 0..=WARM_UP_FRAMES {
+        clock.step(stage, view.mode)?;
+        stage.renderer.draw(Frame {
+            view: view.mode,
+            ..frame_of(&stage.moving, view.position, view.angles, &[], None)
+        })?;
+    }
+    Ok(stage.renderer.picture()?)
+}
+
+/// Draws `views` without a window, each scene loaded once on a server
+/// of its own whose targets stand at `target_points`.
+pub(crate) fn draw_views(
+    views: &[&ReferenceView],
+    target_points: &[f32],
+) -> Result<Drawn, ReferenceError> {
+    let mut scenes: Vec<SampleScene> = Vec::new();
+    for view in views {
+        if !scenes.contains(&view.scene) {
+            scenes.push(view.scene);
+        }
+    }
+    let mut device = None;
+    let mut pictures = Vec::with_capacity(views.len());
+    for scene in scenes {
+        let renderer = Renderer::without_window(replay_size())?;
+        device.get_or_insert_with(|| renderer.device_info().clone());
+        let mut stage = Stage::open(
+            renderer,
+            ServerChoice::Internal(Some(scene)),
+            &TargetMotion::Held(target_points.to_vec()),
+            true,
+        )?;
+        let mut clock = Clock {
+            last_frame: Instant::now(),
+        };
+        let started = Instant::now();
+        load(&mut stage, &mut clock, scene)?;
+        tracing::info!(
+            "{scene} loaded and settled in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        for (place, view) in views
+            .iter()
+            .enumerate()
+            .filter(|(_, view)| view.scene == scene)
+        {
+            pictures.push((
+                place,
+                view.name.clone(),
+                draw(&mut stage, &mut clock, view)?,
+            ));
+        }
+    }
+    pictures.sort_by_key(|(place, _, _)| *place);
+    Ok(Drawn {
+        pictures: pictures
+            .into_iter()
+            .map(|(_, name, picture)| (name, picture))
+            .collect(),
+        device: device.ok_or(ReferenceError::NoView)?,
+    })
+}

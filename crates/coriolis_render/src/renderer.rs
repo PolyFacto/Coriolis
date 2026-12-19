@@ -18,7 +18,8 @@ use crate::cluster_pipeline::{
 use crate::culling::Frustum;
 use crate::depth_pyramid::{DepthPyramid, PyramidPipeline};
 use crate::error::RenderError;
-use crate::gpu::{DEPTH_FORMAT, DeviceInfo, Gpu};
+use crate::gpu::{DEPTH_FORMAT, DeviceInfo, Gpu, IMAGE_FORMAT};
+use crate::image_target::ImageTarget;
 use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
     COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_OBJECTS_LEFT, COUNTER_TRIANGLES_DRAWN,
@@ -97,6 +98,28 @@ const TARGET_TO_PRESENTABLE: LayoutChange = LayoutChange {
     destination_access: vk::AccessFlags::empty(),
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
     destination_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+};
+
+/// Image of a renderer without a window, about to be drawn to: its
+/// previous picture is discarded once any copy of it is done.
+const IMAGE_TO_DRAWABLE: LayoutChange = LayoutChange {
+    old_layout: vk::ImageLayout::UNDEFINED,
+    new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    source_access: vk::AccessFlags::empty(),
+    destination_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    source_stage: vk::PipelineStageFlags::TRANSFER,
+    destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+};
+
+/// Image of a renderer without a window, fully drawn, about to be copied
+/// for the CPU to read.
+const IMAGE_TO_READABLE: LayoutChange = LayoutChange {
+    old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+    source_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    destination_access: vk::AccessFlags::TRANSFER_READ,
+    source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+    destination_stage: vk::PipelineStageFlags::TRANSFER,
 };
 
 /// Depth buffer whose previous content is discarded, about to be drawn to.
@@ -613,16 +636,61 @@ struct Attachments {
     sky: Vec3,
 }
 
-/// What a frame is drawn to, besides the image of the window.
+/// What a frame is drawn to, besides its colour image.
 #[derive(Clone, Copy)]
 struct Surface {
-    swapchain: vk::SwapchainKHR,
     extent: vk::Extent2D,
     /// The depth buffer and its view.
     depth: (vk::Image, vk::ImageView),
 }
 
-/// Draws a scene and a debug overlay into a window.
+/// Where the frames of a renderer go.
+enum Output {
+    /// They are shown in a window, through its swapchain once there is
+    /// one: none while the window has no drawable area.
+    Window(Option<Swapchain>),
+    /// They are drawn into an image of the renderer's own, once it exists,
+    /// for the program to read back.
+    Image(Option<ImageTarget>),
+}
+
+/// The colour image one frame is drawn to.
+#[derive(Clone, Copy)]
+enum Destination {
+    /// An image of the window's swapchain, shown once drawn.
+    Window {
+        swapchain: vk::SwapchainKHR,
+        index: u32,
+        target: Target,
+    },
+    /// The renderer's own image, kept to be read back.
+    Image {
+        image: vk::Image,
+        view: vk::ImageView,
+    },
+}
+
+impl Destination {
+    /// The image and the view frames draw through.
+    fn image_and_view(self) -> (vk::Image, vk::ImageView) {
+        match self {
+            Self::Window { target, .. } => (target.image, target.view),
+            Self::Image { image, view } => (image, view),
+        }
+    }
+
+    /// How the image is made ready to be drawn to, and then for what
+    /// follows the frame.
+    fn layout_changes(self) -> (LayoutChange, LayoutChange) {
+        match self {
+            Self::Window { .. } => (TARGET_TO_DRAWABLE, TARGET_TO_PRESENTABLE),
+            Self::Image { .. } => (IMAGE_TO_DRAWABLE, IMAGE_TO_READABLE),
+        }
+    }
+}
+
+/// Draws a scene and a debug overlay into a window, or into an image that
+/// is read back.
 pub struct Renderer {
     // Fields are dropped in this order: everything that uses the device goes
     // before `gpu`, and the overlay, which shares the memory allocator, first.
@@ -654,19 +722,20 @@ pub struct Renderer {
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
     pyramid: Option<DepthPyramid>,
-    /// Which swapchain the pyramid was created for.
+    /// Which output the pyramid was created for.
     pyramid_generation: u64,
     pyramid_pipeline: PyramidPipeline,
     /// Where the latest frame that was not frozen judged culling from,
     /// while the pyramid of depths still holds what it drew.
     culling: Option<CullingView>,
-    swapchain: Option<Swapchain>,
-    /// Counts the swapchains created so far.
-    swapchain_generation: u64,
-    swapchain_is_stale: bool,
+    output: Output,
+    /// Counts the swapchains or images created so far.
+    output_generation: u64,
+    output_is_stale: bool,
     pacing: Pacing,
     color_format: vk::Format,
-    window_size: vk::Extent2D,
+    /// Size of the drawable area of the window, or of the image drawn.
+    drawable_size: vk::Extent2D,
     upload_pool: CommandPool,
     gpu: Arc<Gpu>,
 }
@@ -685,9 +754,35 @@ impl Renderer {
     where
         W: HasDisplayHandle + HasWindowHandle + Send + Sync + 'static,
     {
-        let gpu = Arc::new(Gpu::new(window)?);
-        let upload_pool = CommandPool::new(&gpu)?;
+        let gpu = Arc::new(Gpu::new(Some(window))?);
         let color_format = surface_format(&gpu)?.format;
+        Self::create(gpu, color_format, Output::Window(None), size)
+    }
+
+    /// Prepares to draw frames of `size` into an image of its own instead
+    /// of a window; [`Renderer::picture`] reads the latest one back. Frames
+    /// are drawn by the same code as in a window, in the colour format a
+    /// window has whenever its surface offers the renderer's favourite.
+    ///
+    /// # Errors
+    ///
+    /// Fails when Vulkan is unavailable, when no graphics card supports what
+    /// the renderer needs, mesh shaders among it, or when the graphics
+    /// driver reports an error.
+    pub fn without_window(size: SurfaceSize) -> Result<Self, RenderError> {
+        let gpu = Arc::new(Gpu::new(None)?);
+        Self::create(gpu, IMAGE_FORMAT, Output::Image(None), size)
+    }
+
+    /// Prepares to draw with `gpu` in `color_format` to `output`, whose
+    /// drawable area is `size`.
+    fn create(
+        gpu: Arc<Gpu>,
+        color_format: vk::Format,
+        output: Output,
+        size: SurfaceSize,
+    ) -> Result<Self, RenderError> {
+        let upload_pool = CommandPool::new(&gpu)?;
         let frame_count =
             u32::try_from(FRAMES_IN_FLIGHT).map_err(|_| RenderError::ResourceTooLarge)?;
         let pipeline = ClusterPipeline::new(&gpu, color_format, frame_count)?;
@@ -734,12 +829,12 @@ impl Renderer {
             pyramid_generation: 0,
             pyramid_pipeline,
             culling: None,
-            swapchain: None,
-            swapchain_generation: 0,
-            swapchain_is_stale: true,
+            output,
+            output_generation: 0,
+            output_is_stale: true,
             pacing: Pacing::default(),
             color_format,
-            window_size: size.into(),
+            drawable_size: size.into(),
             upload_pool,
             gpu,
         };
@@ -748,18 +843,36 @@ impl Renderer {
         Ok(renderer)
     }
 
-    /// Tells the renderer that the drawable area of the window changed.
+    /// Tells the renderer that the drawable area of the window changed,
+    /// or that the image drawn without a window is to have another size.
     pub fn resize(&mut self, size: SurfaceSize) {
-        self.window_size = size.into();
-        self.swapchain_is_stale = true;
+        self.drawable_size = size.into();
+        self.output_is_stale = true;
     }
 
     /// Chooses when drawn frames are shown, from the next frame on.
     pub fn set_pacing(&mut self, pacing: Pacing) {
         if self.pacing != pacing {
             self.pacing = pacing;
-            self.swapchain_is_stale = true;
+            self.output_is_stale = matches!(self.output, Output::Window(_));
         }
+    }
+
+    /// The picture of the latest frame of a renderer without a window, as
+    /// a window would show it. Waits for the graphics card to finish it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the renderer draws into a window, when it has drawn no
+    /// frame yet, or when the graphics driver reports an error.
+    pub fn picture(&self) -> Result<Image, RenderError> {
+        let Output::Image(Some(target)) = &self.output else {
+            return Err(RenderError::NoPicture);
+        };
+        // SAFETY: the device is alive. Waiting makes the latest frame
+        // complete before it is copied.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        target.read(self.upload_pool.handle)
     }
 
     /// The graphics card this renderer draws with.
@@ -979,15 +1092,10 @@ impl Renderer {
             let textures_delta = std::mem::take(&mut overlay.textures_delta);
             self.apply_overlay_textures(textures_delta)?;
         }
-        self.refresh_swapchain()?;
+        self.refresh_output()?;
         self.refresh_geometry()?;
-        let Some(swapchain) = &self.swapchain else {
+        let Some(surface) = self.surface() else {
             return Ok(FrameFigures::default());
-        };
-        let surface = Surface {
-            swapchain: swapchain.handle(),
-            extent: swapchain.extent(),
-            depth: (swapchain.depth().handle(), swapchain.depth().view()),
         };
 
         // Whatever may be refused is worked out before the frame is begun.
@@ -1021,22 +1129,11 @@ impl Renderer {
 
         let slot_index = self.next_frame;
         self.reclaim_slot(slot_index)?;
-        let Some(image_index) = self.acquire_image(slot_index, surface.swapchain)? else {
+        let Some(destination) = self.destination(slot_index)? else {
             return Ok(FrameFigures::default());
         };
-        let target = self
-            .swapchain
-            .as_ref()
-            .and_then(|swapchain| swapchain.target(image_index))
-            .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
         let (resources, figures) = self.fill_slot(slot_index, &frame, &content)?;
-        self.record_and_submit(
-            slot_index,
-            surface,
-            (image_index, target),
-            resources,
-            &frame,
-        )?;
+        self.record_and_submit(slot_index, surface, destination, resources, &frame)?;
         self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
         // The pyramid of depths now holds what this frame drew.
         self.culling = Some(culling);
@@ -1075,9 +1172,56 @@ impl Renderer {
         Ok(())
     }
 
+    /// The depth buffer and size of what frames are drawn to, once it
+    /// exists.
+    fn surface(&self) -> Option<Surface> {
+        let (extent, depth) = match &self.output {
+            Output::Window(swapchain) => {
+                let swapchain = swapchain.as_ref()?;
+                (swapchain.extent(), swapchain.depth())
+            }
+            Output::Image(target) => {
+                let target = target.as_ref()?;
+                (target.extent(), target.depth())
+            }
+        };
+        Some(Surface {
+            extent,
+            depth: (depth.handle(), depth.view()),
+        })
+    }
+
+    /// The image a slot's frame is drawn to: the renderer's own, or one
+    /// the window hands out. Nothing when the window changed too much to
+    /// give one: its swapchain is then replaced before the next frame.
+    fn destination(&mut self, slot_index: usize) -> Result<Option<Destination>, RenderError> {
+        let swapchain = match &self.output {
+            Output::Window(Some(swapchain)) => swapchain.handle(),
+            Output::Window(None) | Output::Image(None) => return Ok(None),
+            Output::Image(Some(target)) => {
+                return Ok(Some(Destination::Image {
+                    image: target.color().handle(),
+                    view: target.color().view(),
+                }));
+            }
+        };
+        let Some(index) = self.acquire_image(slot_index, swapchain)? else {
+            return Ok(None);
+        };
+        let target = match &self.output {
+            Output::Window(Some(swapchain)) => swapchain.target(index),
+            Output::Window(None) | Output::Image(_) => None,
+        }
+        .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
+        Ok(Some(Destination::Window {
+            swapchain,
+            index,
+            target,
+        }))
+    }
+
     /// Asks the window for the image a slot's frame is drawn to. Nothing
-    /// when the window changed too much to give one: its swapchain is then
-    /// replaced before the next frame.
+    /// when the window changed too much to give one.
     fn acquire_image(
         &mut self,
         slot_index: usize,
@@ -1097,11 +1241,11 @@ impl Renderer {
         };
         match acquired {
             Ok((image_index, is_suboptimal)) => {
-                self.swapchain_is_stale |= is_suboptimal;
+                self.output_is_stale |= is_suboptimal;
                 Ok(Some(image_index))
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.swapchain_is_stale = true;
+                self.output_is_stale = true;
                 Ok(None)
             }
             Err(error) => Err(error.into()),
@@ -1186,13 +1330,14 @@ impl Renderer {
         Ok((resources, figures))
     }
 
-    /// Records the commands of a slot's frame, hands them to the GPU and
-    /// asks the window to show the image once drawn.
+    /// Records the commands of a slot's frame and hands them to the GPU,
+    /// then asks the window to show the image once drawn, or notes that
+    /// the renderer's own image holds a picture.
     fn record_and_submit(
         &mut self,
         slot_index: usize,
         surface: Surface,
-        (image_index, target): (u32, Target),
+        destination: Destination,
         resources: FrameResources,
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
@@ -1208,7 +1353,29 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
-        self.record_frame(commands, target, surface, resources, frame)?;
+        self.record_frame(commands, destination, surface, resources, frame)?;
+        let Destination::Window {
+            swapchain,
+            index,
+            target,
+        } = destination
+        else {
+            let command_buffers = [commands];
+            let submit_info = vk::SubmitInfo::default().command_buffers(&command_buffers);
+            let device = &self.gpu.device;
+            // SAFETY: the command buffer is fully recorded, every handle
+            // belongs to this device, and the fence is reset only once the
+            // submission that signals it again is about to be made.
+            unsafe {
+                device.end_command_buffer(commands)?;
+                device.reset_fences(&[drawn])?;
+                device.queue_submit(self.gpu.queue, &[submit_info], drawn)?;
+            }
+            if let Output::Image(Some(target)) = &mut self.output {
+                target.note_frame();
+            }
+            return Ok(());
+        };
 
         let wait_semaphores = [image_acquired];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -1219,8 +1386,8 @@ impl Renderer {
             .wait_dst_stage_mask(&wait_stages)
             .command_buffers(&command_buffers)
             .signal_semaphores(&signal_semaphores);
-        let swapchains = [surface.swapchain];
-        let image_indices = [image_index];
+        let swapchains = [swapchain];
+        let image_indices = [index];
         let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&signal_semaphores)
             .swapchains(&swapchains)
@@ -1238,8 +1405,8 @@ impl Renderer {
                 .queue_present(self.gpu.queue, &present_info)
         };
         match presented {
-            Ok(is_suboptimal) => self.swapchain_is_stale |= is_suboptimal,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.swapchain_is_stale = true,
+            Ok(is_suboptimal) => self.output_is_stale |= is_suboptimal,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.output_is_stale = true,
             Err(error) => return Err(error.into()),
         }
         Ok(())
@@ -1293,35 +1460,47 @@ impl Renderer {
         Ok(result?)
     }
 
-    /// Replaces the swapchain when the window changed since it was created.
-    fn refresh_swapchain(&mut self) -> Result<(), RenderError> {
-        if !self.swapchain_is_stale {
+    /// Replaces the swapchain when the window changed since it was
+    /// created, or the image drawn without a window when it is to have
+    /// another size.
+    fn refresh_output(&mut self) -> Result<(), RenderError> {
+        if !self.output_is_stale {
             return Ok(());
         }
         // SAFETY: the device is alive. Waiting makes it safe to destroy the
-        // swapchain being replaced.
+        // swapchain or the image being replaced.
         unsafe { self.gpu.device.device_wait_idle()? };
-        let replacement = Swapchain::new(
-            &self.gpu,
-            self.window_size,
-            self.pacing,
-            self.swapchain.as_ref(),
-        )?;
-        if let Some(swapchain) = &replacement
-            && swapchain.format() != self.color_format
-        {
-            return Err(RenderError::ColorFormatChanged);
+        match &mut self.output {
+            Output::Window(swapchain) => {
+                let replacement = Swapchain::new(
+                    &self.gpu,
+                    self.drawable_size,
+                    self.pacing,
+                    swapchain.as_ref(),
+                )?;
+                if let Some(replacement) = &replacement
+                    && replacement.format() != self.color_format
+                {
+                    return Err(RenderError::ColorFormatChanged);
+                }
+                *swapchain = replacement;
+                self.output_is_stale = swapchain.is_none();
+            }
+            Output::Image(target) => {
+                // The old image is released before the new one is made.
+                *target = None;
+                *target = Some(ImageTarget::new(&self.gpu, self.drawable_size)?);
+                self.output_is_stale = false;
+            }
         }
-        self.swapchain = replacement;
-        self.swapchain_generation += 1;
-        self.swapchain_is_stale = self.swapchain.is_none();
+        self.output_generation += 1;
         Ok(())
     }
 
     /// Replaces the pyramid of depths when the depth buffer it is built
     /// from is no longer the one frames are drawn to.
     fn refresh_pyramid(&mut self, surface: Surface) -> Result<(), RenderError> {
-        if self.pyramid.is_some() && self.pyramid_generation == self.swapchain_generation {
+        if self.pyramid.is_some() && self.pyramid_generation == self.output_generation {
             return Ok(());
         }
         // SAFETY: the device is alive. Waiting makes it safe to replace the
@@ -1341,7 +1520,7 @@ impl Renderer {
             self.pipeline.write_pyramid(slot.frame_set, &pyramid);
         }
         self.pyramid = Some(pyramid);
-        self.pyramid_generation = self.swapchain_generation;
+        self.pyramid_generation = self.output_generation;
         Ok(())
     }
 
@@ -1351,22 +1530,18 @@ impl Renderer {
     fn record_frame(
         &mut self,
         commands: vk::CommandBuffer,
-        target: Target,
+        destination: Destination,
         surface: Surface,
         resources: FrameResources,
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
         let (extent, (depth_image, depth_view)) = (surface.extent, surface.depth);
+        let (color_image, color_view) = destination.image_and_view();
+        let (to_drawable, after_frame) = destination.layout_changes();
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let depth_range = subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1);
-        change_layout(
-            device,
-            commands,
-            target.image,
-            color_range,
-            TARGET_TO_DRAWABLE,
-        );
+        change_layout(device, commands, color_image, color_range, to_drawable);
         change_layout(
             device,
             commands,
@@ -1375,7 +1550,7 @@ impl Renderer {
             DEPTH_TO_DRAWABLE,
         );
         let attachments = Attachments {
-            color: target.view,
+            color: color_view,
             depth: depth_view,
             extent,
             sky: frame.lighting.sky_color,
@@ -1419,13 +1594,7 @@ impl Renderer {
         // SAFETY: rendering was begun above on this command buffer.
         unsafe { device.cmd_end_rendering(commands) };
         self.record_counter_copy(commands, resources)?;
-        change_layout(
-            device,
-            commands,
-            target.image,
-            color_range,
-            TARGET_TO_PRESENTABLE,
-        );
+        change_layout(device, commands, color_image, color_range, after_frame);
         overlay
     }
 

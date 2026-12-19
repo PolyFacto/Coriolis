@@ -14,7 +14,7 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
 use coriolis_net::{MemoryNetwork, RaidEvent};
 use coriolis_samples::{SampleScene, TestGround};
-use coriolis_server::{Scenery, StartError, imported_scenery, start_on_sample_scene};
+use coriolis_server::{Scenery, StartError, TargetMotion, imported_scenery, start_on_sample_scene};
 
 use crate::common::{
     NORTH, Player, Raid, facing, shipped_settings, shipped_surfaces, test_ground, walking,
@@ -255,8 +255,13 @@ fn a_server_without_the_sources_trusts_the_cache_and_collides_against_it() {
 
     // The program starts the same way.
     let network = MemoryNetwork::new();
-    let server =
-        start_on_sample_scene(Box::new(network.endpoint()), shipped_settings(), &scenery).unwrap();
+    let server = start_on_sample_scene(
+        Box::new(network.endpoint()),
+        shipped_settings(),
+        &scenery,
+        &TargetMotion::Moving,
+    )
+    .unwrap();
     assert_eq!(server.scenery(), fingerprint_of(&scenery));
 }
 

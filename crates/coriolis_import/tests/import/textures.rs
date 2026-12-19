@@ -2,7 +2,9 @@
 
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
-use coriolis_import::{ImportedModel, MAX_TEXTURE_SIDE, PartTexture, TextureError, decode_png};
+use coriolis_import::{
+    ImportedModel, MAX_TEXTURE_SIDE, PartTexture, TextureError, decode_png, encode_png,
+};
 
 use crate::common::{GltfBuilder, Project, path, png_of, square};
 
@@ -159,4 +161,19 @@ fn every_kind_of_png_becomes_four_channels() {
     ] {
         assert_eq!(decode_png(&bytes), Ok(Image::plain(1, 1, expected)));
     }
+}
+
+#[test]
+fn an_image_written_as_png_reads_back_to_the_same_pixels() {
+    let image = Image::from_fn(7, 3, |x, y| {
+        let shade = u8::try_from(x * 30 + y * 5).unwrap();
+        [
+            shade,
+            255 - shade,
+            shade / 2,
+            255 - u8::try_from(y).unwrap(),
+        ]
+    });
+    let bytes = encode_png(&image).unwrap();
+    assert_eq!(decode_png(&bytes), Ok(image));
 }

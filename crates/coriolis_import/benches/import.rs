@@ -7,7 +7,8 @@ use std::hint::black_box;
 use std::path::PathBuf;
 
 use coriolis_core::content::{ContentFolders, ContentPath};
-use coriolis_import::{Importer, MAX_TEXTURE_SIDE, decode_png};
+use coriolis_core::image::Image;
+use coriolis_import::{Importer, MAX_TEXTURE_SIDE, decode_png, encode_png};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
 /// Quads along each side of the model: twice this squared is about a
@@ -94,15 +95,10 @@ fn large_png() -> Vec<u8> {
             pixels.extend((x * x + y * 3).to_le_bytes());
         }
     }
-    let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(&mut file, side, side);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(&pixels))
-        .unwrap_or_else(|error| panic!("the texture could not be written: {error}"));
-    file
+    Image::from_pixels(side, side, pixels)
+        .map_err(|error| error.to_string())
+        .and_then(|image| encode_png(&image).map_err(|error| error.to_string()))
+        .unwrap_or_else(|error| panic!("the texture could not be written: {error}"))
 }
 
 /// A project folder of its own for the benchmark, emptied first.

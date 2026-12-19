@@ -367,6 +367,21 @@ pub struct TargetTrack {
     pub pace: TargetPace,
 }
 
+impl TargetTrack {
+    /// The same track for a target that stands still at `share` of the
+    /// way from its start to where it turns back, from 0 at the start to 1
+    /// at the far end, still looking the way it would walk from the start.
+    #[must_use]
+    pub fn held_at(self, share: f32) -> Self {
+        let from = self.from.lerp(self.to, share);
+        Self {
+            from,
+            to: from + (self.to - self.from),
+            pace: TargetPace::Still,
+        }
+    }
+}
+
 /// One solid piece of the test ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Block {
@@ -1105,6 +1120,18 @@ mod tests {
             .map(|block| block.max().y)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(backstop - firing_line > 300.0);
+    }
+
+    #[test]
+    fn a_held_target_stands_still_on_its_track_looking_the_same_way() {
+        for track in TestGround::generate().target_tracks() {
+            for share in [0.0, 0.25, 1.0] {
+                let held = track.held_at(share);
+                assert_eq!(held.pace, TargetPace::Still);
+                assert!(held.from.distance(track.from.lerp(track.to, share)) < 1e-5);
+                assert!((held.to - held.from).distance(track.to - track.from) < 1e-5);
+            }
+        }
     }
 
     #[test]

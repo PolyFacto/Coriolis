@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use coriolis_core::data::ReloadStatus;
 use coriolis_net::{MemoryNetwork, MemoryTransport, PeerAddress};
 use coriolis_samples::SampleScene;
-use coriolis_server::{BuiltInDataError, Scenery, ServerSettings, StartError};
+use coriolis_server::{BuiltInDataError, Scenery, ServerSettings, StartError, TargetMotion};
 use thiserror::Error;
 
 /// Name of the thread the internal server runs on.
@@ -73,8 +73,11 @@ pub(crate) struct InternalLink {
 impl InternalServer {
     /// Starts a server on its own thread and waits until it listens. It
     /// simulates `scene` when one is given, and else the scene of the
-    /// server settings.
-    pub(crate) fn start(scene: Option<SampleScene>) -> Result<InternalLink, InternalServerError> {
+    /// server settings, with its targets moving as `targets` says.
+    pub(crate) fn start(
+        scene: Option<SampleScene>,
+        targets: TargetMotion,
+    ) -> Result<InternalLink, InternalServerError> {
         let mut settings = ServerSettings::read()?;
         if let Some(scene) = scene {
             scene.name().clone_into(&mut settings.scene);
@@ -97,6 +100,7 @@ impl InternalServer {
                         Box::new(server_transport),
                         settings,
                         &Scenery::default(),
+                        &targets,
                     ) {
                         Ok(server) => server,
                         Err(error) => {
@@ -185,7 +189,8 @@ mod tests {
     fn a_client_reaches_its_internal_server_and_stopping_it_ends_its_thread() {
         const PATIENCE: Duration = Duration::from_secs(20);
         let settings: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
-        let link = InternalServer::start(Some(SampleScene::District)).unwrap();
+        let link =
+            InternalServer::start(Some(SampleScene::District), TargetMotion::Moving).unwrap();
         let mut connection = ClientConnection::connect(
             Box::new(link.transport),
             link.address,

@@ -1,6 +1,5 @@
 //! Connection to the graphics card: Vulkan instance, surface and device.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::ManuallyDrop;
@@ -26,6 +25,11 @@ pub(crate) const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
 /// Format of colour textures: 8 bits per channel, sRGB.
 pub(crate) const TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
+
+/// Format of the image a renderer without a window draws into: the one a
+/// window is drawn in whenever its surface offers it, so that the picture
+/// is the one the window shows.
+pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 /// Priority of the single queue the renderer uses.
 const QUEUE_PRIORITY: f32 = 1.0;
@@ -73,6 +77,11 @@ impl Drop for SurfaceGuard {
     }
 }
 
+/// A window a renderer draws into, as the renderer keeps it alive.
+pub(crate) trait Window: HasDisplayHandle + HasWindowHandle + Send + Sync {}
+
+impl<W: HasDisplayHandle + HasWindowHandle + Send + Sync> Window for W {}
+
 /// A graphics card that can run the renderer.
 struct PhysicalDeviceChoice {
     handle: vk::PhysicalDevice,
@@ -84,6 +93,8 @@ struct PhysicalDeviceChoice {
     max_task_groups: u32,
     /// Whether the card says how much of its memory the program may use.
     has_memory_budget: bool,
+    /// Whether it presents to a window.
+    presents: bool,
 }
 
 /// What became of looking at one graphics card.
@@ -120,47 +131,50 @@ pub(crate) struct Gpu {
     /// Most task shaders one draw call may start.
     pub(crate) max_task_groups: u32,
     has_memory_budget: bool,
-    surface: SurfaceGuard,
+    /// The surface of the window, when frames are shown in one.
+    surface: Option<SurfaceGuard>,
     /// Destroyed after the device and the surface, which were created from it.
     instance: InstanceGuard,
     /// Keeps the window alive for as long as its surface.
-    _window: Arc<dyn Any + Send + Sync>,
+    _window: Option<Arc<dyn Window>>,
 }
 
 impl Gpu {
-    /// Connects to the best graphics card able to draw to `window`.
-    pub(crate) fn new<W>(window: Arc<W>) -> Result<Self, RenderError>
-    where
-        W: HasDisplayHandle + HasWindowHandle + Send + Sync + 'static,
-    {
-        let display_handle = window.display_handle()?.as_raw();
-        let window_handle = window.window_handle()?.as_raw();
-
+    /// Connects to the best graphics card able to draw to `window`, or
+    /// to draw into images of its own when there is none.
+    pub(crate) fn new(window: Option<Arc<dyn Window>>) -> Result<Self, RenderError> {
         // SAFETY: loading the Vulkan library runs its initialisation code,
         // which is sound for a conforming Vulkan loader.
         let entry = unsafe { ash::Entry::load()? };
-        let instance = create_instance(
-            &entry,
-            ash_window::enumerate_required_extensions(display_handle)?,
-        )?;
-
-        // SAFETY: both handles come from `window`, which this `Gpu` keeps
-        // alive until after the surface is destroyed.
-        let surface_handle = unsafe {
-            ash_window::create_surface(
-                &entry,
-                &instance.instance,
-                display_handle,
-                window_handle,
-                None,
-            )?
+        let (instance, surface) = match &window {
+            Some(window) => {
+                let display_handle = window.display_handle()?.as_raw();
+                let window_handle = window.window_handle()?.as_raw();
+                let instance = create_instance(
+                    &entry,
+                    ash_window::enumerate_required_extensions(display_handle)?,
+                )?;
+                // SAFETY: both handles come from `window`, which this `Gpu`
+                // keeps alive until after the surface is destroyed.
+                let surface_handle = unsafe {
+                    ash_window::create_surface(
+                        &entry,
+                        &instance.instance,
+                        display_handle,
+                        window_handle,
+                        None,
+                    )?
+                };
+                let surface = SurfaceGuard {
+                    loader: surface::Instance::new(&entry, &instance.instance),
+                    handle: surface_handle,
+                };
+                (instance, Some(surface))
+            }
+            None => (create_instance(&entry, &[])?, None),
         };
-        let surface = SurfaceGuard {
-            loader: surface::Instance::new(&entry, &instance.instance),
-            handle: surface_handle,
-        };
 
-        let choice = pick_physical_device(&instance.instance, &surface)?;
+        let choice = pick_physical_device(&instance.instance, surface.as_ref())?;
         let info = describe_device(&instance.instance, choice.handle);
         tracing::info!("rendering on {}, driver {}", info.name, info.driver);
         let device = create_device(&instance.instance, &choice)?;
@@ -200,9 +214,12 @@ impl Gpu {
         })
     }
 
-    /// The surface of the window, with the functions that query it.
-    pub(crate) fn surface(&self) -> (&surface::Instance, vk::SurfaceKHR) {
-        (&self.surface.loader, self.surface.handle)
+    /// The surface of the window, with the functions that query it, when
+    /// frames are shown in a window.
+    pub(crate) fn surface(&self) -> Option<(&surface::Instance, vk::SurfaceKHR)> {
+        self.surface
+            .as_ref()
+            .map(|surface| (&surface.loader, surface.handle))
     }
 
     /// The memory allocator, shared with the debug overlay.
@@ -412,7 +429,7 @@ unsafe extern "system" fn log_vulkan_message(
 
 fn pick_physical_device(
     instance: &ash::Instance,
-    surface: &SurfaceGuard,
+    surface: Option<&SurfaceGuard>,
 ) -> Result<PhysicalDeviceChoice, RenderError> {
     // SAFETY: the instance is alive.
     let devices = unsafe { instance.enumerate_physical_devices()? };
@@ -467,10 +484,12 @@ fn describe_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Devi
     }
 }
 
-/// Checks that a graphics card offers everything the renderer relies on.
+/// Checks that a graphics card offers everything the renderer relies on:
+/// presenting to the window's `surface` when there is one, drawing into
+/// an image it can copy from when there is none.
 fn evaluate_physical_device(
     instance: &ash::Instance,
-    surface: &SurfaceGuard,
+    surface: Option<&SurfaceGuard>,
     device: vk::PhysicalDevice,
 ) -> Result<Evaluation, RenderError> {
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -480,16 +499,17 @@ fn evaluate_physical_device(
         .push_next(&mut features13);
     // SAFETY: `device` was enumerated from this instance, and the queried
     // structures live until the calls return.
-    let (properties, extensions, queue_families, depth_format, texture_format) = unsafe {
+    let (properties, extensions, queue_families, formats) = unsafe {
         instance.get_physical_device_features2(device, &mut features);
         (
             instance.get_physical_device_properties(device),
             instance.enumerate_device_extension_properties(device)?,
             instance.get_physical_device_queue_family_properties(device),
-            instance.get_physical_device_format_properties(device, DEPTH_FORMAT),
-            instance.get_physical_device_format_properties(device, TEXTURE_FORMAT),
+            [DEPTH_FORMAT, TEXTURE_FORMAT, IMAGE_FORMAT]
+                .map(|format| instance.get_physical_device_format_properties(device, format)),
         )
     };
+    let [depth_format, texture_format, image_format] = formats;
     let has_anisotropy = features.features.sampler_anisotropy == vk::TRUE;
     let has_dynamic_rendering = features13.dynamic_rendering == vk::TRUE;
     let has_texture_arrays = [
@@ -513,12 +533,16 @@ fn evaluate_physical_device(
             | vk::FormatFeatureFlags::BLIT_SRC
             | vk::FormatFeatureFlags::BLIT_DST,
     );
+    // Without a window, frames are drawn into an image that is copied back.
+    let has_output = if surface.is_some() {
+        has_swapchain
+    } else {
+        image_format.optimal_tiling_features.contains(
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC,
+        )
+    };
     if properties.api_version < REQUIRED_API_VERSION
-        || !(has_dynamic_rendering
-            && has_texture_arrays
-            && has_swapchain
-            && has_depth
-            && has_textures)
+        || !(has_dynamic_rendering && has_texture_arrays && has_output && has_depth && has_textures)
     {
         return Ok(Evaluation::Unsuitable);
     }
@@ -538,12 +562,15 @@ fn evaluate_physical_device(
     };
 
     for (index, family) in (0u32..).zip(&queue_families) {
-        // SAFETY: `index` is a valid queue family of `device` and the surface
-        // belongs to the same instance.
-        let can_present = unsafe {
-            surface
-                .loader
-                .get_physical_device_surface_support(device, index, surface.handle)?
+        let can_present = match surface {
+            // SAFETY: `index` is a valid queue family of `device` and the
+            // surface belongs to the same instance.
+            Some(surface) => unsafe {
+                surface
+                    .loader
+                    .get_physical_device_surface_support(device, index, surface.handle)?
+            },
+            None => true,
         };
         if can_present && family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
             return Ok(Evaluation::Suitable(PhysicalDeviceChoice {
@@ -554,6 +581,7 @@ fn evaluate_physical_device(
                     .then_some(properties.limits.max_sampler_anisotropy),
                 max_task_groups,
                 has_memory_budget: has_extension(memory_budget::NAME),
+                presents: surface.is_some(),
             }));
         }
     }
@@ -596,7 +624,10 @@ fn create_device(
     let queue_infos = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(choice.queue_family)
         .queue_priorities(&queue_priorities)];
-    let mut extensions = vec![swapchain::NAME.as_ptr(), mesh_shader::NAME.as_ptr()];
+    let mut extensions = vec![mesh_shader::NAME.as_ptr()];
+    if choice.presents {
+        extensions.push(swapchain::NAME.as_ptr());
+    }
     if choice.has_memory_budget {
         extensions.push(memory_budget::NAME.as_ptr());
     }
