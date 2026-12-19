@@ -1,11 +1,14 @@
 //! Cost of one simulation step of a thousand projectiles in flight down the
 //! firing lane of the test ground, among sixteen characters: far more than
-//! a full server fires, to see what shooting costs at worst.
+//! a full server fires, to see what shooting costs at worst; and the same
+//! over a model of a hundred thousand triangles laid along the lane.
 
 #![expect(
     clippy::unwrap_used,
     reason = "a benchmark that cannot be prepared should fail"
 )]
+
+mod shared;
 
 use std::hint::black_box;
 use std::path::Path;
@@ -17,6 +20,7 @@ use coriolis_samples::TestGround;
 use coriolis_sim::character::CharacterState;
 use coriolis_sim::hit_zones::HitZones;
 use coriolis_sim::projectile::{Projectile, ProjectileStep, Surroundings, step_projectile};
+use coriolis_sim::surface::SurfaceId;
 use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, MovementTuning, ShootingTuning};
 use criterion::{Criterion, criterion_group, criterion_main};
 
@@ -39,6 +43,14 @@ const CHARACTER_OFFSET: f32 = 3.0;
 const FLIGHT_HEIGHT: f32 = 1.4;
 const SPREAD_WIDTH: f32 = 8.0;
 const SPREAD_LENGTH: f32 = 280.0;
+
+/// The squares of the model laid under the projectiles, across and along
+/// the lane: a hundred thousand triangles.
+const GROUND_CELLS: (u16, u16) = (32, 1568);
+
+/// How high the middle of that model is: its waves pass 20 cm under the
+/// projectiles.
+const GROUND_HEIGHT: f32 = 1.1;
 
 fn data_file<T: coriolis_core::data::Record>(name: &str) -> T {
     load_record(
@@ -83,14 +95,21 @@ fn projectile_step(criterion: &mut Criterion) {
             Projectile::fired(origin, Vec3::Y * shooting.munition.muzzle_speed)
         })
         .collect();
-    let surroundings = Surroundings {
-        world: &world,
-        bodies: &bodies,
-        shooter: None,
-    };
+    let corner = Vec3::new(-SPREAD_WIDTH / 2.0, FIRING_LINE_Y, GROUND_HEIGHT);
+    let model = shared::rolling_ground(corner, (SPREAD_WIDTH, SPREAD_LENGTH), GROUND_CELLS);
+    assert!(model.collision.mesh().triangles().len() > 100_000);
+    let over_triangles = world
+        .with_models(&[model], &|_| SurfaceId::DEFAULT)
+        .unwrap();
+
     let ballistics = shooting.ballistics();
     let limits = shooting.flight_limits(ground.fall_limit());
-    let flying_on = || {
+    let flying_on = |world: &StaticCollisionWorld| {
+        let surroundings = Surroundings {
+            world,
+            bodies: &bodies,
+            shooter: None,
+        };
         projectiles
             .iter()
             .filter(|projectile| {
@@ -99,14 +118,23 @@ fn projectile_step(criterion: &mut Criterion) {
             })
             .count()
     };
-    // Most fly on, and some meet a character or the backstop.
-    let flying = flying_on();
-    assert!(flying > usize::from(PROJECTILE_COUNT) / 2 && flying < usize::from(PROJECTILE_COUNT));
+    // Most fly on, and some meet a character, the backstop or a wave of
+    // the model.
+    for world in [&world, &over_triangles] {
+        let flying = flying_on(world);
+        assert!(
+            flying > usize::from(PROJECTILE_COUNT) / 2 && flying < usize::from(PROJECTILE_COUNT)
+        );
+    }
 
     let mut group = criterion.benchmark_group("projectile step");
     group.bench_function(
         "a thousand projectiles among sixteen characters",
-        |bencher| bencher.iter(|| black_box(flying_on())),
+        |bencher| bencher.iter(|| black_box(flying_on(&world))),
+    );
+    group.bench_function(
+        "a thousand projectiles over a hundred thousand triangles",
+        |bencher| bencher.iter(|| black_box(flying_on(&over_triangles))),
     );
     group.finish();
 }

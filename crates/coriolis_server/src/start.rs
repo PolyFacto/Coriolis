@@ -1,16 +1,22 @@
 //! Starting a server on one of the engine's sample scenes, the same way for
 //! the dedicated server and for the server a client runs inside itself.
 
+use std::fmt;
+
+use coriolis_core::content::{
+    ContentFolders, ContentProblem, MaterialFiles, PlacedCollision, load_map_collisions,
+};
 use coriolis_net::Transport;
 use coriolis_samples::{District, SampleScene, TargetTrack, TestGround};
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
+use coriolis_sim::surface::{MaterialSurfaces, SurfaceTypes};
 use thiserror::Error;
 
 use crate::scene::{Scene, SceneError};
 use crate::server::{Server, ServerConfig, ServerError};
 use crate::settings::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE,
-    ServerSettings, watch_data_file,
+    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BuiltInDataError, MOVEMENT_FILE,
+    SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings, read_data_file, watch_data_file,
 };
 use crate::test_ground::{BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundRules};
 
@@ -29,9 +35,74 @@ pub enum StartError {
     /// The server refused its configuration.
     #[error(transparent)]
     Server(#[from] ServerError),
+    /// The imported content does not hold what the map of the scene
+    /// places, as the content has it now.
+    #[error(transparent)]
+    Content(#[from] ContentRefusal),
     /// The operating system gave no random number to scatter shots with.
     #[error("the operating system gave no random number: {0}")]
     Randomness(#[from] getrandom::Error),
+}
+
+/// Why a server refuses to start on the content it finds: it converts
+/// nothing itself, so that what it collides against is what was imported.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub struct ContentRefusal {
+    /// Everything that is wrong, each with its file or its model.
+    pub problems: Vec<ContentProblem>,
+}
+
+impl fmt::Display for ContentRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            formatter,
+            "the server does not start, because the imported content is not what the map places:"
+        )?;
+        for problem in &self.problems {
+            writeln!(formatter, "  {}: {}", problem.file, problem.reason)?;
+        }
+        write!(
+            formatter,
+            "A server imports nothing itself. Launch the client once, or run coriolis_import, \
+             then start the server again."
+        )
+    }
+}
+
+/// The models a map places in a scene, as a server collides against them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scenery {
+    /// What each placed model is collided against.
+    pub placed: Vec<PlacedCollision>,
+    /// The surface type of their materials.
+    pub surfaces: MaterialSurfaces,
+}
+
+/// Reads from the cache of imported content what the map of the scene
+/// named `scene` places, converting nothing, and the surface type of each
+/// material from the content. Materials left without a type are logged.
+///
+/// # Errors
+///
+/// Fails when a file of the map cannot be read, when a model the map
+/// places was never imported or changed since, or when the built-in list
+/// of surface types is unusable.
+pub fn imported_scenery(folders: &ContentFolders, scene: &str) -> Result<Scenery, StartError> {
+    let placed =
+        load_map_collisions(folders, scene).map_err(|problems| ContentRefusal { problems })?;
+    let types: SurfaceTypes = read_data_file(SURFACE_TYPES_FILE, BUILT_IN_SURFACE_TYPES)?;
+    let files = MaterialFiles::of_placed(&folders.content, &placed);
+    let surfaces = MaterialSurfaces::resolve(&files, &types);
+    for problem in &surfaces.problems {
+        tracing::warn!("{}: {}", problem.file, problem.reason);
+    }
+    if !surfaces.unset.is_empty() {
+        tracing::info!(
+            "materials without a surface type, which have the default one: {}",
+            surfaces.unset.join(", ")
+        );
+    }
+    Ok(Scenery { placed, surfaces })
 }
 
 /// A sample scene as a server simulates it, and where the targets its rules
@@ -66,22 +137,33 @@ pub fn sample_scene(scene: SampleScene) -> Result<(Scene, Vec<TargetTrack>), Sce
     }
 }
 
-/// A server that simulates the sample scene `settings` names and applies
-/// the rules of the test ground there, with the values of their data
-/// files, listening on `transport`.
+/// The sample scene `settings` names, or why it is none.
+///
+/// # Errors
+///
+/// Fails when the settings name no sample scene.
+pub fn named_scene(settings: &ServerSettings) -> Result<SampleScene, StartError> {
+    SampleScene::from_name(&settings.scene)
+        .ok_or_else(|| StartError::UnknownScene(settings.scene.clone()))
+}
+
+/// A server that simulates the sample scene `settings` names with
+/// `scenery` placed in it, and applies the rules of the test ground there,
+/// with the values of their data files, listening on `transport`.
 ///
 /// # Errors
 ///
 /// Fails when the settings name no sample scene, when built-in values are
 /// unusable, when the server cannot be built from them and from `settings`,
-/// or when the operating system gives no random number.
+/// when the placed models cannot be collided against, or when the
+/// operating system gives no random number.
 pub fn start_on_sample_scene(
     transport: Box<dyn Transport>,
     settings: ServerSettings,
+    scenery: &Scenery,
 ) -> Result<Server, StartError> {
-    let scene = SampleScene::from_name(&settings.scene)
-        .ok_or_else(|| StartError::UnknownScene(settings.scene.clone()))?;
-    let (scene, target_tracks) = sample_scene(scene)?;
+    let (mut scene, target_tracks) = sample_scene(named_scene(&settings)?)?;
+    scene.place(&scenery.placed, &scenery.surfaces)?;
     let rules = TestGroundRules::new(
         watch_data_file(TEST_GROUND_FILE, BUILT_IN_TEST_GROUND)?,
         target_tracks,

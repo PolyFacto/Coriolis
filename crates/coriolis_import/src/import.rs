@@ -6,20 +6,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use coriolis_core::content::{
-    ContentFolders, ContentPath, ContentProblem, Dependency, FileFingerprints, LocateError,
+    COLLISION_KIND, CollisionSettings, ContentFolders, ContentPath, ContentProblem, Dependency,
+    FileFingerprints, InvalidCollision, LocateError, MODELS_DIRECTORY, ModelSettings,
     cache_file_bytes, list_model_sources, read_cache_file,
 };
+use coriolis_core::data::parse_record;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_geometry::GeometryError;
 use thiserror::Error;
 
+use crate::collision::build_collision;
 use crate::model::{DRAWING_KIND, ImportedModel};
 use crate::source::{SourceProblem, read_source};
 use crate::texture::decode_png;
-
-/// The folder of the cache that mirrors the paths of the models.
-const MODELS_DIRECTORY: &str = "models";
 
 /// The folder of the cache that holds each texture once, under its
 /// fingerprint.
@@ -50,6 +50,17 @@ pub enum ImportProblem {
         /// What went wrong.
         error: GeometryError,
     },
+    /// Its settings file cannot be used.
+    #[error("its settings file {file} cannot be used: {reason}")]
+    Settings {
+        /// The settings file, as its path in the content.
+        file: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// What it is collided against could not be put together.
+    #[error("its collision cannot be prepared: {0}")]
+    Collision(#[from] InvalidCollision),
     /// The cache could not be written or read.
     #[error("the cache file {file} could not be {action}: {reason}")]
     Cache {
@@ -98,6 +109,8 @@ pub struct Imported {
 #[derive(Debug, Clone)]
 struct Known {
     identity: Fingerprint,
+    /// The fingerprint of its collision file.
+    collision: Fingerprint,
     dependencies: Vec<Dependency>,
     warnings: Vec<String>,
 }
@@ -210,8 +223,13 @@ impl Importer {
         let file = self.drawing_file(model);
         let content = self.folders.content.clone();
         let identity = self.fingerprints.of(&file).ok()?;
+        let collision = self
+            .fingerprints
+            .of(&self.folders.collision_file(model))
+            .ok()?;
         if let Some(known) = self.known.get(model)
             && known.identity == identity
+            && known.collision == collision
             && self.fingerprints.are_current(&content, &known.dependencies)
         {
             return Some(Imported {
@@ -238,11 +256,18 @@ impl Importer {
         {
             return None;
         }
+        // Both files of a model are written from the same sources: a
+        // collision file made from others is not this model's.
+        let collided = self.folders.cached_collision(model).ok()?;
+        if collided.dependencies != cached.dependencies {
+            return None;
+        }
         let identity = Fingerprint::of(&bytes);
         self.known.insert(
             model.clone(),
             Known {
                 identity,
+                collision: collided.identity,
                 dependencies: cached.dependencies,
                 warnings: drawn.warnings.clone(),
             },
@@ -260,7 +285,9 @@ impl Importer {
         source: &ContentPath,
         model: &ContentPath,
     ) -> Result<Imported, ImportProblem> {
-        let read = read_source(&self.folders.content, source)?;
+        let mut read = read_source(&self.folders.content, source)?;
+        let settings = self.read_settings(model, &mut read.dependencies)?;
+        let collision = build_collision(&read.parts, read.hulls, settings)?;
         let drawn = ImportedModel::build(read.parts, read.warnings)
             .map_err(|(material, error)| ImportProblem::Geometry { material, error })?;
         for (fingerprint, png) in &read.textures {
@@ -269,6 +296,11 @@ impl Importer {
                 write_whole(&file, png)?;
             }
         }
+        // The drawing file is written last: it is the one that says the
+        // model is in the cache.
+        let collision_bytes =
+            cache_file_bytes(COLLISION_KIND, &read.dependencies, &collision.to_bytes());
+        write_whole(&self.folders.collision_file(model), &collision_bytes)?;
         let bytes = cache_file_bytes(DRAWING_KIND, &read.dependencies, &drawn.to_bytes());
         write_whole(&self.drawing_file(model), &bytes)?;
         let identity = Fingerprint::of(&bytes);
@@ -276,6 +308,7 @@ impl Importer {
             model.clone(),
             Known {
                 identity,
+                collision: Fingerprint::of(&collision_bytes),
                 dependencies: read.dependencies,
                 warnings: drawn.warnings.clone(),
             },
@@ -285,6 +318,38 @@ impl Importer {
             identity,
             warnings: drawn.warnings,
         })
+    }
+
+    /// Reads the collision settings of a model from the optional file
+    /// beside its source, and notes that the model depends on that file
+    /// whether or not it exists.
+    fn read_settings(
+        &self,
+        model: &ContentPath,
+        dependencies: &mut Vec<Dependency>,
+    ) -> Result<CollisionSettings, ImportProblem> {
+        let file = ModelSettings::file_of(model);
+        let unusable = |reason: String| ImportProblem::Settings {
+            file: file.to_string(),
+            reason,
+        };
+        let text = match file.locate(&self.folders.content) {
+            Ok(path) => {
+                Some(fs::read_to_string(path).map_err(|error| unusable(error.to_string()))?)
+            }
+            Err(LocateError::Missing) => None,
+            Err(error) => return Err(unusable(error.to_string())),
+        };
+        dependencies.push(Dependency {
+            file: file.clone(),
+            fingerprint: text.as_deref().map(|text| Fingerprint::of(text.as_bytes())),
+        });
+        match text {
+            Some(text) => parse_record::<ModelSettings>(&text)
+                .map(|settings| settings.collision)
+                .map_err(|error| unusable(error.to_string())),
+            None => Ok(CollisionSettings::default()),
+        }
     }
 
     /// Reads a model back from the cache, as it was last imported.

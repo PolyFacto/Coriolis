@@ -228,7 +228,7 @@ impl Mover<'_> {
         let outward = horizontal(hit.point - bottom).normalize_or_zero();
         let origin = hit.point + outward * PROBE_NUDGE + WORLD_UP * PROBE_LIFT;
         self.world
-            .cast_ray(origin, -WORLD_UP, 2.0 * PROBE_LIFT)
+            .cast_movement_ray(origin, -WORLD_UP, 2.0 * PROBE_LIFT)
             .map_or(hit.normal, |surface| surface.normal)
     }
 
@@ -352,7 +352,7 @@ impl Mover<'_> {
     fn stands_on_ground(&self, position: Vec3) -> bool {
         let origin = position + WORLD_UP * PROBE_LIFT;
         self.world
-            .cast_ray(origin, -WORLD_UP, PROBE_LIFT + 2.0 * SKIN)
+            .cast_movement_ray(origin, -WORLD_UP, PROBE_LIFT + 2.0 * SKIN)
             .is_some_and(|surface| surface.normal.z >= self.tuning.ground.min_walkable_normal_z())
     }
 

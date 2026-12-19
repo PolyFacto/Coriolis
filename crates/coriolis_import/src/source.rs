@@ -18,6 +18,7 @@ use gltf::mesh::{Mode, Primitive, Semantic};
 use gltf::{Document, Gltf, Material, Node, buffer, image};
 use thiserror::Error;
 
+use crate::hull::Hull;
 use crate::texture::{TextureError, decode_png};
 
 /// Start of the name of a node that is a simple collision volume, not
@@ -127,6 +128,12 @@ pub enum SourceProblem {
     /// Two materials of the file share a name.
     #[error("two of its materials are named \"{0}\": a material is recognised by its name")]
     DuplicateMaterial(String),
+    /// A simple collision volume encloses nothing.
+    #[error(
+        "the collision volume \"{0}\" encloses nothing: it needs at least four points that are \
+         not in one plane"
+    )]
+    FlatVolume(String),
     /// The file holds nothing to draw.
     #[error("it holds no triangle to draw")]
     NothingToDraw,
@@ -160,6 +167,9 @@ pub(crate) struct SourcePart {
 pub(crate) struct SourceModel {
     /// One part per material, in the order of the materials in the file.
     pub(crate) parts: Vec<SourcePart>,
+    /// The simple collision volumes: the objects named `UCX_`, in the
+    /// order of the file.
+    pub(crate) hulls: Vec<Hull>,
     /// The PNG files the parts are textured with, each once.
     pub(crate) textures: Vec<(Fingerprint, Vec<u8>)>,
     /// Every file that was read, or looked for and not found.
@@ -190,16 +200,33 @@ pub(crate) fn read_source(
     // Parts come in the order of the materials in the file; triangles
     // without a material come last.
     let mut builders: BTreeMap<(bool, usize), PartBuilder> = BTreeMap::new();
+    let mut hulls = Vec::new();
     for (node, world_from_node) in placed_nodes(&document)? {
-        let is_collision = node
-            .name()
-            .is_some_and(|name| name.starts_with(COLLISION_PREFIX));
-        let Some(mesh) = node.mesh().filter(|_| !is_collision) else {
+        let Some(mesh) = node.mesh() else {
             continue;
         };
+        let node_name = node.name().unwrap_or_default();
         let mesh_name = mesh.name().unwrap_or_default();
         let placement = Placement::new(world_from_node)
-            .ok_or_else(|| SourceProblem::FlatNode(node.name().unwrap_or_default().to_owned()))?;
+            .ok_or_else(|| SourceProblem::FlatNode(node_name.to_owned()))?;
+        if node_name.starts_with(COLLISION_PREFIX) {
+            let mut corners = Vec::new();
+            for primitive in mesh.primitives() {
+                Triangles::read(&primitive, &buffers, mesh_name)?
+                    .placed_into(&placement, &mut corners);
+            }
+            let hull = Hull::of(&corners)
+                .ok_or_else(|| SourceProblem::FlatVolume(node_name.to_owned()))?;
+            if !hull.is_convex {
+                reading.warnings.push(format!(
+                    "the collision volume \"{node_name}\" is not convex: its convex hull is \
+                     used instead (split it into several convex {COLLISION_PREFIX} objects to \
+                     follow its shape)"
+                ));
+            }
+            hulls.push(hull);
+            continue;
+        }
         for primitive in mesh.primitives() {
             let triangles = Triangles::read(&primitive, &buffers, mesh_name)?;
             let material = primitive.material().index();
@@ -250,6 +277,7 @@ pub(crate) fn read_source(
     parts.retain(|part| !part.mesh.is_empty());
     Ok(SourceModel {
         parts,
+        hulls,
         textures: reading.textures,
         dependencies: reading.dependencies,
         warnings: reading.warnings,
@@ -432,6 +460,26 @@ impl Triangles {
             uvs,
             indices,
         })
+    }
+
+    /// Adds the corners of each triangle, placed in the engine's space.
+    fn placed_into(&self, placement: &Placement, corners: &mut Vec<[Vec3; TRIANGLE_CORNERS]>) {
+        let placed = |index: &u32| {
+            self.positions
+                .get(*index as usize)
+                .map(|position| placement.world_from_node.transform_point3(*position))
+        };
+        corners.extend(
+            self.indices
+                .chunks_exact(TRIANGLE_CORNERS)
+                .filter_map(|triangle| {
+                    Some([
+                        placed(triangle.first()?)?,
+                        placed(triangle.get(1)?)?,
+                        placed(triangle.get(2)?)?,
+                    ])
+                }),
+        );
     }
 }
 

@@ -2,9 +2,13 @@
 //! map places, with the models and the textures that draw them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coriolis_core::content::{ContentFolders, ContentPath, ContentProblem, PlacedObject, read_map};
+use coriolis_core::content::{
+    ContentFolders, ContentPath, ContentProblem, ModelCollision, PlacedCollision, PlacedObject,
+    read_map,
+};
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_core::math::Mat4;
@@ -34,6 +38,9 @@ pub struct MapUpdate {
     /// in this update or an earlier one; models that are no longer named
     /// can be let go of, and textures no model wears any more as well.
     pub placed: Vec<PlacedModel>,
+    /// What everything the map places now is collided against, in the
+    /// order of `placed`.
+    pub collisions: Vec<PlacedCollision>,
     /// What is wrong with the content, each with its file.
     pub problems: Vec<ContentProblem>,
     /// How long the reading took.
@@ -46,6 +53,9 @@ struct HandedOver {
     /// Which version of the model in the cache.
     identity: Fingerprint,
     textures: Vec<Fingerprint>,
+    collision: Arc<ModelCollision>,
+    /// Which version of its collision in the cache.
+    collision_identity: Fingerprint,
 }
 
 /// Reads a map again and again, importing what changed and keeping what
@@ -129,10 +139,17 @@ impl MapReader {
                 )),
             }
             // A model that broke or went away stays as it last worked.
-            if self.models.contains_key(&model) {
+            if let Some(known) = self.models.get(&model) {
+                let world_from_local = object.world_from_local();
                 update.placed.push(PlacedModel {
                     model: model.clone(),
-                    world_from_local: object.world_from_local(),
+                    world_from_local,
+                });
+                update.collisions.push(PlacedCollision {
+                    model: model.clone(),
+                    world_from_local,
+                    collision: Arc::clone(&known.collision),
+                    identity: known.collision_identity,
                 });
                 placed_models.insert(model);
             }
@@ -202,6 +219,15 @@ impl MapReader {
                 return;
             }
         };
+        let collided = match self.importer.folders().cached_collision(model) {
+            Ok(collided) => collided,
+            Err(error) => {
+                update
+                    .problems
+                    .push(ContentProblem::new(model.as_str(), &error));
+                return;
+            }
+        };
         let textures = drawn.textures();
         for texture in &textures {
             if self.textures.contains(texture) {
@@ -222,6 +248,8 @@ impl MapReader {
             HandedOver {
                 identity: version,
                 textures,
+                collision: Arc::new(collided.collision),
+                collision_identity: collided.identity,
             },
         );
         update.models.push((model.clone(), drawn));

@@ -917,7 +917,18 @@ mod others {
 }
 
 mod connecting {
+    use std::sync::Arc;
+
+    use coriolis_core::content::{
+        CollisionMesh, CollisionSettings, ContentPath, MaterialRun, ModelCollision,
+        PlacedCollision, scenery_fingerprint,
+    };
+    use coriolis_core::fingerprint::Fingerprint;
+    use coriolis_core::math::Mat4;
     use coriolis_net::{ConnectionFailure, ConnectionState, RefusalReason};
+    use coriolis_sim::surface::MaterialSurfaces;
+
+    use crate::content::SceneryComparison;
 
     use super::*;
 
@@ -965,6 +976,56 @@ mod connecting {
         // The character then walks as if the scene had always been there.
         assert!(client.state().position.y > 5.0);
         assert!(client.corrections(world.now) <= 1);
+    }
+
+    #[test]
+    fn a_game_is_told_what_the_server_collides_against_and_when_it_changes() {
+        let mut world = World::new("scenery", vec![start_at(OPEN_GROUND_X, 0.0, NORTH)]);
+        let mut client = world.client(None);
+        assert_eq!(client.game.server_scenery(), None);
+        world.run(&mut [&mut client], 1.0);
+        // A server that places nothing says so, and a client that places
+        // nothing either has nothing to mention.
+        let nothing = scenery_fingerprint(&[]);
+        assert_eq!(client.game.server_scenery(), Some(nothing));
+        let mut comparison = SceneryComparison::default();
+        comparison.set_local(nothing);
+        assert_eq!(comparison.matches(client.game.server_scenery()), Some(true));
+
+        // The server is handed a model this client does not have.
+        let corners = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let run = MaterialRun {
+            material: "M_Pyramid".to_owned(),
+            triangle_count: 4,
+        };
+        let faces = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let mesh = CollisionMesh::new(corners.clone(), faces, vec![run]).unwrap();
+        let pyramid =
+            ModelCollision::new(vec![corners], mesh, CollisionSettings::default()).unwrap();
+        let placed = [PlacedCollision {
+            model: ContentPath::new("props/pyramid").unwrap(),
+            world_from_local: Mat4::from_translation(Vec3::new(OPEN_GROUND_X, 30.0, 0.0)),
+            collision: Arc::new(pyramid),
+            identity: Fingerprint::of(b"pyramid"),
+        }];
+        world
+            .server
+            .place_models(&placed, &MaterialSurfaces::default())
+            .unwrap();
+        world.run(&mut [&mut client], 1.0);
+        assert_eq!(
+            client.game.server_scenery(),
+            Some(scenery_fingerprint(&placed))
+        );
+        assert_ne!(client.game.server_scenery(), Some(nothing));
+        // Its screen says so once the difference has lasted.
+        assert_eq!(
+            comparison.matches(client.game.server_scenery()),
+            Some(false)
+        );
+        assert!(!comparison.shows_mention(client.game.server_scenery(), world.now));
+        world.run(&mut [&mut client], 1.5);
+        assert!(comparison.shows_mention(client.game.server_scenery(), world.now));
     }
 
     #[test]

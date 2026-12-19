@@ -12,12 +12,17 @@ use crate::server::Server;
 const MAX_BACKLOG_STEPS: u32 = 8;
 
 /// Steps `server` at its fixed rate until `is_stopped` is set, calling
-/// `after_step` once each step has run.
+/// `between_steps` once each step has run: what it does to the server
+/// falls between two steps.
 ///
 /// Between two steps the thread sleeps until the next one is due. How late
 /// the operating system wakes it up is measured and ends up in the server's
 /// summary line.
-pub fn run(server: &mut Server, is_stopped: &AtomicBool, mut after_step: impl FnMut(&Server)) {
+pub fn run(
+    server: &mut Server,
+    is_stopped: &AtomicBool,
+    mut between_steps: impl FnMut(&mut Server),
+) {
     let step = server.step_duration();
     let mut due = Instant::now();
     while !is_stopped.load(Ordering::Relaxed) {
@@ -29,7 +34,7 @@ pub fn run(server: &mut Server, is_stopped: &AtomicBool, mut after_step: impl Fn
         let lateness = now.saturating_duration_since(due);
         server.note_lateness(lateness);
         server.step(now);
-        after_step(server);
+        between_steps(server);
         due += step;
         if lateness > step * MAX_BACKLOG_STEPS {
             due = Instant::now();

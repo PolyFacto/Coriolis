@@ -3,6 +3,7 @@
 use coriolis_core::math::Vec3;
 use coriolis_sim::hit_zones::HitZone;
 use coriolis_sim::projectile::{Projectile, Struck, Surroundings};
+use coriolis_sim::surface::SurfaceId;
 
 use crate::common::{End, WALL_Y, assert_near, body_at, fly, open_ground, range, shipped_shooting};
 
@@ -30,7 +31,7 @@ fn a_bullet_never_passes_through_a_thin_wall_whatever_its_speed() {
             let velocity = Vec3::new(0.0, 1.0, 0.08).normalize() * speed;
             let bullet = Projectile::fired(Vec3::new(0.0, start_y, CHEST), velocity);
             let impact = fly(bullet, &tuning, &surroundings).impact();
-            assert_eq!(impact.struck, Struck::Scenery);
+            assert_eq!(impact.struck, Struck::Scenery(SurfaceId::DEFAULT));
             assert_near(impact.point.y, WALL_Y, 1e-3);
             assert!(impact.point.z > 0.5, "{speed} m/s fell short");
         }
@@ -52,7 +53,7 @@ fn a_bullet_that_grazes_a_wall_still_stops_on_it() {
         let velocity = Vec3::new(1.0, 0.009, 0.0).normalize() * speed;
         let end = fly(Projectile::fired(start, velocity), &tuning, &surroundings);
         let impact = end.impact();
-        assert_eq!(impact.struck, Struck::Scenery);
+        assert_eq!(impact.struck, Struck::Scenery(SurfaceId::DEFAULT));
         assert!(impact.point.y <= WALL_Y + 1e-3, "{}", impact.point);
     }
 }

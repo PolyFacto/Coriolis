@@ -148,11 +148,16 @@ pub enum DebugView {
     Clusters,
     /// Each instance in a colour of its own.
     Objects,
+    /// Each surface in the colour of what it is made of. The renderer
+    /// knows no surface type: the program gives it the scene tinted that
+    /// way while this view is chosen, and it is drawn as the normal view
+    /// is.
+    Surfaces,
 }
 
 impl DebugView {
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 3] = [Self::Normal, Self::Clusters, Self::Objects];
+    pub const ALL: [Self; 4] = [Self::Normal, Self::Clusters, Self::Objects, Self::Surfaces];
 
     /// The name of the view in the debug panel and in data files.
     #[must_use]
@@ -161,6 +166,7 @@ impl DebugView {
             Self::Normal => "normal",
             Self::Clusters => "clusters",
             Self::Objects => "objects",
+            Self::Surfaces => "surfaces",
         }
     }
 
@@ -173,7 +179,7 @@ impl DebugView {
     /// The view as the shaders name it.
     fn mode(self) -> u32 {
         match self {
-            Self::Normal => VIEW_NORMAL,
+            Self::Normal | Self::Surfaces => VIEW_NORMAL,
             Self::Clusters => VIEW_CLUSTERS,
             Self::Objects => VIEW_OBJECTS,
         }
@@ -1867,7 +1873,10 @@ mod tests {
         // The sun direction reaches the shader normalised.
         assert!((uniforms.direction_to_sun[2] - 1.0).abs() < TOLERANCE);
         let modes = DebugView::ALL.map(DebugView::mode);
-        assert_eq!(modes, [VIEW_NORMAL, VIEW_CLUSTERS, VIEW_OBJECTS]);
+        assert_eq!(
+            modes,
+            [VIEW_NORMAL, VIEW_CLUSTERS, VIEW_OBJECTS, VIEW_NORMAL]
+        );
     }
 
     #[test]

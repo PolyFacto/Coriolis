@@ -1,12 +1,14 @@
 //! Asset import of the Coriolis engine.
 //!
-//! Turns the glTF files of a content folder into what the engine draws,
-//! once, and keeps the result in a cache that later launches reuse. The
+//! Turns the glTF files of a content folder into what the engine draws and
+//! collides against, once, and keeps the result in a cache that later launches reuse. The
 //! client uses this library to import by itself, at launch and while it
 //! runs; the program of the same name imports a whole content folder from
 //! the command line. The dedicated server never compiles any of it: it
 //! only reads the cache, through `coriolis_core::content`.
 
+mod collision;
+mod hull;
 mod import;
 mod map;
 mod model;

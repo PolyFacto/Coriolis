@@ -18,6 +18,7 @@ pub mod prediction;
 pub mod projectile;
 pub mod rewind;
 mod shooting_tuning;
+pub mod surface;
 pub mod weapon;
 mod zeroing;
 

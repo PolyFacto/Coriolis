@@ -1,0 +1,14 @@
+// The settings of the model SM_Cube: this file has the name of the model and
+// sits beside it. It is optional; these are the values a model without one
+// has. The client reads it again when it is saved.
+(
+    // What the model does on each collision channel: Block or Ignore.
+    collision: (
+        // Characters. A model that blocks them does so with its UCX_
+        // volumes when it has some, else with the triangles that are drawn.
+        movement: Block,
+        // Projectiles. A model that blocks them does so with the triangles
+        // that are drawn.
+        shots: Block,
+    ),
+)

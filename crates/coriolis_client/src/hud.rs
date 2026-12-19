@@ -38,6 +38,19 @@ const FROZEN_MENTION_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 140, 30
 pub(crate) const FROZEN_MENTION: &str = "Culling frozen: what is drawn is what was seen from the \
                                          orange pyramid. F6 brings everything back";
 
+/// Distance from the top of the screen of the mention that the content
+/// differs from the server's, in points: under the one of the culling.
+const CONTENT_MENTION_MARGIN: f32 = 3.0 * EDGE_MARGIN;
+
+/// Colour of the frame around the mention that the content differs from
+/// the server's: a red, since what is seen is not what is collided
+/// against.
+const CONTENT_MENTION_COLOR: egui::Color32 = egui::Color32::from_rgb(235, 70, 60);
+
+/// What the screen says while the content differs from the server's.
+pub(crate) const CONTENT_MENTION: &str = "Content differs from the server's: it collides against \
+                                          what it read when it started. Restart the server";
+
 /// What separates the parts of the weapon line.
 const PART_SEPARATOR: &str = "    ";
 
@@ -98,19 +111,38 @@ pub(crate) fn announcement_text(notice: TestGroundNotice, own: Option<CharacterI
     )
 }
 
-/// Says on screen that the culling is frozen, for as long as it lasts.
-pub(crate) fn show_frozen_culling(ui: &egui::Ui) {
-    egui::Area::new(egui::Id::new("culling frozen"))
-        .anchor(
-            egui::Align2::CENTER_TOP,
-            egui::Vec2::new(0.0, FROZEN_MENTION_MARGIN),
-        )
+/// Says something on screen in a frame of its own colour, under the top
+/// of the screen, for as long as it is called.
+fn show_mention(ui: &egui::Ui, text: &str, margin: f32, color: egui::Color32) {
+    egui::Area::new(egui::Id::new(text))
+        .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, margin))
         .interactable(false)
         .show(ui.ctx(), |ui| {
             let mut frame = egui::Frame::popup(ui.style());
-            frame.stroke.color = FROZEN_MENTION_COLOR;
-            frame.show(ui, |ui| ui.heading(FROZEN_MENTION));
+            frame.stroke.color = color;
+            frame.show(ui, |ui| ui.heading(text));
         });
+}
+
+/// Says on screen that the culling is frozen and that the content differs
+/// from the server's, each for as long as it lasts.
+pub(crate) fn show_mentions(ui: &egui::Ui, culling_is_frozen: bool, content_differs: bool) {
+    if culling_is_frozen {
+        show_mention(
+            ui,
+            FROZEN_MENTION,
+            FROZEN_MENTION_MARGIN,
+            FROZEN_MENTION_COLOR,
+        );
+    }
+    if content_differs {
+        show_mention(
+            ui,
+            CONTENT_MENTION,
+            CONTENT_MENTION_MARGIN,
+            CONTENT_MENTION_COLOR,
+        );
+    }
 }
 
 /// Draws what is shown over the scene.

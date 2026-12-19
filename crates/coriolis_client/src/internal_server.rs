@@ -11,14 +11,14 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use coriolis_core::data::ReloadStatus;
 use coriolis_net::{MemoryNetwork, MemoryTransport, PeerAddress};
 use coriolis_samples::SampleScene;
-use coriolis_server::{BuiltInDataError, ServerSettings, StartError};
+use coriolis_server::{BuiltInDataError, Scenery, ServerSettings, StartError};
 use thiserror::Error;
 
 /// Name of the thread the internal server runs on.
@@ -55,6 +55,8 @@ pub(crate) struct InternalServer {
     is_stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     data_status: Arc<Mutex<DataStatus>>,
+    /// Gives the server the models its scene has from now on.
+    sceneries: Sender<Scenery>,
 }
 
 /// An internal server and what its client needs to talk to it.
@@ -81,6 +83,7 @@ impl InternalServer {
         let is_stopped = Arc::new(AtomicBool::new(false));
         let data_status = Arc::new(Mutex::new(DataStatus::default()));
         let (started, has_started) = mpsc::channel();
+        let (sceneries, new_sceneries) = mpsc::channel::<Scenery>();
 
         let thread = {
             let is_stopped = Arc::clone(&is_stopped);
@@ -91,6 +94,7 @@ impl InternalServer {
                     let mut server = match coriolis_server::start_on_sample_scene(
                         Box::new(server_transport),
                         settings,
+                        &Scenery::default(),
                     ) {
                         Ok(server) => server,
                         Err(error) => {
@@ -104,6 +108,16 @@ impl InternalServer {
                         return;
                     }
                     coriolis_server::run(&mut server, &is_stopped, |server| {
+                        // Between two steps: no step sees half a scene.
+                        for scenery in new_sceneries.try_iter() {
+                            if let Err(error) =
+                                server.place_models(&scenery.placed, &scenery.surfaces)
+                            {
+                                tracing::error!(
+                                    "the internal server keeps the models it had: {error}"
+                                );
+                            }
+                        }
                         let mut status = data_status.lock().unwrap_or_else(PoisonError::into_inner);
                         status.movement.clone_from(server.movement_status());
                         status.shooting.clone_from(server.shooting_status());
@@ -114,6 +128,7 @@ impl InternalServer {
             is_stopped,
             thread: Some(thread),
             data_status,
+            sceneries,
         };
         has_started
             .recv()
@@ -123,6 +138,14 @@ impl InternalServer {
             transport: network.endpoint(),
             address,
         })
+    }
+
+    /// Gives the server the models its scene has from now on, which it
+    /// takes between two steps. The server starts with none: the client
+    /// imports and reads the content, then says what it found.
+    pub(crate) fn place_models(&self, scenery: Scenery) {
+        // The server only stops listening when it stops altogether.
+        let _ = self.sceneries.send(scenery);
     }
 
     /// Outcome of the server's latest attempts to read its data files.

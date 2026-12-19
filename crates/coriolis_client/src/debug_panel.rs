@@ -196,8 +196,46 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) shooting_values: Option<ServerValues<'a>>,
     /// Where the imported content of the scene stands, once it is read.
     pub(crate) content: Option<&'a ContentStatus>,
+    /// What the scene is made of where the centre of the screen aims.
+    pub(crate) surface: SurfaceInfo<'a>,
     /// The file the client settings come from.
     pub(crate) settings_file: DataFile<'a>,
+}
+
+/// What the panel says of surfaces and of the content the server has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SurfaceInfo<'a> {
+    /// The name of the surface type at the centre of the screen, when a
+    /// shot from there would meet something.
+    pub(crate) aimed: Option<&'a str>,
+    /// How far a surface is looked for, in metres.
+    pub(crate) reach: f32,
+    /// Whether the server collides against the same placed models as this
+    /// client, once both are known.
+    pub(crate) matches_server: Option<bool>,
+}
+
+/// What the panel says of the surface aimed at.
+fn surface_text(surface: &SurfaceInfo<'_>) -> String {
+    match surface.aimed {
+        Some(name) => format!("Surface aimed at: {name}"),
+        None => format!("Surface aimed at: nothing within {:.0} m", surface.reach),
+    }
+}
+
+/// Shows the surface type aimed at, and whether the server collides
+/// against the same content.
+fn show_surface(ui: &mut egui::Ui, surface: &SurfaceInfo<'_>) {
+    ui.label(surface_text(surface));
+    match surface.matches_server {
+        Some(true) => {
+            ui.label("Placed models: the same as the server's");
+        }
+        Some(false) => {
+            ui.colored_label(ERROR_COLOR, crate::hud::CONTENT_MENTION);
+        }
+        None => {}
+    }
 }
 
 /// How the panel names a stance.
@@ -287,6 +325,24 @@ fn show_content(ui: &mut egui::Ui, status: Option<&ContentStatus>) {
             ERROR_COLOR,
             format!("Changes of the content will not be noticed: {error}"),
         );
+    }
+    if !status.unset_materials.is_empty() {
+        let shown: Vec<&str> = status
+            .unset_materials
+            .iter()
+            .take(MAX_SHOWN_PROBLEMS)
+            .map(String::as_str)
+            .collect();
+        let hidden = status.unset_materials.len() - shown.len();
+        let more = if hidden > 0 {
+            format!(" and {hidden} more")
+        } else {
+            String::new()
+        };
+        ui.label(format!(
+            "Materials without a surface type, the default one in use: {}{more}",
+            shown.join(", ")
+        ));
     }
     for problem in status.problems.iter().take(MAX_SHOWN_PROBLEMS) {
         ui.colored_label(ERROR_COLOR, format!("{}: {}", problem.file, problem.reason));
@@ -624,6 +680,7 @@ pub(crate) fn show(
             show_values(ui, "Shooting", info.shooting_values.as_ref());
             show_data_file(ui, &info.settings_file);
             show_content(ui, info.content);
+            show_surface(ui, &info.surface);
             ui.separator();
             ui.label(
                 "Character: the mouse looks around; Escape frees the cursor, a click takes it back",

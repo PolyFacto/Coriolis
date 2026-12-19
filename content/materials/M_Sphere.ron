@@ -1,0 +1,7 @@
+// The material M_Sphere of the sample models: what is set once on a material
+// and shared by every model that wears it. A material is recognised by its
+// name in Blender, which is the name of this file.
+(
+    // Its surface type, one of data/surface_types.ron. A ball of steel.
+    surface: "metal",
+)

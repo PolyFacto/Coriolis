@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coriolis_core::content::ContentFolders;
+use coriolis_core::content::{ContentFolders, scenery_fingerprint};
 use coriolis_core::data::{DataError, WatchedRecord, watch_with_built_in};
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
@@ -18,9 +18,13 @@ use coriolis_render::{
     SurfaceSize, TextureHandle,
 };
 use coriolis_samples::SampleScene;
-use coriolis_server::{MOVEMENT_FILE, SHOOTING_FILE, TestGroundNotice, TestGroundStatus};
+use coriolis_server::{
+    BUILT_IN_SURFACE_TYPES, BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE,
+    Scenery, TestGroundNotice, TestGroundStatus,
+};
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::collision::Capsule;
+use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::{FrameAdvance, MovementTuning};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
@@ -31,11 +35,11 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::arguments::ServerChoice;
-use crate::content::SceneContent;
+use crate::content::{SceneContent, SceneryComparison, surface_instances};
 use crate::debug_draw::{ViewPyramid, capsule_lines, view_pyramid_lines};
 use crate::debug_panel::{
     self, ConnectionInfo, DataFile, DrawnFigures, FrameStats, NetcodeInfo, PanelInfo, ServerValues,
-    ShootingInfo,
+    ShootingInfo, SurfaceInfo,
 };
 use crate::flight::{Flight, FlightRecorder, FlightSample, Replay, ReplayStep};
 use crate::free_camera::FreeCamera;
@@ -106,6 +110,10 @@ const HIT_MARK_COLOR: Vec3 = Vec3::new(1.0, 0.1, 0.1);
 /// and the characters they hit where it judged them.
 const SERVER_VIEW_COLOR: Vec3 = Vec3::new(0.2, 0.8, 1.0);
 
+/// How far from the eye the surface aimed at is looked for, in metres:
+/// beyond the far end of the firing lane.
+const SURFACE_PROBE_REACH: f32 = 1000.0;
+
 /// Seed of the randomness of the bad-connection simulator. It is fixed:
 /// the simulator is a development tool and need not surprise anyone.
 const SIMULATOR_SEED: u64 = 0x00C0_210F_15ED;
@@ -168,6 +176,10 @@ pub(crate) enum ClientError {
     /// The connection could not be started.
     #[error(transparent)]
     Connection(#[from] RandomnessError),
+    /// The copy of a data file the server shares, built into the client,
+    /// is unusable.
+    #[error(transparent)]
+    SharedData(#[from] BuiltInDataError),
     /// The thread that reads the content folder could not be started.
     #[error("the thread that reads the content could not be started: {0}")]
     ContentThread(#[source] io::Error),
@@ -339,6 +351,14 @@ struct Session {
     /// What the map of the scene places, once the scene is loaded. A
     /// replayed flight has none: it measures the generated scene alone.
     content: Option<SceneContent>,
+    /// The list of surface types, as last read with the content.
+    surface_types: SurfaceTypes,
+    /// The view the scene the renderer holds is tinted for: only the
+    /// view of surface types changes what the scene is given as.
+    scene_tinted_for: DebugView,
+    /// Whether the server collides against what this client collides
+    /// against.
+    scenery_comparison: SceneryComparison,
     /// The prototype grid, which the scene wears.
     grid: TextureHandle,
     /// A plain white texture, for imported models that have none.
@@ -458,6 +478,12 @@ impl Session {
             scene: None,
             scene_instances: Vec::new(),
             content: None,
+            surface_types: coriolis_server::read_data_file(
+                SURFACE_TYPES_FILE,
+                BUILT_IN_SURFACE_TYPES,
+            )?,
+            scene_tinted_for: DebugView::Normal,
+            scenery_comparison: SceneryComparison::default(),
             grid,
             white,
             player_meshes,
@@ -668,11 +694,45 @@ impl Session {
     /// whatever was read of its content since the last frame.
     fn follow_scene(&mut self) -> Result<(), ClientError> {
         self.load_scene_once_named()?;
+        let shows_surfaces = self.drawn_view() == DebugView::Surfaces;
+        let showed_surfaces = self.scene_tinted_for == DebugView::Surfaces;
         if let Some(content) = &mut self.content {
             content.set_reimports(self.settings.value().content.auto_reimport);
-            content.apply_updates(&mut self.renderer, &self.scene_instances)?;
+            let scenery = content.apply_updates(
+                &mut self.renderer,
+                &self.scene_instances,
+                &mut self.surface_types,
+                showed_surfaces,
+            )?;
+            if let Some(scenery) = scenery {
+                self.scenery_comparison.set_local(scenery.fingerprint);
+                if let Some(server) = &self.internal_server {
+                    server.place_models(Scenery {
+                        placed: scenery.placed,
+                        surfaces: scenery.surfaces,
+                    });
+                }
+                self.game.set_scenery(Box::new(scenery.world));
+            }
+        }
+        if self.scene.is_some() && shows_surfaces != showed_surfaces {
+            let surface_view = shows_surfaces.then_some(&self.surface_types);
+            let instances = match &self.content {
+                Some(content) => content.instances(&self.scene_instances, surface_view),
+                None => surface_instances(&self.scene_instances, self.white, surface_view),
+            };
+            self.renderer.set_scene(&instances)?;
+            self.scene_tinted_for = self.drawn_view();
         }
         Ok(())
+    }
+
+    /// What the scene is drawn as: the view of the flight being replayed,
+    /// or the one chosen in the panel.
+    fn drawn_view(&self) -> DebugView {
+        self.replay
+            .as_ref()
+            .map_or(self.debug_view, |run| run.replay.flight().view())
     }
 
     /// Loads the scene the server simulates, once the server named it:
@@ -697,9 +757,15 @@ impl Session {
                 &map,
                 self.white,
                 self.settings.value().content.auto_reimport,
+                loaded.scenery.clone(),
+                coriolis_server::watch_data_file(SURFACE_TYPES_FILE, BUILT_IN_SURFACE_TYPES)?,
             )
             .map_err(ClientError::ContentThread)?;
             self.content = Some(content);
+        } else {
+            // A replayed flight places nothing, and neither does the
+            // server it runs on.
+            self.scenery_comparison.set_local(scenery_fingerprint(&[]));
         }
         self.game.set_scenery(Box::new(loaded.scenery));
         self.waiting_eye = loaded.first_start + WORLD_UP * WAITING_EYE_HEIGHT;
@@ -979,6 +1045,18 @@ impl Session {
                 }),
             }),
             content: self.content.as_ref().map(SceneContent::status),
+            surface: SurfaceInfo {
+                aimed: self
+                    .game
+                    .aimed_surface(
+                        camera_position,
+                        self.camera_view.forward(),
+                        SURFACE_PROBE_REACH,
+                    )
+                    .map(|surface| self.surface_types.get(surface).name.as_str()),
+                reach: SURFACE_PROBE_REACH,
+                matches_server: self.scenery_comparison.matches(self.game.server_scenery()),
+            },
             settings_file: DataFile {
                 title: "Client settings",
                 path: SETTINGS_FILE,
@@ -992,10 +1070,7 @@ impl Session {
     /// graphics card, so that the report says what was culled.
     fn draw_replayed(&mut self, view: FlightSample) -> Result<(), ClientError> {
         self.camera_position = view.position;
-        let drawn_as = self
-            .replay
-            .as_ref()
-            .map_or(DebugView::Normal, |run| run.replay.flight().view());
+        let drawn_as = self.drawn_view();
         let figures = self.renderer.draw(Frame {
             view: drawn_as,
             counts_culling: true,
@@ -1091,6 +1166,9 @@ impl Session {
         self.camera_view = view;
         let hud = (self.view_mode == ViewMode::Character && drawn.is_some()).then(|| self.hud(now));
 
+        let content_differs = self
+            .scenery_comparison
+            .shows_mention(self.game.server_scenery(), now);
         let data_status = self
             .internal_server
             .as_ref()
@@ -1109,9 +1187,7 @@ impl Session {
             if let Some(connection_notice) = &connection_notice {
                 notice::show(ui, connection_notice);
             }
-            if self.frozen_view.is_some() {
-                hud::show_frozen_culling(ui);
-            }
+            hud::show_mentions(ui, self.frozen_view.is_some(), content_differs);
         });
         self.overlay_input
             .handle_platform_output(&self.window, overlay_output.platform_output);

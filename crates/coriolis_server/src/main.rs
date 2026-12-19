@@ -1,12 +1,15 @@
 //! The Coriolis authoritative dedicated server.
 //!
 //! It listens on the UDP port of `data/server.ron` and simulates the sample
-//! scene that file names until its terminal is closed.
+//! scene that file names until its terminal is closed. The models the map
+//! of that scene places are read from the `imported/` cache when it starts:
+//! it refuses to start when one is missing there or changed since.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
+use coriolis_core::content::ContentFolders;
 use coriolis_core::{ENGINE_BUILD, ProgramRole, logging};
 use coriolis_net::UdpTransport;
 use coriolis_server::{BuiltInDataError, Server, ServerSettings, StartError};
@@ -31,9 +34,16 @@ fn start() -> Result<Server, DedicatedError> {
     let settings = ServerSettings::read()?;
     let (port, max_players) = (settings.port, settings.max_players);
     let scene = settings.scene.clone();
+    // Checked before the port is opened: a refusal leaves nothing behind.
+    coriolis_server::named_scene(&settings)?;
+    let scenery = coriolis_server::imported_scenery(&ContentFolders::beside_program(), &scene)?;
     let transport = UdpTransport::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
         .map_err(|error| DedicatedError::Port { port, error })?;
-    let server = coriolis_server::start_on_sample_scene(Box::new(transport), settings)?;
+    let server = coriolis_server::start_on_sample_scene(Box::new(transport), settings, &scenery)?;
+    tracing::info!(
+        "{} imported models placed by the map of {scene}",
+        scenery.placed.len()
+    );
     tracing::info!(
         "simulating {scene}, listening on UDP port {port} for up to {max_players} players, at {DEFAULT_STEPS_PER_SECOND} steps per second"
     );

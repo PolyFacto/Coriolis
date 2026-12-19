@@ -507,7 +507,7 @@ impl Simulation {
     /// and the rules too when it is a character.
     fn end_flight(&mut self, shooter: CharacterId, shot: u32, impact: &Impact) {
         let hit = match impact.struck {
-            Struck::Scenery => None,
+            Struck::Scenery(_) => None,
             Struck::Body { index, zone } => self.body_owners.get(index).map(|target| Hit {
                 target: *target,
                 zone,
