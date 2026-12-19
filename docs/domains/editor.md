@@ -61,6 +61,11 @@ Built by the first branch of step 6a (2026-12-19), where the plan left the detai
 - Only the models the map places are loaded in the client, though the whole content is kept imported.
 - The debug panel shows the number of placed objects, of imported models, of their parts and of their textures, when the content was last read and how long it took, and every problem with its file and its reason.
 
+Decided by the owner on 2026-12-19 while planning step 6b (`docs/plans/step-6b-penetration-and-ricochets.md`). Not built yet.
+
+- A material file gains an optional line that declares the material a sheet of a given thickness. Without it the material is solid and its thickness is measured on the mesh (see `world.md`). `M_Cube` becomes a sheet of wood.
+- The debug panel lists the solid materials worn by an open mesh. A closed hollow shell is not caught: giving it a sheet material is the artist's rule.
+
 ## Open questions
 
 - Removing from `imported/` the cache files of assets that no longer exist.
@@ -72,7 +77,7 @@ Built by the first branch of step 6a (2026-12-19), where the plan left the detai
 
 ## Status
 
-Not started. Requirements and decisions above were gathered on 2026-12-17 and completed on 2026-12-18; a detailed plan is validated with the owner before any code. Import, step 6a, was planned with the owner on 2026-12-18.
+Not started. Requirements and decisions above were gathered on 2026-12-17 and completed on 2026-12-18; a detailed plan is validated with the owner before any code. Import, step 6a, was planned with the owner on 2026-12-18. The sheet line of a material file was planned with step 6b on 2026-12-19; not built.
 
 First branch of step 6a built on 2026-12-19: the content folder and its cache, glTF import with several materials and their base texture, `coriolis_import`, maps of placed objects drawn on top of the generated scene, automatic reimport and its switch, the panel lines. Three sample models exported by the owner (`content/samples/`) are placed on the test ground (`content/maps/test_ground/`); none of them has a texture, so textures were only exercised with generated files. Tests without a window: paths and exact case; fingerprints; the cache envelope; reading `.glb` and `.gltf`, axes, transforms, mirrored objects, materials, missing normals; files cut at every length and with flipped bits; the cache reused, invalidated by each kind of change and kept on failure; textures shared, missing, damaged, too large; the three sample models; the command-line program run twice; a map read again and again (a bad file keeps the placement, an unknown model, a model exported again, half an export, a retouched texture, an object removed). Checked on the owner's PC by the assistant, on a GeForce RTX 4070 Ti: the three models read in 3 ms at launch; forty simulated exports in a row of a model, a 1024 texture and a placed object, with graphics memory flat (14.72 to 14.79 MB throughout, back to 9.13 MB once the textured model is removed); a broken model and a broken placed object keeping what was shown; validation layers on and silent in a debug build; both flights of the district identical to step 5b apart from timing noise. Benchmark: a model of a hundred thousand triangles imports in 0.12 s, a 4096 texture decodes in 0.05 s. Not checked: the look of the models on screen (the owner's check), real textured exports from Blender, Linux outside CI. Models were drawn but nothing collided with them until the second branch.
 

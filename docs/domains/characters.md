@@ -49,6 +49,7 @@ Player and NPC bodies, animation, hit detection and NPC behaviour.
 - Where a character is between two simulation steps (position, body height, eye height) is computed by one function, `coriolis_sim::rewind::BlendedBody::between`. The client draws the other characters with it and the server finds a character in the past with it, so what a shooter aims at and what the server judges are the same shape at the same place.
 - The server remembers the state of every character after each of its last steps (`StateHistory`, enough for `max_rewind` plus two steps). A character the server placed somewhere (start point, return of a target) cannot be found where it was before: its two places are never blended, and a round already in flight does not hit it through its past.
 - A round is judged against each character where that character was at the moment the round went by, not where it stood at the end of the simulation step: at a sprint a character covers 11 cm in a step, as much as the radius of a head. The moment is counted as if the round had left when its shooter's view was taken, at the end of the step it was fired in, so a shot led for the time of flight alone hits.
+- **Provisional**, decided by the owner on 2026-12-19 while planning step 6b: a round still stops in the first character it meets, while it now crosses scenery. Going through a body comes with the real body, its hitboxes and its armour plates. Damage after a crossing is the game's: the hit event reports what the round went through.
 
 ## Open questions
 
