@@ -20,7 +20,6 @@ use crate::content::{
     CacheKind, ContentFolders, ContentPath, ContentProblem, Dependency, FileFingerprints,
     LocateError, MaterialFiles, find_model_source, read_cache_file, read_map,
 };
-use crate::data::{InvalidValue, Record};
 use crate::fingerprint::Fingerprint;
 use crate::math::{Mat4, Vec3};
 
@@ -30,15 +29,12 @@ pub const MODELS_DIRECTORY: &str = "models";
 /// The extension of the collision file of a model in the cache.
 pub const COLLISION_EXTENSION: &str = "collision";
 
-/// The extension of the settings file of a model, beside its source.
-pub const MODEL_SETTINGS_EXTENSION: &str = "ron";
-
 /// The collision file of a model in the cache. The version changes
 /// whenever what import produces does, which makes every model import
 /// again.
 pub const COLLISION_KIND: CacheKind = CacheKind {
     magic: *b"CORICOLL",
-    version: 1,
+    version: 2,
 };
 
 /// Fewest points that enclose a volume.
@@ -88,30 +84,6 @@ pub struct CollisionSettings {
     /// that are drawn.
     #[serde(default)]
     pub shots: ChannelResponse,
-}
-
-/// The settings of a model: the content of the optional file beside its
-/// source, of the same name. A model without that file has the defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelSettings {
-    /// What the model does on each collision channel.
-    #[serde(default)]
-    pub collision: CollisionSettings,
-}
-
-impl ModelSettings {
-    /// The settings file of a model named without extension.
-    #[must_use]
-    pub fn file_of(model: &ContentPath) -> ContentPath {
-        model.with_extension(MODEL_SETTINGS_EXTENSION)
-    }
-}
-
-impl Record for ModelSettings {
-    fn validate(&self) -> Result<(), InvalidValue> {
-        Ok(())
-    }
 }
 
 /// Reason the collision of a model does not fit together.
@@ -630,8 +602,6 @@ pub fn load_map_collisions(
 
 #[cfg(test)]
 mod tests {
-    use crate::data::parse_record;
-
     use super::*;
     use crate::content::MaterialSettings;
 
@@ -654,22 +624,6 @@ mod tests {
 
     fn collision(settings: CollisionSettings) -> ModelCollision {
         ModelCollision::new(vec![tetrahedron()], mesh(), settings).unwrap()
-    }
-
-    #[test]
-    fn settings_default_to_blocking_everything() {
-        let empty: ModelSettings = parse_record("()").unwrap();
-        assert_eq!(empty, ModelSettings::default());
-        assert_eq!(empty.collision.movement, ChannelResponse::Block);
-        assert_eq!(empty.collision.shots, ChannelResponse::Block);
-        let grass: ModelSettings =
-            parse_record("(collision: (movement: Ignore, shots: Ignore))").unwrap();
-        assert_eq!(grass.collision.movement, ChannelResponse::Ignore);
-        assert_eq!(grass.collision.shots, ChannelResponse::Ignore);
-        let half: ModelSettings = parse_record("(collision: (shots: Ignore))").unwrap();
-        assert_eq!(half.collision.movement, ChannelResponse::Block);
-        assert!(parse_record::<ModelSettings>("(collision: (movement: Maybe))").is_err());
-        assert!(parse_record::<ModelSettings>("(colision: ())").is_err());
     }
 
     #[test]

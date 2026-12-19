@@ -11,8 +11,8 @@ use crate::gpu::Gpu;
 use crate::interface::{
     BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING,
     COUNTERS_BINDING, DrawConstants, FRAME_SET, FRAME_UNIFORMS_BINDING, GEOMETRY_SET,
-    INSTANCES_BINDING, PYRAMID_BINDING, RUNS_BINDING, TEXTURES_BINDING, VERTICES_BINDING,
-    VISIBILITY_BINDING,
+    INSTANCES_BINDING, LEVELS_BINDING, PYRAMID_BINDING, RUNS_BINDING, TEXTURES_BINDING,
+    VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{PipelineDescription, Shape, create_graphics_pipeline, size_as_u32};
 
@@ -42,9 +42,10 @@ const SET_COUNT: usize = 3;
 /// Number of storage buffers of the geometry set.
 const GEOMETRY_BUFFER_COUNT: u32 = 4;
 
-/// Number of storage buffers of a batch set: its instances, its runs and
-/// what it remembers.
-const BATCH_BUFFER_COUNT: u32 = 3;
+/// Number of storage buffers of a batch set: its instances, its runs, and
+/// what it remembers of which clusters were visible and of the level each
+/// instance showed.
+const BATCH_BUFFER_COUNT: u32 = 4;
 
 /// Stages that read the values of a draw call.
 pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
@@ -62,6 +63,15 @@ const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 const TASK_AND_MESH: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw(),
 );
+
+/// What a batch remembers from one frame to the next.
+#[derive(Clone, Copy)]
+pub(crate) struct Remembered {
+    /// Which clusters of each run were visible.
+    pub(crate) visibility: vk::Buffer,
+    /// The level of detail each instance showed.
+    pub(crate) levels: vk::Buffer,
+}
 
 /// The buffers that hold the geometry of every mesh.
 #[derive(Clone, Copy)]
@@ -207,21 +217,28 @@ impl ClusterPipeline {
     }
 
     /// Points a batch set to the tables of its batch, and to what the
-    /// batch remembers from one frame to the next when it does. No frame
+    /// batch remembers from one frame to the next when it does: which
+    /// clusters were visible, and the level each instance showed. No frame
     /// that uses the set may still be drawing.
     pub(crate) fn write_batch(
         &self,
         set: vk::DescriptorSet,
         instances: vk::Buffer,
         runs: vk::Buffer,
-        visibility: Option<vk::Buffer>,
+        remembered: Option<Remembered>,
     ) {
-        if let Some(visibility) = visibility {
+        if let Some(remembered) = remembered {
             self.write_buffer(
                 set,
                 VISIBILITY_BINDING,
                 vk::DescriptorType::STORAGE_BUFFER,
-                visibility,
+                remembered.visibility,
+            );
+            self.write_buffer(
+                set,
+                LEVELS_BINDING,
+                vk::DescriptorType::STORAGE_BUFFER,
+                remembered.levels,
             );
         }
         self.write_buffer(
@@ -341,10 +358,17 @@ impl ClusterPipeline {
                 1,
                 vk::ShaderStageFlags::TASK_EXT,
             ),
+            binding(LEVELS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
         ];
-        // A batch that remembers nothing leaves that binding empty, and
-        // its draw calls say so to the shaders.
-        let batch_flags = [plain, plain, vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+        // A batch that remembers nothing leaves those bindings empty: its
+        // draw calls say so to the shaders, and its instances have a single
+        // level.
+        let batch_flags = [
+            plain,
+            plain,
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+        ];
 
         let mut geometry_flags_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&geometry_flags);

@@ -12,6 +12,7 @@ mod map;
 mod material;
 mod path;
 mod placed;
+mod settings;
 
 use std::collections::HashMap;
 use std::fs;
@@ -19,12 +20,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use cache::{CacheError, CacheFile, CacheKind, Dependency, cache_file_bytes, read_cache_file};
+pub use cache::{
+    CacheError, CacheFile, CacheKind, Dependency, DependencyReading, cache_file_bytes,
+    read_cache_file,
+};
 pub use collision::{
     COLLISION_EXTENSION, COLLISION_KIND, CachedCollision, ChannelResponse, CollisionMesh,
-    CollisionSettings, CollisionUnavailable, InvalidCollision, MIN_HULL_POINTS,
-    MODEL_SETTINGS_EXTENSION, MODELS_DIRECTORY, MaterialRun, ModelCollision, ModelSettings,
-    MovementShape, PlacedCollision, load_map_collisions, scenery_fingerprint,
+    CollisionSettings, CollisionUnavailable, InvalidCollision, MIN_HULL_POINTS, MODELS_DIRECTORY,
+    MaterialRun, ModelCollision, MovementShape, PlacedCollision, load_map_collisions,
+    scenery_fingerprint,
 };
 pub use map::{MAPS_DIRECTORY, MapFile, MapFiles, PLACED_OBJECT_EXTENSION, read_map};
 pub use material::{
@@ -33,6 +37,10 @@ pub use material::{
 };
 pub use path::{ContentPath, InvalidContentPath, LocateError, PATH_SEPARATOR, file_name_problem};
 pub use placed::PlacedObject;
+pub use settings::{
+    DEFAULT_DETAIL, DEFAULT_REDUCTION, MAX_DETAIL_LEVELS, MAX_REDUCTION, MIN_REDUCTION,
+    MODEL_SETTINGS_EXTENSION, ModelSettings, validate_detail, validate_lod_count,
+};
 
 use crate::fingerprint::Fingerprint;
 
@@ -197,6 +205,8 @@ struct FileStamp {
 #[derive(Debug, Default)]
 pub struct FileFingerprints {
     stamps: HashMap<PathBuf, FileStamp>,
+    /// The same for the settings import reads in a settings file.
+    import_settings: HashMap<PathBuf, FileStamp>,
 }
 
 impl FileFingerprints {
@@ -206,17 +216,39 @@ impl FileFingerprints {
     ///
     /// Fails when the file cannot be read.
     pub fn of(&mut self, path: &Path) -> io::Result<Fingerprint> {
+        Self::stamped(&mut self.stamps, path, Fingerprint::of)
+    }
+
+    /// The fingerprint of the settings import reads in the settings file
+    /// of a model, as [`ModelSettings::import_fingerprint`] takes it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read.
+    pub fn of_import_settings(&mut self, path: &Path) -> io::Result<Fingerprint> {
+        Self::stamped(&mut self.import_settings, path, |bytes| {
+            ModelSettings::import_fingerprint(&String::from_utf8_lossy(bytes))
+        })
+    }
+
+    /// A fingerprint of the bytes of a file, taken again only when the
+    /// file's size or date changed since the one in `stamps`.
+    fn stamped(
+        stamps: &mut HashMap<PathBuf, FileStamp>,
+        path: &Path,
+        fingerprint_of: impl Fn(&[u8]) -> Fingerprint,
+    ) -> io::Result<Fingerprint> {
         let metadata = fs::metadata(path)?;
         let (length, modified) = (metadata.len(), metadata.modified().ok());
-        if let Some(stamp) = self.stamps.get(path)
+        if let Some(stamp) = stamps.get(path)
             && stamp.length == length
             && stamp.modified == modified
             && modified.is_some()
         {
             return Ok(stamp.fingerprint);
         }
-        let fingerprint = Fingerprint::of(&fs::read(path)?);
-        self.stamps.insert(
+        let fingerprint = fingerprint_of(&fs::read(path)?);
+        stamps.insert(
             path.to_owned(),
             FileStamp {
                 length,
@@ -239,12 +271,37 @@ impl FileFingerprints {
         content: &Path,
         file: &ContentPath,
     ) -> Result<Option<Fingerprint>, LocateError> {
+        self.of_content_read(content, file, DependencyReading::Whole)
+    }
+
+    /// The fingerprint of what counts of a file of the content, read as
+    /// `reading` says. When the content holds no such file, none for a file
+    /// read whole, and that of the defaults for a settings file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists and cannot be read, or exists under a
+    /// name that differs by its case.
+    pub fn of_content_read(
+        &mut self,
+        content: &Path,
+        file: &ContentPath,
+        reading: DependencyReading,
+    ) -> Result<Option<Fingerprint>, LocateError> {
         match file.locate(content) {
-            Ok(path) => self
-                .of(&path)
-                .map(Some)
-                .map_err(|error| LocateError::Unreadable(error.to_string())),
-            Err(LocateError::Missing) => Ok(None),
+            Ok(path) => match reading {
+                DependencyReading::Whole => self.of(&path),
+                DependencyReading::ImportSettings => self.of_import_settings(&path),
+            }
+            .map(Some)
+            .map_err(|error| LocateError::Unreadable(error.to_string())),
+            Err(LocateError::Missing) => Ok(match reading {
+                DependencyReading::Whole => None,
+                // No settings file is the default settings.
+                DependencyReading::ImportSettings => {
+                    Some(ModelSettings::default().fingerprint_for_import())
+                }
+            }),
             Err(error) => Err(error),
         }
     }
@@ -252,7 +309,7 @@ impl FileFingerprints {
     /// Whether every file something was made from is still as it was.
     pub fn are_current(&mut self, content: &Path, dependencies: &[Dependency]) -> bool {
         dependencies.iter().all(|dependency| {
-            self.of_content(content, &dependency.file)
+            self.of_content_read(content, &dependency.file, dependency.reading)
                 .is_ok_and(|fingerprint| fingerprint == dependency.fingerprint)
         })
     }

@@ -94,4 +94,4 @@ At the end of every change to code or content, whatever it touches, also draw th
 cargo run --release -p coriolis_client -- --reference-images
 ```
 
-When nothing moved, the report to the owner says "7 views identical". Otherwise give the owner the path of the page it writes under `reports/reference-images/` and show the views that differ. Only the views the owner validates by name become references, with `--reference-images --accept <view> <view>...`, in the same commit as the change; say in the report which views were replaced and why. A view not validated is a defect to fix.
+When nothing moved, the report to the owner says "9 views identical". Otherwise give the owner the path of the page it writes under `reports/reference-images/` and show the views that differ. Only the views the owner validates by name become references, with `--reference-images --accept <view> <view>...`, in the same commit as the change; say in the report which views were replaced and why. A view not validated is a defect to fix.

@@ -4,9 +4,9 @@
 use std::fs;
 
 use coriolis_core::content::{CacheKind, cache_file_bytes, read_cache_file};
-use coriolis_import::{DRAWING_KIND, ImportOutcome, Importer};
+use coriolis_import::{DRAWING_KIND, ImportOutcome, ImportedModel, Importer};
 
-use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_model};
+use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_model, wavy_model};
 
 /// Imports with a fresh importer, as a program that just started does.
 fn outcome(project: &Project, source: &str) -> ImportOutcome {
@@ -227,4 +227,48 @@ fn a_whole_content_folder_is_imported_and_reported() {
         ),
         (0, 2, 2)
     );
+}
+
+#[test]
+fn the_levels_of_detail_are_read_back_from_the_cache_as_they_were_made() {
+    let project = Project::new("levels_read_back");
+    project.write("ground.glb", &wavy_model().glb());
+    let model = project.import("ground.glb");
+    assert!(model.level_count() > 2, "{}", model.level_count());
+    let part = &model.parts[0].mesh;
+    assert_eq!(part.levels().len(), model.level_count());
+    assert!(part.stored_triangle_count() < 2 * model.triangle_count());
+    assert_eq!(ImportedModel::from_bytes(&model.to_bytes()), Ok(model));
+}
+
+#[test]
+fn only_the_settings_import_reads_import_a_model_again() {
+    let project = Project::new("settings_import");
+    project.write("ground.glb", &wavy_model().glb());
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::Imported);
+    // The triangles of the second level.
+    let second =
+        |project: &Project| project.import("ground.glb").parts[0].mesh.levels()[1].triangle_count();
+    let halving = second(&project);
+
+    // Read when the model is drawn: nothing to import.
+    project.write("ground.ron", b"(detail: 2.0, lod_count: Some(1))");
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::UpToDate);
+
+    // How the levels are made: imported again.
+    project.write("ground.ron", b"(detail: 2.0, reduction: 0.8)");
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::Imported);
+    assert!(second(&project) > halving);
+    project.write("ground.ron", b"(reduction: 0.8, keep_seams: false)");
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::Imported);
+    project.write(
+        "ground.ron",
+        b"(reduction: 0.8, keep_seams: false, lod_count: Some(2))",
+    );
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::UpToDate);
+
+    // A setting out of range is refused with its name, and the cache kept.
+    project.write("ground.ron", b"(reduction: 1.5)");
+    let refused = project.importer().import(&path("ground.glb")).unwrap_err();
+    assert!(refused.to_string().contains("reduction"), "{refused}");
 }

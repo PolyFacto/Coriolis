@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use coriolis_core::content::{ContentPath, Dependency, LocateError, file_name_problem};
+use coriolis_core::content::{
+    ContentPath, Dependency, DependencyReading, LocateError, file_name_problem,
+};
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Mat3, Mat4, Vec2, Vec3};
 use coriolis_core::mesh::{InvalidMesh, Mesh, Vertex};
@@ -190,6 +192,7 @@ pub(crate) fn read_source(
         source,
         dependencies: vec![Dependency {
             file: source.clone(),
+            reading: DependencyReading::Whole,
             fingerprint: Some(Fingerprint::of(&bytes)),
         }],
         textures: Vec::new(),
@@ -685,6 +688,7 @@ impl Reading<'_> {
         if !self.dependencies.iter().any(|known| known.file == *file) {
             self.dependencies.push(Dependency {
                 file: file.clone(),
+                reading: DependencyReading::Whole,
                 fingerprint: bytes.as_deref().map(Fingerprint::of),
             });
         }

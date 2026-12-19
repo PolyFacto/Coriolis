@@ -266,3 +266,39 @@ fn an_object_taken_off_the_map_is_let_go_of() {
     let update = MapReader::new(project.folders(), "nowhere").read();
     assert!(update.placed.is_empty() && update.problems.is_empty());
 }
+
+#[test]
+fn a_placed_copy_takes_the_level_settings_of_its_model_unless_it_has_its_own() {
+    let project = Project::new("map_level_settings");
+    project.write("crate.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/a.ron",
+        r#"(model: "crate", position: (1, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/b.ron",
+        r#"(model: "crate", position: (2, 0, 0), detail: Some(3.0), lod_count: Some(1))"#
+            .as_bytes(),
+    );
+    let mut reader = reader(&project);
+    let settings = |update: &MapUpdate| -> Vec<(f32, Option<u32>)> {
+        update
+            .placed
+            .iter()
+            .map(|placed| (placed.detail, placed.lod_count))
+            .collect()
+    };
+    assert_eq!(settings(&reader.read()), [(1.0, None), (3.0, Some(1))]);
+
+    project.write("crate.ron", b"(detail: 2.0, lod_count: Some(4))");
+    let update = reader.read();
+    assert_eq!(settings(&update), [(2.0, Some(4)), (3.0, Some(1))]);
+    // Nothing was imported again for it.
+    assert!(update.models.is_empty());
+
+    // A settings file that cannot be read keeps what it gave.
+    project.write("crate.ron", b"(detail: -1.0)");
+    let update = reader.read();
+    assert_eq!(settings(&update), [(2.0, Some(4)), (3.0, Some(1))]);
+    assert!(!update.problems.is_empty());
+}

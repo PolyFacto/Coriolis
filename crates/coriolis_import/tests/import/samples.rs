@@ -31,7 +31,7 @@ fn extent(model: &ImportedModel) -> (Vec3, Vec3) {
         model
             .parts
             .iter()
-            .flat_map(|part| part.mesh.vertices())
+            .flat_map(|part| part.mesh.full().vertices())
             .map(|vertex| Vec3::from_array(vertex.position))
     };
     (
@@ -51,7 +51,7 @@ fn the_three_sample_models_import() {
         model
             .parts
             .iter()
-            .map(|part| (part.material.clone(), part.mesh.triangle_count()))
+            .map(|part| (part.material.clone(), part.mesh.full().triangle_count()))
             .collect()
     };
 

@@ -1,6 +1,6 @@
 //! Client settings read from a data file: mouse, free camera, view, other
-//! players, how shots are shown, network, the bad-connection simulator and
-//! the content folder.
+//! players, how shots are shown, network, the bad-connection simulator, the
+//! content folder and how the scene is drawn.
 
 use std::time::Duration;
 
@@ -43,6 +43,17 @@ pub(crate) struct ClientSettings {
     pub(crate) simulator: SimulatorSettings,
     /// How the content folder is followed.
     pub(crate) content: ContentSettings,
+    /// How the scene is drawn.
+    pub(crate) rendering: RenderingSettings,
+}
+
+/// How the scene is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenderingSettings {
+    /// How many pixels a level of detail may differ from the full model on
+    /// screen before a more detailed one is drawn.
+    pub(crate) level_error_pixels: f32,
 }
 
 /// How the content folder is followed while the client runs.
@@ -263,6 +274,10 @@ impl SimulatorSettings {
 impl Record for ClientSettings {
     fn validate(&self) -> Result<(), InvalidValue> {
         require_positive(self.mouse_sensitivity, "mouse_sensitivity")?;
+        require_positive(
+            self.rendering.level_error_pixels,
+            "rendering.level_error_pixels",
+        )?;
         require_positive(self.free_camera.speed, "free_camera.speed")?;
         require_positive(
             self.free_camera.fast_speed_factor,

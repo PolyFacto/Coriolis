@@ -121,7 +121,7 @@ impl Placement {
     /// Takes a position from the mesh's own space to the axes of the world,
     /// relative to a camera at `camera_position`. The camera is subtracted
     /// first, so that precision holds far from the origin of the world.
-    fn relative_to_camera(&self, camera_position: Vec3, local: Vec3) -> Vec3 {
+    pub(crate) fn relative_to_camera(&self, camera_position: Vec3, local: Vec3) -> Vec3 {
         (self.translation - camera_position) + self.in_world_axes(local)
     }
 }

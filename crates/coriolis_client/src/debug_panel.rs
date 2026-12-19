@@ -698,8 +698,25 @@ fn figures_text(frame: &FrameFigures) -> Vec<String> {
             "Triangles: {} in the scene, {} drawn",
             frame.triangles, culling.triangles_drawn
         ),
+        levels_text(&culling.objects_at_level),
         format!("Draw calls: {}", frame.draw_calls),
     ]
+}
+
+/// What the panel says of the levels of detail objects were drawn at: the
+/// number at each level, the full one first, up to the lightest any was
+/// drawn at.
+fn levels_text(objects_at_level: &[u64]) -> String {
+    let used = objects_at_level
+        .iter()
+        .rposition(|count| *count > 0)
+        .map_or(1, |last| last + 1);
+    let counts: Vec<String> = objects_at_level[..used]
+        .iter()
+        .enumerate()
+        .map(|(level, count)| format!("{count} at {level}"))
+        .collect();
+    format!("Levels of detail: {}", counts.join(", "))
 }
 
 /// Shows what drawing takes and lets the user choose what the scene is
@@ -858,6 +875,7 @@ mod tests {
         assert_eq!(lines[3], "Draw calls: 2");
 
         frame.culling = Some(coriolis_render::CullingFigures {
+            objects_at_level: [700, 150, 0, 50, 0, 0, 0, 0],
             objects_left: 900,
             clusters_out_of_view: 150_000,
             clusters_facing_away: 10_000,
@@ -872,9 +890,11 @@ mod tests {
                 "Clusters: 180000 in the scene, 150000 out of view, 10000 facing away, \
                  12000 hidden, 8000 drawn",
                 "Triangles: 13670004 in the scene, 1500000 drawn",
+                "Levels of detail: 700 at 0, 150 at 1, 0 at 2, 50 at 3",
                 "Draw calls: 2",
             ]
         );
+        assert_eq!(levels_text(&[0; 8]), "Levels of detail: 0 at 0");
         let memory = memory_text(&DrawnFigures {
             frame,
             memory_in_use: 64 * 1_048_576,

@@ -6,14 +6,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use coriolis_core::content::{
-    COLLISION_KIND, CollisionSettings, ContentFolders, ContentPath, ContentProblem, Dependency,
+    COLLISION_KIND, ContentFolders, ContentPath, ContentProblem, Dependency, DependencyReading,
     FileFingerprints, InvalidCollision, LocateError, MODELS_DIRECTORY, ModelSettings,
     cache_file_bytes, list_model_sources, read_cache_file,
 };
 use coriolis_core::data::parse_record;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
-use coriolis_geometry::GeometryError;
+use coriolis_geometry::{GeometryError, ReductionSettings};
 use thiserror::Error;
 
 use crate::collision::build_collision;
@@ -287,8 +287,12 @@ impl Importer {
     ) -> Result<Imported, ImportProblem> {
         let mut read = read_source(&self.folders.content, source)?;
         let settings = self.read_settings(model, &mut read.dependencies)?;
-        let collision = build_collision(&read.parts, read.hulls, settings)?;
-        let drawn = ImportedModel::build(read.parts, read.warnings)
+        let collision = build_collision(&read.parts, read.hulls, settings.collision)?;
+        let reduction = ReductionSettings {
+            reduction: settings.reduction,
+            keep_seams: settings.keep_seams,
+        };
+        let drawn = ImportedModel::build(read.parts, read.warnings, reduction)
             .map_err(|(material, error)| ImportProblem::Geometry { material, error })?;
         for (fingerprint, png) in &read.textures {
             let file = self.texture_file(*fingerprint);
@@ -320,14 +324,14 @@ impl Importer {
         })
     }
 
-    /// Reads the collision settings of a model from the optional file
-    /// beside its source, and notes that the model depends on that file
-    /// whether or not it exists.
+    /// Reads the settings of a model from the optional file beside its
+    /// source, and notes that the model depends on what import reads in
+    /// that file, whether or not it exists.
     fn read_settings(
         &self,
         model: &ContentPath,
         dependencies: &mut Vec<Dependency>,
-    ) -> Result<CollisionSettings, ImportProblem> {
+    ) -> Result<ModelSettings, ImportProblem> {
         let file = ModelSettings::file_of(model);
         let unusable = |reason: String| ImportProblem::Settings {
             file: file.to_string(),
@@ -342,13 +346,17 @@ impl Importer {
         };
         dependencies.push(Dependency {
             file: file.clone(),
-            fingerprint: text.as_deref().map(|text| Fingerprint::of(text.as_bytes())),
+            reading: DependencyReading::ImportSettings,
+            fingerprint: Some(text.as_deref().map_or_else(
+                || ModelSettings::default().fingerprint_for_import(),
+                ModelSettings::import_fingerprint,
+            )),
         });
         match text {
-            Some(text) => parse_record::<ModelSettings>(&text)
-                .map(|settings| settings.collision)
-                .map_err(|error| unusable(error.to_string())),
-            None => Ok(CollisionSettings::default()),
+            Some(text) => {
+                parse_record::<ModelSettings>(&text).map_err(|error| unusable(error.to_string()))
+            }
+            None => Ok(ModelSettings::default()),
         }
     }
 

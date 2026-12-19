@@ -22,7 +22,7 @@ use coriolis_import::{
     DEFAULT_MATERIAL, ImportedModel, MapReader, MapUpdate, PartTexture, PlacedModel,
 };
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_render::{Instance, MeshHandle, RenderError, Renderer, TextureHandle};
+use coriolis_render::{Instance, LevelSettings, MeshHandle, RenderError, Renderer, TextureHandle};
 use coriolis_sim::surface::{MaterialSurfaces, Matter, SurfaceId, SurfaceTypes};
 
 use crate::scene::Generated;
@@ -415,6 +415,10 @@ impl SceneContent {
                     texture,
                     tint,
                     world_from_local: object.world_from_local,
+                    levels: LevelSettings {
+                        detail: object.detail,
+                        lod_count: object.lod_count,
+                    },
                 }
             }));
         }

@@ -234,9 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_seven_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_nine_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 7);
+        assert_eq!(views.views.len(), 9);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -250,6 +250,8 @@ mod tests {
                 .iter()
                 .any(|view| view.mode == DebugView::Clusters)
         );
+        // The LOD alley is watched in the colours of the levels.
+        assert!(views.views.iter().any(|view| view.mode == DebugView::Lods));
         let overview = views
             .views
             .iter()

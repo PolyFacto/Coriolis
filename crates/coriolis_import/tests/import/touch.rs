@@ -435,6 +435,8 @@ fn a_placed_model_is_turned_and_scaled_for_both_collisions() {
         position: (10.0, 0.0, LIFT),
         rotation: (0.0, 0.0, 45.0),
         scale: (2.0, 1.0, 1.0),
+        detail: None,
+        lod_count: None,
     };
     let world = floor_with(&[placed(collision, object.world_from_local())]);
     let heights = |along: Vec3| {
@@ -465,7 +467,8 @@ fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     let folders = sample_folders(project);
     let update = MapReader::new(folders.clone(), "test_ground").read();
     assert!(update.problems.is_empty(), "{:?}", update.problems);
-    assert_eq!(update.collisions.len(), 3);
+    // The three sample models and the seven ice axes of the LOD alley.
+    assert_eq!(update.collisions.len(), 10);
     let files = MaterialFiles::of_placed(&folders.content, &update.collisions);
     (update.collisions, files)
 }

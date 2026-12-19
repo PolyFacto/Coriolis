@@ -1,0 +1,11 @@
+// The LOD alley: a copy of the ice axe 10 m from where the alley is seen
+// (-20, 20) at eye height, looking north, west of the firing lane. The
+// seven copies, from 5 to 300 m, stand in a fan so that none hides
+// another: each change of level of detail shows in one look.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/SM_Ice_Axe",
+    // Where its origin goes, in metres: X east, Y north, Z up. The origin
+    // is halfway up the axe, which stands on the ground.
+    position: (-16.25, 29.27, 1.86),
+)
