@@ -29,6 +29,7 @@
 
 use coriolis_core::content::MapSettings;
 use coriolis_core::math::{Mat3, Vec3};
+use coriolis_core::stars::illuminance_of_magnitude;
 
 use crate::calendar::CalendarDate;
 
@@ -36,10 +37,6 @@ use crate::calendar::CalendarDate;
 /// at the mean distance of the Earth from the sun (one astronomical unit),
 /// in lux: the solar illuminance constant.
 pub const SUN_ILLUMINANCE_AT_ONE_AU: f32 = 128_000.0;
-
-/// The illuminance a star of magnitude zero gives above the atmosphere, in
-/// lux (Krisciunas and Schaefer: 10^(-0.4 x 16.57) foot-candles).
-pub const ZERO_MAGNITUDE_ILLUMINANCE: f32 = 2.54e-6;
 
 /// The hour of local apparent solar time at which the sun is highest.
 pub const NOON: f64 = 12.0;
@@ -134,10 +131,6 @@ const PRECESSION_PER_CENTURY: f64 = 1.396_971;
 /// The moon's visual magnitude when full, and the terms in its phase angle
 /// in degrees and in its fourth power (Krisciunas and Schaefer).
 const MOON_MAGNITUDE: (f64, f64, f64) = (-12.73, 0.026, 4.0e-9);
-/// What a magnitude is multiplied by in the power of ten of brightness.
-const MAGNITUDE_SCALE: f64 = -0.4;
-/// The base of the scale of magnitudes.
-const MAGNITUDE_BASE: f64 = 10.0;
 
 /// The sky of a map at one moment, in its world space: X east, Y north,
 /// Z up of the map.
@@ -230,7 +223,7 @@ pub fn moon_illuminance(phase_angle: f32) -> f32 {
     let degrees = f64::from(phase_angle).to_degrees().abs();
     let (full, linear, quartic) = MOON_MAGNITUDE;
     let magnitude = full + linear * degrees + quartic * degrees.powi(4);
-    single(f64::from(ZERO_MAGNITUDE_ILLUMINANCE) * MAGNITUDE_BASE.powf(MAGNITUDE_SCALE * magnitude))
+    illuminance_of_magnitude(single(magnitude))
 }
 
 /// The sun at a moment, in the equatorial frame of the date.
