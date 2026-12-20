@@ -38,9 +38,10 @@ pub use runner::run;
 pub use scene::{Scene, SceneError, SurfaceReport};
 pub use server::{Server, ServerConfig, ServerError, TuningError};
 pub use settings::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
-    BUILT_IN_VISIBILITY, BuiltInDataError, MOVEMENT_FILE, SETTINGS_FILE, SHOOTING_FILE,
-    SURFACE_TYPES_FILE, ServerSettings, VISIBILITY_FILE, read_data_file, watch_data_file,
+    BUILT_IN_LIGHTING, BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING,
+    BUILT_IN_SURFACE_TYPES, BUILT_IN_VISIBILITY, BuiltInDataError, ClockFile, LIGHTING_FILE,
+    MOVEMENT_FILE, SETTINGS_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings,
+    VISIBILITY_FILE, read_data_file, watch_data_file,
 };
 pub use start::{
     ContentRefusal, Scenery, StartError, TargetMotion, imported_scenery, named_scene, sample_scene,

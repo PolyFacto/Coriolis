@@ -19,15 +19,18 @@ use coriolis_net::{
     Version,
 };
 use coriolis_sim::character::CharacterState;
+use coriolis_sim::clock::{ClockSetting, WorldClock, WorldTime};
 use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::weapon::WeaponState;
-use coriolis_sim::{FixedStepClock, MovementTuning, Shooting, ShootingTuning, VisibilityTuning};
+use coriolis_sim::{
+    FixedStepClock, LightingTuning, MovementTuning, Shooting, ShootingTuning, VisibilityTuning,
+};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::rules::Rules;
 use crate::scene::{Scene, SceneError};
-use crate::settings::ServerSettings;
+use crate::settings::{ClockFile, ServerSettings};
 use crate::simulation::{
     self, IntentQueue, Link, Placed, RewindLimits, Simulation, SimulationParts, View,
 };
@@ -51,6 +54,9 @@ const MAX_EVENT_PACKETS_PER_STEP: usize = 4;
 
 /// Time over which the server measures its own health for the clients.
 const STATS_WINDOW: Duration = Duration::from_secs(1);
+
+/// Minutes in an hour, for the requests that move the world's clock.
+const MINUTES_PER_HOUR: f64 = 60.0;
 
 /// Reason a server could not be started.
 #[derive(Debug, Error)]
@@ -102,7 +108,8 @@ impl From<InvalidValue> for TuningError {
 
 /// What a server is built from.
 pub struct ServerConfig {
-    /// The settings read from the server's data file.
+    /// The settings read from the server's data file. The world's clock
+    /// starts as their `clock` block says.
     pub settings: ServerSettings,
     /// The movement values and the file they are kept in step with.
     pub movement: WatchedRecord<MovementTuning>,
@@ -114,6 +121,14 @@ pub struct ServerConfig {
     /// What may be left out of the picture when it looks small and far,
     /// the same for every client, and the file it is kept in step with.
     pub visibility: WatchedRecord<VisibilityTuning>,
+    /// The values of exposure and bloom, the same for every client, and the
+    /// file they are kept in step with.
+    pub lighting: WatchedRecord<LightingTuning>,
+    /// The `clock` block of the settings file, for a server that sets its
+    /// clock again whenever that block is saved changed, as the sample
+    /// scenes do; none for a game that sets the clock through
+    /// [`Server::set_clock`] only.
+    pub clock_file: Option<WatchedRecord<ClockFile>>,
     /// The place to simulate.
     pub scene: Scene,
     /// Simulation rate.
@@ -157,10 +172,11 @@ impl SharedValues {
 }
 
 /// The events of a player who just arrived: what the server collides
-/// against, which every client is told first.
-fn scenery_told(scenery: Fingerprint) -> EventOutbox {
+/// against, which every client is told first, then the world's clock.
+fn arrival_told(scenery: Fingerprint, clock: WorldClock) -> EventOutbox {
     let mut events = EventOutbox::new();
     events.push(RaidEvent::Scenery(scenery));
+    events.push(RaidEvent::Clock(clock));
     events
 }
 
@@ -177,6 +193,9 @@ struct Seat {
     /// Number of return-to-start requests the client had made when the
     /// server last looked.
     return_requests: Option<u16>,
+    /// The minutes the client had asked to move the clock by, in all, when
+    /// the server last looked.
+    clock_scroll: Option<u16>,
 }
 
 /// Steps counted over a stretch of time.
@@ -233,6 +252,10 @@ pub struct Server {
     shooting: WatchedRecord<ShootingTuning>,
     surfaces: WatchedRecord<SurfaceTypes>,
     visibility: WatchedRecord<VisibilityTuning>,
+    lighting: WatchedRecord<LightingTuning>,
+    clock_file: Option<WatchedRecord<ClockFile>>,
+    /// The world's clock.
+    clock: WorldClock,
     /// The tuning values in use as sent to clients, in the order of
     /// [`TuningRecord::ALL`].
     shared: [SharedValues; TuningRecord::ALL.len()],
@@ -272,6 +295,9 @@ impl Server {
         let surfaces_text = tuning_text(&surfaces).map_err(unusable(TuningRecord::Surfaces))?;
         let visibility_text =
             tuning_text(config.visibility.value()).map_err(unusable(TuningRecord::Visibility))?;
+        let lighting_text =
+            tuning_text(config.lighting.value()).map_err(unusable(TuningRecord::Lighting))?;
+        let clock = WorldClock::new(&config.settings.clock, 0);
         let mut scene = config.scene;
         scene.resolve(&surfaces)?;
         let endpoint = ServerEndpoint::new(
@@ -312,11 +338,15 @@ impl Server {
             shooting: config.shooting,
             surfaces: config.surfaces,
             visibility: config.visibility,
+            lighting: config.lighting,
+            clock_file: config.clock_file,
+            clock,
             shared: [
                 SharedValues::new(movement_text),
                 SharedValues::new(shooting_text),
                 SharedValues::new(surfaces_text),
                 SharedValues::new(visibility_text),
+                SharedValues::new(lighting_text),
             ],
             had_other_characters: false,
             step_duration,
@@ -392,6 +422,78 @@ impl Server {
     #[must_use]
     pub fn visibility_status(&self) -> &ReloadStatus {
         self.visibility.status()
+    }
+
+    /// The values of exposure and bloom.
+    #[must_use]
+    pub fn lighting(&self) -> &LightingTuning {
+        self.lighting.value()
+    }
+
+    /// Outcome of the latest attempts to read the file of the values of
+    /// exposure and bloom.
+    #[must_use]
+    pub fn lighting_status(&self) -> &ReloadStatus {
+        self.lighting.status()
+    }
+
+    /// The world's clock, as last set or moved.
+    #[must_use]
+    pub fn clock(&self) -> &WorldClock {
+        &self.clock
+    }
+
+    /// The moment the world's clock shows at the latest step.
+    #[must_use]
+    pub fn world_time(&self) -> WorldTime {
+        self.clock.time_at(self.step, self.step_seconds())
+    }
+
+    /// Sets the world's clock: from the latest step it shows the moment of
+    /// `setting` and runs as it says. Every client is told. This is how
+    /// the game chooses the hour of a raid and how fast it passes, at the
+    /// start of a raid or whenever it wants during one. Called between two
+    /// steps.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a value of `setting` is out of range; the clock is then
+    /// left as it was.
+    pub fn set_clock(&mut self, setting: &ClockSetting) -> Result<(), InvalidValue> {
+        setting.validate()?;
+        self.clock = WorldClock::new(setting, self.step);
+        tracing::info!(
+            "the world's clock is set to {:04}-{:02}-{:02} at {:.2} h, {} hours per hour{}",
+            setting.date.year,
+            setting.date.month,
+            setting.date.day,
+            setting.hour,
+            setting.speed,
+            if setting.frozen { ", frozen" } else { "" }
+        );
+        self.tell_clock();
+        Ok(())
+    }
+
+    /// Moves the world's clock by `hours` from the latest step, forwards or
+    /// backwards, and tells every client.
+    fn scroll_clock(&mut self, hours: f64) {
+        self.clock = self.clock.scrolled(self.step, self.step_seconds(), hours);
+        self.tell_clock();
+    }
+
+    /// Tells every client the clock, as it runs from the latest step.
+    fn tell_clock(&mut self) {
+        let clock = self.clock.at_step(self.step, self.step_seconds());
+        for seat in self.seats.values_mut() {
+            seat.events.push(RaidEvent::Clock(clock));
+        }
+    }
+
+    /// Simulated time covered by one step, in seconds, as the world's clock
+    /// counts it.
+    fn step_seconds(&self) -> f64 {
+        self.step_duration.as_secs_f64()
     }
 
     /// The weapon of a player.
@@ -519,6 +621,37 @@ impl Server {
         if let Some(text) = reloaded(&mut self.visibility, TuningRecord::Visibility) {
             self.shared[TuningRecord::Visibility.index()].replace(text);
         }
+        if let Some(text) = reloaded(&mut self.lighting, TuningRecord::Lighting) {
+            self.shared[TuningRecord::Lighting.index()].replace(text);
+        }
+        self.apply_clock_file();
+    }
+
+    /// Sets the clock again from the `clock` block of the settings file
+    /// when it was saved with another block: saving the file for another
+    /// setting leaves the clock running.
+    fn apply_clock_file(&mut self) {
+        let Some(file) = &mut self.clock_file else {
+            return;
+        };
+        let before = file.value().clock;
+        let error_before = file.status().last_error.clone();
+        if !file.poll() {
+            let error = &file.status().last_error;
+            if let (Some(error), true) = (error, *error != error_before) {
+                tracing::warn!(
+                    "the clock of {} is not applied: {error}",
+                    file.path().display()
+                );
+            }
+            return;
+        }
+        let setting = file.value().clock;
+        if setting != before
+            && let Err(error) = self.set_clock(&setting)
+        {
+            tracing::error!("the new clock is not used: {}", TuningError::from(error));
+        }
     }
 
     fn handle(&mut self, event: ServerEvent) {
@@ -532,8 +665,12 @@ impl Server {
                         entity,
                         tuning_acked: [0; TuningRecord::ALL.len()],
                         tuning_sent: [None; TuningRecord::ALL.len()],
-                        events: scenery_told(self.simulation.scene.scenery),
+                        events: arrival_told(
+                            self.simulation.scene.scenery,
+                            self.clock.at_step(self.step, self.step_seconds()),
+                        ),
                         return_requests: None,
+                        clock_scroll: None,
                     },
                 );
                 self.simulation.with_rules(&mut self.world, |rules, raid| {
@@ -590,12 +727,19 @@ impl Server {
             .return_requests
             .replace(report.return_requests)
             .is_some_and(|seen| seen != report.return_requests);
+        let clock_scroll = seat
+            .clock_scroll
+            .replace(report.clock_scroll)
+            .map_or(0, |seen| minutes_between(seen, report.clock_scroll));
         let entity = seat.entity;
         if let Some(queue) = self.world.get_mut::<IntentQueue>(entity) {
             queue.receive(*newest, intents, self.settings.intent_queue_length);
         }
         if asked_to_return && self.settings.allow_development_requests {
             self.simulation.place_at_start(&mut self.world, entity);
+        }
+        if clock_scroll != 0 && self.settings.allow_development_requests {
+            self.scroll_clock(f64::from(clock_scroll) / MINUTES_PER_HOUR);
         }
     }
 
@@ -756,6 +900,17 @@ fn reloaded<T: Record + Serialize>(
             None
         }
     }
+}
+
+/// The minutes a client asked to move the clock by between two counts it
+/// sent, the counts wrapping around: negative when it asked backwards.
+fn minutes_between(seen: u16, now: u16) -> i16 {
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "the difference of two wrapping counts is read as signed on purpose"
+    )]
+    let minutes = now.wrapping_sub(seen) as i16;
+    minutes
 }
 
 /// The text that hands tuning values to clients.

@@ -183,7 +183,7 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// its scene (step 4b), before it said what it collides against
     /// (step 5a), before rounds went through matter (step 6a), then before
     /// the server said what may be left out of the picture (step 6b).
-    const EARLIER_PROTOCOLS: [u16; 7] = [1, 2, 3, 4, 5, 6, 7];
+    const EARLIER_PROTOCOLS: [u16; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {

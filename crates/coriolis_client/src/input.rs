@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 use coriolis_core::math::ViewAngles;
 use coriolis_sim::character::MovementIntent;
+use winit::dpi::PhysicalPosition;
+use winit::event::MouseScrollDelta;
 use winit::keyboard::KeyCode;
 
 use crate::free_camera::CameraIntent;
@@ -32,7 +34,13 @@ enum Action {
     /// Zero the weapon at the next distance, farther or nearer.
     ZeroingUp,
     ZeroingDown,
+    /// While held, the mouse wheel asks to move the world's hour.
+    ScrollClock,
 }
+
+/// Pixels a wheel or a touchpad that reports pixels moves for one notch of
+/// a wheel that reports lines: the step Windows counts in.
+const PIXELS_PER_NOTCH: f64 = 120.0;
 
 /// The action a key triggers, if any.
 ///
@@ -53,7 +61,24 @@ fn action_of(key: KeyCode) -> Option<Action> {
         KeyCode::KeyB => Some(Action::FireMode),
         KeyCode::PageUp => Some(Action::ZeroingUp),
         KeyCode::PageDown => Some(Action::ZeroingDown),
+        KeyCode::KeyT => Some(Action::ScrollClock),
         _ => None,
+    }
+}
+
+/// The notches a turn of the mouse wheel stands for: positive away from the
+/// user, negative towards them.
+pub(crate) fn wheel_notches(delta: MouseScrollDelta) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, lines) => lines,
+        MouseScrollDelta::PixelDelta(PhysicalPosition { y, .. }) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a wheel turns a few notches at a time"
+            )]
+            let notches = (y / PIXELS_PER_NOTCH) as f32;
+            notches
+        }
     }
 }
 
@@ -106,6 +131,12 @@ impl InputState {
     /// Forgets the keys that went down, so that they do not act later.
     pub(crate) fn forget_presses(&mut self) {
         self.pressed.clear();
+    }
+
+    /// Whether the key that makes the mouse wheel move the world's hour is
+    /// held.
+    pub(crate) fn scrolls_clock(&self) -> bool {
+        self.held.contains(&Action::ScrollClock)
     }
 
     /// What the held keys ask of the free camera.
@@ -263,6 +294,26 @@ mod tests {
         input.release_all();
         assert_eq!(input.camera_intent(), CameraIntent::default());
         assert!(!input.movement_intent(ViewAngles::default()).jump);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_clock_only_while_its_key_is_held() {
+        let mut input = InputState::default();
+        assert!(!input.scrolls_clock());
+        input.set_key(KeyCode::KeyT, true);
+        assert!(input.scrolls_clock());
+        assert_eq!(
+            input.movement_intent(ViewAngles::default()),
+            MovementIntent::default()
+        );
+        input.set_key(KeyCode::KeyT, false);
+        assert!(!input.scrolls_clock());
+        let lines = wheel_notches(MouseScrollDelta::LineDelta(0.0, -2.0));
+        assert!((lines + 2.0).abs() < f32::EPSILON, "{lines}");
+        let pixels =
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, PIXELS_PER_NOTCH / 2.0));
+        let half = wheel_notches(pixels);
+        assert!((half - 0.5).abs() < f32::EPSILON, "{half}");
     }
 
     #[test]

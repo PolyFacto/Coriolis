@@ -8,6 +8,7 @@ use coriolis_core::data::{
 };
 use coriolis_net::MAX_PLAYERS;
 use coriolis_samples::SampleScene;
+use coriolis_sim::clock::ClockSetting;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -47,6 +48,14 @@ pub const VISIBILITY_FILE: &str = "data/visibility.ron";
 /// What may be left out of the picture as it was when the program was
 /// built, used when the file cannot be.
 pub const BUILT_IN_VISIBILITY: &str = include_str!("../../../data/visibility.ron");
+
+/// The values of exposure and bloom, relative to the directory a program is
+/// started in.
+pub const LIGHTING_FILE: &str = "data/lighting.ron";
+
+/// The values of exposure and bloom as they were when the program was
+/// built, used when the file cannot be.
+pub const BUILT_IN_LIGHTING: &str = include_str!("../../../data/lighting.ron");
 
 /// The copy of a data file built into the program is unusable.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -123,6 +132,25 @@ pub struct ServerSettings {
     /// Seconds by which what a client claims to have seen may be older
     /// than its ping, its waiting intents and that delay explain.
     pub rewind_tolerance: f32,
+    /// What the world's clock is set to when the server starts. A server on
+    /// a sample scene follows this block when the file is saved again; see
+    /// [`ClockFile`].
+    pub clock: ClockSetting,
+}
+
+/// The `clock` block of the server settings alone, read again whenever the
+/// file is saved so that the clock of a sample scene can be set while its
+/// server runs. The other settings of the file are read once, at start.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct ClockFile {
+    /// What the world's clock is set to.
+    pub clock: ClockSetting,
+}
+
+impl Record for ClockFile {
+    fn validate(&self) -> Result<(), InvalidValue> {
+        self.clock.validate()
+    }
 }
 
 impl ServerSettings {
@@ -174,13 +202,14 @@ impl Record for ServerSettings {
             "be between 0 and 1 second",
         )?;
         require_not_negative(self.max_display_delay, "max_display_delay")?;
-        require_not_negative(self.rewind_tolerance, "rewind_tolerance")
+        require_not_negative(self.rewind_tolerance, "rewind_tolerance")?;
+        self.clock.validate()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use coriolis_sim::{MovementTuning, ShootingTuning, VisibilityTuning};
+    use coriolis_sim::{LightingTuning, MovementTuning, ShootingTuning, VisibilityTuning};
 
     use super::*;
 
@@ -190,6 +219,39 @@ mod tests {
         assert!(parse_record::<MovementTuning>(BUILT_IN_MOVEMENT).is_ok());
         assert!(parse_record::<ShootingTuning>(BUILT_IN_SHOOTING).is_ok());
         assert!(parse_record::<VisibilityTuning>(BUILT_IN_VISIBILITY).is_ok());
+        assert!(parse_record::<LightingTuning>(BUILT_IN_LIGHTING).is_ok());
+        assert!(parse_record::<ClockFile>(BUILT_IN_SETTINGS).is_ok());
+    }
+
+    #[test]
+    fn a_clock_out_of_range_is_refused_with_the_name_of_its_field() {
+        let shipped: ServerSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        let hour = format!("hour: {:?},", shipped.clock.hour);
+        assert!(BUILT_IN_SETTINGS.contains(&hour), "{hour}");
+        for (from, to, field) in [
+            (hour.as_str(), "hour: 24.5,", "clock.hour"),
+            ("speed: 12.0", "speed: -1.0", "clock.speed"),
+            ("month: 12", "month: 13", "clock.date"),
+        ] {
+            let text = BUILT_IN_SETTINGS.replace(from, to);
+            assert_ne!(text, BUILT_IN_SETTINGS, "{from}");
+            for outcome in [
+                parse_record::<ServerSettings>(&text).map(|_| ()),
+                parse_record::<ClockFile>(&text).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&outcome, Err(DataError::OutOfRange { field: found, .. }) if *found == field),
+                    "{to}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_clock_block_alone_is_read_from_the_whole_settings_file() {
+        let settings: ServerSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        let file: ClockFile = parse_record(BUILT_IN_SETTINGS).unwrap();
+        assert_eq!(file.clock, settings.clock);
     }
 
     #[test]

@@ -6,6 +6,7 @@
     reason = "a helper that cannot prepare its test should fail it"
 )]
 
+mod clock;
 mod common;
 mod compensation;
 mod connections;

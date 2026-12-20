@@ -11,8 +11,9 @@ use coriolis_net::{LinkConditions, MemoryNetwork, PeerAddress, PlayerId};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_samples::{SampleScene, TargetTrack, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BUILT_IN_TEST_GROUND,
-    BUILT_IN_VISIBILITY, Scene, Server, ServerConfig, ServerSettings, TestGroundRules,
+    BUILT_IN_LIGHTING, BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
+    BUILT_IN_TEST_GROUND, BUILT_IN_VISIBILITY, Scene, Server, ServerConfig, ServerSettings,
+    TestGroundRules,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::{CharacterState, MovementIntent};
@@ -266,6 +267,11 @@ impl World {
                     data_file("visibility", BUILT_IN_VISIBILITY),
                     parse_record(BUILT_IN_VISIBILITY).unwrap(),
                 ),
+                lighting: WatchedRecord::open(
+                    data_file("lighting", BUILT_IN_LIGHTING),
+                    parse_record(BUILT_IN_LIGHTING).unwrap(),
+                ),
+                clock_file: None,
                 raid_seed: RAID_SEED,
                 scene: Scene::new(
                     SampleScene::TestGround.name(),
@@ -496,6 +502,33 @@ mod tiers {
                 "step {step}: {direct:?} / {normal:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_client_works_out_the_hour_of_the_server_and_asks_to_move_it() {
+        /// Hours of the world two moments may differ by and count as one:
+        /// about a step of a clock that makes a day in two hours.
+        const SAME_MOMENT: f64 = 1e-4;
+        let mut world = World::new("world_clock", vec![start_at(OPEN_GROUND_X, 0.0, NORTH)]);
+        let mut client = world.client(None);
+        world.run(&mut [&mut client], 2.0);
+        let apart = |client: &Client, world: &World| {
+            let (own, server) = (
+                client.game.world_time(world.now).unwrap(),
+                world.server.world_time(),
+            );
+            assert_eq!(own.date, server.date);
+            (own.hour - server.hour).abs()
+        };
+        assert!(apart(&client, &world) < SAME_MOMENT);
+
+        let before = world.server.world_time().hour;
+        client.game.scroll_clock(89.4);
+        client.game.scroll_clock(0.6);
+        world.run(&mut [&mut client], 0.5);
+        let moved = world.server.world_time().hour - before;
+        assert!((moved - 1.5).abs() < 0.01, "{moved}");
+        assert!(apart(&client, &world) < SAME_MOMENT);
     }
 
     #[test]

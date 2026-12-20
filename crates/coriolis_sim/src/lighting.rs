@@ -1,0 +1,238 @@
+//! The values of exposure and bloom.
+//!
+//! How bright the picture is made and how much the brightest light spreads
+//! decide what a player can see in the dark and through glare, so these are
+//! the server's values, sent to its clients as the other tuning values are:
+//! nobody sees better than the others. The renderer applies them.
+
+use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
+use serde::{Deserialize, Serialize};
+
+/// Most blurs of different sizes bloom adds together, as Unreal's six.
+pub const MAX_BLOOM_BLURS: usize = 6;
+
+/// Darkest exposure the dusk may be set at, in EV100: a starlit night.
+const MIN_DUSK_EV100: f32 = -10.0;
+/// Brightest one: well past the sun on snow.
+const MAX_DUSK_EV100: f32 = 20.0;
+/// Widest range the eye may adapt over around its base, in stops.
+const MAX_ADAPTATION_STOPS: f32 = 10.0;
+/// Whole of the histogram, in percent.
+const WHOLE_PERCENT: f32 = 100.0;
+
+/// How the exposure of the picture follows the light, as Unreal's
+/// Auto Exposure Histogram in two stages: a base that follows the light of
+/// the sky, and the adaptation of the eye around it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureTuning {
+    /// Above this exposure, in EV100, the base follows the light of the sky
+    /// fully; below it night begins. 8 is about the light of dusk.
+    pub dusk_ev100: f32,
+    /// Below dusk, the share of the fall of light the base does not make up,
+    /// from 0 to 1: 0 keeps night as bright as dusk, 1 makes up nothing.
+    pub night_darkness: f32,
+    /// How far the eye adapts around the base, in stops each way: 2 is four
+    /// times brighter or darker. As Unreal's Min and Max EV100 around it.
+    pub adaptation_stops: f32,
+    /// How fast the eye adapts towards brighter, in stops per second, as
+    /// Unreal's Speed Up.
+    pub speed_up: f32,
+    /// How fast the eye adapts towards darker, in stops per second, as
+    /// Unreal's Speed Down.
+    pub speed_down: f32,
+    /// The darkest pixels left out of the measure, in percent of the
+    /// picture, as Unreal's Low Percent.
+    pub low_percent: f32,
+    /// The brightest pixels left out start at this percent of the picture,
+    /// as Unreal's High Percent.
+    pub high_percent: f32,
+}
+
+/// One blur of bloom: its size and how much of it is added.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BloomBlur {
+    /// Its size, in percent of the width of the picture before
+    /// [`BloomTuning::size_scale`] multiplies it, as Unreal's Bloom1 Size
+    /// to Bloom6 Size.
+    pub size: f32,
+    /// How much of it is added, as Unreal's Bloom1 Tint to Bloom6 Tint in
+    /// grey.
+    pub weight: f32,
+}
+
+/// How much light spreads around what is bright, as Unreal's Standard
+/// bloom without threshold: everything bright spreads a little, in
+/// proportion to its brightness.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BloomTuning {
+    /// How much of the blurs is added, as Unreal's Intensity; 0 switches
+    /// bloom off.
+    pub intensity: f32,
+    /// What multiplies the size of every blur, as Unreal's Size Scale.
+    pub size_scale: f32,
+    /// The blurs added together, at most [`MAX_BLOOM_BLURS`].
+    pub blurs: Vec<BloomBlur>,
+}
+
+/// The values of exposure and bloom.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightingTuning {
+    /// How exposure follows the light.
+    pub exposure: ExposureTuning,
+    /// How light spreads around what is bright.
+    pub bloom: BloomTuning,
+}
+
+impl Record for LightingTuning {
+    fn validate(&self) -> Result<(), InvalidValue> {
+        let exposure = &self.exposure;
+        require(
+            (MIN_DUSK_EV100..=MAX_DUSK_EV100).contains(&exposure.dusk_ev100),
+            "exposure.dusk_ev100",
+            &format!("be between {MIN_DUSK_EV100} and {MAX_DUSK_EV100}"),
+        )?;
+        require(
+            (0.0..=1.0).contains(&exposure.night_darkness),
+            "exposure.night_darkness",
+            "be between 0, night as bright as dusk, and 1, nothing made up",
+        )?;
+        require(
+            (0.0..=MAX_ADAPTATION_STOPS).contains(&exposure.adaptation_stops),
+            "exposure.adaptation_stops",
+            &format!("be between 0 and {MAX_ADAPTATION_STOPS} stops"),
+        )?;
+        require_positive(exposure.speed_up, "exposure.speed_up")?;
+        require_positive(exposure.speed_down, "exposure.speed_down")?;
+        require(
+            (0.0..WHOLE_PERCENT).contains(&exposure.low_percent),
+            "exposure.low_percent",
+            "be from 0 to 100, 100 excluded",
+        )?;
+        require(
+            exposure.high_percent > exposure.low_percent && exposure.high_percent <= WHOLE_PERCENT,
+            "exposure.high_percent",
+            "be more than low_percent and at most 100",
+        )?;
+        let bloom = &self.bloom;
+        require_not_negative(bloom.intensity, "bloom.intensity")?;
+        require_not_negative(bloom.size_scale, "bloom.size_scale")?;
+        require(
+            bloom.blurs.len() <= MAX_BLOOM_BLURS,
+            "bloom.blurs",
+            &format!("hold at most {MAX_BLOOM_BLURS} blurs"),
+        )?;
+        for blur in &bloom.blurs {
+            require_not_negative(blur.size, "bloom.blurs.size")?;
+            require_not_negative(blur.weight, "bloom.blurs.weight")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::data::{DataError, parse_record};
+
+    use super::*;
+
+    const VALUES: &str = "(
+        exposure: (dusk_ev100: 8.0, night_darkness: 0.7, adaptation_stops: 2.0,
+            speed_up: 3.0, speed_down: 1.0, low_percent: 10.0, high_percent: 90.0),
+        bloom: (intensity: 0.675, size_scale: 4.0, blurs: [
+            (size: 0.3, weight: 0.3465), (size: 1.0, weight: 0.138), (size: 2.0, weight: 0.1176),
+            (size: 10.0, weight: 0.066), (size: 30.0, weight: 0.066), (size: 64.0, weight: 0.061),
+        ]),
+    )";
+
+    fn refused_field(text: &str) -> Option<&'static str> {
+        match parse_record::<LightingTuning>(text) {
+            Err(DataError::OutOfRange { field, .. }) => Some(field),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn values_are_read() {
+        let values: LightingTuning = parse_record(VALUES).unwrap();
+        assert!((values.exposure.night_darkness - 0.7).abs() < f32::EPSILON);
+        assert_eq!(values.bloom.blurs.len(), MAX_BLOOM_BLURS);
+        assert_eq!(
+            values.bloom.blurs[3],
+            BloomBlur {
+                size: 10.0,
+                weight: 0.066
+            }
+        );
+    }
+
+    #[test]
+    fn values_out_of_range_are_refused_with_the_name_of_the_field() {
+        for (from, to, field) in [
+            ("dusk_ev100: 8.0", "dusk_ev100: 30.0", "exposure.dusk_ev100"),
+            ("dusk_ev100: 8.0", "dusk_ev100: NaN", "exposure.dusk_ev100"),
+            (
+                "night_darkness: 0.7",
+                "night_darkness: 1.5",
+                "exposure.night_darkness",
+            ),
+            (
+                "night_darkness: 0.7",
+                "night_darkness: -0.1",
+                "exposure.night_darkness",
+            ),
+            (
+                "adaptation_stops: 2.0",
+                "adaptation_stops: -1.0",
+                "exposure.adaptation_stops",
+            ),
+            ("speed_up: 3.0", "speed_up: 0.0", "exposure.speed_up"),
+            ("speed_down: 1.0", "speed_down: -1.0", "exposure.speed_down"),
+            (
+                "low_percent: 10.0",
+                "low_percent: 100.0",
+                "exposure.low_percent",
+            ),
+            (
+                "high_percent: 90.0",
+                "high_percent: 5.0",
+                "exposure.high_percent",
+            ),
+            (
+                "high_percent: 90.0",
+                "high_percent: 101.0",
+                "exposure.high_percent",
+            ),
+            ("intensity: 0.675", "intensity: -1.0", "bloom.intensity"),
+            ("size_scale: 4.0", "size_scale: -4.0", "bloom.size_scale"),
+            ("(size: 0.3,", "(size: -0.3,", "bloom.blurs.size"),
+            ("weight: 0.3465", "weight: -0.3", "bloom.blurs.weight"),
+            (
+                "blurs: [",
+                "blurs: [(size: 1.0, weight: 1.0),",
+                "bloom.blurs",
+            ),
+        ] {
+            let text = VALUES.replace(from, to);
+            assert_ne!(text, VALUES, "{from}");
+            assert_eq!(refused_field(&text), Some(field), "{to}");
+        }
+    }
+
+    #[test]
+    fn night_may_be_as_bright_as_dusk_and_bloom_may_be_switched_off() {
+        let text = VALUES
+            .replace("night_darkness: 0.7", "night_darkness: 0.0")
+            .replace("intensity: 0.675", "intensity: 0.0");
+        assert!(parse_record::<LightingTuning>(&text).is_ok());
+        let no_blur = "(
+            exposure: (dusk_ev100: 8.0, night_darkness: 1.0, adaptation_stops: 0.0,
+                speed_up: 3.0, speed_down: 1.0, low_percent: 0.0, high_percent: 100.0),
+            bloom: (intensity: 1.0, size_scale: 0.0, blurs: []),
+        )";
+        assert!(parse_record::<LightingTuning>(no_blur).is_ok());
+    }
+}

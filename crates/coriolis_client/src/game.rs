@@ -24,12 +24,13 @@ use coriolis_net::{
     TuningRecord,
 };
 use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::clock::{WorldClock, WorldTime};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 use coriolis_sim::hit_zones::HitZones;
 use coriolis_sim::surface::{SurfaceId, SurfaceTypes};
 use coriolis_sim::{
-    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, MovementTuning, Shooting,
-    ShootingTuning, VisibilityTuning,
+    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, LightingTuning, MovementTuning,
+    Shooting, ShootingTuning, VisibilityTuning,
 };
 
 use crate::input::turned_by_mouse;
@@ -82,6 +83,24 @@ pub(crate) struct ServerVisibility {
     pub(crate) revision: u32,
     /// The values.
     pub(crate) values: VisibilityTuning,
+}
+
+/// The values of exposure and bloom the server imposes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServerLighting {
+    /// Number the server gave these values; it changes when they do.
+    pub(crate) revision: u32,
+    /// The values.
+    pub(crate) values: LightingTuning,
+}
+
+/// The world's clock as the server last told it, and when.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeardClock {
+    clock: WorldClock,
+    /// When the message arrived: the moment the clock refers to, for want
+    /// of a newer step.
+    heard_at: Instant,
 }
 
 /// What rounds are flown with, once the server said all of it.
@@ -302,6 +321,11 @@ pub(crate) struct Game {
     shooting: Option<ServerShooting>,
     surfaces: Option<ServerSurfaces>,
     visibility: Option<ServerVisibility>,
+    lighting: Option<ServerLighting>,
+    /// The world's clock, once the server told it.
+    world_clock: Option<HeardClock>,
+    /// The newest step the server described, and when that arrived.
+    newest_step: Option<(u32, Instant)>,
     /// The sets of values that arrive in several packets, while they do.
     assembly: TuningAssembly,
     /// Revision of the latest values of each set that could not be read.
@@ -312,6 +336,11 @@ pub(crate) struct Game {
     shots: Shots,
     /// Number of times the user asked to return to a start point.
     return_requests: u16,
+    /// Minutes, in all, the user asked to move the world's clock by; the
+    /// count wraps around.
+    clock_scroll: u16,
+    /// The part of a minute asked for that is not counted yet.
+    clock_scroll_remainder: f32,
     /// Direction the user looks in.
     view: ViewAngles,
     /// Turns frame times into simulation steps, at the server's rate.
@@ -353,11 +382,16 @@ impl Game {
             shooting: None,
             surfaces: None,
             visibility: None,
+            lighting: None,
+            world_clock: None,
+            newest_step: None,
             assembly: TuningAssembly::new(),
             unreadable_tuning: [None; TuningRecord::ALL.len()],
             inbox: EventInbox::new(),
             shots: Shots::default(),
             return_requests: 0,
+            clock_scroll: 0,
+            clock_scroll_remainder: 0.0,
             view: ViewAngles::default(),
             clock: FixedStepClock::new(DEFAULT_STEPS_PER_SECOND),
             steps_per_second: DEFAULT_STEPS_PER_SECOND,
@@ -458,6 +492,49 @@ impl Game {
         self.visibility.as_ref()
     }
 
+    /// The values of exposure and bloom the server imposes, once received.
+    pub(crate) fn lighting(&self) -> Option<&ServerLighting> {
+        self.lighting.as_ref()
+    }
+
+    /// The moment of the world at `now`, once the server told its clock:
+    /// worked out from the newest step the server described and the time
+    /// since, so that it runs smoothly between two messages and agrees with
+    /// the server's.
+    pub(crate) fn world_time(&self, now: Instant) -> Option<WorldTime> {
+        let HeardClock { clock, heard_at } = self.world_clock?;
+        let (step, at) = self
+            .newest_step
+            .filter(|(step, _)| !is_later(clock.step, *step))
+            .unwrap_or((clock.step, heard_at));
+        let since = now.saturating_duration_since(at).as_secs_f64();
+        Some(
+            clock
+                .time_at(step, self.clock.step().as_secs_f64())
+                .advanced(since * clock.hours_per_second()),
+        )
+    }
+
+    /// Asks the server to move the world's clock by `minutes`, forwards or
+    /// backwards. The server decides; the request leaves with the next
+    /// intents. Parts of a minute add up until they make one.
+    pub(crate) fn scroll_clock(&mut self, minutes: f32) {
+        if !minutes.is_finite() {
+            return;
+        }
+        let total = self.clock_scroll_remainder + minutes;
+        let whole = total
+            .trunc()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+        self.clock_scroll_remainder = total - whole;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the whole minutes were clamped to the range of the type"
+        )]
+        let whole = whole as i16;
+        self.clock_scroll = self.clock_scroll.wrapping_add_signed(whole);
+    }
+
     /// The revision the client holds of a set of values; 0 before it
     /// holds any.
     fn held_revision(&self, record: TuningRecord) -> u32 {
@@ -469,6 +546,7 @@ impl Game {
                 .visibility
                 .as_ref()
                 .map(|visibility| visibility.revision),
+            TuningRecord::Lighting => self.lighting.as_ref().map(|lighting| lighting.revision),
         };
         revision.unwrap_or(0)
     }
@@ -674,6 +752,7 @@ impl Game {
         let report = ClientReport {
             tuning_revisions: TuningRecord::ALL.map(|record| self.held_revision(record)),
             return_requests: self.return_requests,
+            clock_scroll: self.clock_scroll,
             events_received: self.inbox.received(),
         };
         let sent = SentIntent {
@@ -774,6 +853,7 @@ impl Game {
                     }
                 }
                 ServerMessage::Snapshot(snapshot) => {
+                    self.note_step(snapshot.step, now);
                     self.receive_snapshot(&snapshot, settings, now);
                 }
                 ServerMessage::Characters { step, characters } => {
@@ -788,9 +868,19 @@ impl Game {
                     );
                     let seconds = self.clock.step().as_secs_f32();
                     for event in self.inbox.take(oldest, events) {
-                        if let RaidEvent::Scenery(scenery) = event {
-                            self.server_scenery = Some(scenery);
-                            continue;
+                        match event {
+                            RaidEvent::Scenery(scenery) => {
+                                self.server_scenery = Some(scenery);
+                                continue;
+                            }
+                            RaidEvent::Clock(clock) => {
+                                self.world_clock = Some(HeardClock {
+                                    clock,
+                                    heard_at: now,
+                                });
+                                continue;
+                            }
+                            _ => {}
                         }
                         let shown_from = match (&event, &self.raid) {
                             (RaidEvent::Shot(shot), Some(raid)) => {
@@ -843,6 +933,8 @@ impl Game {
                 .map(|values| self.surfaces = Some(ServerSurfaces { revision, values })),
             TuningRecord::Visibility => parse_record(text)
                 .map(|values| self.visibility = Some(ServerVisibility { revision, values })),
+            TuningRecord::Lighting => parse_record(text)
+                .map(|values| self.lighting = Some(ServerLighting { revision, values })),
         };
         if let Err(error) = outcome {
             // The server sends them again until they are acknowledged: one
@@ -893,6 +985,17 @@ impl Game {
             settings,
             now,
         );
+    }
+
+    /// Remembers `step`, which arrived at `now`, when it is the newest the
+    /// server described: the world's clock is worked out from it.
+    fn note_step(&mut self, step: u32, now: Instant) {
+        if self
+            .newest_step
+            .is_none_or(|(newest, _)| is_later(step, newest))
+        {
+            self.newest_step = Some((step, now));
+        }
     }
 
     fn receive_snapshot(&mut self, snapshot: &Snapshot, settings: &ClientSettings, now: Instant) {
