@@ -334,6 +334,7 @@ mod tests {
                         objects_vanished: 7,
                     }),
                     aimed_instance: None,
+                    exposure: None,
                 },
                 memory: u64::from(number) * 1_048_576,
             })

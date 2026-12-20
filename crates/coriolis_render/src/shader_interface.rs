@@ -280,6 +280,42 @@ shader_interface! {
         /// Number of texels along each side of the square one group of the
         /// shader that builds the pyramid writes.
         PYRAMID_GROUP_SIDE = 8;
+
+        /// Descriptor set of the passes after the lighting, which bring the
+        /// picture to the screen: exposure, bloom and the present pass. The
+        /// frame set comes before it.
+        POST_SET = 1;
+        /// Binding of the values those passes share in a frame.
+        POST_UNIFORMS_BINDING = 0;
+        /// Binding of the image a pass reads, sampled.
+        POST_SOURCE_BINDING = 1;
+        /// Binding of the image a pass writes.
+        POST_TARGET_BINDING = 2;
+        /// Binding of the state of the exposure, kept from one frame to the
+        /// next.
+        EXPOSURE_BINDING = 3;
+        /// Binding of the histogram of the luminance of the picture, one
+        /// count per bin.
+        HISTOGRAM_BINDING = 4;
+        /// Binding of the bloom, sampled by the present pass.
+        BLOOM_BINDING = 5;
+        /// Number of bins of the histogram.
+        HISTOGRAM_BINS = 64;
+        /// Number of stops the histogram spans, centred on the base of the
+        /// exposure.
+        HISTOGRAM_STOPS = 32;
+        /// Number of pixels along each side of the square one group of the
+        /// histogram reads.
+        HISTOGRAM_GROUP_SIDE = 16;
+        /// Number of texels along each side of the square one group of the
+        /// bloom writes.
+        BLOOM_GROUP_SIDE = 8;
+        /// Number of halved images the bloom blurs, the first half the
+        /// picture.
+        BLOOM_LEVELS = 8;
+        /// Flag of a pass of the bloom that replaces what the bloom holds
+        /// instead of adding to it.
+        BLOOM_REPLACES = 1;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -380,6 +416,10 @@ shader_interface! {
         /// as its place, the last for that many times or more, in the
         /// colours of the screen: the ramp of `shading.rs`.
         overdraw_ramp: [float4; 6],
+        /// What every light written into the scene colour is multiplied by,
+        /// the exposure of a recent frame, so that it stays within what half
+        /// floats hold. The last three are unused.
+        pre_exposure: float4,
     }
 
     /// One vertex of a mesh.
@@ -412,9 +452,8 @@ shader_interface! {
         /// Linear base colour, then opacity: both multiply the base colour
         /// map.
         base_colour_opacity: float4,
-        /// Light emitted, in units of the screen (nits divided by the
-        /// provisional brightness of the screen), multiplying the emissive
-        /// map; then what multiplies the x and y of the normal map.
+        /// Light emitted, in nits (cd/m²), multiplying the emissive map;
+        /// then what multiplies the x and y of the normal map.
         emissive_normal_scale: float4,
         /// Roughness and metal, multiplying the green and blue of their
         /// map; the strength of the occlusion map; the alpha threshold of
@@ -541,5 +580,74 @@ shader_interface! {
         source_width: uint,
         /// Height of that level.
         source_height: uint,
+    }
+
+    /// Values the passes after the lighting share in a frame: the rules of
+    /// `exposure.rs`.
+    struct PostUniforms {
+        /// Takes linear sRGB to the working colours of the filmic curve:
+        /// `ACEScg`, pre-desaturated.
+        working_from_srgb: float4x4,
+        /// Takes the colours the curve gives, post-desaturated, back to
+        /// linear sRGB.
+        srgb_from_working: float4x4,
+        /// The slope of the filmic curve, then where its toe ends, where its
+        /// straight part is matched and where its shoulder starts, in
+        /// base-10 logarithms.
+        film_curve: float4,
+        /// Its black clip, white clip, and the scales of its toe and of its
+        /// shoulder.
+        film_clips: float4,
+        /// The base of the exposure in EV100, how many stops the eye adapts
+        /// on each side of it, and how fast, in stops per second, it follows
+        /// a picture that gets brighter and one that gets darker.
+        exposure: float4,
+        /// The shares, 0 to 1, of the darkest pixels below which and above
+        /// which the eye does not measure; the seconds since the previous
+        /// frame; the pre-exposure of the frame.
+        measure: float4,
+        /// What the luminance of a pixel is multiplied by for its base-2
+        /// logarithm to be the EV100 a reflected-light meter reads; the
+        /// ratio between the largest luminance an exposure value records and
+        /// the one it names; the EV100 of the lowest end of the histogram;
+        /// the stops one of its bins spans.
+        meter: float4,
+        /// 1 when the eye starts at the base, without adapting: in the
+        /// first frame, and in every frame that asks for it; 0 when it
+        /// adapts.
+        starts_at_base: uint,
+        /// 1 when the view shows light, which is exposed, bloomed and tone
+        /// mapped; 0 for the views of data, shown as they are.
+        shows_light: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+    }
+
+    /// Values of one pass of the bloom, or of the histogram.
+    struct PostConstants {
+        /// For a halving, the size of a texel of the source in coordinates
+        /// of 0 to 1; for a blur, the step between two texels it reads in
+        /// those coordinates, then its standard deviation in texels; for a
+        /// combination, its weight last.
+        sampling: float4,
+        /// Width of the image written, or of the picture the histogram
+        /// reads.
+        target_width: uint,
+        /// Its height.
+        target_height: uint,
+        /// How many texels a blur reads on each side of each texel.
+        tap_count: uint,
+        /// Flags of the pass.
+        flags: uint,
+    }
+
+    /// The state of the exposure, kept on the graphics card from one frame
+    /// to the next.
+    struct ExposureState {
+        /// The EV100 the eye is adapted to, the one it measured on the
+        /// picture, the base, then the exposure of the adapted EV100.
+        ev100: float4,
     }
 }

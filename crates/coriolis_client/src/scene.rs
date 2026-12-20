@@ -13,7 +13,8 @@ use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer, Transmission,
+    BloomBlur, BloomSettings, ExposureSettings, Instance, LevelSettings, Lighting, Material,
+    MaterialMap, MeshHandle, Picture, Renderer, Transmission,
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
@@ -40,6 +41,58 @@ const SUN_RADIANCE: Vec3 = Vec3::new(2.3, 2.15, 1.9);
 pub(crate) const LIGHTING: Lighting = Lighting {
     direction_to_sun: DIRECTION_TO_SUN,
     sun_radiance: SUN_RADIANCE,
+};
+
+/// PROVISIONAL until the atmosphere gives the light of the hour: the
+/// illuminance the base of the exposure follows, in lux, that of a sunny
+/// day.
+const DAYLIGHT_LUX: f32 = 100_000.0;
+
+/// How the light of the sample scenes becomes the picture: Unreal's
+/// default auto exposure and Standard bloom. PROVISIONAL until these
+/// values move to a data file with the lighting.
+pub(crate) const PICTURE: Picture = Picture {
+    illuminance_lux: DAYLIGHT_LUX,
+    exposure: ExposureSettings {
+        dusk_ev100: 8.0,
+        night_darkness: 0.7,
+        adaptation_stops: 2.0,
+        speed_up: 3.0,
+        speed_down: 1.0,
+        low_percent: 10.0,
+        high_percent: 90.0,
+    },
+    bloom: BloomSettings {
+        intensity: 0.675,
+        size_scale: 4.0,
+        blurs: [
+            BloomBlur {
+                size: 0.3,
+                weight: 0.3465,
+            },
+            BloomBlur {
+                size: 1.0,
+                weight: 0.138,
+            },
+            BloomBlur {
+                size: 2.0,
+                weight: 0.1176,
+            },
+            BloomBlur {
+                size: 10.0,
+                weight: 0.066,
+            },
+            BloomBlur {
+                size: 30.0,
+                weight: 0.066,
+            },
+            BloomBlur {
+                size: 64.0,
+                weight: 0.061,
+            },
+        ],
+    },
+    eye_adapts: true,
 };
 
 /// The tint that leaves a material as it is.

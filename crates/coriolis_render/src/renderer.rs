@@ -23,6 +23,7 @@ use crate::culling::Frustum;
 use crate::depth_pyramid::{DEPTH_READ_LAYOUT, DepthPyramid, PyramidPipeline};
 use crate::detail::{DetailProjection, HYSTERESIS};
 use crate::error::RenderError;
+use crate::exposure::{ExposureFigures, Picture};
 use crate::fade::UNKNOWN_STATE;
 use crate::gbuffer::{GBuffer, GEOMETRY_IMAGE_COUNT};
 use crate::gpu::{
@@ -43,6 +44,7 @@ use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, V
 use crate::material::MaterialTable;
 use crate::occlusion::{GridSize, ScreenProjection};
 use crate::pipeline::FAR_DEPTH;
+use crate::post::{Post, SCENE_COLOUR_TO_POST};
 use crate::projection::{clip_from_view, pixels_as_f32, view_from_camera_relative_world};
 use crate::scene::{
     Batch, BatchKind, Geometry, Instance, MISSING_TEXTURE, MeshHandle, TextureHandle, Totals,
@@ -98,7 +100,9 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            out; deferred: the standard material written to a G-buffer, then \
                            lit once per pixel by the sun and the provisional sky, leaves lit \
                            from behind too; then glass, one draw per object from the farthest \
-                           to the nearest, filtering what is behind it (step 8)";
+                           to the nearest, filtering what is behind it; then exposed around a \
+                           base that follows the light, the eye adapting within its range, \
+                           with Unreal's Standard bloom and filmic tone mapping (step 9)";
 
 /// Side of a face of the first level of the prefiltered sky, in texels.
 const SKY_FACE_SIZE: u32 = 32;
@@ -220,8 +224,7 @@ const GEOMETRY_TO_DRAWABLE: LayoutChange = LayoutChange {
 };
 
 /// Image of the G-buffer drawn by the geometry passes, about to be read by
-/// the lighting pass; also the scene colour about to be read by the pass
-/// that brings it to the screen.
+/// the lighting pass.
 const GEOMETRY_TO_READABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -364,6 +367,31 @@ pub enum DebugView {
 }
 
 impl DebugView {
+    /// Whether the view shows light, which is exposed, bloomed and tone
+    /// mapped as in game; the views of data show their values as they are,
+    /// and the overdraw view its counts.
+    #[must_use]
+    pub fn shows_light(self) -> bool {
+        match self {
+            Self::Lit
+            | Self::Clusters
+            | Self::Objects
+            | Self::Lods
+            | Self::Surfaces
+            | Self::Emissive
+            | Self::LightingOnly
+            | Self::Layers => true,
+            Self::BaseColour
+            | Self::WorldNormal
+            | Self::Roughness
+            | Self::Metal
+            | Self::Occlusion
+            | Self::Unlit
+            | Self::TexelDensity
+            | Self::Overdraw => false,
+        }
+    }
+
     /// Every view, in the order a list shows them.
     pub const ALL: [Self; 16] = [
         Self::Lit,
@@ -465,7 +493,7 @@ pub struct CullingFigures {
 
 /// What drawing the scene of one frame took. The debug lines and the
 /// overlay are not counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FrameFigures {
     /// Number of draw calls.
     pub draw_calls: u64,
@@ -485,6 +513,9 @@ pub struct FrameFigures {
     /// couple of frames earlier, like the counts; none until the first
     /// frame after a new scene comes back.
     pub aimed_instance: Option<usize>,
+    /// The exposure of a recent frame, read back like the counts; none
+    /// until the first frame comes back.
+    pub exposure: Option<ExposureFigures>,
 }
 
 /// Where the scene is seen from.
@@ -552,6 +583,8 @@ pub struct Frame<'a> {
     pub camera: Camera,
     /// The light that reaches the scene.
     pub lighting: Lighting,
+    /// How the light becomes the picture.
+    pub picture: Picture,
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
     /// The debug lines to draw.
@@ -965,6 +998,8 @@ struct FrameResources {
     /// Whether the frame shows how many times each pixel was drawn: the
     /// counts are cleared before it and read at the end.
     shows_overdraw: bool,
+    /// Which frame in flight it is.
+    slot: usize,
 }
 
 /// What a frame draws that is worked out before the frame is begun.
@@ -1247,6 +1282,8 @@ pub struct Renderer {
     texel_density_target: f32,
     /// Overlay textures to release with the next frame that is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
+    /// The passes that bring the picture to the screen.
+    post: Post,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
@@ -1319,7 +1356,14 @@ impl Renderer {
         let upload_pool = CommandPool::new(&gpu)?;
         let frame_count =
             u32::try_from(FRAMES_IN_FLIGHT).map_err(|_| RenderError::ResourceTooLarge)?;
-        let pipeline = ClusterPipeline::new(&gpu, color_format, frame_count)?;
+        let pipeline = ClusterPipeline::new(&gpu, frame_count)?;
+        let post = Post::new(
+            &gpu,
+            upload_pool.handle,
+            pipeline.frame_set_layout(),
+            color_format,
+            FRAMES_IN_FLIGHT,
+        )?;
         let line_pipeline = LinePipeline::new(&gpu, color_format)?;
         let pyramid_pipeline = PyramidPipeline::new(&gpu)?;
         let geometry_set = pipeline.create_geometry_set()?;
@@ -1369,6 +1413,7 @@ impl Renderer {
             environment_brdf,
             texel_density_target: DEFAULT_TEXEL_DENSITY_TARGET,
             overlay_textures_to_free: Vec::new(),
+            post,
             pipeline,
             line_pipeline,
             pyramid: None,
@@ -1812,6 +1857,7 @@ impl Renderer {
         }
         Ok(FrameFigures {
             aimed_instance: self.aimed,
+            exposure: self.post.latest(),
             ..if frame.counts_culling {
                 self.counted
             } else {
@@ -1839,6 +1885,7 @@ impl Renderer {
         if let Some(counted) = self.slot(index)?.take_counted()? {
             self.counted = counted;
         }
+        self.post.reclaim(index)?;
         if let Some((scene, aimed)) = self.slot(index)?.take_aimed()?
             && scene.generation == self.scene_generation
         {
@@ -1983,6 +2030,9 @@ impl Renderer {
                 transparent_draws(self.scene_set, 0, &scene.transparent, !content.is_frozen)
             })
             .collect();
+        let pre_exposure = self
+            .post
+            .prepare(index, &frame.picture, frame.view.shows_light())?;
         let uniforms = frame_uniforms(
             frame,
             content,
@@ -1991,6 +2041,7 @@ impl Renderer {
                 irradiance: &self.sky.irradiance,
                 sky_top_level: self.sky.top_level,
                 texel_density_target: self.texel_density_target,
+                pre_exposure,
             },
         );
         let materials: Vec<MaterialRecord> = self
@@ -2038,6 +2089,7 @@ impl Renderer {
             clip_from_camera_relative: content.clip_from_camera_relative,
             is_frozen: content.is_frozen,
             shows_overdraw: frame.view == DebugView::Overdraw,
+            slot: index,
         };
         let figures = FrameFigures {
             draw_calls: draw_call_count(
@@ -2051,6 +2103,7 @@ impl Renderer {
             triangles: scene_totals.triangles + moving.totals.triangles,
             culling: None,
             aimed_instance: None,
+            exposure: None,
         };
         slot.awaited = frame.counts_culling.then_some(figures);
         Ok((resources, figures, transparent))
@@ -2242,6 +2295,12 @@ impl Renderer {
         };
         let depth = depth.view();
         let gbuffer = GBuffer::new(&self.gpu, extent)?;
+        let scene_colour = gbuffer
+            .views()
+            .last()
+            .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
+        self.post
+            .resize(self.upload_pool.handle, extent, scene_colour)?;
         let mut geometry = [vk::ImageView::null(); GEOMETRY_IMAGE_COUNT];
         for (slot, view) in geometry.iter_mut().zip(gbuffer.views()) {
             *slot = view;
@@ -2351,6 +2410,7 @@ impl Renderer {
         if resources.shows_overdraw {
             self.record_overdraw_barrier(commands);
         }
+        self.post.record(commands, resources.slot)?;
         let device = &self.gpu.device;
         change_layout(
             device,
@@ -2359,14 +2419,13 @@ impl Renderer {
             depth_range,
             DEPTH_AFTER_LIGHTING,
         );
-        self.record_fullscreen(
+        self.begin_fullscreen(commands, extent, &[color_view], Some(depth_view));
+        self.post.record_present(
             commands,
-            extent,
+            resources.slot,
             resources.frame_set,
-            &[color_view],
-            Some(depth_view),
-            self.pipeline.present(),
-        );
+            FULLSCREEN_VERTEX_COUNT,
+        )?;
         self.record_lines(commands, resources);
         let overlay = match &frame.overlay {
             Some(overlay) => self
@@ -2381,7 +2440,7 @@ impl Renderer {
             None => Ok(()),
         };
         let device = &self.gpu.device;
-        // SAFETY: rendering was begun by `record_fullscreen` on this command
+        // SAFETY: rendering was begun by `begin_fullscreen` on this command
         // buffer for the present pass.
         unsafe { device.cmd_end_rendering(commands) };
         self.record_counter_copy(commands, resources)?;
@@ -2522,7 +2581,7 @@ impl Renderer {
             commands,
             scene_colour_image,
             color_range,
-            GEOMETRY_TO_READABLE,
+            SCENE_COLOUR_TO_POST,
         );
     }
 
@@ -2640,6 +2699,37 @@ impl Renderer {
         depth: Option<vk::ImageView>,
         pipeline: vk::Pipeline,
     ) {
+        self.begin_fullscreen(commands, extent, colors, depth);
+        let device = &self.gpu.device;
+        // SAFETY: the scope was just begun with attachments that match the
+        // formats of the pipeline, and the frame set belongs to the layout
+        // the pipeline was built with and holds the images it reads, in the
+        // layouts it reads them in.
+        unsafe {
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.layout(),
+                FRAME_SET,
+                &[frame_set],
+                &[],
+            );
+            device.cmd_draw(commands, FULLSCREEN_VERTEX_COUNT, 1, 0, 0);
+        }
+    }
+
+    /// Begins a rendering scope on `colors`, whose content is drawn over
+    /// whole or added to, with the depth buffer `depth` attached when
+    /// given, whose content is kept for what draws in it, and sets the
+    /// viewport that covers it.
+    fn begin_fullscreen(
+        &self,
+        commands: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        colors: &[vk::ImageView],
+        depth: Option<vk::ImageView>,
+    ) {
         let color_attachments: Vec<vk::RenderingAttachmentInfo<'_>> = colors
             .iter()
             .map(|view| {
@@ -2664,26 +2754,14 @@ impl Renderer {
         if let Some(depth_attachment) = &depth_attachment {
             rendering_info = rendering_info.depth_attachment(depth_attachment);
         }
-        let device = &self.gpu.device;
         // SAFETY: the command buffer is being recorded outside a rendering
-        // scope, every attachment is in the layout given here and matches
-        // the formats of the pipeline, the frame set belongs to the layout
-        // the pipeline was built with and holds the images it reads, in
-        // the layouts it reads them in.
+        // scope, and every attachment is in the layout given here.
         unsafe {
-            device.cmd_begin_rendering(commands, &rendering_info);
-            self.set_viewport(commands, extent);
-            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            device.cmd_bind_descriptor_sets(
-                commands,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.layout(),
-                FRAME_SET,
-                &[frame_set],
-                &[],
-            );
-            device.cmd_draw(commands, FULLSCREEN_VERTEX_COUNT, 1, 0, 0);
+            self.gpu
+                .device
+                .cmd_begin_rendering(commands, &rendering_info);
         }
+        self.set_viewport(commands, extent);
     }
 
     /// Records the viewport and scissor that cover an image of `extent`.
@@ -3047,6 +3125,8 @@ struct FrameEnvironment<'a> {
     sky_top_level: f32,
     /// Texels per metre the texel-density view calls ideal.
     texel_density_target: f32,
+    /// What every light written into the scene colour is multiplied by.
+    pre_exposure: f32,
 }
 
 /// The shader values of a frame of `content`, lit by `environment`.
@@ -3170,6 +3250,7 @@ fn frame_uniforms(
         padding_1: 0,
         padding_2: 0,
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
+        pre_exposure: [environment.pre_exposure, 0.0, 0.0, 0.0],
     }
 }
 
@@ -3195,6 +3276,7 @@ mod tests {
     use coriolis_core::math::{Vec4, WORLD_FORWARD};
 
     use super::*;
+    use crate::exposure::{BloomBlur, BloomSettings, ExposureSettings, MAX_BLOOM_BLURS};
 
     const TOLERANCE: f32 = 1e-3;
 
@@ -3204,6 +3286,24 @@ mod tests {
             lighting: Lighting {
                 direction_to_sun: Vec3::new(0.0, 0.0, 5.0),
                 sun_radiance: Vec3::ONE,
+            },
+            picture: Picture {
+                illuminance_lux: 1.0,
+                exposure: ExposureSettings {
+                    dusk_ev100: 8.0,
+                    night_darkness: 0.5,
+                    adaptation_stops: 2.0,
+                    speed_up: 3.0,
+                    speed_down: 1.0,
+                    low_percent: 10.0,
+                    high_percent: 90.0,
+                },
+                bloom: BloomSettings {
+                    intensity: 0.0,
+                    size_scale: 1.0,
+                    blurs: [BloomBlur::default(); MAX_BLOOM_BLURS],
+                },
+                eye_adapts: false,
             },
             moving: &[],
             lines: &[],
@@ -3270,6 +3370,7 @@ mod tests {
                 irradiance: &[Vec3::new(0.5, 0.25, 0.125); IRRADIANCE_COEFFICIENT_COUNT],
                 sky_top_level: 5.0,
                 texel_density_target: 512.0,
+                pre_exposure: 0.5,
             },
         )
     }

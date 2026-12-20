@@ -14,7 +14,7 @@ use coriolis_core::math::Vec3;
 use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
-use coriolis_render::{DebugView, FrameFigures};
+use coriolis_render::{DebugView, ExposureFigures, FrameFigures};
 use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 use coriolis_sim::projectile::{Passage, PassageKind};
@@ -159,7 +159,7 @@ pub(crate) struct NetcodeInfo {
 }
 
 /// What drawing a frame took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DrawnFigures {
     /// What the renderer said of the frame.
     pub(crate) frame: FrameFigures,
@@ -722,6 +722,17 @@ fn figures_text(frame: &FrameFigures) -> Vec<String> {
     ]
 }
 
+/// What the panel says of the exposure of a frame: where the eye is, the
+/// base it adapts around, and how far from it.
+fn exposure_text(exposure: &ExposureFigures) -> String {
+    format!(
+        "Exposure: EV100 {:.1} (base {:.1}, eye {:+.1} stops)",
+        exposure.ev100,
+        exposure.base_ev100,
+        exposure.adaptation_stops()
+    )
+}
+
 /// What the panel says of the levels of detail objects were drawn at: the
 /// number at each level, the full one first, up to the lightest any was
 /// drawn at.
@@ -753,6 +764,9 @@ fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut 
     ui.label(memory_text(figures));
     for line in figures_text(&figures.frame) {
         ui.label(line);
+    }
+    if let Some(exposure) = &figures.frame.exposure {
+        ui.label(exposure_text(exposure));
     }
 }
 
@@ -882,6 +896,19 @@ mod tests {
     }
 
     #[test]
+    fn the_exposure_is_shown_in_stops_around_its_base() {
+        let exposure = ExposureFigures {
+            ev100: 13.3,
+            base_ev100: 15.3,
+            measured_ev100: 12.0,
+        };
+        assert_eq!(
+            exposure_text(&exposure),
+            "Exposure: EV100 13.3 (base 15.3, eye -2.0 stops)"
+        );
+    }
+
+    #[test]
     fn what_drawing_takes_is_shown_in_figures() {
         let mut frame = FrameFigures {
             draw_calls: 2,
@@ -890,6 +917,7 @@ mod tests {
             triangles: 13_670_004,
             culling: None,
             aimed_instance: None,
+            exposure: None,
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");

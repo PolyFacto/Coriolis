@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use coriolis_core::image::Image;
 use coriolis_import::TexturePace;
-use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Frame, Renderer};
+use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Frame, Picture, Renderer};
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
 use coriolis_sim::character::MovementIntent;
@@ -94,7 +94,8 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
 }
 
 /// Draws one view after the warm-up of a replay, and gives its picture.
-/// Objects change level at once: a fade would still be under way after
+/// Objects change level at once and the eye stays at the base of the
+/// exposure: a fade or an adaptation would still be under way after
 /// warm-up frames drawn without waiting for the display, and two drawings
 /// of the same view would differ.
 fn draw(
@@ -104,19 +105,24 @@ fn draw(
 ) -> Result<Image, ReferenceError> {
     for _ in 0..=WARM_UP_FRAMES {
         clock.step(stage, view.mode)?;
+        let frame = frame_of(
+            &stage.moving,
+            view.position,
+            view.angles,
+            &[],
+            None,
+            DetailSettings {
+                fade_time: 0.0,
+                ..stage.detail()
+            },
+        );
         stage.renderer.draw(Frame {
             view: view.mode,
-            ..frame_of(
-                &stage.moving,
-                view.position,
-                view.angles,
-                &[],
-                None,
-                DetailSettings {
-                    fade_time: 0.0,
-                    ..stage.detail()
-                },
-            )
+            picture: Picture {
+                eye_adapts: false,
+                ..frame.picture
+            },
+            ..frame
         })?;
     }
     Ok(stage.renderer.picture()?)

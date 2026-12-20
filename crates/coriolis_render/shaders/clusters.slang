@@ -2,6 +2,8 @@
 // each with its material, as `gbuffer.slang` lays it out. The lighting pass
 // of `deferred.slang` lights them afterwards. What is seen through, glass,
 // is drawn after it by `transparent_main`, lit there, over the scene colour.
+// The light both write into the scene colour, emitted or reflected, is
+// multiplied by the pre-exposure of the frame.
 //
 // One task shader judges a run of clusters of one level of detail of one
 // instance. It works out the level the instance shows, and the level it
@@ -830,7 +832,7 @@ struct SurfaceSample
     float occlusion;
     float roughness;
     float metal;
-    // Light emitted, in units of the screen.
+    // Light emitted, in nits.
     float3 emitted;
     // Height from its height map, or LAYER_NEUTRAL_HEIGHT without one.
     float height;
@@ -1111,7 +1113,7 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
         metal = surface.metal;
         if (shows_emissive(frame.view_mode))
         {
-            output.emitted = float4(surface.emitted, 0.0);
+            output.emitted = float4(surface.emitted * frame.pre_exposure.x, 0.0);
         }
         // Foliage lights up from behind in its subsurface colour, which
         // may take the colour of its face.
@@ -1191,7 +1193,7 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         dirt = base_colour;
         clear = tint * clear_opacity;
     }
-    output.light = float4(lerp(clear, dirt, saturate(coverage)) + surface.emitted, 0.0);
+    output.light = float4((lerp(clear, dirt, saturate(coverage)) + surface.emitted) * frame.pre_exposure.x, 0.0);
     output.filter = float4(glass_transmittance(coverage, clear_opacity, tint, dot(normal, to_viewer)), 1.0);
     return output;
 }

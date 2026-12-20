@@ -1,8 +1,8 @@
 //! The pipelines that draw the scene: the geometry passes, which draw it
-//! cluster by cluster into the G-buffer, the lighting pass, the pass that
-//! draws what is seen through over the lit picture, and the pass that brings
-//! the picture to the screen; with the layouts, the samplers and the
-//! descriptor sets they share.
+//! cluster by cluster into the G-buffer, the lighting pass, and the pass
+//! that draws what is seen through over the lit picture; with the layouts,
+//! the samplers and the descriptor sets they share. The passes after them,
+//! which bring the picture to the screen, are in `post.rs`.
 
 use std::sync::Arc;
 
@@ -41,13 +41,11 @@ const TRANSPARENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tran
 
 /// Compiled vertex stage of `shaders/deferred.slang`: the triangle that
 /// covers the screen.
-const FULLSCREEN_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deferred.vert.spv"));
+pub(crate) const FULLSCREEN_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/deferred.vert.spv"));
 
 /// Compiled fragment stage of the lighting pass in `shaders/deferred.slang`.
 const LIGHTING_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lighting.frag.spv"));
-
-/// Compiled fragment stage of the present pass in `shaders/deferred.slang`.
-const PRESENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present.frag.spv"));
 
 /// Bindings of the images of the G-buffer and of the scene colour, in the
 /// order of [`GEOMETRY_FORMATS`].
@@ -176,18 +174,12 @@ pub(crate) struct ClusterPipeline {
     /// Draws clusters seen through over the scene colour, tested against
     /// the depth buffer, which it leaves as it is.
     transparent: vk::Pipeline,
-    /// Brings the scene colour to the image shown.
-    present: vk::Pipeline,
 }
 
 impl ClusterPipeline {
-    /// Builds the pipelines for a picture of the given colour format, with
-    /// room for the sets of `frame_count` frames in flight.
-    pub(crate) fn new(
-        gpu: &Arc<Gpu>,
-        color_format: vk::Format,
-        frame_count: u32,
-    ) -> Result<Self, RenderError> {
+    /// Builds the pipelines, with room for the sets of `frame_count` frames
+    /// in flight.
+    pub(crate) fn new(gpu: &Arc<Gpu>, frame_count: u32) -> Result<Self, RenderError> {
         let mut pipeline = Self {
             gpu: Arc::clone(gpu),
             set_layouts: [vk::DescriptorSetLayout::null(); SET_COUNT],
@@ -198,7 +190,6 @@ impl ClusterPipeline {
             geometry: vk::Pipeline::null(),
             lighting: vk::Pipeline::null(),
             transparent: vk::Pipeline::null(),
-            present: vk::Pipeline::null(),
         };
         pipeline.create_set_layouts()?;
         pipeline.create_layout_pool_and_samplers(frame_count)?;
@@ -250,22 +241,6 @@ impl ClusterPipeline {
                 depth: DepthUse::Tested,
             },
         )?;
-        // The lines and the overlay follow in the same scope, with the
-        // depth buffer attached.
-        pipeline.present = create_graphics_pipeline(
-            gpu,
-            &PipelineDescription {
-                shape: Shape::Fullscreen {
-                    vertex_shader: FULLSCREEN_SHADER,
-                },
-                fragment_shader: PRESENT_SHADER,
-                cull_mode: vk::CullModeFlags::NONE,
-                layout: pipeline.layout,
-                color_formats: &[color_format],
-                blend: Blend::Replace,
-                depth: DepthUse::Ignored,
-            },
-        )?;
         Ok(pipeline)
     }
 
@@ -284,14 +259,15 @@ impl ClusterPipeline {
         self.transparent
     }
 
-    /// The pipeline that brings the picture to the image shown.
-    pub(crate) fn present(&self) -> vk::Pipeline {
-        self.present
-    }
-
     /// The layout descriptor sets and push constants are bound against.
     pub(crate) fn layout(&self) -> vk::PipelineLayout {
         self.layout
+    }
+
+    /// The layout of the set of a frame, which the passes after these also
+    /// read.
+    pub(crate) fn frame_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layouts[FRAME_SET as usize]
     }
 
     /// Creates the descriptor set of one frame in flight: its values, the
@@ -710,7 +686,7 @@ impl Drop for ClusterPipeline {
         // handles is allowed, and the renderer waits for the device to be
         // idle before dropping resources.
         unsafe {
-            for pipeline in [self.geometry, self.lighting, self.transparent, self.present] {
+            for pipeline in [self.geometry, self.lighting, self.transparent] {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_sampler(self.sampler, None);
@@ -747,7 +723,6 @@ mod tests {
             TRANSPARENT_SHADER,
             FULLSCREEN_SHADER,
             LIGHTING_SHADER,
-            PRESENT_SHADER,
         ] {
             assert!(ash::util::read_spv(&mut Cursor::new(shader)).is_ok());
         }
