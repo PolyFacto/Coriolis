@@ -1,0 +1,13 @@
+// Where on Earth the test ground lies, as Unreal's World Settings: with the
+// date and hour of the world's clock, it places the sun, the moon and the
+// stars in its sky. The values of a sample scene are test values.
+(
+    // The latitude, in degrees: positive north of the equator, negative
+    // south of it, from -90 to 90. 48.86 is the latitude of Paris: a low sun
+    // and short days in winter, long evenings in summer.
+    latitude: 48.86,
+    // Where the map's +Y axis points, as a compass bearing in degrees,
+    // clockwise from true north seen from above. 0: +Y is north and +X is
+    // east. 90: +Y is east, so the sun rises ahead along +Y.
+    north: 0.0,
+)
