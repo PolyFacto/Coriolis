@@ -30,3 +30,34 @@ to the right.
   the surface looks lit the same way, and the map is far brighter than the
   real surface reflects. Only its variations count; how bright the moon
   looks comes from the light of the sun and the moon's phase.
+
+## The stars
+
+`stars.ron`: the 8,880 stars of visual magnitude 6.5 or brighter, those the
+naked eye sees on a dark night, each with its right ascension and
+declination in degrees (J2000), its visual magnitude (V) and its colour
+index B-V.
+
+- Source: the HYG database (Hipparcos, Yale, Gliese), version 4.4, by
+  astronexus, `data/hyg/CURRENT/hyg_v44.csv.gz` of
+  <https://codeberg.org/astronexus/hyg> (SHA-256 of the file downloaded on
+  2026-12-20: `00b349893b9a53106dd488d8371e8d2fa586043e500bb3cdb8bff3931682197d`).
+  HYG gathers the Hipparcos catalogue, the Yale Bright Star Catalogue and
+  the Gliese catalogue of nearby stars.
+- Licence: the [Creative Commons Attribution-ShareAlike 4.0 International
+  License](https://creativecommons.org/licenses/by-sa/4.0/), as HYG's
+  repository states for every version since 4.0. `stars.ron` is derived
+  from HYG and is under the same licence: whoever copies or changes this
+  file must credit HYG and keep the file, and what they derive from it,
+  under CC BY-SA 4.0. The share-alike binds this data file only; the
+  engine's code that reads it is not derived from HYG and is not bound by
+  it.
+- Credit: HYG database v4.4, astronexus, <https://codeberg.org/astronexus/hyg>,
+  CC BY-SA 4.0. The header of `stars.ron` carries the same credit.
+- Conversion: of HYG's 119,614 rows, the Sun is left out, 110,693 stars
+  fainter than magnitude 6.5 are left out, and 40 stars without a colour
+  index are left out; none of the rest falls outside what the engine's
+  reader accepts. Right ascension is turned from hours into degrees and
+  rounded to 0.0001 degree, declination rounded to 0.0001 degree, magnitude
+  kept to 0.01 and colour index to 0.001; the order is HYG's. Nothing else
+  is changed.
