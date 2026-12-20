@@ -16,8 +16,10 @@
         // Below dusk, the share of the fall of light the base does not make
         // up, from 0 to 1: the darkness of night, as a "day for night" in
         // film. 0 keeps night as bright as dusk; 1 makes up nothing and
-        // night is black. With 0.7, one sees at night, but it is dark.
-        night_darkness: 0.7,
+        // night is black. With 0.3, a night under a full moon is dark but
+        // readable, and a moonless night, lit by the glow of the sky and
+        // the stars, shows little more than shapes.
+        night_darkness: 0.3,
         // How far the eye adapts around the base, in stops each way: 2 is up
         // to four times brighter or darker. Entering a dark room, the eye
         // gets used to it a little, but the room stays dark. As Unreal's Min

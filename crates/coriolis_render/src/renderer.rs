@@ -3186,6 +3186,7 @@ fn frame_uniforms(
         atmosphere_mie: sky.mie,
         atmosphere_ozone: sky.ozone,
         atmosphere_layers: sky.layers,
+        night_sky: sky.night_sky,
         shading_rules: [
             MIN_ROUGHNESS,
             DIELECTRIC_REFLECTANCE,
@@ -3506,6 +3507,7 @@ mod tests {
         assert_eq!(uniforms.moon_illuminance, sky.moon_illuminance);
         assert_eq!(uniforms.atmosphere_planet, sky.planet);
         assert_eq!(uniforms.atmosphere_layers, sky.layers);
+        assert_eq!(uniforms.night_sky, sky.night_sky);
         assert_eq!(uniforms.pre_exposure, 0.5);
         assert_eq!(
             uniforms.shading_rules,

@@ -205,7 +205,7 @@ fn saving_the_lighting_file_changes_the_exposure_and_bloom_of_every_client() {
     let mut raid = Raid::new("lighting_changed");
     let mut player = raid.join();
     assert_eq!(player.lighting, Some((1, shipped_lighting())));
-    let darker = BUILT_IN_LIGHTING.replace("night_darkness: 0.7", "night_darkness: 0.9");
+    let darker = BUILT_IN_LIGHTING.replace("night_darkness: 0.3", "night_darkness: 0.9");
     assert_ne!(darker, BUILT_IN_LIGHTING);
     fs::write(&raid.lighting_path, darker).unwrap();
     step_until(
@@ -218,7 +218,7 @@ fn saving_the_lighting_file_changes_the_exposure_and_bloom_of_every_client() {
     // A file that cannot be used keeps the values everywhere.
     fs::write(
         &raid.lighting_path,
-        BUILT_IN_LIGHTING.replace("night_darkness: 0.7", "night_darkness: 2.0"),
+        BUILT_IN_LIGHTING.replace("night_darkness: 0.3", "night_darkness: 2.0"),
     )
     .unwrap();
     let start = Instant::now();

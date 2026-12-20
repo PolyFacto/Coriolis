@@ -447,6 +447,9 @@ shader_interface! {
         /// the haze between the camera and what it sees is worked out to,
         /// in kilometres. The last is unused.
         atmosphere_layers: float4,
+        /// The radiance of the night sky's own glow above the air, in
+        /// nits, red, green and blue. The last is unused.
+        night_sky: float4,
         /// The roughness below which highlights are clamped, the
         /// reflectance of a dielectric at normal incidence, the smallest
         /// cosine the specular terms take, and the exponent of Schlick's

@@ -144,6 +144,15 @@ float3 sky_radiance(float3 view, float view_height)
     {
         float3 ground = origin + view * path;
         radiance += throughput * (ground_light(frame.direction_to_sun, ground) + ground_light(frame.direction_to_moon, ground));
+        // The night sky lights the ground as an even sky dimmed as through
+        // the air straight up.
+        radiance += throughput * frame.night_sky.rgb * transmittance_towards(ground, normalize(ground))
+            * frame.atmosphere_planet.w;
+    }
+    else
+    {
+        // Beyond the air, the night sky's glow, dimmed by the air crossed.
+        radiance += throughput * frame.night_sky.rgb;
     }
     return radiance;
 }

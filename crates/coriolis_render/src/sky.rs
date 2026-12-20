@@ -15,9 +15,9 @@ use gpu_allocator::MemoryLocation;
 use crate::atmosphere::{
     AERIAL_PERSPECTIVE_DISTANCE_KM, AtmosphereLight, BOTTOM_RADIUS_KM, GROUND_ALBEDO,
     METRES_PER_KM, MIE_ABSORPTION, MIE_ANISOTROPY, MIE_SCALE_HEIGHT_KM, MIE_SCATTERING,
-    MIN_CAMERA_ALTITUDE_KM, OZONE_ABSORPTION, OZONE_HALF_WIDTH_KM, OZONE_PEAK_ALTITUDE_KM,
-    RAYLEIGH_SCALE_HEIGHT_KM, RAYLEIGH_SCATTERING, SUN_ANGULAR_RADIUS, SkyLights, TOP_RADIUS_KM,
-    transmitted_illuminance,
+    MIN_CAMERA_ALTITUDE_KM, NIGHT_SKY_RADIANCE, OZONE_ABSORPTION, OZONE_HALF_WIDTH_KM,
+    OZONE_PEAK_ALTITUDE_KM, RAYLEIGH_SCALE_HEIGHT_KM, RAYLEIGH_SCATTERING, SUN_ANGULAR_RADIUS,
+    SkyLights, TOP_RADIUS_KM, transmitted_illuminance,
 };
 use crate::buffer::Buffer;
 use crate::error::RenderError;
@@ -89,6 +89,7 @@ pub(crate) struct SkyUniforms {
     pub(crate) mie: [f32; 4],
     pub(crate) ozone: [f32; 4],
     pub(crate) layers: [f32; 4],
+    pub(crate) night_sky: [f32; 4],
 }
 
 impl SkyUniforms {
@@ -130,6 +131,7 @@ impl SkyUniforms {
                 AERIAL_PERSPECTIVE_DISTANCE_KM,
                 0.0,
             ],
+            night_sky: NIGHT_SKY_RADIANCE.extend(0.0).to_array(),
         }
     }
 }
@@ -755,6 +757,7 @@ mod tests {
         // The moon is below the horizon: none of its light reaches the camera.
         assert_eq!(uniforms.moon_illuminance, [0.0; 4]);
         assert!((uniforms.planet[2] - 1.5).abs() < 1e-6);
+        assert_eq!(uniforms.night_sky[..3], NIGHT_SKY_RADIANCE.to_array());
         // Below the ground of the model, the camera stays just above it.
         let underground = SkyUniforms::new(&lights, Vec3::new(0.0, 0.0, -20.0));
         assert!((underground.planet[2] - MIN_CAMERA_ALTITUDE_KM).abs() < 1e-9);

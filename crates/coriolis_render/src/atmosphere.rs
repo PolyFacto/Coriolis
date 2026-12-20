@@ -78,6 +78,29 @@ pub const OZONE_HALF_WIDTH_KM: f32 = 15.0;
 /// the ground sends back up into the sky and onto surfaces facing down.
 pub const GROUND_ALBEDO: f32 = 0.4;
 
+/// Luminance of the moonless night sky's own glow above the air, in nits:
+/// the airglow of the upper atmosphere, the zodiacal light and the light of
+/// the stars too faint to be told apart, spread evenly over the sky. A dark
+/// site measures 21.6 to 22 magnitudes per square arcsecond at the zenith
+/// (Leinert and others, "The 1997 reference of diffuse night sky
+/// brightness"), 1.7e-4 to 2.5e-4 nits by L = 10.8e4 x 10^(-0.4 m), and
+/// brighter towards the horizon; through the air this gives a horizontal
+/// surface about 0.001 lux, the usual figure of a clear moonless night.
+pub const NIGHT_SKY_LUMINANCE: f32 = 3.0e-4;
+
+/// Colour of that glow, of luminance one: slightly blue, as a night sky
+/// looks to the eye.
+const NIGHT_SKY_COLOUR: [f32; 3] = [0.8, 1.0, 1.59];
+
+/// Radiance of the night sky's own glow above the air, in nits, red, green
+/// and blue: it comes from beyond the air, which dims it as it dims the
+/// sun, and the ground reflects it. It is too faint to change the day.
+pub const NIGHT_SKY_RADIANCE: Vec3 = Vec3::new(
+    NIGHT_SKY_COLOUR[0] * NIGHT_SKY_LUMINANCE,
+    NIGHT_SKY_COLOUR[1] * NIGHT_SKY_LUMINANCE,
+    NIGHT_SKY_COLOUR[2] * NIGHT_SKY_LUMINANCE,
+);
+
 /// Angular radius of the sun's disc, in radians: half of Unreal's default
 /// Source Angle of 0.5357 degrees.
 pub const SUN_ANGULAR_RADIUS: f32 = 0.267_85 * PI / 180.0;
@@ -180,11 +203,16 @@ pub fn transmitted_illuminance(light: &AtmosphereLight, altitude_km: f32) -> Vec
 
 /// Illuminance of a horizontal surface on the ground under `lights`, in
 /// lux: the sun and the moon through the atmosphere, and the light of the
-/// whole sky. What an incident-light meter on the ground reads, which the
-/// base of exposure follows.
+/// whole sky, its night glow included. What an incident-light meter on the
+/// ground reads, which the base of exposure follows.
 #[must_use]
 pub fn horizontal_illuminance(lights: &SkyLights) -> f32 {
-    let tables = tables();
+    horizontal_illuminance_with(tables(), lights, NIGHT_SKY_RADIANCE)
+}
+
+/// [`horizontal_illuminance`] from given tables under a night sky of
+/// `night_sky` nits.
+fn horizontal_illuminance_with(tables: &Tables, lights: &SkyLights, night_sky: Vec3) -> f32 {
     let direct: Vec3 = lights
         .both()
         .iter()
@@ -200,7 +228,8 @@ pub fn horizontal_illuminance(lights: &SkyLights) -> f32 {
         for azimuth in 0..ILLUMINANCE_AZIMUTHS {
             let (sin, cos) = (TAU * cell_centre(azimuth, ILLUMINANCE_AZIMUTHS)).sin_cos();
             let direction = Vec3::new(across * cos, across * sin, up);
-            sky += sky_radiance_with(tables, direction, lights, MIN_CAMERA_ALTITUDE_KM) * up;
+            sky += sky_radiance_with(tables, direction, lights, MIN_CAMERA_ALTITUDE_KM, night_sky)
+                * up;
         }
     }
     // Each direction stands for an equal share of the hemisphere, 2 pi.
@@ -211,12 +240,12 @@ pub fn horizontal_illuminance(lights: &SkyLights) -> f32 {
 /// Radiance of the sky seen from `altitude_km` above the ground along
 /// `view`, in nits, red, green and blue, without the discs of the sun and
 /// the moon: the light the lights scatter towards the eye along the way,
-/// once and more than once, and below the horizon the light the ground
-/// reflects. As the graphics card works out its table of the sky seen from
-/// the camera.
+/// once and more than once, the night sky's glow through the air, and below
+/// the horizon the light the ground reflects. As the graphics card works
+/// out its table of the sky seen from the camera.
 #[must_use]
 pub fn sky_radiance(view: Vec3, lights: &SkyLights, altitude_km: f32) -> Vec3 {
-    sky_radiance_with(tables(), view, lights, altitude_km)
+    sky_radiance_with(tables(), view, lights, altitude_km, NIGHT_SKY_RADIANCE)
 }
 
 /// The luminance of a linear colour.
@@ -572,9 +601,16 @@ fn march_length(origin: Vec3, direction: Vec3) -> (f32, bool) {
     }
 }
 
-/// [`sky_radiance`] from given tables, marched in [`SKY_VIEW_STEPS`] steps
-/// as the graphics card marches its table of the sky.
-fn sky_radiance_with(tables: &Tables, view: Vec3, lights: &SkyLights, altitude_km: f32) -> Vec3 {
+/// [`sky_radiance`] from given tables under a night sky of `night_sky`
+/// nits, marched in [`SKY_VIEW_STEPS`] steps as the graphics card marches
+/// its table of the sky.
+fn sky_radiance_with(
+    tables: &Tables,
+    view: Vec3,
+    lights: &SkyLights,
+    altitude_km: f32,
+    night_sky: Vec3,
+) -> Vec3 {
     let origin = Vec3::Z * (BOTTOM_RADIUS_KM + altitude_km.max(MIN_CAMERA_ALTITUDE_KM));
     let view = view.try_normalize().unwrap_or(Vec3::Z);
     let (length, meets_ground) = march_length(origin, view);
@@ -612,6 +648,14 @@ fn sky_radiance_with(tables: &Tables, view: Vec3, lights: &SkyLights, altitude_k
                 * GROUND_ALBEDO
                 / PI;
         }
+        // The night sky lights the ground as an even sky of its radiance
+        // dimmed as through the air straight up: pi times it, of which the
+        // ground sends back its share over pi.
+        radiance +=
+            throughput * night_sky * tables.transmittance.transmittance(ground, up) * GROUND_ALBEDO;
+    } else {
+        // Beyond the air, the night sky's glow, dimmed by the air crossed.
+        radiance += throughput * night_sky;
     }
     radiance
 }
@@ -832,20 +876,26 @@ mod tests {
     #[test]
     fn the_sky_is_black_with_the_sun_far_below() {
         let night = sun_at(-30.0);
+        let tables = tables();
         for view in [Vec3::Z, looking(5.0, 0.0), looking(-5.0, 180.0)] {
             assert!(
-                sky_radiance(view, &night, 0.0).max_element() < 1e-6,
+                sky_radiance_with(tables, view, &night, 0.0, Vec3::ZERO).max_element() < 1e-6,
                 "{view}"
             );
+            // Only the night sky's own glow is left, dimmed by the air.
+            let glow = sky_radiance(view, &night, 0.0);
+            assert!(glow.cmple(NIGHT_SKY_RADIANCE).all(), "{view}: {glow}");
         }
-        assert!(horizontal_illuminance(&night) < 1e-6);
+        assert!(horizontal_illuminance_with(tables, &night, Vec3::ZERO) < 1e-6);
         // The moon lights it as dimly as it is bright.
         let moonlit = SkyLights {
             sun: night.sun,
             moon: light_at(45.0, MOON_LUX),
         };
-        let ratio = luminance(sky_radiance(Vec3::Z, &moonlit, 0.0))
-            / luminance(sky_radiance(Vec3::Z, &sun_at(45.0), 0.0));
+        let scattered = |lights: &SkyLights| {
+            luminance(sky_radiance_with(tables, Vec3::Z, lights, 0.0, Vec3::ZERO))
+        };
+        let ratio = scattered(&moonlit) / scattered(&sun_at(45.0));
         assert!((ratio * SUN_LUX / MOON_LUX - 1.0).abs() < 0.01, "{ratio}");
     }
 
@@ -887,6 +937,45 @@ mod tests {
                     "{azimuth} {elevation}: {radiance} after {previous}"
                 );
                 previous = radiance;
+            }
+        }
+    }
+
+    #[test]
+    fn a_moonless_night_lights_the_ground_by_its_own_glow_alone() {
+        let colour = Vec3::from_array(NIGHT_SKY_COLOUR);
+        assert!((luminance(colour) - 1.0).abs() < 1e-3);
+        assert!(colour.z > colour.y && colour.y > colour.x, "slightly blue");
+        // About 0.001 lux, the usual figure of a clear moonless night.
+        let moonless = horizontal_illuminance(&sun_at(-30.0));
+        assert!((0.0004..0.003).contains(&moonless), "{moonless}");
+        // Brightest straight up, where the least air dims it, and the ground
+        // below the horizon reflects its share of it.
+        let night = sun_at(-30.0);
+        let zenith = luminance(sky_radiance(Vec3::Z, &night, 0.0));
+        let horizon = luminance(sky_radiance(looking(2.0, 0.0), &night, 0.0));
+        let ground = luminance(sky_radiance(looking(-30.0, 0.0), &night, 0.0));
+        assert!(zenith > horizon && horizon > 0.0, "{zenith} {horizon}");
+        let reflected = ground / (moonless / PI);
+        assert!((reflected - GROUND_ALBEDO).abs() < 0.1, "{reflected}");
+        assert!(zenith > 0.8 * NIGHT_SKY_LUMINANCE, "{zenith}");
+    }
+
+    #[test]
+    fn the_night_glow_leaves_the_day_and_dusk_as_they_were() {
+        let tables = tables();
+        for elevation in [60.0, 10.0, 0.0, -3.0] {
+            let lights = sun_at(elevation);
+            let with = horizontal_illuminance(&lights);
+            let without = horizontal_illuminance_with(tables, &lights, Vec3::ZERO);
+            assert!(
+                (with - without) / without < 1e-3,
+                "{elevation}: {with} against {without}"
+            );
+            for view in [Vec3::Z, looking(5.0, 0.0), looking(5.0, 180.0)] {
+                let with = luminance(sky_radiance(view, &lights, 0.0));
+                let without = luminance(sky_radiance_with(tables, view, &lights, 0.0, Vec3::ZERO));
+                assert!((with - without) / without < 1e-3, "{elevation} {view}");
             }
         }
     }
