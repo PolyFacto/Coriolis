@@ -9,6 +9,7 @@ use std::time::Instant;
 use coriolis_core::content::{ContentFolders, MaterialFiles, scenery_fingerprint};
 use coriolis_core::data::{WatchedRecord, watch_with_built_in};
 use coriolis_core::math::Vec3;
+use coriolis_import::TexturePace;
 use coriolis_net::{PeerAddress, Transport, UdpTransport};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{DebugView, DetailSettings, Instance, Renderer, Vanishing};
@@ -98,9 +99,10 @@ pub(crate) struct Stage {
     /// What the map of the scene places, once the scene is loaded, when
     /// it is read.
     pub(crate) content: Option<SceneContent>,
-    /// Whether the map of the scene is read. A replayed flight reads
-    /// none: it measures the generated scene alone.
-    reads_content: bool,
+    /// How the textures of the map of the scene are made, or none when
+    /// the map is not read: a replayed flight measures the generated scene
+    /// alone.
+    content_pace: Option<TexturePace>,
     /// The revision of the server's list of surface types the scene was
     /// last resolved against.
     resolved_surfaces: Option<u32>,
@@ -152,12 +154,13 @@ impl Stage {
     /// Gives `renderer` what every scene wears, joins the server
     /// `server` names, starting it first when it runs inside the client
     /// with its targets moving as `targets` says, and reads the map of
-    /// the scene once it is loaded when `reads_content`.
+    /// the scene once it is loaded when `content_pace` says at what pace
+    /// its textures are made.
     pub(crate) fn open(
         mut renderer: Renderer,
         server: ServerChoice,
         targets: &TargetMotion,
-        reads_content: bool,
+        content_pace: Option<TexturePace>,
     ) -> Result<Self, ClientError> {
         let materials = scene::upload_materials(&mut renderer)?;
         let player_meshes = scene::upload_players(&mut renderer, &materials)?;
@@ -183,7 +186,7 @@ impl Stage {
             scene_instances: Vec::new(),
             generated: None,
             content: None,
-            reads_content,
+            content_pace,
             resolved_surfaces: None,
             scene_tinted_for: DebugView::Lit,
             scenery_comparison: SceneryComparison::default(),
@@ -308,10 +311,11 @@ impl Stage {
             .iter()
             .map(|generated| generated.material.to_owned())
             .collect();
-        if self.reads_content {
+        if let Some(pace) = self.content_pace {
             let content = SceneContent::start(
                 ContentFolders::beside_program(),
                 &map,
+                pace,
                 self.materials.white,
                 self.settings.value().content.auto_reimport,
                 loaded.scenery.clone(),

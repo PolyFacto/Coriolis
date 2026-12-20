@@ -793,6 +793,8 @@ mod tests {
 
     #[test]
     fn the_fingerprint_of_a_scenery_follows_what_its_materials_are() {
+        use crate::content::{ColourMap, Compression};
+
         let files = |surface: &str, sheet_thickness_cm: Option<f32>| MaterialFiles {
             materials: vec![
                 (
@@ -814,6 +816,16 @@ mod tests {
         assert_ne!(solid_wood, sheet);
         assert_ne!(sheet, of(&files("wood", Some(3.0))));
         assert_ne!(solid_wood, of(&files("metal", None)));
+        // How a material is drawn is not what is collided against: keeping
+        // its texture uncompressed changes nothing.
+        let mut uncompressed = files("wood", None);
+        if let Ok(Some(settings)) = &mut uncompressed.materials[0].1 {
+            settings.base_colour = Some(ColourMap {
+                compression: Compression::Uncompressed,
+                ..ColourMap::default()
+            });
+        }
+        assert_eq!(solid_wood, of(&uncompressed));
         // A material without a file is what it is with no material at all.
         let unset = MaterialFiles {
             materials: vec![("M_Unset".to_owned(), Ok(None))],

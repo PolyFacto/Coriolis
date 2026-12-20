@@ -9,6 +9,7 @@ pub mod content;
 pub mod counter;
 pub mod data;
 pub mod ecs;
+pub mod encoded_texture;
 pub mod fingerprint;
 pub mod image;
 pub mod logging;

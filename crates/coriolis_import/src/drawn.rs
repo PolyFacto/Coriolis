@@ -1,14 +1,17 @@
 //! The material a part is drawn with: its glTF material with the
 //! content's material file of the same name laid over it.
 
+use coriolis_core::bytes::ByteWriter;
 use coriolis_core::content::{
-    ContentPath, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, MaterialMode, MaterialSettings,
-    SECOND_UV_SET, TextureMap,
+    Compression, ContentPath, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, MaterialMode,
+    MaterialSettings, SECOND_UV_SET, TextureMap,
 };
+use coriolis_core::encoded_texture::TextureEncoding;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Vec2, Vec3};
 use coriolis_core::texture::TextureRole;
 
+use crate::compression::encoding_for;
 use crate::material::{AlphaMode, GltfMaterial, SourceTexture};
 use crate::source::GLTF_EMISSIVE_NITS;
 
@@ -20,9 +23,10 @@ const DEFAULT_TILING: Vec2 = Vec2::ONE;
 /// colour: the map alone decides.
 const PLAIN_EMISSIVE: Vec3 = Vec3::ONE;
 
-/// One texture as the renderer holds it: an image, what it is used for and,
-/// for a base colour that is cut out, the threshold its smaller versions
-/// keep the outline for. The same image used two ways is two textures.
+/// One texture as the renderer holds it: an image, what it is used for,
+/// for a base colour that is cut out the threshold its smaller versions
+/// keep the outline for, and how it is encoded for the graphics card. The
+/// same image used two ways is two textures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureKey {
     /// The PNG file, by the fingerprint of its bytes.
@@ -31,16 +35,25 @@ pub struct TextureKey {
     pub role: TextureRole,
     /// The cutout threshold, as the bits of the number.
     cutout_bits: Option<u32>,
+    /// How its texels are laid out on the graphics card.
+    pub encoding: TextureEncoding,
 }
 
 impl TextureKey {
-    /// The texture of `image` used as `role`, cut out at `cutout`.
+    /// The texture of `image` used as `role`, cut out at `cutout`, encoded
+    /// as `encoding`.
     #[must_use]
-    pub fn new(image: Fingerprint, role: TextureRole, cutout: Option<f32>) -> Self {
+    pub fn new(
+        image: Fingerprint,
+        role: TextureRole,
+        cutout: Option<f32>,
+        encoding: TextureEncoding,
+    ) -> Self {
         Self {
             image,
             role,
             cutout_bits: cutout.map(f32::to_bits),
+            encoding,
         }
     }
 
@@ -48,6 +61,30 @@ impl TextureKey {
     #[must_use]
     pub fn cutout(&self) -> Option<f32> {
         self.cutout_bits.map(f32::from_bits)
+    }
+
+    /// What tells this texture from any other in the cache: its image, its
+    /// role, its cutout and its encoding.
+    #[must_use]
+    pub fn fingerprint(&self) -> Fingerprint {
+        let place = |found: Option<usize>| {
+            found
+                .and_then(|place| u8::try_from(place).ok())
+                .unwrap_or(u8::MAX)
+        };
+        let mut writer = ByteWriter::new();
+        writer.u64(self.image.number());
+        writer.u8(place(
+            TextureRole::ALL.iter().position(|role| *role == self.role),
+        ));
+        writer.u8(place(
+            TextureEncoding::ALL
+                .iter()
+                .position(|encoding| *encoding == self.encoding),
+        ));
+        writer.bool(self.cutout_bits.is_some());
+        writer.u32(self.cutout_bits.unwrap_or_default());
+        Fingerprint::of(writer.as_slice())
     }
 }
 
@@ -280,7 +317,8 @@ impl Resolving<'_> {
             let texture = match (self.fingerprint)(&path) {
                 Ok(image) => {
                     self.note(image, ImageSource::Content(path));
-                    Some(TextureKey::new(image, role, cutout))
+                    let encoding = encoding_for(role, map.compression());
+                    Some(TextureKey::new(image, role, cutout, encoding))
                 }
                 Err(reason) => {
                     self.problems.push(format!(
@@ -303,7 +341,12 @@ impl Resolving<'_> {
             SourceTexture::Image { image, uv } => {
                 self.note(image, ImageSource::Cache(image));
                 DrawnMap {
-                    texture: Some(TextureKey::new(image, role, cutout)),
+                    texture: Some(TextureKey::new(
+                        image,
+                        role,
+                        cutout,
+                        encoding_for(role, Compression::Automatic),
+                    )),
                     second_uv: uv == SECOND_UV_SET,
                 }
             }
@@ -371,7 +414,39 @@ mod tests {
         reason = "compared with the optional texture of a map"
     )]
     fn key(number: u64, role: TextureRole, cutout: Option<f32>) -> Option<TextureKey> {
-        Some(TextureKey::new(image(number), role, cutout))
+        Some(TextureKey::new(
+            image(number),
+            role,
+            cutout,
+            encoding_for(role, Compression::Automatic),
+        ))
+    }
+
+    #[test]
+    fn a_texture_used_another_way_is_another_texture_of_the_cache() {
+        let base = TextureKey::new(image(1), TextureRole::Data, None, TextureEncoding::Bc7);
+        let others = [
+            TextureKey::new(image(2), TextureRole::Data, None, TextureEncoding::Bc7),
+            TextureKey::new(image(1), TextureRole::Emissive, None, TextureEncoding::Bc7),
+            TextureKey::new(image(1), TextureRole::Data, Some(0.5), TextureEncoding::Bc7),
+            TextureKey::new(
+                image(1),
+                TextureRole::Data,
+                Some(0.25),
+                TextureEncoding::Bc7,
+            ),
+            TextureKey::new(image(1), TextureRole::Data, None, TextureEncoding::Rgba8),
+        ];
+        let mut fingerprints: Vec<Fingerprint> =
+            others.iter().map(TextureKey::fingerprint).collect();
+        fingerprints.push(base.fingerprint());
+        fingerprints.sort_unstable_by_key(|fingerprint| fingerprint.number());
+        fingerprints.dedup();
+        assert_eq!(fingerprints.len(), others.len() + 1);
+        assert_eq!(
+            base.fingerprint(),
+            TextureKey::new(image(1), TextureRole::Data, None, TextureEncoding::Bc7).fingerprint()
+        );
     }
 
     #[test]
@@ -419,16 +494,19 @@ mod tests {
             base_colour: Some(ColourMap {
                 texture: None,
                 uv: 0,
+                compression: Compression::Automatic,
                 colour: Some([1.0, 0.0, 0.0]),
             }),
             normal: Some(NormalMap {
                 texture: Some("textures/normal.png".to_owned()),
                 uv: SECOND_UV_SET,
+                compression: Compression::Uncompressed,
                 flip_green: true,
             }),
             orm: Some(OrmMap {
                 texture: Some("textures/orm.png".to_owned()),
                 uv: 0,
+                compression: Compression::Automatic,
                 occlusion: None,
                 roughness: Some(0.5),
                 metal: None,
@@ -436,6 +514,7 @@ mod tests {
             emissive: Some(EmissiveMap {
                 texture: None,
                 uv: 0,
+                compression: Compression::Automatic,
                 colour: None,
                 nits: Some(10.0),
             }),
@@ -453,9 +532,18 @@ mod tests {
         );
         assert_eq!(material.cutout, None);
         assert!(!material.two_sided);
-        // The file's normal map, through the second UV map.
+        // The file's normal map, through the second UV map, kept
+        // uncompressed as the file asks.
         let normal = material.normal_map.unwrap();
-        assert_eq!(normal.texture, key(119, TextureRole::Normal, None));
+        assert_eq!(
+            normal.texture,
+            Some(TextureKey::new(
+                image(119),
+                TextureRole::Normal,
+                None,
+                TextureEncoding::Rgba8
+            ))
+        );
         assert!(normal.second_uv);
         assert!(material.flip_green);
         // One packed map for occlusion, roughness and metal.
@@ -513,11 +601,13 @@ mod tests {
             base_colour: Some(ColourMap {
                 texture: Some("textures/missing.png".to_owned()),
                 uv: 0,
+                compression: Compression::Automatic,
                 colour: None,
             }),
             emissive: Some(EmissiveMap {
                 texture: Some("textures/missing_glow.png".to_owned()),
                 uv: 0,
+                compression: Compression::Automatic,
                 colour: None,
                 nits: None,
             }),

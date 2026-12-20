@@ -59,7 +59,7 @@ jobs:
       - name: The server holds no asset conversion
         shell: bash
         run: |
-          converters='^(gltf|png|meshopt|coriolis_import|coriolis_geometry) '
+          converters='^(gltf|png|meshopt|intel_tex_2|ispc_rt|coriolis_import|coriolis_geometry) '
           if cargo tree --locked -p coriolis_server --edges normal --prefix none | grep -E "$converters"; then
             echo "::error::coriolis_server depends on a crate that converts assets."
             exit 1
@@ -83,10 +83,12 @@ jobs:
         coriolis_sim/projectile_step
         coriolis_sim/rewind
         coriolis_core/ecs
+        coriolis_core/mips
         coriolis_server/server_step
         coriolis_geometry/clustering
         coriolis_geometry/levels
         coriolis_import/import
+        coriolis_import/compression
     steps:
       - uses: actions/checkout@v7
         with:

@@ -78,7 +78,7 @@ Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-aut
 - Built: `reduction` is between 0.1 and 0.9 (0.5 by default), `detail` positive (1 by default), `lod_count` from 1 to 8 (all by default). The cache records which way it read the settings file: by the fields import uses (collision, `reduction`, `keep_seams`) only, so changing `detail` or `lod_count`, adding a comment, or writing a file of the defaults where there was none imports nothing again; the next reading of the map applies them. A settings file that cannot be read keeps the last good draw settings. The drawing file of the cache moved to version 3 (each part stores its levels, the model their errors and its ball), the collision file to version 2; older caches are rebuilt by themselves.
 - The four materials of `SM_Ice_Axe` have their file: `M_Ice_Axe_Red`, `M_Ice_Axe_Grey` and `M_Ice_Axe_Handle` are metal, `M_Ice_Axe_Plastic` is wood, the list having no plastic.
 
-Decided by the owner on 2026-12-20 while planning step 8 (`docs/plans/step-8-standard-material.md`). None of it is built yet.
+Decided by the owner on 2026-12-20 while planning step 8 (`docs/plans/step-8-standard-material.md`). Built by its first two branches, below, except the layered material, which comes with the third.
 
 - A material file is the material, as a Material Instance in Unreal: besides `surface` and `sheet_thickness_cm`, it names its textures (a path relative to the content folder, the UV set, the green channel flipped or not, the compression format taken over or not), constant values that stand in for or multiply its maps, its tiling, its mode (opaque, cutout, foliage, glass), its cutout threshold, two-sided, and its emissive colour and intensity in nits. A layered material names three materials instead of maps.
 - A material without a file, or whose file names no texture, takes what the glTF carries: base colour, metallic-roughness, occlusion, normal and emissive textures and factors, the emissive strength, the alpha mode (`MASK` cutout, `BLEND` glass) and double-sided. When two models disagree on such a material, the first read wins and the panel lists the conflict.
@@ -112,6 +112,14 @@ Built in step 8's first branch (`step-8-opaque-material`): every field below is 
 - The panel lists, besides the problems of steps 6a and 6b: a texture a material file names that cannot be read, a model that wears a material with a normal map but was exported without tangents, a second UV map asked for and missing, two models exporting the same material differently (the first in the order of their paths wins), and a glTF material that cannot be drawn yet. It names the material at the centre of the screen.
 - Khronos test models in `content/samples/calibration/` (see `CREDITS.md` there and `docs/decisions.md`) are placed in a gallery on the test ground, north-east of the sample models, seen from (24, 10) above the front row, looking north and a little east.
 
+Built in step 8's second branch (`step-8-texture-compression`), checked and validated by the owner in game on 2026-12-20:
+
+- Every texture is compressed for the graphics card when the map that uses it is read, in the format its role calls for: base colour, ORM and emissive in BC7, normal maps in BC5. A map of a material file may say `compression: Uncompressed` to keep its texture as exported, for small text or pixel-sharp patterns, at four times the memory: `base_colour: (texture: "textures/T_Sign.png", compression: Uncompressed)`. Nothing else takes the format over.
+- A texture in BC7 is shown at once in a fast compression (about 0.2 s for 2048 by 2048 with its levels on the owner's PC), then compressed again at high quality (about 0.65 s) by the thread that reads the content, one texture at a time, and swapped in place. BC5 and uncompressed textures are made once.
+- The cache holds each compressed texture in `imported/textures/<fingerprint>.fast.texture` or `.high.texture`, the fingerprint covering the picture, its role, its cutout threshold and its format. The fast file goes once the high-quality one is written. A launch finds the high-quality one and shows it at once, without decoding the PNG or making its smaller levels; a launch before the refinement finished finds the fast one and refines it. A damaged file is made again; deleting `imported/` is still always safe.
+- A picture saved again while its texture waits to be refined is not refined from the new picture: the next reading of the content brings it as a new texture, shown fast and refined in turn.
+- The import program compresses at high quality every texture the maps of the content use, after importing the models, so that a client started afterwards shows them at once in their final form. The reference images do the same.
+
 ## Open questions
 
 - A dense model without a UCX_ volume makes characters collide with every drawn triangle, which can freeze a server: walking into the ice axe of the LOD alley (229,012 triangles) took up to 0.25 s per step of simulation, and into its copy at a tenth of the size up to 1.4 s. Until it is planned (for instance a convex hull made at import above a number of triangles, with a mention in the panel), `content/samples/SM_Ice_Axe.ron` sets the axe's movement channel to `Ignore`, at the owner's choice on 2026-12-19.
@@ -122,6 +130,7 @@ Built in step 8's first branch (`step-8-opaque-material`): every field below is 
 - Integration of `egui` with the Vulkan renderer.
 - Storage tool for game assets (Perforce or self-hosted Git with large files), to decide when the first artist joins. Asked again by the owner on 2026-12-20, as asset files grow: the assistant's recommendation is Git with LFS for the game's repository (Unreal-style file locking exists in LFS), Perforce later if the team or the binary volume outgrows it; the engine's repository holds only small sample assets.
 - Terrain, shader graph, animation graph and effects editors.
+- Telling the artist that a texture is still in its fast compression, as Unreal's "Compiling Shaders" counter does, so that a picture about to sharpen is not judged final. Asked by the owner on 2026-12-20 for the editor; the client shows nothing of it for now.
 
 ## Status
 

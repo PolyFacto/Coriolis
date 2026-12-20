@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use coriolis_core::data::{DataError, ReloadStatus};
+use coriolis_core::encoded_texture::InvalidEncodedTexture;
 use coriolis_core::math::{Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::MeshTooLarge;
 use coriolis_geometry::GeometryError;
+use coriolis_import::TexturePace;
 use coriolis_net::{LinkStats, RandomnessError};
 use coriolis_physics::PhysicsError;
 use coriolis_render::{
@@ -136,6 +138,9 @@ pub(crate) enum ClientError {
     /// The scene could not be turned into collision volumes.
     #[error("the collisions of the scene could not be built: {0}")]
     Scenery(#[from] PhysicsError),
+    /// A texture made by code could not be compressed.
+    #[error("a texture made by code could not be compressed: {0}")]
+    GeneratedTexture(#[source] InvalidEncodedTexture),
     /// The server simulates a scene this client does not have.
     #[error("the server simulates {0}, a scene this client does not have")]
     UnknownScene(String),
@@ -351,7 +356,12 @@ impl Session {
         }
         // A replayed flight places nothing, and neither does the server it
         // runs on.
-        let stage = Stage::open(renderer, server, &TargetMotion::Moving, replay.is_none())?;
+        let stage = Stage::open(
+            renderer,
+            server,
+            &TargetMotion::Moving,
+            replay.is_none().then_some(TexturePace::FastThenHigh),
+        )?;
         let view = stage.game.view();
         let waiting_eye = WORLD_UP * WAITING_EYE_HEIGHT;
 

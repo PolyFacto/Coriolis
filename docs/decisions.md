@@ -808,3 +808,39 @@ Reason: decided while building step 8's first branch, to be set with the owner o
 
 The view modes take Unreal's names: `lit` for the picture as in game (it was `normal`), `world_normal` for the normals of the surfaces. Flight files and reference views that named `normal` now name `lit`.
 Reason: decided while building step 8's first branch: with a view of normals, a view named `normal` would have been read as that one.
+
+## 2026-12-20 — BC7 shown in Intel's `very_fast` profile, kept in its `basic` one
+
+A texture compressed in BC7 is first made with `intel_tex_2`'s `very_fast` profile, then with its `basic` profile, which replaces it. On the owner's PC, all sixteen threads at work, a texture of 4096 by 4096 with its smaller levels takes 0.73 s then 2.6 s (the benchmark of `coriolis_import`), one of 2048 by 2048 about a quarter of that. BC5 and uncompressed textures have one quality and are made once.
+Reason: decided by the owner on 2026-12-20 at the start of step 8's second branch, on measures of the Flight Helmet's textures. `ultra_fast` is immediate but loses about 6 dB on an ORM map, which shows on roughness; `slow` takes three and a half times as long as `basic` for 0.1 to 0.6 dB, which no eye sees.
+
+## 2026-12-20 — A material file takes over compression with `Uncompressed` only
+
+A texture of a material file may say `compression: Uncompressed`, Unreal's UserInterface2D: it is kept as exported, at four times the memory. Nothing else takes the format over: BC5 on a base colour would lose its blue, and nothing needs it. The BC4 of masks and heights comes with the third branch, which uses it.
+Reason: decided by the owner on 2026-12-20, narrowing the plan of step 8, which allowed any format per texture.
+
+## 2026-12-20 — Textures made by code are compressed too, at high quality at launch
+
+The prototype grid and the materials of the district are compressed in BC7 and BC5 at high quality when the client starts, as an imported texture finally is. It adds a fraction of a second to the launch.
+Reason: decided by the owner on 2026-12-20, so that the flights of the district measure the memory and the cost of compressed textures, and so that every texture follows one rule. The missing-texture pattern stays uncompressed: the renderer compresses nothing.
+
+## 2026-12-20 — `bcdec_rs` is approved, for tests only
+
+`bcdec_rs` 0.2 (MIT, pure Rust) decodes BC5 and BC7 in the tests of `coriolis_import`, to compare a compressed texture with its source. It is a development dependency: nothing that ships compiles it.
+Reason: approved by the owner on 2026-12-20. A decoder written for the tests could share the mistakes of what it checks.
+
+## 2026-12-20 — Reference images and the import program compress at high quality at once
+
+A client that draws the reference images, and the import program, compress every texture at high quality before using it, with no fast version first. A client that is played shows the fast version and refines in the background.
+Reason: decided while building step 8's second branch. Two drawings of a view must be identical, which a refinement under way would break; the import program prepares a cache, and a cache is better prepared once, as it ends.
+
+## 2026-12-20 — Textures are refined one at a time, by the thread that reads the content
+
+The thread of the client that reads the content compresses one texture at high quality between two looks at the content, so that an export made meanwhile is noticed within the time of one texture (about 2.6 s for a texture of 4096 by 4096 with its levels). The renderer swaps the texture in place, waiting for the card once, as removing a texture does. A texture whose picture changed before its turn is not refined from the new picture: the next reading of the content brings it as a new texture.
+Reason: decided while building step 8's second branch. A thread of its own would answer an export faster, at the cost of a second path that reads and writes the cache at the same time as the first.
+
+## 2026-12-20 — The shaders work out the third component of every normal map
+
+The renderer reads only the red and green of a normal map and works out the third from them, a normal being unit length. BC5 keeps two channels; an uncompressed normal map is read the same way.
+Reason: decided while building step 8's second branch, so that a normal map is read one way whatever its compression.
+

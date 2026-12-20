@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::image::Image;
+use coriolis_import::TexturePace;
 use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Frame, Renderer};
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
@@ -142,7 +143,8 @@ pub(crate) fn draw_views(
             renderer,
             ServerChoice::Internal(Some(scene)),
             &TargetMotion::Held(target_points.to_vec()),
-            true,
+            // Fast compressions would make two drawings of a view differ.
+            Some(TexturePace::HighAtOnce),
         )?;
         let mut clock = Clock {
             last_frame: Instant::now(),

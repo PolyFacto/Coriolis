@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
+use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Mat4, Vec3};
 use coriolis_core::texture::{MipChain, TextureRole};
@@ -1341,8 +1342,14 @@ impl Renderer {
         };
         // The first texture is the one a base colour map that could not be
         // used shows.
+        // It stays uncompressed: the renderer compresses nothing, and the
+        // pattern is small and meant to be sharp.
         renderer.add_texture(
-            &MipChain::build(Image::missing_texture(), TextureRole::BaseColour, None),
+            &EncodedTexture::uncompressed(&MipChain::build(
+                Image::missing_texture(),
+                TextureRole::BaseColour,
+                None,
+            )),
             TextureRole::BaseColour,
         )?;
         Ok(renderer)
@@ -1429,9 +1436,9 @@ impl Renderer {
         Ok(handle)
     }
 
-    /// Copies a texture of `role` to graphics memory with every level of
-    /// its chain, as they are: sRGB when the role holds colours, linear
-    /// otherwise. Blocks until the copy is done.
+    /// Copies a texture of `role` to graphics memory with every level, as
+    /// encoded: sRGB when the role holds colours, linear otherwise. Blocks
+    /// until the copy is done.
     ///
     /// # Errors
     ///
@@ -1439,7 +1446,7 @@ impl Renderer {
     /// exist, or when the graphics driver reports an error.
     pub fn add_texture(
         &mut self,
-        mips: &MipChain,
+        texture: &EncodedTexture,
         role: TextureRole,
     ) -> Result<TextureHandle, RenderError> {
         let free = self.textures.iter().position(Option::is_none);
@@ -1447,7 +1454,7 @@ impl Renderer {
         if place >= MAX_TEXTURES {
             return Err(RenderError::TooManyTextures);
         }
-        let texture = upload_texture(&self.gpu, self.upload_pool.handle, mips, role)?;
+        let texture = upload_texture(&self.gpu, self.upload_pool.handle, texture, role)?;
         self.pipeline
             .write_texture(self.geometry_set, place, texture.view());
         match free {
@@ -1486,6 +1493,37 @@ impl Renderer {
         // The meshes that stay moved up in the tables: what draws the
         // scene names their places and is listed again.
         self.upload_scene()
+    }
+
+    /// Puts `texture` in the place of the texture `handle` names, such as
+    /// a better compression of the same picture: what draws with the handle
+    /// draws with the new texture from the next frame, and the old one
+    /// leaves graphics memory. Blocks until the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the handle does not name a texture of this renderer or
+    /// names the missing-texture pattern, when the texture is empty or too
+    /// large, or when the graphics driver reports an error.
+    pub fn replace_texture(
+        &mut self,
+        handle: TextureHandle,
+        texture: &EncodedTexture,
+        role: TextureRole,
+    ) -> Result<(), RenderError> {
+        if handle.0 == MISSING_TEXTURE || !self.holds_texture(handle.0) {
+            return Err(RenderError::UnknownHandle);
+        }
+        let texture = upload_texture(&self.gpu, self.upload_pool.handle, texture, role)?;
+        // SAFETY: the device is alive. Waiting makes it safe to free the
+        // image the frames in flight may still sample.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        self.pipeline
+            .write_texture(self.geometry_set, handle.0, texture.view());
+        if let Some(place) = self.textures.get_mut(handle.0 as usize) {
+            *place = Some(texture);
+        }
+        Ok(())
     }
 
     /// Takes a texture out of the renderer and frees the graphics memory

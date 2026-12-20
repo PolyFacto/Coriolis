@@ -750,7 +750,10 @@ float3 mapped_normal(MaterialRecord material, float3 normal, float4 tangent, flo
     {
         return normal;
     }
-    float3 local = (stored.xyz - NORMAL_ENCODING_OFFSET) / NORMAL_ENCODING_SCALE;
+    // Only the first two components are read: a normal map compressed in
+    // BC5 keeps no third, which follows from the normal being unit length.
+    float2 across = (stored.xy - NORMAL_ENCODING_OFFSET) / NORMAL_ENCODING_SCALE;
+    float3 local = float3(across, sqrt(saturate(1.0 - dot(across, across))));
     if ((material.flags & MATERIAL_FLIP_GREEN) != 0)
     {
         local.y = -local.y;
