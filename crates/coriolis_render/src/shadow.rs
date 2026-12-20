@@ -276,7 +276,7 @@ impl ShadowMaps {
                     task_shader: TASK_SHADER,
                     mesh_shader: SHADOW_MESH_SHADER,
                 },
-                fragment_shader: SHADOW_FRAGMENT_SHADER,
+                fragment_shader: Some(SHADOW_FRAGMENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: clusters.layout(),
                 color_formats: &[],

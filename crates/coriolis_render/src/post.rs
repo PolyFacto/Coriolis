@@ -263,7 +263,7 @@ impl PostPipelines {
                 shape: Shape::Fullscreen {
                     vertex_shader: FULLSCREEN_SHADER,
                 },
-                fragment_shader: PRESENT_SHADER,
+                fragment_shader: Some(PRESENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipelines.layout,
                 color_formats: &[color_format],

@@ -89,7 +89,7 @@ impl LinePipeline {
                     vertex_attributes: &vertex_attributes,
                     topology: vk::PrimitiveTopology::LINE_LIST,
                 },
-                fragment_shader: FRAGMENT_SHADER,
+                fragment_shader: Some(FRAGMENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout,
                 color_formats: &[color_format],
