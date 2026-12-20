@@ -31,6 +31,7 @@ mod report;
 mod scene;
 mod settings;
 mod shots;
+mod sky;
 mod smoothing;
 mod stage;
 

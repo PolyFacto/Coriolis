@@ -17,6 +17,7 @@
 
 pub mod atmosphere;
 mod buffer;
+pub mod celestial;
 mod cluster_pipeline;
 pub mod culling;
 mod depth_pyramid;
@@ -44,6 +45,7 @@ mod transparency;
 pub mod vanishing;
 
 pub use atmosphere::{AtmosphereLight, SkyLights, horizontal_illuminance};
+pub use celestial::{CelestialSphere, Star};
 pub use error::RenderError;
 pub use exposure::{
     BloomBlur, BloomSettings, ExposureFigures, ExposureSettings, MAX_BLOOM_BLURS, Picture,

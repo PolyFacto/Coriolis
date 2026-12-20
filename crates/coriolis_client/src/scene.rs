@@ -5,6 +5,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 use coriolis_core::content::Compression;
+use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec2, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
@@ -13,8 +14,7 @@ use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    AtmosphereLight, BloomBlur, BloomSettings, ExposureSettings, Instance, LevelSettings, Material,
-    MaterialMap, MeshHandle, Picture, Renderer, SkyLights, Transmission,
+    Instance, LevelSettings, Material, MaterialMap, MeshHandle, Renderer, Transmission,
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
@@ -25,87 +25,6 @@ use coriolis_sim::collision::{Capsule, PlacedCapsule};
 use coriolis_sim::hit_zones::{HitZone, HitZones};
 
 use crate::app::ClientError;
-
-/// Direction from the scene towards the sun, before normalisation: an
-/// afternoon sun 53 degrees high, to the south-west, so that each face of a
-/// box gets its own shade.
-const DIRECTION_TO_SUN: Vec3 = Vec3::new(-0.45, -0.6, 0.8);
-
-/// Illuminance of the sun above the atmosphere, in lux.
-const SUN_ILLUMINANCE_LUX: f32 = 120_000.0;
-
-/// Direction from the scene towards the moon, before normalisation: below
-/// the horizon, opposite the sun.
-const DIRECTION_TO_MOON: Vec3 = Vec3::new(0.45, 0.6, -0.8);
-
-/// Illuminance of a full moon above the atmosphere, in lux.
-const MOON_ILLUMINANCE_LUX: f32 = 0.26;
-
-/// PROVISIONAL until the clock of step 9 moves them: the lights of the
-/// sample scenes, a fixed afternoon sun and the moon below the horizon, no
-/// shadows. The sky they light lights the rest.
-pub(crate) const SKY_LIGHTS: SkyLights = SkyLights {
-    sun: AtmosphereLight {
-        direction: DIRECTION_TO_SUN,
-        illuminance_lux: SUN_ILLUMINANCE_LUX,
-    },
-    moon: AtmosphereLight {
-        direction: DIRECTION_TO_MOON,
-        illuminance_lux: MOON_ILLUMINANCE_LUX,
-    },
-};
-
-/// PROVISIONAL until the atmosphere gives the light of the hour: the
-/// illuminance the base of the exposure follows, in lux, that of a sunny
-/// day.
-const DAYLIGHT_LUX: f32 = 100_000.0;
-
-/// How the light of the sample scenes becomes the picture: Unreal's
-/// default auto exposure and Standard bloom. PROVISIONAL until these
-/// values move to a data file with the lighting.
-pub(crate) const PICTURE: Picture = Picture {
-    illuminance_lux: DAYLIGHT_LUX,
-    exposure: ExposureSettings {
-        dusk_ev100: 8.0,
-        night_darkness: 0.7,
-        adaptation_stops: 2.0,
-        speed_up: 3.0,
-        speed_down: 1.0,
-        low_percent: 10.0,
-        high_percent: 90.0,
-    },
-    bloom: BloomSettings {
-        intensity: 0.675,
-        size_scale: 4.0,
-        blurs: [
-            BloomBlur {
-                size: 0.3,
-                weight: 0.3465,
-            },
-            BloomBlur {
-                size: 1.0,
-                weight: 0.138,
-            },
-            BloomBlur {
-                size: 2.0,
-                weight: 0.1176,
-            },
-            BloomBlur {
-                size: 10.0,
-                weight: 0.066,
-            },
-            BloomBlur {
-                size: 30.0,
-                weight: 0.066,
-            },
-            BloomBlur {
-                size: 64.0,
-                weight: 0.061,
-            },
-        ],
-    },
-    eye_adapts: true,
-};
 
 /// The tint that leaves a material as it is.
 const PLAIN: Vec3 = Vec3::ONE;
@@ -425,20 +344,28 @@ pub(crate) fn missing_material() -> Material {
     }
 }
 
-/// Gives the renderer a texture made by code, with its smaller versions,
+/// A texture made by code or read whole, with its smaller versions,
 /// compressed at high quality as an imported texture finally is.
+pub(crate) fn encoded_at_high_quality(
+    image: Image,
+    role: TextureRole,
+) -> Result<EncodedTexture, ClientError> {
+    encode(
+        &MipChain::build(image, role, None),
+        encoding_for(role, Compression::Automatic),
+        CompressionQuality::High,
+    )
+    .map_err(ClientError::GeneratedTexture)
+}
+
+/// Gives the renderer a texture made by code, compressed as
+/// [`encoded_at_high_quality`] does.
 fn upload_texture(
     renderer: &mut Renderer,
     image: Image,
     role: TextureRole,
 ) -> Result<MaterialMap, ClientError> {
-    let mips = MipChain::build(image, role, None);
-    let texture = encode(
-        &mips,
-        encoding_for(role, Compression::Automatic),
-        CompressionQuality::High,
-    )
-    .map_err(ClientError::GeneratedTexture)?;
+    let texture = encoded_at_high_quality(image, role)?;
     Ok(MaterialMap {
         texture: Some(renderer.add_texture(&texture, role)?),
         second_uv: false,

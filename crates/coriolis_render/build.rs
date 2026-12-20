@@ -152,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 22] = [
+const STAGES: [ShaderStage; 24] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -188,6 +188,18 @@ const STAGES: [ShaderStage; 22] = [
         entry_point: "lighting_main",
         kind: "fragment",
         output: "lighting.frag.spv",
+    },
+    ShaderStage {
+        source: "stars.slang",
+        entry_point: "star_vertex_main",
+        kind: "vertex",
+        output: "stars.vert.spv",
+    },
+    ShaderStage {
+        source: "stars.slang",
+        entry_point: "star_fragment_main",
+        kind: "fragment",
+        output: "stars.frag.spv",
     },
     ShaderStage {
         source: "post.slang",

@@ -171,6 +171,8 @@ pub(crate) struct SkyViews {
     pub(crate) aerial_perspective: vk::ImageView,
     /// The spherical harmonics of the sky.
     pub(crate) irradiance: vk::Buffer,
+    /// What crosses the air from any height in any direction.
+    pub(crate) transmittance: vk::ImageView,
 }
 
 /// The sky and what fills it.
@@ -524,6 +526,7 @@ impl Sky {
             sky_view: self.view_table.view(),
             aerial_perspective: self.aerial_perspective.view(),
             irradiance: self.irradiance.handle(),
+            transmittance: self.transmittance.view(),
         }
     }
 

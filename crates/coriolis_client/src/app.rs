@@ -49,8 +49,8 @@ use crate::look::{LeftPress, LookControl};
 use crate::notice;
 use crate::predicted::Predicted;
 use crate::report::{self, Figures, Setting};
-use crate::scene::{PICTURE, SKY_LIGHTS};
 use crate::settings::SETTINGS_FILE;
+use crate::sky::{FIXED_AFTERNOON, SceneLight};
 use crate::stage::Stage;
 
 /// Title of the client window.
@@ -938,6 +938,7 @@ impl Session {
                 &[],
                 None,
                 self.stage.detail(),
+                &self.stage.light_at(FIXED_AFTERNOON),
             )
         })?;
         let memory = self.stage.renderer.memory_in_use()?;
@@ -1073,6 +1074,7 @@ impl Session {
                 &lines,
                 Some(overlay),
                 self.stage.detail(),
+                &self.stage.light(now),
             )
         })?;
         self.note_figures(frame, panel_is_open)?;
@@ -1179,7 +1181,7 @@ fn server_values<'a>(
 
 /// A frame that shows the scene and `moving` from `position` along `view`,
 /// as they are and without counting what is culled, as detailed as
-/// `detail` says.
+/// `detail` says and lit by `light`.
 pub(crate) fn frame_of<'a>(
     moving: &'a [Instance],
     position: Vec3,
@@ -1187,6 +1189,7 @@ pub(crate) fn frame_of<'a>(
     lines: &'a [Line],
     overlay: Option<DebugOverlay>,
     detail: DetailSettings,
+    light: &SceneLight,
 ) -> Frame<'a> {
     Frame {
         camera: Camera {
@@ -1194,8 +1197,9 @@ pub(crate) fn frame_of<'a>(
             forward: view.forward(),
             vertical_fov: VERTICAL_FOV,
         },
-        sky: SKY_LIGHTS,
-        picture: PICTURE,
+        sky: light.sky,
+        celestial: light.celestial,
+        picture: light.picture,
         moving,
         lines,
         overlay,

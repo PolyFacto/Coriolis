@@ -33,6 +33,7 @@
 [[vk::binding(SKY_VIEW_BINDING, FRAME_SET)]] Sampler2D<float4> sky_view_table;
 [[vk::binding(AERIAL_PERSPECTIVE_BINDING, FRAME_SET)]] Sampler3D<float4> aerial_perspective;
 [[vk::binding(SKY_IRRADIANCE_BINDING, FRAME_SET)]] StructuredBuffer<float4> sky_harmonics;
+[[vk::binding(MOON_BINDING, FRAME_SET)]] Sampler2D<float4> moon_map;
 
 #include "lighting.slang"
 #include "atmosphere.slang"
@@ -66,15 +67,6 @@ float3 camera_relative(float2 ndc, float depth)
     return point.xyz / point.w;
 }
 
-// Whether a view mode shows the sky where nothing is drawn; the views of
-// what a buffer holds show black.
-bool shows_sky(uint view_mode)
-{
-    return view_mode == VIEW_LIT || view_mode == VIEW_CLUSTERS || view_mode == VIEW_OBJECTS
-        || view_mode == VIEW_LODS || view_mode == VIEW_LIGHTING_ONLY || view_mode == VIEW_UNLIT
-        || view_mode == VIEW_LAYERS;
-}
-
 // What the lighting pass gives the scene colour: the light added, and what
 // multiplies the light the surface emits, already there.
 struct LightingOutput
@@ -96,7 +88,7 @@ LightingOutput lighting_main(float4 position : SV_Position)
     if (shading_model == SHADING_MODEL_NONE)
     {
         float3 view = view_direction(ndc);
-        float3 sky_colour = sky_view_radiance(sky_view_table, view) + celestial_bodies(view);
+        float3 sky_colour = sky_view_radiance(sky_view_table, view) + celestial_bodies(view, moon_map);
         output.light = float4(shows_sky(frame.view_mode) ? sky_colour : float3(0.0), 0.0);
         return output;
     }

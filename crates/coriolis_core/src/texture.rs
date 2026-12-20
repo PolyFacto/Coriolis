@@ -46,6 +46,9 @@ const SRGB_CURVE_OFFSET: f32 = 0.055;
 /// Exponent of the curved part of the sRGB curve.
 const SRGB_CURVE_EXPONENT: f32 = 2.4;
 
+/// What linear red, green and blue weigh in luminance (Rec. 709).
+const LUMINANCE_WEIGHTS: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+
 /// Width of the range of a normal component, from -1 to 1, which a normal
 /// map stores as a byte from 0 to 255.
 const NORMAL_RANGE: f32 = 2.0;
@@ -185,6 +188,35 @@ pub struct InvalidMipChain;
 #[must_use]
 pub fn mip_level_count(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).leading_zeros()
+}
+
+/// The mean luminance of the colours of `image`, an sRGB image, in linear
+/// light from 0 (black) to 1 (white): what a colour map averages as an
+/// albedo.
+#[must_use]
+pub fn mean_luminance(image: &Image) -> f32 {
+    let texels = image.pixels().chunks_exact(BYTES_PER_PIXEL);
+    let count = texels.len();
+    if count == 0 {
+        return 0.0;
+    }
+    let total: f64 = texels
+        .map(|texel| {
+            let light = Vec3::new(
+                srgb_to_light(f32::from(texel[0]) / BYTE_MAX),
+                srgb_to_light(f32::from(texel[1]) / BYTE_MAX),
+                srgb_to_light(f32::from(texel[2]) / BYTE_MAX),
+            );
+            f64::from(light.dot(LUMINANCE_WEIGHTS))
+        })
+        .sum();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "a mean of values from 0 to 1, over a count of texels a float holds closely"
+    )]
+    let mean = (total / count as f64) as f32;
+    mean
 }
 
 /// Share of the texels of `image` that a cutout at the alpha threshold
@@ -731,6 +763,21 @@ mod tests {
             first,
             MipChain::build(grass(), TextureRole::BaseColour, Some(CUTOUT))
         );
+    }
+
+    #[test]
+    fn the_mean_luminance_of_a_map_is_its_mean_light() {
+        assert!((mean_luminance(&Image::plain(4, 4, [255, 255, 255, 255])) - 1.0).abs() < 1e-5);
+        assert!(mean_luminance(&Image::plain(4, 4, [0, 0, 0, 255])).abs() < 1e-9);
+        // Half the texels white, half black: half the light, not the light
+        // of a mid grey byte.
+        let half = Image::from_fn(2, 1, |x, _| if x == 0 { [255; 4] } else { [0, 0, 0, 255] });
+        assert!((mean_luminance(&half) - 0.5).abs() < 1e-5);
+        let grey = mean_luminance(&Image::plain(1, 1, [128, 128, 128, 255]));
+        assert!((grey - 0.2158).abs() < 1e-3, "{grey}");
+        // Green weighs most.
+        let green = mean_luminance(&Image::plain(1, 1, [0, 255, 0, 255]));
+        assert!((green - 0.7152).abs() < 1e-4, "{green}");
     }
 
     #[test]

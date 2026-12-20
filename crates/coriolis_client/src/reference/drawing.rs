@@ -115,6 +115,7 @@ fn draw(
                 fade_time: 0.0,
                 ..stage.detail()
             },
+            &stage.light_at(view.time),
         );
         stage.renderer.draw(Frame {
             view: view.mode,

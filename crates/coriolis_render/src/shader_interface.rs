@@ -254,6 +254,11 @@ shader_interface! {
         /// by the factor of its harmonic: what multiplies 1, y, z, x, xy,
         /// yz, 3z^2 - 1, xz and x^2 - y^2 of the unit normal.
         SKY_IRRADIANCE_BINDING = 16;
+        /// Binding of the table of transmittance of the air, sampled: what
+        /// dims the stars.
+        TRANSMITTANCE_BINDING = 17;
+        /// Binding of the colour map of the moon, sampled.
+        MOON_BINDING = 18;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -499,6 +504,16 @@ shader_interface! {
         /// as its place, the last for that many times or more, in the
         /// colours of the screen: the ramp of `shading.rs`.
         overdraw_ramp: [float4; 6],
+        /// The moon's north in the axes of the world, then what the colour
+        /// map of the moon is multiplied by to give the albedo of its disc.
+        moon_surface: float4,
+        /// The cosine and the sine of the angular radius of the moon's disc,
+        /// the radiance per lux of a light spread over one pixel (one over
+        /// its solid angle), and the angle one pixel spans, in radians.
+        celestial: float4,
+        /// Takes a direction of the equatorial frame to the axes of the
+        /// world: the turn of the sky.
+        world_from_equatorial: float4x4,
     }
 
     /// One vertex of a mesh.

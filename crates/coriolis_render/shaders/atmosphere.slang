@@ -270,9 +270,8 @@ float3 sky_view_radiance(Sampler2D<float4> table, float3 view)
 }
 
 // What shows of the sun's disc along unit `view`, pre-exposed: its light
-// at the camera spread over its disc. The moon's disc and the stars are to
-// be drawn here too, dimmed by the air, behind the sky's own light.
-float3 celestial_bodies(float3 view)
+// at the camera spread over its disc.
+float3 sun_disc(float3 view)
 {
     float cos_radius = frame.atmosphere_layers.y;
     if (dot(view, frame.direction_to_sun.xyz) < cos_radius)
@@ -282,6 +281,73 @@ float3 celestial_bodies(float3 view)
     float disc_solid_angle = FULL_TURN * (1.0 - cos_radius);
     float3 radiance = frame.sun_illuminance.rgb / disc_solid_angle * frame.pre_exposure;
     return min(radiance, BRIGHTEST_SCENE_COLOUR);
+}
+
+// What shows of the moon's disc along unit `view`, pre-exposed, as
+// `celestial.rs` describes it: a sphere seen from the Earth, lit by the sun
+// as a Lambert surface whose albedo `moon_map` gives, an equirectangular
+// map centred on the middle of the near side, north up. Its light crosses
+// the air as the moon's light on the scene does.
+float3 moon_disc(float3 view, Sampler2D<float4> moon_map)
+{
+    float3 centre = frame.direction_to_moon.xyz;
+    float along = dot(view, centre);
+    if (along < frame.celestial.x)
+    {
+        return float3(0.0);
+    }
+    // The moon as a sphere at a distance of one, the ray from the eye
+    // meeting it on the side that faces the Earth.
+    float radius = frame.celestial.y;
+    float3 off_axis = view * along - centre;
+    float closest = dot(off_axis, off_axis);
+    if (closest >= radius * radius)
+    {
+        return float3(0.0);
+    }
+    float3 normal = (off_axis - view * sqrt(radius * radius - closest)) / radius;
+    float3 towards_earth = -centre;
+    float3 north = normalize(frame.moon_surface.xyz - towards_earth * dot(frame.moon_surface.xyz, towards_earth));
+    // Seen from the Earth with the moon's north up, its east is on the
+    // right.
+    float3 east = cross(centre, north);
+    float longitude = atan2(dot(normal, east), dot(normal, towards_earth));
+    float latitude = asin(clamp(dot(normal, north), -1.0, 1.0));
+    float2 place = float2(STEP_MIDDLE + longitude / FULL_TURN, STEP_MIDDLE - latitude / ATMOSPHERE_PI);
+    // As many texels of the map along a pixel as a pixel spans of the
+    // moon's surface near the middle of its disc.
+    float width;
+    float height;
+    moon_map.GetDimensions(width, height);
+    float texels_per_pixel = width / FULL_TURN * frame.celestial.w / radius;
+    float3 albedo = moon_map.SampleLevel(place, log2(max(texels_per_pixel, 1.0))).rgb * frame.moon_surface.w;
+    float3 through_air = frame.moon_illuminance.rgb / max(frame.direction_to_moon.w, MIN_EXTINCTION);
+    float lit = max(dot(normal, frame.direction_to_sun.xyz), 0.0);
+    float3 radiance = through_air * albedo * frame.direction_to_sun.w * lit / ATMOSPHERE_PI;
+    return min(radiance * frame.pre_exposure, BRIGHTEST_SCENE_COLOUR);
+}
+
+// What shows of the sun's and the moon's discs along unit `view`,
+// pre-exposed, behind the sky's own light. The stars are points the stars'
+// pass adds.
+float3 celestial_bodies(float3 view, Sampler2D<float4> moon_map)
+{
+    return sun_disc(view) + moon_disc(view, moon_map);
+}
+
+// The light of a star giving `illuminance` lux above the atmosphere, seen
+// from the camera along unit `view` through the air, whose transmittance
+// `table` holds, spread over one pixel, pre-exposed. Nothing below the
+// horizon.
+float3 star_light(float3 view, float3 illuminance, Sampler2D<float4> table)
+{
+    float3 camera = float3(0.0, 0.0, camera_height());
+    if (is_shadowed_by_the_ground(camera, view))
+    {
+        return float3(0.0);
+    }
+    float3 through_air = table.SampleLevel(transmittance_uv(camera_height(), view.z), 0.0).rgb;
+    return min(illuminance * through_air * frame.celestial.z * frame.pre_exposure, BRIGHTEST_SCENE_COLOUR);
 }
 
 // The haze between the camera and what it sees at `distance` metres

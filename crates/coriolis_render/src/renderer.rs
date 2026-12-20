@@ -17,6 +17,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::atmosphere::SkyLights;
 use crate::buffer::Buffer;
+use crate::celestial::{CelestialSphere, CelestialUniforms, Star, StarVertex};
 use crate::cluster_pipeline::{
     ClusterPipeline, DRAW_CONSTANT_STAGES, FrameImages, GeometryTables, Remembered,
 };
@@ -109,6 +110,10 @@ const ENVIRONMENT_BRDF_SIZE: u32 = 32;
 /// Directions sampled per texel to build the table of the environment
 /// BRDF.
 const ENVIRONMENT_BRDF_SAMPLES: u32 = 128;
+
+/// The colour map the moon is drawn with until the program gives its own:
+/// plain white, whose mean albedo is one.
+const PLAIN_MOON_MAP: [u8; 4] = [u8::MAX; 4];
 
 /// Texels per metre the texel-density view calls ideal until the program
 /// says otherwise, as Unreal's default.
@@ -550,6 +555,8 @@ pub struct Frame<'a> {
     /// The sun and the moon, which light the scene and its sky through the
     /// atmosphere.
     pub sky: SkyLights,
+    /// The turn of the stars and the phase of the moon.
+    pub celestial: CelestialSphere,
     /// How the light becomes the picture.
     pub picture: Picture,
     /// The instances that move: they are placed anew each frame.
@@ -1156,6 +1163,13 @@ pub struct Renderer {
     /// The sky the scene is lit by, reflects and is seen through, filled
     /// anew at the start of every frame.
     sky: Sky,
+    /// The colour map of the moon, kept for as long as the frame sets
+    /// sample it, and the mean albedo it shows.
+    moon_map: GpuImage,
+    moon_map_mean: f32,
+    /// The stars, once there are any, and how many.
+    stars: Option<Buffer>,
+    star_count: u32,
     /// The table of the environment BRDF, which the reflection of the sky
     /// is weighed with, kept for as long as the frame sets sample it.
     #[expect(
@@ -1261,8 +1275,10 @@ impl Renderer {
         let frame_uniforms: Vec<vk::Buffer> =
             frames.iter().map(|slot| slot.uniforms.handle()).collect();
         let sky = Sky::new(&gpu, upload_pool.handle, &frame_uniforms)?;
+        let moon_map = upload_plain_moon_map(&gpu, upload_pool.handle)?;
         for slot in &frames {
             pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
+            pipeline.write_moon(slot.frame_set, moon_map.view());
         }
         let overlay = egui_ash_renderer::Renderer::with_gpu_allocator(
             gpu.shared_allocator(),
@@ -1297,6 +1313,10 @@ impl Renderer {
             aimed: None,
             gbuffer: None,
             sky,
+            moon_map,
+            moon_map_mean: 1.0,
+            stars: None,
+            star_count: 0,
             environment_brdf,
             texel_density_target: DEFAULT_TEXEL_DENSITY_TARGET,
             overlay_textures_to_free: Vec::new(),
@@ -1564,6 +1584,68 @@ impl Renderer {
     /// the next frame on.
     pub fn set_texel_density_target(&mut self, texels_per_metre: f32) {
         self.texel_density_target = texels_per_metre;
+    }
+
+    /// Draws the moon's disc with `map`, an equirectangular colour map of
+    /// its surface centred on the middle of its near side, north up, whose
+    /// texels average `mean_albedo` in linear light: only its variation
+    /// counts, the brightness of the disc following the moon's light.
+    /// Blocks until the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the map is empty or too large, or when the graphics driver
+    /// reports an error.
+    pub fn set_moon_map(
+        &mut self,
+        map: &EncodedTexture,
+        mean_albedo: f32,
+    ) -> Result<(), RenderError> {
+        let image = upload_texture(
+            &self.gpu,
+            self.upload_pool.handle,
+            map,
+            TextureRole::BaseColour,
+        )?;
+        // SAFETY: the device is alive. Waiting makes it safe to point the
+        // frame sets elsewhere and free the map the frames in flight may
+        // still sample.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        for slot in &self.frames {
+            self.pipeline.write_moon(slot.frame_set, image.view());
+        }
+        self.moon_map = image;
+        self.moon_map_mean = mean_albedo;
+        Ok(())
+    }
+
+    /// Draws `stars` in the sky from the next frame on, in place of those
+    /// given before. Blocks until the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there are too many stars for one buffer, or when the
+    /// graphics driver reports an error.
+    pub fn set_stars(&mut self, stars: &[Star]) -> Result<(), RenderError> {
+        let vertices: Vec<StarVertex> = stars.iter().map(StarVertex::from).collect();
+        let count = u32::try_from(vertices.len()).map_err(|_| RenderError::ResourceTooLarge)?;
+        let buffer = if vertices.is_empty() {
+            None
+        } else {
+            Some(Buffer::device_local(
+                &self.gpu,
+                self.upload_pool.handle,
+                "stars",
+                bytemuck::cast_slice(&vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?)
+        };
+        // SAFETY: the device is alive. Waiting makes it safe to free the
+        // stars the frames in flight may still draw.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        self.stars = buffer;
+        self.star_count = count;
+        Ok(())
     }
 
     /// Lists what draws the instances of the scene and copies it to
@@ -1902,6 +1984,7 @@ impl Renderer {
                 sky_top_level: Sky::top_level(),
                 texel_density_target: self.texel_density_target,
                 pre_exposure,
+                moon_map_mean: self.moon_map_mean,
             },
         );
         let materials: Vec<MaterialRecord> = self
@@ -2353,11 +2436,12 @@ impl Renderer {
         unsafe { device.cmd_end_rendering(commands) };
     }
 
-    /// Records the drawing of what is seen through over the lit scene
-    /// colour, one draw call per instance in the order given, tested
-    /// against the depth buffer the lighting pass read, which stays as it
-    /// is; then leaves the scene colour to be read. The command buffer must
-    /// be outside a rendering scope, just after the lighting pass.
+    /// Records the drawing of the stars, then of what is seen through, over
+    /// the lit scene colour, one draw call per transparent instance in the
+    /// order given, tested against the depth buffer the lighting pass read,
+    /// which stays as it is; then leaves the scene colour to be read. The
+    /// command buffer must be outside a rendering scope, just after the
+    /// lighting pass.
     fn record_transparent(
         &self,
         commands: vk::CommandBuffer,
@@ -2368,7 +2452,8 @@ impl Renderer {
         let device = &self.gpu.device;
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let (scene_colour_image, scene_colour_view) = surface.scene_colour();
-        if !transparent.is_empty() {
+        let stars = self.stars.as_ref().map(Buffer::handle);
+        if !transparent.is_empty() || stars.is_some() {
             change_layout(
                 device,
                 commands,
@@ -2402,6 +2487,23 @@ impl Renderer {
             unsafe {
                 device.cmd_begin_rendering(commands, &rendering_info);
                 self.set_viewport(commands, surface.extent);
+                if let Some(stars) = stars {
+                    device.cmd_bind_pipeline(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.stars(),
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.layout(),
+                        FRAME_SET,
+                        &[frame_set],
+                        &[],
+                    );
+                    device.cmd_bind_vertex_buffers(commands, 0, &[stars], &[0]);
+                    device.cmd_draw(commands, self.star_count, 1, 0, 0);
+                }
                 device.cmd_bind_pipeline(
                     commands,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -2982,6 +3084,16 @@ struct FrameEnvironment {
     texel_density_target: f32,
     /// What every light written into the scene colour is multiplied by.
     pre_exposure: f32,
+    /// The mean albedo the colour map of the moon shows.
+    moon_map_mean: f32,
+}
+
+/// Uploads the colour map the moon is drawn with until the program gives
+/// its own.
+fn upload_plain_moon_map(gpu: &Arc<Gpu>, pool: vk::CommandPool) -> Result<GpuImage, RenderError> {
+    let role = TextureRole::BaseColour;
+    let map = MipChain::build(Image::plain(1, 1, PLAIN_MOON_MAP), role, None);
+    upload_texture(gpu, pool, &EncodedTexture::uncompressed(&map), role)
 }
 
 /// The shader values of a frame of `content`, lit by `environment`.
@@ -3043,6 +3155,14 @@ fn frame_uniforms(
     let culling = &content.culling;
     let screen = ScreenProjection::new(culling.clip_from_viewpoint_relative, culling.depth_size);
     let sky = SkyUniforms::new(&frame.sky, frame.camera.position);
+    let celestial = CelestialUniforms::new(
+        &frame.celestial,
+        frame.sky.sun.illuminance_lux,
+        frame.sky.moon.illuminance_lux,
+        environment.moon_map_mean,
+        frame.camera.vertical_fov,
+        content.extent.height,
+    );
     #[expect(
         clippy::cast_precision_loss,
         reason = "a small exponent, which a float holds exactly"
@@ -3100,6 +3220,9 @@ fn frame_uniforms(
         padding_1: 0,
         padding_2: 0,
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
+        moon_surface: celestial.moon_surface,
+        celestial: celestial.celestial,
+        world_from_equatorial: celestial.world_from_equatorial,
     }
 }
 
@@ -3143,6 +3266,7 @@ mod tests {
                     illuminance_lux: MOON_LUX,
                 },
             },
+            celestial: CelestialSphere::UNTURNED,
             picture: Picture {
                 illuminance_lux: 1.0,
                 exposure: ExposureSettings {
@@ -3222,6 +3346,7 @@ mod tests {
                 sky_top_level: 5.0,
                 texel_density_target: 512.0,
                 pre_exposure: 0.5,
+                moon_map_mean: 0.25,
             },
         )
     }
