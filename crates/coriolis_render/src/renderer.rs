@@ -57,7 +57,7 @@ use crate::shading::{
     FRESNEL_EXPONENT, MAX_FILTER_ALPHA_SQUARED, MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP,
     PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
 };
-use crate::shadow::{ShadowFrame, ShadowMaps, ShadowPass};
+use crate::shadow::{ShadowBatch, ShadowFrame, ShadowMaps, ShadowPass};
 use crate::sky::{Sky, SkyUniforms};
 use crate::sky_occlusion::{SkyOcclusion, SkyOcclusionSettings};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
@@ -2164,6 +2164,10 @@ impl Renderer {
                 } else {
                     1 - content.level_parity
                 },
+                run_counts: &[
+                    self.scene.as_ref().map_or(0, |scene| scene.run_count),
+                    content.moving.opaque_run_count,
+                ],
             },
         )
     }
@@ -3097,26 +3101,22 @@ impl Renderer {
     }
 
     /// Records the drawing of the shadow maps of the frame: the opaque runs
-    /// of every batch into each cascade drawn. Glass, whose runs come after,
-    /// casts nothing. The command buffer must be outside a rendering scope.
+    /// of every batch, the scene first, into each cascade drawn. Glass,
+    /// whose runs come after, casts nothing. The command buffer must be outside a rendering scope.
     fn record_shadows(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+        let batches = resources.batches.map(|batch| {
+            batch.map(|batch| ShadowBatch {
+                set: batch.set,
+                run_count: batch.run_count,
+                instance_offset: batch.instance_offset,
+            })
+        });
         self.shadows.record(
             commands,
             resources.shadows,
-            &self.pipeline,
             (resources.frame_set, self.geometry_set),
+            &batches,
             &|mark| self.mark(commands, resources, mark),
-            &|flags| {
-                for batch in resources.batches.into_iter().flatten() {
-                    self.record_runs(
-                        commands,
-                        batch.set,
-                        batch.instance_offset,
-                        0..batch.run_count,
-                        flags,
-                    );
-                }
-            },
         );
     }
 

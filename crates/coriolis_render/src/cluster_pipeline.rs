@@ -116,8 +116,7 @@ const GEOMETRY_BUFFER_COUNT: u32 = 4;
 /// instance showed.
 const BATCH_BUFFER_COUNT: u32 = 4;
 
-/// Stages that read the values of a draw call: the mesh shader of the
-/// shadows reads which cascade it draws into.
+/// Stages that read the values of a draw call.
 pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::TASK_EXT.as_raw()
         | vk::ShaderStageFlags::MESH_EXT.as_raw()
@@ -144,6 +143,12 @@ const FRAGMENT_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_ra
 /// The two stages that read clusters.
 const TASK_AND_MESH: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw(),
+);
+
+/// The stages that read the runs of a batch and the levels its instances
+/// showed: the task shaders, and the selection pass of the shadows.
+const TASK_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
 /// What a batch remembers from one frame to the next.
@@ -343,6 +348,12 @@ impl ClusterPipeline {
     /// read.
     pub(crate) fn frame_set_layout(&self) -> vk::DescriptorSetLayout {
         self.set_layouts[FRAME_SET as usize]
+    }
+
+    /// The layouts of the sets of a frame, of the geometry and of a batch,
+    /// in their order, which the passes of the shadows also read.
+    pub(crate) fn set_layouts(&self) -> [vk::DescriptorSetLayout; SET_COUNT] {
+        self.set_layouts
     }
 
     /// The layout of the set of the geometry, which the passes of sky
@@ -719,14 +730,14 @@ impl ClusterPipeline {
         ];
         let batch = [
             binding(INSTANCES_BINDING, storage, 1, ALL_STAGES),
-            binding(RUNS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(RUNS_BINDING, storage, 1, TASK_AND_COMPUTE),
             binding(
                 VISIBILITY_BINDING,
                 storage,
                 1,
                 vk::ShaderStageFlags::TASK_EXT,
             ),
-            binding(LEVELS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(LEVELS_BINDING, storage, 1, TASK_AND_COMPUTE),
         ];
         // A batch that remembers nothing leaves those bindings empty: its
         // draw calls say so to the shaders, and its instances have a single

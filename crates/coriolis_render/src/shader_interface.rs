@@ -191,21 +191,36 @@ shader_interface! {
         /// that remembers, and the draw calls of what is seen through in
         /// it, which no other pass draws.
         DRAW_KEEPS_LEVELS = 4;
-        /// Flag of a draw call into a cascade of the shadows of the sun and
-        /// the moon: it culls against the cascade, never on facing nor on
-        /// what hides it, and draws each instance at the level of detail
-        /// the camera's passes of the frame chose.
-        DRAW_CASTS_SHADOW = 8;
+        /// Flag of a draw call into a cascade that draws depth alone,
+        /// without a fragment shader: the runs of its list are neither cut
+        /// out nor fading.
+        DRAW_DEPTH_ONLY = 8;
         /// Number of bits the cascade a shadow draw call draws into is
         /// shifted by in its flags.
         DRAW_CASCADE_SHIFT = 8;
 
         /// Number of fine cascades of the shadows of the sun and the moon.
         FINE_CASCADE_COUNT = 4;
-        /// Number of cascades: the fine ones, then the far one.
+        /// Number of cascades read: the fine ones, then the far one.
         CASCADE_COUNT = 5;
-        /// Place of the far cascade among the cascades: the last.
+        /// Place of the far cascade read among the cascades: the last.
         FAR_CASCADE = 4;
+        /// Place of the far cascade being drawn, a share of its casters in
+        /// each frame, after those read.
+        DRAWN_FAR_CASCADE = 5;
+        /// Number of planes that bound the slice of the view a fine cascade
+        /// holds shadows for: near, far, left, right, bottom and top.
+        SLICE_PLANE_COUNT = 6;
+        /// Number of ways a run is drawn into a cascade: depth alone, then
+        /// through the fragment shader that cuts out and fades.
+        SHADOW_PATH_COUNT = 2;
+        /// The way of the runs drawn depth alone.
+        SHADOW_PATH_DEPTH_ONLY = 0;
+        /// The way of the runs drawn through the fragment shader.
+        SHADOW_PATH_MASKED = 1;
+        /// Number of runs one group of the selection pass of the shadows
+        /// judges, one per thread.
+        SHADOW_SELECT_GROUP_SIZE = 64;
         /// Number of comparisons of the shadow filter along each side of
         /// its square, one texel apart, each filtered bilinearly by the
         /// sampler: a fixed kernel.
@@ -300,7 +315,8 @@ shader_interface! {
         /// Binding of the shadow maps of the fine cascades, an array of
         /// depths sampled with a comparison.
         CASCADES_BINDING = 20;
-        /// Binding of the shadow map of the far cascade, the same.
+        /// Binding of the shadow maps of the far cascade, an array of the
+        /// one read and the one drawn, the same.
         FAR_CASCADE_BINDING = 21;
         /// Binding of how much of the sky each pixel sees, from 0 to 1, which
         /// the passes of sky occlusion leave for the lighting pass.
@@ -476,6 +492,20 @@ shader_interface! {
         /// Flag of a pass of the blur of sky occlusion that runs down the
         /// picture; without it, it runs across.
         SKY_BLUR_DOWN = 1;
+
+        /// Descriptor set of the lists of the shadows of the sun and the
+        /// moon, after the frame set, the geometry set and the batch set.
+        SHADOW_LIST_SET = 3;
+        /// Binding of the lists: for each cascade drawn and each way, the
+        /// places of the runs that cast into it, as the selection pass
+        /// leaves them.
+        SHADOW_LISTS_BINDING = 0;
+        /// Binding of the number of runs of each list.
+        SHADOW_COUNTS_BINDING = 1;
+        /// Binding of the indirect draw calls of each list, one per share
+        /// of at most as many runs as one draw call may start, as
+        /// `VkDrawMeshTasksIndirectCommandEXT` lays them out.
+        SHADOW_ARGS_BINDING = 2;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -617,12 +647,17 @@ shader_interface! {
         /// camera, in the axes of the world, to its clip space: across, up,
         /// then depth, 1 on the side of the light and 0 on the other. Its
         /// fourth row is 0, 0, 0, 1.
-        cascade_rows: [float4; 15],
+        cascade_rows: [float4; 18],
         /// For each cascade, the size of one of its texels in metres; how
         /// much its depth changes over a metre; then, for the far cascade
-        /// alone, how far from its centre, in clip coordinates, its shadows
-        /// start to fade out, and where they are gone.
-        cascade_texels: [float4; 5],
+        /// read alone, how far from its centre, in clip coordinates, its
+        /// shadows start to fade out, and where they are gone.
+        cascade_texels: [float4; 6],
+        /// For each fine cascade, the planes that bound the slice of the
+        /// view it holds shadows for, widened by what its filter and normal
+        /// bias reach: each a unit vector that points inside, then the
+        /// distance of the camera from it, positions relative to the camera.
+        slice_planes: [float4; 24],
         /// Unit vector from any surface towards the light that casts the
         /// shadows. The last is unused.
         to_light: float4,
@@ -648,10 +683,33 @@ shader_interface! {
         /// detail it shows from: the one the camera's passes of the frame
         /// left.
         level_parity: uint,
-        /// Unused.
-        padding_0: uint,
-        /// Unused.
-        padding_1: uint,
+        /// The layer of the map of the far cascade that is read.
+        far_layer: uint,
+        /// The smallest a caster may be, in texels of a cascade, before it
+        /// is left out of it, when it may be left out at all.
+        small_caster_texels: float,
+    }
+
+    /// Values of the pass that selects, for one batch, the runs that cast
+    /// into each cascade drawn in a frame.
+    struct ShadowSelectConstants {
+        /// Number of opaque runs of the batch.
+        run_count: uint,
+        /// Place of the first list of the batch among the lists.
+        first_list: uint,
+        /// Place of the first entry of that list among the entries of the
+        /// lists; the others follow, `list_capacity` entries apart.
+        first_entry: uint,
+        /// Room of each list of the batch, in runs.
+        list_capacity: uint,
+        /// Most runs one indirect draw call starts.
+        chunk_runs: uint,
+        /// Indirect draw calls per list.
+        chunk_count: uint,
+        /// Which share of the casters of the far cascade the frame draws.
+        far_part: uint,
+        /// Number of shares the far cascade is drawn in, one a frame.
+        far_part_count: uint,
     }
 
     /// One vertex of a mesh.

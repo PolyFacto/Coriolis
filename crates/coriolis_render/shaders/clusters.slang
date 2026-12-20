@@ -25,12 +25,9 @@
 // next frame reads, so that no run reads what another run of the same frame
 // wrote.
 //
-// A draw call into a cascade of the shadows of the sun and the moon,
-// whose mesh and fragment shaders are those of `shadow_casting.slang`,
-// draws each instance at the level of detail the passes of the camera
-// chose for it in the frame, and leaves out what lies outside the cascade:
-// never what faces away, since a surface casts from both sides, nor what
-// the camera does not see.
+// The shadows of the sun and the moon are drawn by the shaders of
+// `shadow_casting.slang`, which share the rules of levels of detail and of
+// small objects written here.
 //
 // A frame draws in two passes. The early pass draws the clusters remembered
 // as visible in the previous frame. A pyramid of depths is built from the
@@ -357,18 +354,24 @@ uint run_coverage(LevelState state, uint run_level, uint mesh_level_count, out f
     return is_leaving ? COVERAGE_LEAVING : COVERAGE_NONE;
 }
 
-// Whether an instance seen from `distance` looks too small to be drawn:
-// its largest dimension makes less than the server's angle, and it is too
-// small to hide a character or allowed to go all the same.
-bool vanishes(InstanceRecord instance, float distance)
+// Whether an instance may be left out at all for looking small: it is too
+// small to hide a character or allowed to go all the same, and not kept
+// whatever its size.
+bool may_vanish(InstanceRecord instance)
 {
     if ((instance.flags & INSTANCE_NEVER_VANISHES) != 0)
     {
         return false;
     }
-    float size = instance.model_size.x;
-    bool may_vanish = (instance.flags & INSTANCE_MAY_VANISH) != 0 || size < frame.vanishing.y;
-    return may_vanish && size < distance * frame.vanishing.x;
+    return (instance.flags & INSTANCE_MAY_VANISH) != 0 || instance.model_size.x < frame.vanishing.y;
+}
+
+// Whether an instance seen from `distance` looks too small to be drawn:
+// its largest dimension makes less than the server's angle, and it may be
+// left out at all.
+bool vanishes(InstanceRecord instance, float distance)
+{
+    return may_vanish(instance) && instance.model_size.x < distance * frame.vanishing.x;
 }
 
 // Whether every triangle of a cluster is seen from behind by the camera,
@@ -376,46 +379,6 @@ bool vanishes(InstanceRecord instance, float distance)
 bool cone_faces_away(float3 apex, float3 axis, float cutoff)
 {
     return dot(apex, axis) >= cutoff * length(apex);
-}
-
-// Whether a ball, placed relative to the camera, lies wholly outside
-// cascade `cascade`: beyond a side of its square, or beyond either end of
-// its depth.
-bool ball_is_out_of_cascade(uint cascade, float3 center, float radius)
-{
-    float3 clip = cascade_clip(cascade, center);
-    uint row = cascade * 3;
-    float3 reach = radius * float3(
-        length(shadows.cascade_rows[row].xyz),
-        length(shadows.cascade_rows[row + 1].xyz),
-        length(shadows.cascade_rows[row + 2].xyz));
-    return any(abs(clip.xy) - reach.xy > 1.0) || clip.z + reach.z < 0.0 || clip.z - reach.z > 1.0;
-}
-
-// Places in `payload` the clusters of a run that may cast a shadow into the
-// cascade its draw call names, and gives their number.
-uint shadow_clusters(RunRecord run, InstanceRecord instance, inout RunPayload payload)
-{
-    uint cascade = draw.flags >> DRAW_CASCADE_SHIFT;
-    float scale = instance.translation_scale.w;
-    float3 instance_center = to_camera_relative(instance, instance.bounds.xyz);
-    if (ball_is_out_of_cascade(cascade, instance_center, instance.bounds.w * scale))
-    {
-        return 0;
-    }
-    uint handed = 0;
-    for (uint place = 0; place < run.cluster_count; place++)
-    {
-        uint cluster_place = run.first_cluster + place;
-        ClusterRecord cluster = clusters[cluster_place];
-        float3 center = to_camera_relative(instance, cluster.bounds.xyz);
-        if (!ball_is_out_of_cascade(cascade, center, cluster.bounds.w * scale))
-        {
-            payload.clusters[handed] = cluster_place;
-            handed++;
-        }
-    }
-    return handed;
 }
 
 [shader("amplification")]
@@ -429,7 +392,6 @@ void task_main(uint3 group : SV_GroupID)
     bool is_early = (draw.flags & DRAW_IS_EARLY) != 0;
     bool remembers = (draw.flags & DRAW_REMEMBERS) != 0;
     bool keeps_levels = (draw.flags & DRAW_KEEPS_LEVELS) != 0;
-    bool casts_shadow = (draw.flags & DRAW_CASTS_SHADOW) != 0;
     // One bit per cluster of the run: set when it was visible last frame.
     uint remembered = remembers ? visibility[run_place] : 0;
 
@@ -437,7 +399,7 @@ void task_main(uint3 group : SV_GroupID)
     // perhaps fewer levels than its model.
     uint run_level = run.flags >> RUN_LEVEL_SHIFT;
     float distance = model_distance(instance);
-    LevelState state = frame_state(instance, run.instance, distance, casts_shadow);
+    LevelState state = frame_state(instance, run.instance, distance, false);
     float share;
     uint coverage = run_coverage(state, run_level, instance.mesh_level_count, share);
     bool is_vanished = vanishes(instance, distance);
@@ -473,12 +435,7 @@ void task_main(uint3 group : SV_GroupID)
     float3 instance_center = to_viewpoint_relative(instance, instance.bounds.xyz);
     float instance_radius = instance.bounds.w * scale;
     bool instance_is_out_of_view = sphere_is_out_of_view(instance_center, instance_radius);
-    if (casts_shadow)
-    {
-        // A shadow judges against its cascade alone, and counts nothing.
-        handed = is_shown ? shadow_clusters(run, instance, payload) : 0;
-    }
-    else if (!is_shown)
+    if (!is_shown)
     {
         // A level the instance does not show draws nothing and counts for
         // nothing; what it remembered is forgotten, since it may come back
@@ -555,7 +512,7 @@ void task_main(uint3 group : SV_GroupID)
     }
 
     // The late pass speaks for the whole frame: it remembers and it counts.
-    if (!is_early && !casts_shadow)
+    if (!is_early)
     {
         if (remembers)
         {
