@@ -986,3 +986,13 @@ Reason: the owner judged it the normal physical behaviour and kept it for now. A
 
 The atmosphere draws the planet's ground under the horizon, with an albedo of 0.4, and it lights the faces turned down, as Unreal's Sky Atmosphere does.
 Reason: the owner left the choice to the assistant's recommendation: without indirect light, a black lower hemisphere (Unreal's Sky Light by default) would leave the underside of everything ink black by day, and a real map's terrain hides the ground at the horizon. Reconsidered once indirect light exists.
+
+## 2026-12-20 — Glass casts no shadow and hides no sky
+
+A transparent surface casts no shadow of the sun or the moon and is left out of the scene the rays of sky occlusion meet: the sun draws its patch in a room through its panes, and the room sees the sky through them. Cut-out surfaces, foliage among them, still cast shadows by their alpha test.
+Reason: decided by the owner while starting the second branch of step 9. The district has a pane in every window; panes that blocked the light would leave every room dark by day, which is not what clean glass does. As Unreal's translucent materials, which cast no shadow by default.
+
+## 2026-12-20 — Sky occlusion is smoothed at once
+
+The few rays per pixel of sky occlusion are smoothed by a blur that depth and normals stop, so a wall is not mixed with the floor, built in the second branch of step 9 rather than left to the temporal anti-aliasing of the fourth. The rays of a pixel stay the same from frame to frame so that the result does not crawl, and the blur stays under the temporal anti-aliasing later, as Unreal's denoisers do.
+Reason: chosen by the owner on the assistant's recommendation, so that the rooms are judged in the second branch without grain, at a cost of a fraction of a millisecond.
