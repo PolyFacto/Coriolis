@@ -21,12 +21,14 @@ coriolis_sim = { path = "crates/coriolis_sim" }
 
 ash = "0.38"
 ash-window = "0.13"
+bcdec_rs = "0.2"
 bytemuck = { version = "1.25", features = ["derive"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 egui = { version = "0.36", features = ["default_fonts"] }
 egui-ash-renderer = { version = "0.13", features = ["gpu-allocator"] }
 egui-winit = { version = "0.36", default-features = false, features = ["wayland", "x11"] }
 getrandom = "0.4"
+intel_tex_2 = "0.5"
 gltf = { version = "1.4", default-features = false, features = ["KHR_materials_emissive_strength", "KHR_texture_transform", "names"] }
 meshopt = "0.7"
 glam = { version = "0.34", features = ["bytemuck"] }

@@ -121,6 +121,20 @@ pub enum MaterialMode {
     Cutout,
 }
 
+/// Whether a texture of a material file is compressed for the graphics
+/// card, as Unreal's Compression Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+pub enum Compression {
+    /// Compressed in the format that suits what the texture holds: a
+    /// quarter of the memory, at the cost of slight blurring that only
+    /// shows close up on sharp detail.
+    #[default]
+    Automatic,
+    /// Kept as exported, for a texture where compression shows, such as
+    /// small text or pixel-sharp patterns: four times the memory.
+    Uncompressed,
+}
+
 /// What every map of a material file says of its texture.
 ///
 /// A map names a texture, a PNG file relative to the content folder, and
@@ -134,6 +148,9 @@ pub trait TextureMap {
     /// The UV set the texture reads: 0 for the first, [`SECOND_UV_SET`]
     /// for the second.
     fn uv(&self) -> u32;
+
+    /// Whether the texture is compressed for the graphics card.
+    fn compression(&self) -> Compression;
 
     /// The texture as a path in the content, or none when the map names
     /// no texture. It cannot fail on a map read from a file, which was
@@ -172,6 +189,9 @@ pub struct ColourMap {
     /// The UV set the texture reads: 0, the first, unless it says 1, the
     /// second.
     pub uv: u32,
+    /// `Uncompressed` keeps the texture as exported, for one where
+    /// compression shows; left out, it is compressed.
+    pub compression: Compression,
     /// Red, green and blue, each 0 or more, in linear light: they stand in
     /// for the texture when there is none and tint it when there is one.
     /// Left out, the glTF's factor is used.
@@ -191,6 +211,9 @@ pub struct NormalMap {
     /// The UV set the texture reads: 0, the first, unless it says 1, the
     /// second.
     pub uv: u32,
+    /// `Uncompressed` keeps the texture as exported, for one where
+    /// compression shows; left out, it is compressed.
+    pub compression: Compression,
     /// Whether the green channel is turned upside down, for a map baked in
     /// the DirectX convention, Unreal's: Unreal's Flip Green Channel.
     pub flip_green: bool,
@@ -209,6 +232,9 @@ pub struct OrmMap {
     /// The UV set the texture reads: 0, the first, unless it says 1, the
     /// second.
     pub uv: u32,
+    /// `Uncompressed` keeps the texture as exported, for one where
+    /// compression shows; left out, it is compressed.
+    pub compression: Compression,
     /// How much of the ambient light and of the reflection of the sky
     /// reaches the surface, between 0 and 1, Unreal's Ambient Occlusion:
     /// it never darkens the sun. Left out, the glTF's occlusion strength
@@ -238,6 +264,9 @@ pub struct EmissiveMap {
     /// The UV set the texture reads: 0, the first, unless it says 1, the
     /// second.
     pub uv: u32,
+    /// `Uncompressed` keeps the texture as exported, for one where
+    /// compression shows; left out, it is compressed.
+    pub compression: Compression,
     /// Red, green and blue, each 0 or more, in linear light: they stand in
     /// for the texture when there is none and tint it when there is one.
     /// Left out, the glTF's factor is used.
@@ -262,6 +291,10 @@ macro_rules! texture_map {
 
             fn uv(&self) -> u32 {
                 self.uv
+            }
+
+            fn compression(&self) -> Compression {
+                self.compression
             }
         })+
     };
@@ -423,7 +456,12 @@ mod tests {
         surface: "wood",
         sheet_thickness_cm: 2.0,
         mode: Cutout,
-        base_colour: (texture: "textures/T_Crate_BaseColor.png", uv: 1, colour: (1.0, 0.5, 0.25)),
+        base_colour: (
+            texture: "textures/T_Crate_BaseColor.png",
+            uv: 1,
+            colour: (1.0, 0.5, 0.25),
+            compression: Uncompressed,
+        ),
         normal: (texture: "textures/T_Crate_Normal.png", flip_green: true),
         orm: (texture: "textures/T_Crate_ORM.png", occlusion: 1.0, roughness: 0.8, metal: 0.0),
         emissive: (texture: "textures/T_Crate_Emissive.png", colour: (1.0, 0.2, 0.1), nits: 800.0),
@@ -447,16 +485,19 @@ mod tests {
                 base_colour: Some(ColourMap {
                     texture: Some("textures/T_Crate_BaseColor.png".to_owned()),
                     uv: SECOND_UV_SET,
+                    compression: Compression::Uncompressed,
                     colour: Some([1.0, 0.5, 0.25]),
                 }),
                 normal: Some(NormalMap {
                     texture: Some("textures/T_Crate_Normal.png".to_owned()),
                     uv: 0,
+                    compression: Compression::Automatic,
                     flip_green: true,
                 }),
                 orm: Some(OrmMap {
                     texture: Some("textures/T_Crate_ORM.png".to_owned()),
                     uv: 0,
+                    compression: Compression::Automatic,
                     occlusion: Some(1.0),
                     roughness: Some(0.8),
                     metal: Some(0.0),
@@ -464,6 +505,7 @@ mod tests {
                 emissive: Some(EmissiveMap {
                     texture: Some("textures/T_Crate_Emissive.png".to_owned()),
                     uv: 0,
+                    compression: Compression::Automatic,
                     colour: Some([1.0, 0.2, 0.1]),
                     nits: Some(800.0),
                 }),
@@ -479,6 +521,11 @@ mod tests {
             Ok(Some(path("textures/T_Crate_Normal.png")))
         );
         assert_eq!(normal.uv(), 0);
+        assert_eq!(normal.compression(), Compression::Automatic);
+        assert_eq!(
+            material.base_colour.map(|map| map.compression()),
+            Some(Compression::Uncompressed)
+        );
     }
 
     #[test]
@@ -563,6 +610,8 @@ mod tests {
             "normal: (strength: 2.0)",
             r#"orm: (texture: "textures/T_Crate_ORM.png", specular: 0.5)"#,
             "base_colour: Some((uv: 1))",
+            "normal: (compression: Bc5)",
+            "orm: (compression: true)",
         ] {
             let refused =
                 parse_record::<MaterialSettings>(&format!(r#"(surface: "wood", {written})"#));

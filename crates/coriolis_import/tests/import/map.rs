@@ -7,7 +7,7 @@ use coriolis_core::content::{
 };
 use coriolis_core::math::Vec3;
 use coriolis_core::texture::TextureRole;
-use coriolis_import::{DrawnMaterial, MapReader, MapUpdate};
+use coriolis_import::{DrawnMaterial, MapReader, MapUpdate, TexturePace};
 
 use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_model};
 
@@ -15,7 +15,7 @@ use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_mod
 const TOLERANCE: f32 = 1e-5;
 
 fn reader(project: &Project) -> MapReader {
-    MapReader::new(project.folders(), "yard")
+    MapReader::new(project.folders(), "yard", TexturePace::FastThenHigh)
 }
 
 /// Where each placed model has its origin, with its name.
@@ -267,7 +267,7 @@ fn an_object_taken_off_the_map_is_let_go_of() {
     assert_eq!(reader.read().models.len(), 1);
 
     // A map without a folder places nothing and is no problem.
-    let update = MapReader::new(project.folders(), "nowhere").read();
+    let update = MapReader::new(project.folders(), "nowhere", TexturePace::FastThenHigh).read();
     assert!(update.placed.is_empty() && update.problems.is_empty());
 }
 
@@ -396,7 +396,7 @@ fn a_material_file_names_textures_and_saving_it_or_them_shows_at_once() {
         first
             .textures
             .iter()
-            .all(|(_, mips)| mips.levels().len() == 2)
+            .all(|(_, texture)| texture.levels().len() == 2)
     );
     // The other material has no file: it is the glTF's.
     assert!(material(&first, "metal").base_colour_map.is_none());

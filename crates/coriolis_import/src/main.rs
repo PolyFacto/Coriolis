@@ -3,13 +3,16 @@
 //! Started in the directory of a project, it imports every model of the
 //! `content/` folder into the `imported/` cache, without a window: for
 //! machines that run no client, such as one that only hosts a dedicated
-//! server. Models the cache already holds as they are take no time.
+//! server. Models the cache already holds as they are take no time. The
+//! textures the maps of the content wear are then compressed for the
+//! graphics card at high quality, so that a client started afterwards
+//! shows them at once in their final form.
 
 use std::process::ExitCode;
 
-use coriolis_core::content::ContentFolders;
+use coriolis_core::content::{ContentFolders, list_maps};
 use coriolis_core::{ENGINE_BUILD, ProgramRole, logging};
-use coriolis_import::{ImportOutcome, Importer};
+use coriolis_import::{ImportOutcome, Importer, MapReader, TexturePace};
 
 fn main() -> ExitCode {
     if let Err(error) = logging::init_console_logging() {
@@ -26,7 +29,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let report = Importer::new(folders).import_all();
+    let report = Importer::new(folders.clone()).import_all();
     for problem in &report.problems {
         tracing::error!("{}: {}", problem.file, problem.reason);
     }
@@ -44,6 +47,16 @@ fn main() -> ExitCode {
             }
             Err(error) => tracing::error!("{error}"),
         }
+    }
+    for map in list_maps(&folders.content) {
+        let update = MapReader::new(folders.clone(), &map, TexturePace::HighAtOnce).read();
+        for problem in &update.problems {
+            tracing::warn!("{}: {}", problem.file, problem.reason);
+        }
+        tracing::info!(
+            "map {map}: {} textures ready for the graphics card",
+            update.textures.len()
+        );
     }
     let failures = report.failure_count();
     tracing::info!(

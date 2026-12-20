@@ -6,17 +6,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use coriolis_core::content::{
-    COLLISION_KIND, ContentFolders, ContentPath, ContentProblem, Dependency, DependencyReading,
-    FileFingerprints, InvalidCollision, LocateError, MODELS_DIRECTORY, ModelSettings,
-    cache_file_bytes, list_model_sources, read_cache_file,
+    COLLISION_KIND, CacheKind, ContentFolders, ContentPath, ContentProblem, Dependency,
+    DependencyReading, FileFingerprints, InvalidCollision, LocateError, MODELS_DIRECTORY,
+    ModelSettings, cache_file_bytes, list_model_sources, read_cache_file,
 };
 use coriolis_core::data::parse_record;
+use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_geometry::{GeometryError, ReductionSettings};
 use thiserror::Error;
 
 use crate::collision::build_collision;
+use crate::compression::CompressionQuality;
+use crate::drawn::TextureKey;
 use crate::model::{DRAWING_KIND, ImportedModel};
 use crate::source::{SourceProblem, read_source};
 use crate::texture::decode_png;
@@ -30,6 +33,26 @@ const DRAWING_EXTENSION: &str = "drawing";
 
 /// The extension of a texture in the cache.
 const TEXTURE_EXTENSION: &str = "png";
+
+/// The extension of a texture encoded for the graphics card in the cache.
+const ENCODED_EXTENSION: &str = "texture";
+
+/// What the name of a texture encoded for the graphics card says of how
+/// carefully it was compressed.
+fn quality_name(quality: CompressionQuality) -> &'static str {
+    match quality {
+        CompressionQuality::Fast => "fast",
+        CompressionQuality::High => "high",
+    }
+}
+
+/// The kind of the cache file of a texture encoded for the graphics card:
+/// its encoding, its size and every level, as `EncodedTexture` writes
+/// them.
+pub const ENCODED_TEXTURE_KIND: CacheKind = CacheKind {
+    magic: *b"CORITEXR",
+    version: 1,
+};
 
 /// The extension of a file of the cache while it is being written. It
 /// takes its name once whole, so that a file of the cache is never read
@@ -197,6 +220,54 @@ impl Importer {
             .imported
             .join(TEXTURES_DIRECTORY)
             .join(format!("{texture}.{TEXTURE_EXTENSION}"))
+    }
+
+    /// Where a texture encoded for the graphics card at `quality` is in
+    /// the cache.
+    #[must_use]
+    pub fn encoded_texture_file(&self, key: &TextureKey, quality: CompressionQuality) -> PathBuf {
+        self.folders.imported.join(TEXTURES_DIRECTORY).join(format!(
+            "{}.{}.{ENCODED_EXTENSION}",
+            key.fingerprint(),
+            quality_name(quality)
+        ))
+    }
+
+    /// The texture of `key` as the cache holds it encoded at `quality`, or
+    /// none when it holds no such file or a file that cannot be used: it is
+    /// then made again.
+    #[must_use]
+    pub fn load_encoded_texture(
+        &self,
+        key: &TextureKey,
+        quality: CompressionQuality,
+    ) -> Option<EncodedTexture> {
+        let bytes = fs::read(self.encoded_texture_file(key, quality)).ok()?;
+        let cached = read_cache_file(&bytes, ENCODED_TEXTURE_KIND).ok()?;
+        let texture = EncodedTexture::from_bytes(cached.body).ok()?;
+        (texture.encoding() == key.encoding).then_some(texture)
+    }
+
+    /// Keeps the texture of `key` encoded at `quality` in the cache.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the cache cannot be written.
+    pub fn store_encoded_texture(
+        &self,
+        key: &TextureKey,
+        quality: CompressionQuality,
+        texture: &EncodedTexture,
+    ) -> Result<(), ImportProblem> {
+        let bytes = cache_file_bytes(ENCODED_TEXTURE_KIND, &[], &texture.to_bytes());
+        write_whole(&self.encoded_texture_file(key, quality), &bytes)
+    }
+
+    /// Takes the texture of `key` encoded at `quality` out of the cache,
+    /// once a better one replaced it. A file that cannot be removed only
+    /// takes room.
+    pub fn forget_encoded_texture(&self, key: &TextureKey, quality: CompressionQuality) {
+        let _ = fs::remove_file(self.encoded_texture_file(key, quality));
     }
 
     /// Makes sure the cache holds the model of the content file `source`

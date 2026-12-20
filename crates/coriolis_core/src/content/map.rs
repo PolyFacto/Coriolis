@@ -1,5 +1,6 @@
 //! A map: a folder of the content with one file per placed object.
 
+use std::fs;
 use std::path::Path;
 
 use crate::content::{ContentPath, ContentProblem, PATH_SEPARATOR, PlacedObject, list_files};
@@ -28,6 +29,22 @@ pub struct MapFiles {
     pub files: Vec<MapFile>,
     /// What could not be listed, and why.
     pub problems: Vec<ContentProblem>,
+}
+
+/// The names of the maps of the content: the folders under `maps`, in the
+/// order of their names. None when the content has no such folder.
+#[must_use]
+pub fn list_maps(content: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(content.join(MAPS_DIRECTORY)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// Reads the map named `name`: every placed object file under

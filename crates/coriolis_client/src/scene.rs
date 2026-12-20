@@ -4,11 +4,13 @@
 use std::f32::consts::PI;
 use std::time::Instant;
 
+use coriolis_core::content::Compression;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec2, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
 use coriolis_core::texture::{MipChain, TextureRole};
 use coriolis_geometry::{DetailedMesh, ReductionSettings};
+use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
     Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer,
@@ -342,14 +344,22 @@ pub(crate) fn missing_material() -> Material {
     }
 }
 
-/// Gives the renderer a texture made by code, with its smaller versions.
+/// Gives the renderer a texture made by code, with its smaller versions,
+/// compressed at high quality as an imported texture finally is.
 fn upload_texture(
     renderer: &mut Renderer,
     image: Image,
     role: TextureRole,
 ) -> Result<MaterialMap, ClientError> {
+    let mips = MipChain::build(image, role, None);
+    let texture = encode(
+        &mips,
+        encoding_for(role, Compression::Automatic),
+        CompressionQuality::High,
+    )
+    .map_err(ClientError::GeneratedTexture)?;
     Ok(MaterialMap {
-        texture: Some(renderer.add_texture(&MipChain::build(image, role, None), role)?),
+        texture: Some(renderer.add_texture(&texture, role)?),
         second_uv: false,
     })
 }

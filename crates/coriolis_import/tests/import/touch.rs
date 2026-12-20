@@ -11,7 +11,7 @@ use coriolis_core::content::{
 use coriolis_core::data::load_record;
 use coriolis_core::math::{Aabb, Mat4, Vec3, ViewAngles};
 use coriolis_core::solid::Solid;
-use coriolis_import::{ImportOutcome, ImportProblem, MapReader, SourceProblem};
+use coriolis_import::{ImportOutcome, ImportProblem, MapReader, SourceProblem, TexturePace};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_samples::TestGround;
 use coriolis_sim::character::{CharacterState, Locomotion, MovementIntent, step_character};
@@ -464,7 +464,7 @@ fn a_placed_model_is_turned_and_scaled_for_both_collisions() {
 /// and what the content says of the materials it wears.
 fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     let folders = sample_folders(project);
-    let update = MapReader::new(folders.clone(), "test_ground").read();
+    let update = MapReader::new(folders.clone(), "test_ground", TexturePace::FastThenHigh).read();
     // What the panel says of the content is only of how it is drawn: two
     // sample models export `M_Cube` in two colours, a test model of the
     // gallery has a blended material and another no tangents, as they are

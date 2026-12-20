@@ -9,6 +9,7 @@
 mod attributes;
 mod cache;
 mod common;
+mod compression;
 mod damaged;
 mod map;
 mod reading;

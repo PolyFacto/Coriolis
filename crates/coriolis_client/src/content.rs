@@ -19,7 +19,8 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
 use coriolis_core::watch::ChangeWatcher;
 use coriolis_import::{
-    DrawnMap, DrawnMaterial, ImportedModel, MapReader, MapUpdate, PlacedModel, TextureKey,
+    DrawnMap, DrawnMaterial, ImportedModel, MapReader, MapUpdate, PlacedModel, Refinement,
+    TextureKey, TexturePace,
 };
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
@@ -117,6 +118,8 @@ struct SceneUpdate {
 enum Message {
     /// The map was read.
     Update(Box<SceneUpdate>),
+    /// A texture was compressed again at high quality.
+    Refined(Box<Refinement>),
     /// Changes of the content will not be noticed, and why.
     NotWatched(String),
 }
@@ -272,9 +275,9 @@ impl Drop for SceneContent {
 }
 
 impl SceneContent {
-    /// Starts reading the map named `map` in the content of `folders`.
-    /// Nothing is drawn yet: what is read arrives with
-    /// [`SceneContent::apply_updates`].
+    /// Starts reading the map named `map` in the content of `folders`,
+    /// making its textures at `pace`. Nothing is drawn yet: what is read
+    /// arrives with [`SceneContent::apply_updates`].
     ///
     /// `generated` is what the scene is collided against without its map,
     /// and `types` the list of surface types of the server, which
@@ -282,6 +285,7 @@ impl SceneContent {
     pub(crate) fn start(
         folders: ContentFolders,
         map: &str,
+        pace: TexturePace,
         white: Material,
         reimports: bool,
         generated: StaticCollisionWorld,
@@ -292,7 +296,7 @@ impl SceneContent {
         let reimports = Arc::new(AtomicBool::new(reimports));
         let stops = Arc::new(AtomicBool::new(false));
         let work = ContentThread {
-            reader: MapReader::new(folders, map),
+            reader: MapReader::new(folders, map, pace),
             generated,
             types,
             new_lists,
@@ -385,6 +389,7 @@ impl SceneContent {
                     let surface_view = shows_surfaces.then_some(types);
                     self.apply(update.map, problems, renderer, generated, surface_view)?;
                 }
+                Message::Refined(refinement) => self.refine(*refinement, renderer)?,
                 Message::NotWatched(reason) => {
                     tracing::warn!("changes of the content will not be noticed: {reason}");
                     self.status.watch_error = Some(reason);
@@ -472,8 +477,8 @@ impl SceneContent {
         surface_view: Option<&SurfaceTypes>,
     ) -> Result<(), RenderError> {
         problems.extend(update.problems);
-        for (key, mips) in &update.textures {
-            match renderer.add_texture(mips, key.role) {
+        for (key, texture) in &update.textures {
+            match renderer.add_texture(texture, key.role) {
                 Ok(texture) => {
                     self.textures.insert(*key, texture);
                 }
@@ -561,6 +566,27 @@ impl SceneContent {
             self.status.textures,
             renderer.memory_in_use()?
         );
+        Ok(())
+    }
+}
+
+impl SceneContent {
+    /// Puts a texture compressed again at high quality in the place of its
+    /// fast compression, when the scene still draws it. What went wrong is
+    /// told in the console; the next reading of the content lists it.
+    fn refine(
+        &mut self,
+        refinement: Refinement,
+        renderer: &mut Renderer,
+    ) -> Result<(), RenderError> {
+        for problem in &refinement.problems {
+            tracing::warn!("{}: {}", problem.file, problem.reason);
+        }
+        let key = refinement.key;
+        if let (Some(texture), Some(handle)) = (refinement.texture, self.textures.get(&key)) {
+            renderer.replace_texture(*handle, &texture, key.role)?;
+            tracing::debug!("a texture was refined: {}", key.image);
+        }
         Ok(())
     }
 }
@@ -706,9 +732,24 @@ impl ContentThread {
             .is_ok()
     }
 
+    /// Compresses again at high quality one texture shown in its fast
+    /// compression, if any waits. Whether the frame loop is still there to
+    /// hear of it is returned.
+    fn refine_and_tell(&mut self) -> bool {
+        match self.reader.refine() {
+            Some(refinement) => self
+                .messages
+                .send(Message::Refined(Box::new(refinement)))
+                .is_ok(),
+            None => true,
+        }
+    }
+
     /// Reads the map at once, then again each time the content changed
     /// and has settled or the server changed its list of surface types,
-    /// until told to stop.
+    /// until told to stop. Meanwhile, the textures shown in their fast
+    /// compression are compressed again at high quality, one at a time, so
+    /// that a new export is noticed between two of them.
     fn run(mut self) {
         // Watching starts before the first reading, so that no change
         // falls between the two.
@@ -740,6 +781,8 @@ impl ContentThread {
                 if !self.read_and_tell() {
                     return;
                 }
+            } else if !self.refine_and_tell() {
+                return;
             }
         }
     }

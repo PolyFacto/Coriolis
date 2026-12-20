@@ -31,6 +31,15 @@ pub(crate) const SRGB_TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 /// channel, linear.
 pub(crate) const LINEAR_TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
+/// Format of compressed textures that hold colours: BC7, sRGB.
+pub(crate) const SRGB_BC7_FORMAT: vk::Format = vk::Format::BC7_SRGB_BLOCK;
+
+/// Format of compressed textures that hold other values: BC7, linear.
+pub(crate) const LINEAR_BC7_FORMAT: vk::Format = vk::Format::BC7_UNORM_BLOCK;
+
+/// Format of compressed normal maps: BC5, two linear channels.
+pub(crate) const BC5_FORMAT: vk::Format = vk::Format::BC5_UNORM_BLOCK;
+
 /// Format of the sky prefiltered by roughness: linear light in half floats.
 pub(crate) const SKY_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
@@ -44,7 +53,7 @@ pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 /// What the renderer does with each format it draws into or samples
 /// whatever the window, and what the graphics card must allow for it.
-const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 9] = [
+const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 12] = [
     // Shaders read the depth buffer to build the pyramid of depths and to
     // light the scene.
     (
@@ -60,6 +69,18 @@ const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 9] = [
     ),
     (
         LINEAR_TEXTURE_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        SRGB_BC7_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        LINEAR_BC7_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        BC5_FORMAT,
         vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
     ),
     (
@@ -571,6 +592,8 @@ fn evaluate_physical_device(
         )
     };
     let has_anisotropy = features.features.sampler_anisotropy == vk::TRUE;
+    // Textures are compressed in BC5 and BC7 at import.
+    let has_block_compression = features.features.texture_compression_bc == vk::TRUE;
     // The fragment shaders keep the nearest surface at the centre of the
     // screen by a 64-bit atomic maximum.
     let has_64_bit_atomics = features.features.shader_int64 == vk::TRUE
@@ -599,6 +622,7 @@ fn evaluate_physical_device(
     };
     if properties.api_version < REQUIRED_API_VERSION
         || !(has_dynamic_rendering
+            && has_block_compression
             && has_texture_arrays
             && has_64_bit_atomics
             && has_output
@@ -693,6 +717,7 @@ fn create_device(
     }
     let features = vk::PhysicalDeviceFeatures::default()
         .sampler_anisotropy(choice.max_sampler_anisotropy.is_some())
+        .texture_compression_bc(true)
         .shader_int64(true)
         .fragment_stores_and_atomics(true);
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default()

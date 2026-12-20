@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,16 +11,22 @@ use coriolis_core::content::{
     ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, MaterialFiles,
     ModelCollision, ModelSettings, PlacedCollision, PlacedObject, material_file, read_map,
 };
+use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_core::math::Mat4;
 use coriolis_core::texture::MipChain;
 
+use crate::compression::{CompressionQuality, encode, has_qualities};
 use crate::drawn::{DrawnMaterial, ImageSource, TextureKey, resolve_material};
 use crate::import::Importer;
 use crate::material::GltfMaterial;
 use crate::model::ImportedModel;
 use crate::texture::decode_png;
+
+/// Why an image that changed between being fingerprinted and being read
+/// is not used.
+const CHANGED_WHILE_READ: &str = "it changed while it was read: it is read again in a moment";
 
 /// One model placed in the world.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +49,31 @@ pub struct PlacedModel {
     pub disappears: Disappearance,
 }
 
+/// How a reader of a map makes the textures it hands over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TexturePace {
+    /// A texture that is not in the cache yet is compressed fast, so that
+    /// it shows at once, then at high quality by [`MapReader::refine`],
+    /// one texture at a time. What a client that is played does.
+    FastThenHigh,
+    /// Every texture is compressed at high quality before it is handed
+    /// over: slower, but the same every time, as reference images need.
+    HighAtOnce,
+}
+
+/// What compressing a texture again at high quality came to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refinement {
+    /// The texture, as a material names it.
+    pub key: TextureKey,
+    /// It encoded at high quality, to replace its fast compression, or
+    /// none when it could not be made: the fast one then stays until the
+    /// texture is read again.
+    pub texture: Option<EncodedTexture>,
+    /// What went wrong, each with its file.
+    pub problems: Vec<ContentProblem>,
+}
+
 /// What reading a map found, compared with the reading before: what is
 /// placed now, and only the models and the textures that are new or
 /// changed.
@@ -50,8 +82,10 @@ pub struct MapUpdate {
     /// The models to draw from now on under their name, new or changed.
     pub models: Vec<(ContentPath, ImportedModel)>,
     /// The textures the materials of the placed models read that were not
-    /// handed over yet, with their smaller versions.
-    pub textures: Vec<(TextureKey, MipChain)>,
+    /// handed over yet, encoded for the graphics card with their smaller
+    /// versions. A texture that is still to be refined comes back from
+    /// [`MapReader::refine`].
+    pub textures: Vec<(TextureKey, EncodedTexture)>,
     /// Every material the placed models wear now, by name, with the
     /// content's material file laid over the glTF's. A texture named here
     /// was handed over in this update or an earlier one, unless it could
@@ -112,6 +146,12 @@ pub struct MapReader {
     models: HashMap<ContentPath, HandedOver>,
     /// The textures handed over and still named by a material.
     textures: HashSet<TextureKey>,
+    /// How textures are made.
+    pace: TexturePace,
+    /// The textures handed over in their fast compression, waiting for
+    /// their high-quality one, with where their image comes from, the
+    /// first to refine first.
+    refining: Vec<(TextureKey, ImageSource)>,
     /// The PNG files of the content that material files name.
     files: HashMap<ContentPath, KnownFile>,
     /// The settings of each placed model as last read when they could be:
@@ -120,15 +160,18 @@ pub struct MapReader {
 }
 
 impl MapReader {
-    /// A reader of the map named `map` in the content of `folders`.
+    /// A reader of the map named `map` in the content of `folders`, which
+    /// makes textures at `pace`.
     #[must_use]
-    pub fn new(folders: ContentFolders, map: &str) -> Self {
+    pub fn new(folders: ContentFolders, map: &str, pace: TexturePace) -> Self {
         Self {
             importer: Importer::new(folders),
             map: map.to_owned(),
             placements: BTreeMap::new(),
             models: HashMap::new(),
             textures: HashSet::new(),
+            pace,
+            refining: Vec::new(),
             files: HashMap::new(),
             settings: HashMap::new(),
         }
@@ -138,6 +181,42 @@ impl MapReader {
     #[must_use]
     pub fn folders(&self) -> &ContentFolders {
         self.importer.folders()
+    }
+
+    /// Number of textures handed over in their fast compression that wait
+    /// for their high-quality one.
+    #[must_use]
+    pub fn refining_count(&self) -> usize {
+        self.refining.len()
+    }
+
+    /// Compresses at high quality the texture that has waited longest in
+    /// its fast compression, keeps it in the cache and gives it, to replace
+    /// the fast one. Nothing when no texture waits.
+    pub fn refine(&mut self) -> Option<Refinement> {
+        if self.refining.is_empty() {
+            return None;
+        }
+        let (key, source) = self.refining.remove(0);
+        let content = self.importer.folders().content.clone();
+        let mut problems = Vec::new();
+        let texture = self.make_texture(
+            &key,
+            &source,
+            &content,
+            CompressionQuality::High,
+            &mut problems,
+        );
+        // The fast one goes once the high-quality one is kept instead.
+        if texture.is_some() && problems.is_empty() {
+            self.importer
+                .forget_encoded_texture(&key, CompressionQuality::Fast);
+        }
+        Some(Refinement {
+            key,
+            texture,
+            problems,
+        })
     }
 
     /// Imports whatever changed in the content and reads the map.
@@ -406,17 +485,14 @@ impl MapReader {
             let Some(source) = sources.get(&key.image) else {
                 continue;
             };
-            match self.load_image(source, &content) {
-                Ok(image) => {
-                    update
-                        .textures
-                        .push((*key, MipChain::build(image, key.role, key.cutout())));
-                    self.textures.insert(*key);
-                }
-                Err((file, reason)) => update.problems.push(ContentProblem::new(file, &reason)),
+            if let Some(texture) = self.supply_texture(key, source, &content, &mut update.problems)
+            {
+                update.textures.push((*key, texture));
+                self.textures.insert(*key);
             }
         }
         self.textures.retain(|key| needed.contains(key));
+        self.refining.retain(|(key, _)| needed.contains(key));
         let named: HashSet<&ContentPath> = sources
             .values()
             .filter_map(|source| match source {
@@ -430,12 +506,87 @@ impl MapReader {
         update.materials = materials;
     }
 
+    /// The texture of `key` encoded for the graphics card: from the cache
+    /// at high quality when it holds it, else made. At the pace
+    /// [`TexturePace::FastThenHigh`], a texture that has qualities is made
+    /// or taken from the cache in its fast compression and waits to be
+    /// refined. What goes wrong is added to `problems`.
+    fn supply_texture(
+        &mut self,
+        key: &TextureKey,
+        source: &ImageSource,
+        content: &Path,
+        problems: &mut Vec<ContentProblem>,
+    ) -> Option<EncodedTexture> {
+        if let Some(texture) = self
+            .importer
+            .load_encoded_texture(key, CompressionQuality::High)
+        {
+            return Some(texture);
+        }
+        let refines = self.pace == TexturePace::FastThenHigh && has_qualities(key.encoding);
+        if !refines {
+            return self.make_texture(key, source, content, CompressionQuality::High, problems);
+        }
+        let texture = self
+            .importer
+            .load_encoded_texture(key, CompressionQuality::Fast)
+            .or_else(|| {
+                self.make_texture(key, source, content, CompressionQuality::Fast, problems)
+            })?;
+        self.refining.push((*key, source.clone()));
+        Some(texture)
+    }
+
+    /// Makes the texture of `key` from its image, encoded at `quality`,
+    /// and keeps it in the cache. What goes wrong is added to `problems`:
+    /// a texture that could not be kept in the cache is still given.
+    fn make_texture(
+        &self,
+        key: &TextureKey,
+        source: &ImageSource,
+        content: &Path,
+        quality: CompressionQuality,
+        problems: &mut Vec<ContentProblem>,
+    ) -> Option<EncodedTexture> {
+        let image = match self.load_image(key.image, source, content) {
+            Ok(image) => image,
+            Err((file, reason)) => {
+                problems.push(ContentProblem::new(file, &reason));
+                return None;
+            }
+        };
+        let mips = MipChain::build(image, key.role, key.cutout());
+        let texture = match encode(&mips, key.encoding, quality) {
+            Ok(texture) => texture,
+            Err(error) => {
+                problems.push(ContentProblem::new(self.source_name(source), &error));
+                return None;
+            }
+        };
+        if let Err(problem) = self.importer.store_encoded_texture(key, quality, &texture) {
+            problems.push(ContentProblem::new(self.source_name(source), &problem));
+        }
+        Some(texture)
+    }
+
+    /// The file an image comes from, to name it in a problem.
+    fn source_name(&self, source: &ImageSource) -> String {
+        match source {
+            ImageSource::Cache(image) => self.importer.texture_file(*image).display().to_string(),
+            ImageSource::Content(path) => path.to_string(),
+        }
+    }
+
     /// Reads the image of a texture, or says which file could not be read
-    /// and why.
+    /// and why. An image that is no longer the one fingerprinted as
+    /// `image` is refused: it changed since, and is read again with the
+    /// change.
     fn load_image(
         &self,
+        image: Fingerprint,
         source: &ImageSource,
-        content: &std::path::Path,
+        content: &Path,
     ) -> Result<Image, (String, String)> {
         match source {
             ImageSource::Cache(image) => self
@@ -447,7 +598,13 @@ impl MapReader {
                     .locate(content)
                     .map_err(|error| error.to_string())
                     .and_then(|file| fs::read(file).map_err(|error| error.to_string()))
-                    .and_then(|bytes| decode_png(&bytes).map_err(|error| error.to_string()));
+                    .and_then(|bytes| {
+                        if Fingerprint::of(&bytes) == image {
+                            decode_png(&bytes).map_err(|error| error.to_string())
+                        } else {
+                            Err(CHANGED_WHILE_READ.to_owned())
+                        }
+                    });
                 read.map_err(|reason| (path.to_string(), reason))
             }
         }
@@ -502,7 +659,7 @@ fn part_problems(part: &PartMaterial, material: &DrawnMaterial) -> impl Iterator
 /// changed since it was last fingerprinted.
 fn fingerprint_of(
     known: &mut HashMap<ContentPath, KnownFile>,
-    content: &std::path::Path,
+    content: &Path,
     path: &ContentPath,
 ) -> Result<Fingerprint, String> {
     let file = path.locate(content).map_err(|error| error.to_string())?;

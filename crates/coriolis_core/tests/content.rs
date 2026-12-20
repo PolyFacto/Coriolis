@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use coriolis_core::content::{
     ContentPath, Dependency, DependencyReading, FileFingerprints, LocateError, MaterialFiles,
-    find_model_source, list_files, list_model_sources, read_map, scenery_fingerprint,
+    find_model_source, list_files, list_maps, list_model_sources, read_map, scenery_fingerprint,
 };
 use coriolis_core::data::DataError;
 use coriolis_core::fingerprint::Fingerprint;
@@ -37,6 +37,20 @@ fn content_for(test: &str, files: &[(&str, &str)]) -> PathBuf {
 
 fn path(text: &str) -> ContentPath {
     ContentPath::new(text).unwrap()
+}
+
+#[test]
+fn the_maps_are_the_folders_under_maps() {
+    let content = content_for(
+        "list_maps",
+        &[
+            ("maps/yard/crate.ron", "()"),
+            ("maps/alley/lamp.ron", "()"),
+            ("maps/notes.txt", "not a map"),
+        ],
+    );
+    assert_eq!(list_maps(&content), ["alley", "yard"]);
+    assert!(list_maps(&content.join("nowhere")).is_empty());
 }
 
 #[test]

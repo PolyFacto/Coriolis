@@ -4,13 +4,17 @@
 use std::sync::Arc;
 
 use ash::vk;
-use coriolis_core::texture::{MipChain, TextureRole};
+use coriolis_core::encoded_texture::{EncodedTexture, TextureEncoding};
+use coriolis_core::texture::TextureRole;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 
 use crate::buffer::{Buffer, free_allocation};
 use crate::error::RenderError;
-use crate::gpu::{DEPTH_FORMAT, Gpu, LINEAR_TEXTURE_FORMAT, SRGB_TEXTURE_FORMAT};
+use crate::gpu::{
+    BC5_FORMAT, DEPTH_FORMAT, Gpu, LINEAR_BC7_FORMAT, LINEAR_TEXTURE_FORMAT, SRGB_BC7_FORMAT,
+    SRGB_TEXTURE_FORMAT,
+};
 
 /// A change of layout of part of an image, with the accesses and pipeline
 /// stages on each side of it.
@@ -235,38 +239,41 @@ pub(crate) fn change_layout(
     }
 }
 
-/// The format a texture of `role` is stored in on the graphics card: sRGB
-/// for colours, linear for the rest.
-pub(crate) fn texture_format(role: TextureRole) -> vk::Format {
-    if role.is_srgb() {
-        SRGB_TEXTURE_FORMAT
-    } else {
-        LINEAR_TEXTURE_FORMAT
+/// The format a texture of `role` encoded as `encoding` is stored in on
+/// the graphics card: sRGB for colours, linear for the rest. BC5 holds
+/// normals only, which are never sRGB.
+pub(crate) fn texture_format(encoding: TextureEncoding, role: TextureRole) -> vk::Format {
+    match (encoding, role.is_srgb()) {
+        (TextureEncoding::Rgba8, true) => SRGB_TEXTURE_FORMAT,
+        (TextureEncoding::Rgba8, false) => LINEAR_TEXTURE_FORMAT,
+        (TextureEncoding::Bc7, true) => SRGB_BC7_FORMAT,
+        (TextureEncoding::Bc7, false) => LINEAR_BC7_FORMAT,
+        (TextureEncoding::Bc5, _) => BC5_FORMAT,
     }
 }
 
-/// Creates a sampled texture of `role` from every level of a chain of mip
-/// levels, as they are. Blocks until the upload is done.
+/// Creates a sampled texture of `role` from every level of an encoded
+/// texture, as they are. Blocks until the upload is done.
 pub(crate) fn upload_texture(
     gpu: &Arc<Gpu>,
     upload_pool: vk::CommandPool,
-    mips: &MipChain,
+    texture: &EncodedTexture,
     role: TextureRole,
 ) -> Result<GpuImage, RenderError> {
-    let levels = mips.levels();
-    let Some(full) = levels.first() else {
+    let levels = texture.levels();
+    if levels.is_empty() {
         return Err(RenderError::EmptyResource);
-    };
+    }
     let mut parts = Vec::with_capacity(levels.len());
-    for (level, image) in (0..).zip(levels) {
+    for (level, texels) in (0..).zip(levels) {
+        // A level smaller than a block is copied whole: its extent is the
+        // level's own, as Vulkan asks of a copy that reaches the edge.
+        let (width, height) = texture.level_size(level);
         parts.push(ImagePart {
             level,
             layer: 0,
-            extent: vk::Extent2D {
-                width: image.width(),
-                height: image.height(),
-            },
-            texels: image.pixels(),
+            extent: vk::Extent2D { width, height },
+            texels,
         });
     }
     upload_image(
@@ -274,10 +281,10 @@ pub(crate) fn upload_texture(
         upload_pool,
         &ImageDescription {
             name: "texture",
-            format: texture_format(role),
+            format: texture_format(texture.encoding(), role),
             extent: vk::Extent2D {
-                width: full.width(),
-                height: full.height(),
+                width: texture.width(),
+                height: texture.height(),
             },
             mip_levels: u32::try_from(levels.len()).map_err(|_| RenderError::ResourceTooLarge)?,
             usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -385,12 +392,17 @@ mod tests {
     #[test]
     fn colours_are_stored_as_srgb_and_data_as_linear() {
         for role in TextureRole::ALL {
-            let expected = if role.is_srgb() {
-                vk::Format::R8G8B8A8_SRGB
+            let (uncompressed, compressed) = if role.is_srgb() {
+                (vk::Format::R8G8B8A8_SRGB, vk::Format::BC7_SRGB_BLOCK)
             } else {
-                vk::Format::R8G8B8A8_UNORM
+                (vk::Format::R8G8B8A8_UNORM, vk::Format::BC7_UNORM_BLOCK)
             };
-            assert_eq!(texture_format(role), expected);
+            assert_eq!(texture_format(TextureEncoding::Rgba8, role), uncompressed);
+            assert_eq!(texture_format(TextureEncoding::Bc7, role), compressed);
         }
+        assert_eq!(
+            texture_format(TextureEncoding::Bc5, TextureRole::Normal),
+            vk::Format::BC5_UNORM_BLOCK
+        );
     }
 }

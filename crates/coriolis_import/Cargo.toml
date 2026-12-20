@@ -11,6 +11,7 @@ coriolis_core.workspace = true
 coriolis_geometry.workspace = true
 
 gltf.workspace = true
+intel_tex_2.workspace = true
 png.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -20,10 +21,15 @@ coriolis_physics.workspace = true
 coriolis_samples.workspace = true
 coriolis_sim.workspace = true
 
+bcdec_rs.workspace = true
 criterion.workspace = true
 
 [[bench]]
 name = "import"
+harness = false
+
+[[bench]]
+name = "compression"
 harness = false
 
 [lints]
