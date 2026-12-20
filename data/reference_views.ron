@@ -46,6 +46,8 @@
         (name: "lod_alley_lods", scene: "test_ground", mode: "lods", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
         // The material gallery: the Khronos test models of step 8, whose
         // correct look is known (content/samples/calibration/CREDITS.md).
-        (name: "material_gallery", scene: "test_ground", mode: "lit", position: (24.0, 13.5, 4.0), yaw: 0.0, pitch: -0.14),
+        // Turned east enough to leave out the still target of the lane,
+        // whose edge may move a pixel from one run to the next.
+        (name: "material_gallery", scene: "test_ground", mode: "lit", position: (24.0, 10.0, 4.0), yaw: -0.183, pitch: -0.14),
     ],
 )

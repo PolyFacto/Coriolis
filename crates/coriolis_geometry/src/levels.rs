@@ -12,7 +12,7 @@
 use std::mem::{offset_of, size_of};
 
 use coriolis_core::content::{self, DEFAULT_REDUCTION};
-use coriolis_core::mesh::{Mesh, Vertex};
+use coriolis_core::mesh::{Mesh, UNPAINTED, Vertex};
 use meshopt::{
     SimplifyOptions, VertexDataAdapter, simplify_with_attributes_and_locks, typed_to_bytes,
 };
@@ -51,25 +51,78 @@ const UV_WEIGHT: f32 = 0.5;
 /// layers it blends must not slide over the surface.
 const COLOUR_WEIGHT: f32 = 0.5;
 
-/// Number of values per vertex the simplifier weighs besides its position:
-/// the normal, the two sets of texture coordinates, then the colour. The
+/// Weights of the values per vertex the simplifier always weighs besides
+/// its position: the normal and the first set of texture coordinates. The
 /// tangent follows the normal and the texture coordinates it is made from.
-const ATTRIBUTE_COUNT: usize = 11;
-
-/// Weights of those values, in that order.
-const ATTRIBUTE_WEIGHTS: [f32; ATTRIBUTE_COUNT] = [
+const BASE_WEIGHTS: [f32; 5] = [
     NORMAL_WEIGHT,
     NORMAL_WEIGHT,
     NORMAL_WEIGHT,
     UV_WEIGHT,
     UV_WEIGHT,
-    UV_WEIGHT,
-    UV_WEIGHT,
-    COLOUR_WEIGHT,
-    COLOUR_WEIGHT,
-    COLOUR_WEIGHT,
-    COLOUR_WEIGHT,
 ];
+
+/// Weights of the second set of texture coordinates, weighed only when a
+/// mesh has one of its own: a copy of the first would only slow the
+/// simplifier down.
+const SECOND_UV_WEIGHTS: [f32; 2] = [UV_WEIGHT, UV_WEIGHT];
+
+/// Weights of the colour, weighed only when a mesh is painted.
+const COLOUR_WEIGHTS: [f32; 4] = [COLOUR_WEIGHT; 4];
+
+/// Whether two lists of values are the very same numbers: a copy, not a
+/// close value.
+fn same_bits(first: &[f32], second: &[f32]) -> bool {
+    first
+        .iter()
+        .zip(second)
+        .all(|(first, second)| first.to_bits() == second.to_bits())
+}
+
+/// Which values of a vertex the simplifier weighs for one mesh.
+struct WeighedValues {
+    second_uv: bool,
+    colour: bool,
+}
+
+impl WeighedValues {
+    /// Weighs the second set of texture coordinates and the colour only
+    /// where some vertex of the mesh carries one.
+    fn of(vertices: &[Vertex]) -> Self {
+        Self {
+            second_uv: vertices
+                .iter()
+                .any(|vertex| !same_bits(&vertex.uv1, &vertex.uv)),
+            colour: vertices
+                .iter()
+                .any(|vertex| !same_bits(&vertex.colour, &UNPAINTED)),
+        }
+    }
+
+    /// The weights of the values, in the order `values` gives them.
+    fn weights(&self) -> Vec<f32> {
+        let mut weights = BASE_WEIGHTS.to_vec();
+        if self.second_uv {
+            weights.extend(SECOND_UV_WEIGHTS);
+        }
+        if self.colour {
+            weights.extend(COLOUR_WEIGHTS);
+        }
+        weights
+    }
+
+    /// The values of one vertex the simplifier weighs.
+    fn values(&self, vertex: &Vertex, into: &mut Vec<f32>) {
+        into.extend(vertex.normal);
+        into.extend(vertex.uv);
+        if self.second_uv {
+            into.extend(vertex.uv1);
+        }
+        if self.colour {
+            into.extend(vertex.colour);
+        }
+    }
+}
 
 /// The first level whose seams may melt when a model allows it: the two
 /// nearest keep them whatever the model says.
@@ -442,16 +495,12 @@ fn simplify(
         offset_of!(Vertex, position),
     )
     .map_err(|error| GeometryError::Clustering(error.to_string()))?;
-    let attributes: Vec<f32> = vertices
-        .iter()
-        .flat_map(|vertex| {
-            let [nx, ny, nz] = vertex.normal;
-            let [u, v] = vertex.uv;
-            let [u1, v1] = vertex.uv1;
-            let [red, green, blue, alpha] = vertex.colour;
-            [nx, ny, nz, u, v, u1, v1, red, green, blue, alpha]
-        })
-        .collect();
+    let weighed = WeighedValues::of(vertices);
+    let weights = weighed.weights();
+    let mut attributes = Vec::with_capacity(vertices.len() * weights.len());
+    for vertex in vertices {
+        weighed.values(vertex, &mut attributes);
+    }
     let locks = vec![false; vertices.len()];
     let mut options = SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute;
     if permissive {
@@ -462,8 +511,8 @@ fn simplify(
         mesh.indices(),
         &adapter,
         &attributes,
-        &ATTRIBUTE_WEIGHTS,
-        ATTRIBUTE_COUNT * size_of::<f32>(),
+        &weights,
+        weights.len() * size_of::<f32>(),
         &locks,
         target_triangles * TRIANGLE_CORNERS,
         max_error,

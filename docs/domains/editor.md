@@ -110,7 +110,7 @@ Built in step 8's first branch (`step-8-opaque-material`): every field below is 
 - `mode: Cutout` discards what is under `cutout_threshold` (0.5 by default, Unreal's Opacity Mask Clip Value) and keeps the outline in the smaller versions of the texture, so that a cut-out surface does not thin out in the distance. A glTF exported with Blend shows opaque, with a warning, until glass comes.
 - The drawing file of the cache moved to version 5: it keeps each part's glTF material, tangents, second UV map and vertex colour; older caches are rebuilt by themselves. The material is laid together when the map is read, so editing a material file or one of its textures imports no model again.
 - The panel lists, besides the problems of steps 6a and 6b: a texture a material file names that cannot be read, a model that wears a material with a normal map but was exported without tangents, a second UV map asked for and missing, two models exporting the same material differently (the first in the order of their paths wins), and a glTF material that cannot be drawn yet. It names the material at the centre of the screen.
-- Khronos test models in `content/samples/calibration/` (see `CREDITS.md` there and `docs/decisions.md`) are placed in a gallery on the test ground, north-east of the sample models, seen from (24, 13.5) above the front row, looking north.
+- Khronos test models in `content/samples/calibration/` (see `CREDITS.md` there and `docs/decisions.md`) are placed in a gallery on the test ground, north-east of the sample models, seen from (24, 10) above the front row, looking north and a little east.
 
 ## Open questions
 

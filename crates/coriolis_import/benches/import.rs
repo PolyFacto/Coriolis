@@ -129,7 +129,7 @@ fn import(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("import");
     group.sample_size(SAMPLE_COUNT);
     group.bench_function(
-        "import a model of a hundred thousand triangles with its levels of detail",
+        "import a model of a hundred thousand triangles with its levels of detail and tangents",
         |bencher| {
             bencher.iter_batched(
                 || {
