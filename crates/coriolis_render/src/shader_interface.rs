@@ -56,6 +56,10 @@ shader_interface! {
         /// View mode: how many texels of its base colour map each surface
         /// shows per metre, against a target.
         VIEW_TEXEL_DENSITY = 12;
+        /// View mode: the share of each layer of a layered material, the
+        /// first in red, the second in green, the third in blue, height
+        /// included; every other surface grey; lit.
+        VIEW_LAYERS = 13;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -85,6 +89,14 @@ shader_interface! {
         MATERIAL_ROUGHNESS_METAL_UV1 = 64;
         /// The same for its emissive map.
         MATERIAL_EMISSIVE_UV1 = 128;
+        /// The same for its height map.
+        MATERIAL_HEIGHT_UV1 = 256;
+        /// Flag of a layered material: the `LAYER_COUNT` materials that
+        /// follow it in the table are its layers, mixed by the colour painted
+        /// on the vertices.
+        MATERIAL_LAYERED = 512;
+        /// Number of layers of a layered material.
+        LAYER_COUNT = 3;
 
         /// Number of bits of each of the three components of a packed
         /// tangent, a signed normalised value.
@@ -374,7 +386,8 @@ shader_interface! {
         /// a cutout.
         factors: float4,
         /// What multiplies the first texture coordinates of the maps read
-        /// through them, then two unused values.
+        /// through them; for a layered material, the contrast of the
+        /// transitions between its layers; an unused value.
         tiling: float4,
         /// Place of the base colour map among the textures, or
         /// `NO_TEXTURE`.
@@ -391,10 +404,11 @@ shader_interface! {
         emissive_map: uint,
         /// Flags of the material.
         flags: uint,
+        /// Place of the height map, read in its red channel, or
+        /// `NO_TEXTURE`.
+        height_map: uint,
         /// Unused.
-        padding_0: uint,
-        /// Unused.
-        padding_1: uint,
+        padding: uint,
     }
 
     /// One cluster of a mesh.

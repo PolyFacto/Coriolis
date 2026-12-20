@@ -513,6 +513,19 @@ void task_main(uint3 group : SV_GroupID)
 // Number of bits of a 32-bit word.
 static const uint WORD_BITS = 32;
 
+// The colour painted on a vertex: red, green, blue and alpha, each an
+// unsigned normalised value, red in the lowest bits.
+float4 unpack_colour(uint packed)
+{
+    uint mask = (1u << COLOUR_CHANNEL_BITS) - 1;
+    uint4 channels = uint4(
+        packed & mask,
+        (packed >> COLOUR_CHANNEL_BITS) & mask,
+        (packed >> (2 * COLOUR_CHANNEL_BITS)) & mask,
+        packed >> (3 * COLOUR_CHANNEL_BITS));
+    return float4(channels) / float(mask);
+}
+
 // The tangent packed in a vertex: three signed normalised components, then
 // the sign that orients the third axis of the surface.
 float4 unpack_tangent(uint packed)
@@ -539,6 +552,9 @@ struct VertexOutput
     float4 world_tangent : TANGENT;
     // The first texture coordinates, then the second.
     float4 uvs : TEXCOORD;
+    // The colour painted on the vertex, linear: what mixes the layers of a
+    // layered material.
+    float4 colour : COLOR;
     // Place of the instance in its batch.
     nointerpolation uint instance : INSTANCE;
     // Place of the cluster among the clusters.
@@ -602,6 +618,7 @@ void mesh_main(
         output.world_tangent = float4(to_world_axes(instance, tangent.xyz), tangent.w);
         output.uvs = float4(
             vertex.position_u.w, vertex.normal_v.w, asfloat(vertex.uv1_u), asfloat(vertex.uv1_v));
+        output.colour = unpack_colour(vertex.colour);
         output.instance = payload.instance;
         output.cluster = cluster_place;
         output.level = payload.level;
@@ -742,13 +759,16 @@ float3 texel_density_colour(MaterialRecord material, float4 uvs, float3 position
     return ((square.x + square.y) & 1) == 0 ? colour : colour * DENSITY_CHECKER_DARK;
 }
 
-// The unit normal of a surface in the axes of the world, the normal map of
-// its material applied in the frame of the interpolated normal and tangent.
-float3 mapped_normal(MaterialRecord material, float3 normal, float4 tangent, float4 stored)
+// The normal straight out of a surface, in the frame of the surface.
+static const float3 FLAT_NORMAL = float3(0.0, 0.0, 1.0);
+
+// The unit normal a normal map of a material stores, in the frame of the
+// surface: straight out without a map.
+float3 tangent_normal(MaterialRecord material, float4 stored)
 {
     if (material.normal_map == NO_TEXTURE)
     {
-        return normal;
+        return FLAT_NORMAL;
     }
     // Only the first two components are read: a normal map compressed in
     // BC5 keeps no third, which follows from the normal being unit length.
@@ -759,7 +779,19 @@ float3 mapped_normal(MaterialRecord material, float3 normal, float4 tangent, flo
         local.y = -local.y;
     }
     local.xy *= material.emissive_normal_scale.w;
-    local = normalize(local);
+    return normalize(local);
+}
+
+// The unit normal of a surface in the axes of the world, from a normal in
+// the frame of the interpolated normal and tangent.
+float3 mapped_normal(float3 local, float3 normal, float4 tangent)
+{
+    // Straight out is the interpolated normal itself, not worked out again
+    // through the frame.
+    if (all(local == FLAT_NORMAL))
+    {
+        return normal;
+    }
     // The tangent, made square to the normal; a vertex without one keeps
     // its normal.
     float3 along = tangent.xyz - normal * dot(normal, tangent.xyz);
@@ -772,6 +804,125 @@ float3 mapped_normal(MaterialRecord material, float3 normal, float4 tangent, flo
     float3 up = cross(normal, along) * (tangent.w < 0.0 ? -1.0 : 1.0);
     return normalize(along * local.x + up * local.y + normal * local.z);
 }
+
+// What a material gives a pixel before light, each value multiplied by its
+// factor.
+struct SurfaceSample
+{
+    // Linear base colour.
+    float3 base_colour;
+    // Alpha of the base colour times the opacity.
+    float alpha;
+    // Unit normal in the frame of the surface.
+    float3 normal;
+    float occlusion;
+    float roughness;
+    float metal;
+    // Light emitted, in units of the screen.
+    float3 emitted;
+    // Height from its height map, or LAYER_NEUTRAL_HEIGHT without one.
+    float height;
+    // Whether it has a height map.
+    bool has_height;
+};
+
+// Height a layer without a height map stands at, as `shading.rs` says.
+static const float LAYER_NEUTRAL_HEIGHT = 0.5;
+
+// The share of a layer around which its transition turns, and what takes a
+// difference of heights, from -1 to 1, to a value from 0 to 1 around it, as
+// `shading.rs` says.
+static const float LAYER_TRANSITION_MIDDLE = 0.5;
+
+// What a material gives a pixel at its texture coordinates. Every map is
+// read, so that it is read before any pixel is discarded and each pixel
+// still has the neighbours its level of mip is worked out from.
+SurfaceSample sample_material(MaterialRecord material, float4 uvs)
+{
+    float4 base_colour = read_map(
+        material.base_colour_map, map_uv(material, MATERIAL_BASE_COLOUR_UV1, uvs), float4(1.0));
+    float4 stored_normal = read_map(
+        material.normal_map, map_uv(material, MATERIAL_NORMAL_UV1, uvs), float4(0.0));
+    float4 occlusion = read_map(
+        material.occlusion_map, map_uv(material, MATERIAL_OCCLUSION_UV1, uvs), float4(1.0));
+    float4 roughness_metal = read_map(
+        material.roughness_metal_map, map_uv(material, MATERIAL_ROUGHNESS_METAL_UV1, uvs), float4(1.0));
+    float4 emissive = read_map(
+        material.emissive_map, map_uv(material, MATERIAL_EMISSIVE_UV1, uvs), float4(1.0));
+    float4 height = read_map(
+        material.height_map, map_uv(material, MATERIAL_HEIGHT_UV1, uvs), float4(LAYER_NEUTRAL_HEIGHT));
+    SurfaceSample sample;
+    sample.base_colour = material.base_colour_opacity.rgb * base_colour.rgb;
+    sample.alpha = base_colour.a * material.base_colour_opacity.a;
+    sample.normal = tangent_normal(material, stored_normal);
+    sample.occlusion = lerp(1.0, occlusion.r, material.factors.z);
+    sample.roughness = material.factors.x * roughness_metal.g;
+    sample.metal = material.factors.y * roughness_metal.b;
+    sample.emitted = material.emissive_normal_scale.rgb * emissive.rgb;
+    sample.height = height.r;
+    sample.has_height = material.height_map != NO_TEXTURE;
+    return sample;
+}
+
+// The share of a layer laid with `paint` over what stands at `below`, as
+// `shading::layer_share`: a height lerp sharpened by `contrast`, or the
+// paint alone for a layer without a height map.
+float layer_share(float below, SurfaceSample layer, float paint, float contrast)
+{
+    if (!layer.has_height)
+    {
+        return saturate(paint);
+    }
+    float higher = (layer.height - below) * LAYER_TRANSITION_MIDDLE + LAYER_TRANSITION_MIDDLE;
+    float reach = saturate(higher + 2.0 * saturate(paint) - 1.0);
+    return saturate((reach - LAYER_TRANSITION_MIDDLE) * contrast + LAYER_TRANSITION_MIDDLE);
+}
+
+// The share of each of the three layers, as `shading::layer_shares`: the
+// second laid with the red of the vertex colour, the third with its green.
+float3 layer_shares(SurfaceSample layers[LAYER_COUNT], float4 colour, float contrast)
+{
+    float first = layers[0].height;
+    float second = layer_share(first, layers[1], colour.r, contrast);
+    float below_third = lerp(first, layers[1].height, second);
+    float third = layer_share(below_third, layers[2], colour.g, contrast);
+    return float3((1.0 - second) * (1.0 - third), second * (1.0 - third), third);
+}
+
+// The layers of a layered material mixed by their shares.
+SurfaceSample mixed_layers(SurfaceSample layers[LAYER_COUNT], float3 shares)
+{
+    SurfaceSample mixed;
+    mixed.base_colour = float3(0.0);
+    mixed.alpha = 1.0;
+    mixed.normal = float3(0.0);
+    mixed.occlusion = 0.0;
+    mixed.roughness = 0.0;
+    mixed.metal = 0.0;
+    mixed.emitted = float3(0.0);
+    mixed.height = 0.0;
+    mixed.has_height = true;
+    for (uint place = 0; place < LAYER_COUNT; place++)
+    {
+        float share = shares[place];
+        mixed.base_colour += layers[place].base_colour * share;
+        mixed.normal += layers[place].normal * share;
+        mixed.occlusion += layers[place].occlusion * share;
+        mixed.roughness += layers[place].roughness * share;
+        mixed.metal += layers[place].metal * share;
+        mixed.emitted += layers[place].emitted * share;
+        mixed.height += layers[place].height * share;
+    }
+    // Normals that lean apart average to a shorter one: it stays a
+    // direction.
+    float normal_length = length(mixed.normal);
+    mixed.normal = normal_length > 0.0 ? mixed.normal / normal_length : FLAT_NORMAL;
+    return mixed;
+}
+
+// What the layers view gives a surface whose material is not layered, as
+// `shading.rs` says.
+static const float3 NOT_LAYERED_GREY = float3(0.5, 0.5, 0.5);
 
 // What the geometry passes write: the G-buffer and the light emitted.
 struct GBufferOutput
@@ -794,20 +945,46 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
     MaterialRecord material = materials[instance.material];
     // Every map is read before any pixel is discarded, so that each pixel
     // still has the neighbours its level of mip is worked out from.
-    float4 base_colour = read_map(
-        material.base_colour_map, map_uv(material, MATERIAL_BASE_COLOUR_UV1, input.uvs), float4(1.0));
-    float4 stored_normal = read_map(
-        material.normal_map, map_uv(material, MATERIAL_NORMAL_UV1, input.uvs), float4(0.0));
-    float4 occlusion = read_map(
-        material.occlusion_map, map_uv(material, MATERIAL_OCCLUSION_UV1, input.uvs), float4(1.0));
-    float4 roughness_metal = read_map(
-        material.roughness_metal_map, map_uv(material, MATERIAL_ROUGHNESS_METAL_UV1, input.uvs), float4(1.0));
-    float4 emissive = read_map(
-        material.emissive_map, map_uv(material, MATERIAL_EMISSIVE_UV1, input.uvs), float4(1.0));
+    SurfaceSample surface;
+    // The share of each layer of a layered material; the material alone
+    // otherwise.
+    float3 shares = float3(1.0, 0.0, 0.0);
+    bool is_layered = (material.flags & MATERIAL_LAYERED) != 0;
+    if (is_layered)
+    {
+        SurfaceSample layers[LAYER_COUNT];
+        for (uint place = 0; place < LAYER_COUNT; place++)
+        {
+            layers[place] = sample_material(materials[instance.material + 1 + place], input.uvs);
+        }
+        shares = layer_shares(layers, input.colour, material.tiling.z);
+        surface = mixed_layers(layers, shares);
+    }
+    else
+    {
+        surface = sample_material(material, input.uvs);
+    }
     float3 density_colour = float3(0.0);
     if (frame.view_mode == VIEW_TEXEL_DENSITY)
     {
-        density_colour = texel_density_colour(material, input.uvs, input.relative_position);
+        if (is_layered)
+        {
+            // Each layer is measured, so that its rate of change across
+            // the screen never mixes two tilings, and the layer most shown
+            // gives its colour.
+            float3 densities[LAYER_COUNT];
+            for (uint place = 0; place < LAYER_COUNT; place++)
+            {
+                densities[place] = texel_density_colour(
+                    materials[instance.material + 1 + place], input.uvs, input.relative_position);
+            }
+            uint most_shown = shares.y > shares.x ? (shares.z > shares.y ? 2 : 1) : (shares.z > shares.x ? 2 : 0);
+            density_colour = densities[most_shown];
+        }
+        else
+        {
+            density_colour = texel_density_colour(material, input.uvs, input.relative_position);
+        }
     }
 
     // While an instance fades, each of its two levels keeps its own pixels.
@@ -816,8 +993,7 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
     {
         discard;
     }
-    float alpha = base_colour.a * material.base_colour_opacity.a;
-    if ((material.flags & MATERIAL_CUTOUT) != 0 && alpha < material.factors.w)
+    if ((material.flags & MATERIAL_CUTOUT) != 0 && surface.alpha < material.factors.w)
     {
         discard;
     }
@@ -857,16 +1033,20 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
     {
         colour = density_colour;
     }
+    else if (frame.view_mode == VIEW_LAYERS)
+    {
+        colour = is_layered ? shares : NOT_LAYERED_GREY;
+    }
     else
     {
-        colour = material.base_colour_opacity.rgb * base_colour.rgb * instance.tint.rgb;
-        normal = mapped_normal(material, vertex_normal, input.world_tangent, stored_normal);
-        ambient_occlusion = lerp(1.0, occlusion.r, material.factors.z);
-        roughness = material.factors.x * roughness_metal.g;
-        metal = material.factors.y * roughness_metal.b;
+        colour = surface.base_colour * instance.tint.rgb;
+        normal = mapped_normal(surface.normal, vertex_normal, input.world_tangent);
+        ambient_occlusion = surface.occlusion;
+        roughness = surface.roughness;
+        metal = surface.metal;
         if (shows_emissive(frame.view_mode))
         {
-            output.emitted = float4(material.emissive_normal_scale.rgb * emissive.rgb, 0.0);
+            output.emitted = float4(surface.emitted, 0.0);
         }
     }
     output.base_colour_occlusion = float4(colour, ambient_occlusion);

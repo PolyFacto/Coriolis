@@ -20,7 +20,7 @@ use crate::source::SourcePart;
 /// what import produces does, which makes every model import again.
 pub const DRAWING_KIND: CacheKind = CacheKind {
     magic: *b"CORIDRAW",
-    version: 5,
+    version: 6,
 };
 
 /// Bytes a vertex takes in a drawing file: position, normal, texture
@@ -43,6 +43,13 @@ const LEVEL_MIN_BYTES: usize = size_of::<u64>();
 
 /// Fewest bytes a warning takes in a drawing file: its length.
 const WARNING_MIN_BYTES: usize = size_of::<u64>();
+
+/// What a drawing file says of the vertices of a part besides the vertices.
+struct PartFlags {
+    tangents_computed: bool,
+    has_second_uvs: bool,
+    has_colours: bool,
+}
 
 /// Reason the body of a drawing file cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -72,6 +79,9 @@ pub struct ModelPart {
     /// Whether the part has second texture coordinates of its own; without
     /// them a map asking for them reads the first ones.
     pub has_second_uvs: bool,
+    /// Whether colours were painted on the vertices of the part; without
+    /// them every vertex is white.
+    pub has_colours: bool,
 }
 
 /// A model as the engine draws it: one part per material.
@@ -113,6 +123,7 @@ impl ImportedModel {
                 gltf: part.gltf,
                 tangents_computed: part.tangents_computed,
                 has_second_uvs: part.has_second_uvs,
+                has_colours: part.has_colours,
             })
             .collect();
         Ok(Self { parts, warnings })
@@ -162,6 +173,7 @@ impl ImportedModel {
             part.gltf.write(&mut writer);
             writer.bool(part.tangents_computed);
             writer.bool(part.has_second_uvs);
+            writer.bool(part.has_colours);
             writer.count(part.mesh.levels().len());
             for level in part.mesh.levels() {
                 write_mesh(&mut writer, level);
@@ -201,7 +213,11 @@ impl ImportedModel {
         for _ in 0..part_count {
             let material = reader.text()?.to_owned();
             let gltf = GltfMaterial::read(&mut reader)?;
-            let (tangents_computed, has_second_uvs) = (reader.bool()?, reader.bool()?);
+            let flags = PartFlags {
+                tangents_computed: reader.bool()?,
+                has_second_uvs: reader.bool()?,
+                has_colours: reader.bool()?,
+            };
             let level_count = reader.count(LEVEL_MIN_BYTES)?;
             if level_count > MAX_DETAIL_LEVELS {
                 return Err(ByteError::Invalid("number of levels").into());
@@ -210,7 +226,7 @@ impl ImportedModel {
             for _ in 0..level_count {
                 levels.push(read_mesh(&mut reader)?);
             }
-            read_parts.push((material, levels, gltf, tangents_computed, has_second_uvs));
+            read_parts.push((material, levels, gltf, flags));
         }
         let error_count = reader.count(size_of::<f32>())?;
         let mut errors = Vec::with_capacity(error_count);
@@ -220,13 +236,14 @@ impl ImportedModel {
         let bounds = read_sphere(&mut reader)?;
         let size = reader.vec3()?;
         let mut parts = Vec::with_capacity(read_parts.len());
-        for (material, levels, gltf, tangents_computed, has_second_uvs) in read_parts {
+        for (material, levels, gltf, flags) in read_parts {
             parts.push(ModelPart {
                 material,
                 mesh: DetailedMesh::from_parts(levels, errors.clone(), bounds, size)?,
                 gltf,
-                tangents_computed,
-                has_second_uvs,
+                tangents_computed: flags.tangents_computed,
+                has_second_uvs: flags.has_second_uvs,
+                has_colours: flags.has_colours,
             });
         }
         let warning_count = reader.count(WARNING_MIN_BYTES)?;

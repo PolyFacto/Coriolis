@@ -3,8 +3,8 @@
 
 use coriolis_core::bytes::ByteWriter;
 use coriolis_core::content::{
-    Compression, ContentPath, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, MaterialMode,
-    MaterialSettings, SECOND_UV_SET, TextureMap,
+    Compression, ContentPath, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, LAYER_COUNT, LayerSettings,
+    MaterialMode, MaterialSettings, SECOND_UV_SET, TextureMap, material_file,
 };
 use coriolis_core::encoded_texture::TextureEncoding;
 use coriolis_core::fingerprint::Fingerprint;
@@ -150,6 +150,86 @@ pub struct DrawnMaterial {
     pub cutout: Option<f32>,
     /// Whether both faces of each triangle are drawn.
     pub two_sided: bool,
+    /// The height map, read from its red channel: what a layered material
+    /// lays its layers by.
+    pub height_map: Option<DrawnMap>,
+}
+
+impl DrawnMaterial {
+    /// The material that shows the missing-texture pattern: what a
+    /// layered material that cannot be put together is drawn with.
+    #[must_use]
+    pub fn missing() -> Self {
+        let mut material =
+            resolve_material(&GltfMaterial::default(), None, &mut |_| Err(String::new())).material;
+        material.base_colour_map = Some(DrawnMap {
+            texture: None,
+            second_uv: false,
+        });
+        material
+    }
+
+    /// Its maps: base colour, normal, occlusion, roughness and metal,
+    /// emissive, height.
+    #[must_use]
+    pub fn maps(&self) -> [Option<DrawnMap>; 6] {
+        [
+            self.base_colour_map,
+            self.normal_map,
+            self.occlusion_map,
+            self.roughness_metal_map,
+            self.emissive_map,
+            self.height_map,
+        ]
+    }
+}
+
+/// A layered material as the engine draws it: three materials mixed by the
+/// colour painted on the vertices, as Unreal's Material Layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnLayers {
+    /// The layers: the first where the vertex colour is black, the second
+    /// where it is red, the third where it is green.
+    pub layers: [DrawnMaterial; LAYER_COUNT],
+    /// How hard the transitions are, from 0, soft, to 1, sharp.
+    pub sharpness: f32,
+}
+
+/// How the triangles that wear a material are drawn.
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a map holds tens of materials, resolved when the content changes"
+)]
+pub enum MaterialDrawing {
+    /// One material, Unreal's Default Lit.
+    Standard(DrawnMaterial),
+    /// Three materials mixed by vertex colour.
+    Layered(DrawnLayers),
+}
+
+impl MaterialDrawing {
+    /// The materials it draws with: itself, or its layers.
+    #[must_use]
+    pub fn materials(&self) -> &[DrawnMaterial] {
+        match self {
+            Self::Standard(material) => std::slice::from_ref(material),
+            Self::Layered(layered) => &layered.layers,
+        }
+    }
+
+    /// Every map of the materials it draws with.
+    pub fn maps(&self) -> impl Iterator<Item = DrawnMap> + '_ {
+        self.materials()
+            .iter()
+            .flat_map(DrawnMaterial::maps)
+            .flatten()
+    }
+
+    /// Every texture it reads.
+    pub fn textures(&self) -> impl Iterator<Item = TextureKey> + '_ {
+        self.maps().filter_map(|map| map.texture)
+    }
 }
 
 /// A material resolved, with the images its maps read and what is wrong
@@ -179,20 +259,7 @@ pub fn resolve_material(
         images: Vec::new(),
         problems: Vec::new(),
     };
-    let cutout = match file.and_then(|file| file.mode) {
-        Some(MaterialMode::Opaque) => None,
-        Some(MaterialMode::Cutout) => Some(DEFAULT_CUTOUT_THRESHOLD),
-        None => match gltf.alpha {
-            AlphaMode::Mask(threshold) => Some(threshold),
-            // Blending comes with glass, in a later step: until then such a
-            // material is drawn opaque, which the import says.
-            AlphaMode::Opaque | AlphaMode::Blend => None,
-        },
-    }
-    .map(|threshold| {
-        file.and_then(|file| file.cutout_threshold)
-            .unwrap_or(threshold)
-    });
+    let cutout = cutout_threshold(gltf, file);
 
     let base = file.and_then(|file| file.base_colour.as_ref());
     let base_colour_map = resolving.map(
@@ -239,6 +306,15 @@ pub fn resolve_material(
         "emissive",
     );
 
+    let height = file.and_then(|file| file.height.as_ref());
+    let height_map = resolving.map(
+        height.map(|map| map as &dyn TextureMap),
+        None,
+        TextureRole::Height,
+        None,
+        "height",
+    );
+
     let material = DrawnMaterial {
         base_colour: base
             .and_then(|map| map.colour)
@@ -270,11 +346,128 @@ pub fn resolve_material(
         two_sided: file
             .and_then(|file| file.two_sided)
             .unwrap_or(gltf.double_sided),
+        height_map,
     };
     Resolved {
         material,
         images: resolving.images,
         problems: resolving.problems,
+    }
+}
+
+/// The alpha below which a material is cut out, or nothing when it is not:
+/// the file's mode and threshold, each standing in for the glTF's.
+fn cutout_threshold(gltf: &GltfMaterial, file: Option<&MaterialSettings>) -> Option<f32> {
+    match file.and_then(|file| file.mode) {
+        Some(MaterialMode::Opaque) => None,
+        Some(MaterialMode::Cutout) => Some(DEFAULT_CUTOUT_THRESHOLD),
+        None => match gltf.alpha {
+            AlphaMode::Mask(threshold) => Some(threshold),
+            // Blending comes with glass, in a later step: until then such a
+            // material is drawn opaque, which the import says.
+            AlphaMode::Opaque | AlphaMode::Blend => None,
+        },
+    }
+    .map(|threshold| {
+        file.and_then(|file| file.cutout_threshold)
+            .unwrap_or(threshold)
+    })
+}
+
+/// A material resolved, with the images its maps read and what is wrong
+/// with its files: one material, or three layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDrawing {
+    /// How it is drawn: its layers, or the missing-texture pattern when
+    /// one of them cannot be used.
+    pub drawing: MaterialDrawing,
+    /// Where each texture of its layers comes from.
+    pub images: Vec<(Fingerprint, ImageSource)>,
+    /// What cannot be drawn as the files ask, each said whole.
+    pub problems: Vec<String>,
+}
+
+impl From<Resolved> for ResolvedDrawing {
+    fn from(resolved: Resolved) -> Self {
+        Self {
+            drawing: MaterialDrawing::Standard(resolved.material),
+            images: resolved.images,
+            problems: resolved.problems,
+        }
+    }
+}
+
+/// Puts a layered material together from the materials it names: each is
+/// read by `read`, which gives its file, or nothing when it has none, or
+/// why it cannot be read, and laid over `gltf` of its name, the glTF
+/// material a model wears under that name if any. A layer without a file,
+/// unreadable or layered itself makes the whole material show the
+/// missing-texture pattern. A layer is drawn opaque and from one side
+/// whatever its file says.
+pub fn resolve_layers(
+    layers: &LayerSettings,
+    read: &mut dyn FnMut(&str) -> Result<Option<MaterialSettings>, String>,
+    gltf: &dyn Fn(&str) -> Option<GltfMaterial>,
+    fingerprint: &mut dyn FnMut(&ContentPath) -> Result<Fingerprint, String>,
+) -> ResolvedDrawing {
+    let mut images = Vec::new();
+    let mut problems = Vec::new();
+    let mut resolved = Vec::with_capacity(LAYER_COUNT);
+    for name in &layers.materials {
+        let where_ = material_file(name).map_or_else(|_| name.clone(), |file| file.to_string());
+        let file = match read(name) {
+            Ok(Some(file)) if file.layers.is_some() => Err(format!(
+                "its layer \"{name}\" is a layered material itself, which a layer cannot be"
+            )),
+            Ok(Some(file)) => Ok(file),
+            Ok(None) => Err(format!(
+                "its layer \"{name}\" has no material file: the content holds no {where_}"
+            )),
+            Err(reason) => Err(format!("its layer \"{name}\" cannot be read ({reason})")),
+        };
+        let file = match file {
+            Ok(file) => file,
+            Err(problem) => {
+                problems.push(format!("{problem}: the missing-texture pattern shows"));
+                continue;
+            }
+        };
+        let layer = resolve_material(&gltf(name).unwrap_or_default(), Some(&file), fingerprint);
+        let mut material = layer.material;
+        if material.cutout.is_some() || material.two_sided {
+            problems.push(format!(
+                "its layer \"{name}\" is cut out or drawn from both sides, which a layer is \
+                 not: it is drawn opaque, from one side"
+            ));
+            material.cutout = None;
+            material.two_sided = false;
+        }
+        problems.extend(
+            layer
+                .problems
+                .into_iter()
+                .map(|problem| format!("its layer \"{name}\" ({where_}): {problem}")),
+        );
+        for (image, source) in layer.images {
+            if !images.iter().any(|(known, _)| *known == image) {
+                images.push((image, source));
+            }
+        }
+        resolved.push(material);
+    }
+    let drawing = if let Ok(layers_drawn) = <[DrawnMaterial; LAYER_COUNT]>::try_from(resolved) {
+        MaterialDrawing::Layered(DrawnLayers {
+            layers: layers_drawn,
+            sharpness: layers.sharpness,
+        })
+    } else {
+        images.clear();
+        MaterialDrawing::Standard(DrawnMaterial::missing())
+    };
+    ResolvedDrawing {
+        drawing,
+        images,
+        problems,
     }
 }
 
@@ -366,7 +559,7 @@ impl Resolving<'_> {
 
 #[cfg(test)]
 mod tests {
-    use coriolis_core::content::{ColourMap, EmissiveMap, NormalMap, OrmMap};
+    use coriolis_core::content::{ColourMap, EmissiveMap, HeightMap, NormalMap, OrmMap};
     use coriolis_core::math::Vec4;
 
     use super::*;
@@ -631,5 +824,115 @@ mod tests {
         );
         // An emissive map that cannot be read gives off nothing.
         assert_eq!(material.emissive_nits, Vec3::ZERO);
+    }
+
+    /// Three layers named after what they are.
+    fn wall() -> LayerSettings {
+        LayerSettings {
+            materials: ["brick", "plaster", "dirt"].map(str::to_owned),
+            sharpness: 0.25,
+        }
+    }
+
+    /// A layer's file: a height map named after it, under `textures/`.
+    fn layer_file(name: &str) -> MaterialSettings {
+        MaterialSettings {
+            height: Some(HeightMap {
+                texture: Some(format!("textures/{name}_height.png")),
+                uv: 0,
+                compression: Compression::Automatic,
+            }),
+            ..MaterialSettings::of_surface("concrete")
+        }
+    }
+
+    /// Resolves `layers` with `read` and no glTF material of any layer.
+    fn layered(
+        layers: &LayerSettings,
+        read: &mut dyn FnMut(&str) -> Result<Option<MaterialSettings>, String>,
+    ) -> ResolvedDrawing {
+        resolve_layers(layers, read, &|_| None, &mut by_length)
+    }
+
+    #[test]
+    fn a_layered_material_draws_its_three_layers_with_their_height_maps() {
+        let resolved = layered(&wall(), &mut |name| Ok(Some(layer_file(name))));
+        assert!(resolved.problems.is_empty(), "{:?}", resolved.problems);
+        let MaterialDrawing::Layered(drawn) = &resolved.drawing else {
+            panic!("{:?}", resolved.drawing);
+        };
+        assert!((drawn.sharpness - 0.25).abs() < f32::EPSILON);
+        let heights: Vec<Option<TextureKey>> = drawn
+            .layers
+            .iter()
+            .map(|layer| layer.height_map.and_then(|map| map.texture))
+            .collect();
+        // Fingerprinted by length: the three names differ in length.
+        let length = |name: &str| 100 + format!("textures/{name}_height.png").len() as u64;
+        assert_eq!(
+            heights,
+            [
+                key(length("brick"), TextureRole::Height, None),
+                key(length("plaster"), TextureRole::Height, None),
+                key(length("dirt"), TextureRole::Height, None),
+            ]
+        );
+        assert_eq!(resolved.images.len(), 3);
+        assert_eq!(resolved.drawing.textures().count(), 3);
+    }
+
+    #[test]
+    fn a_layer_missing_unreadable_or_layered_shows_the_missing_pattern() {
+        let missing = MaterialDrawing::Standard(DrawnMaterial::missing());
+        let cases: [(&str, Result<Option<MaterialSettings>, String>); 3] = [
+            ("has no material file", Ok(None)),
+            ("cannot be read", Err("a syntax error".to_owned())),
+            (
+                "is a layered material itself",
+                Ok(Some(MaterialSettings {
+                    layers: Some(wall()),
+                    ..MaterialSettings::of_surface("concrete")
+                })),
+            ),
+        ];
+        for (said, plaster) in cases {
+            let resolved = layered(&wall(), &mut |name| {
+                if name == "plaster" {
+                    plaster.clone()
+                } else {
+                    Ok(Some(layer_file(name)))
+                }
+            });
+            assert_eq!(resolved.drawing, missing, "{said}");
+            assert!(resolved.images.is_empty(), "{said}");
+            assert_eq!(resolved.problems.len(), 1, "{:?}", resolved.problems);
+            let problem = &resolved.problems[0];
+            assert!(problem.contains("\"plaster\""), "{problem}");
+            assert!(problem.contains(said), "{problem}");
+            assert!(problem.contains("missing-texture pattern"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_cut_out_or_two_sided_layer_is_drawn_opaque_from_one_side() {
+        let resolved = layered(&wall(), &mut |name| {
+            Ok(Some(MaterialSettings {
+                mode: (name == "dirt").then_some(MaterialMode::Cutout),
+                two_sided: Some(name == "brick"),
+                ..layer_file(name)
+            }))
+        });
+        let MaterialDrawing::Layered(drawn) = &resolved.drawing else {
+            panic!("{:?}", resolved.drawing);
+        };
+        assert!(
+            drawn
+                .layers
+                .iter()
+                .all(|layer| layer.cutout.is_none() && !layer.two_sided)
+        );
+        assert_eq!(resolved.problems.len(), 2, "{:?}", resolved.problems);
+        assert!(resolved.problems[0].contains("\"brick\""));
+        assert!(resolved.problems[1].contains("\"dirt\""));
     }
 }

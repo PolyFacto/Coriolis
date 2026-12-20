@@ -3,12 +3,13 @@
 //! Each texture is compressed in the format that suits what it holds, as
 //! Unreal's Compression Settings: colours and packed values in BC7, normal
 //! maps in BC5, which keeps their first two components and lets the shaders
-//! work out the third. A compressed texture takes a quarter of the memory
-//! of the decoded one.
+//! work out the third, height maps in BC4, which keeps one. A compressed
+//! texture takes a quarter of the memory of the decoded one, an eighth in
+//! BC4.
 //!
 //! BC7 is made twice: fast, to show a new texture at once, then at high
-//! quality, which replaces it. BC5 has a single quality and costs next to
-//! nothing.
+//! quality, which replaces it. BC5 and BC4 have a single quality and cost
+//! next to nothing.
 
 use std::num::NonZeroUsize;
 use std::thread;
@@ -19,10 +20,16 @@ use coriolis_core::encoded_texture::{
 };
 use coriolis_core::image::{BYTES_PER_PIXEL, Image};
 use coriolis_core::texture::{MipChain, TextureRole};
-use intel_tex_2::{RgSurface, RgbaSurface, bc5, bc7};
+use intel_tex_2::{RSurface, RgSurface, RgbaSurface, bc4, bc5, bc7};
 
 /// Bytes of one block of BC5 or BC7.
 const BLOCK_BYTES: usize = 16;
+
+/// Bytes of one block of BC4.
+const SINGLE_CHANNEL_BLOCK_BYTES: usize = 8;
+
+/// Bytes of a texel handed to the BC4 compressor: red.
+const RED_BYTES: usize = 1;
 
 /// Bytes of a texel handed to the BC5 compressor: red and green.
 const RED_GREEN_BYTES: usize = 2;
@@ -57,6 +64,7 @@ pub fn encoding_for(role: TextureRole, compression: Compression) -> TextureEncod
     match (compression, role) {
         (Compression::Uncompressed, _) => TextureEncoding::Rgba8,
         (Compression::Automatic, TextureRole::Normal) => TextureEncoding::Bc5,
+        (Compression::Automatic, TextureRole::Height) => TextureEncoding::Bc4,
         (
             Compression::Automatic,
             TextureRole::BaseColour | TextureRole::Data | TextureRole::Emissive,
@@ -91,6 +99,7 @@ pub fn encode(
     let compressed = match encoding {
         TextureEncoding::Rgba8 => return Ok(EncodedTexture::uncompressed(mips)),
         TextureEncoding::Bc5 => levels.iter().map(compress_bc5).collect::<Result<_, _>>()?,
+        TextureEncoding::Bc4 => levels.iter().map(compress_bc4).collect::<Result<_, _>>()?,
         TextureEncoding::Bc7 => {
             // Alpha costs precision elsewhere: it is kept only when the
             // texture shows through somewhere.
@@ -130,6 +139,7 @@ fn compress_bc7(
         &aligned.texels,
         aligned.width,
         BYTES_PER_PIXEL,
+        BLOCK_BYTES,
         &|strip, blocks| {
             bc7::compress_blocks_into(
                 settings,
@@ -157,9 +167,37 @@ fn compress_bc5(level: &Image) -> Result<Vec<u8>, InvalidEncodedTexture> {
         &red_green,
         aligned.width,
         RED_GREEN_BYTES,
+        BLOCK_BYTES,
         &|strip, blocks| {
             bc5::compress_blocks_into(
                 &RgSurface {
+                    data: strip.texels,
+                    width: strip.width,
+                    height: strip.rows,
+                    stride: strip.stride,
+                },
+                blocks,
+            );
+        },
+    )
+}
+
+/// One level in BC4, from its red.
+fn compress_bc4(level: &Image) -> Result<Vec<u8>, InvalidEncodedTexture> {
+    let aligned = BlockAligned::of(level);
+    let red: Vec<u8> = aligned
+        .texels
+        .chunks_exact(BYTES_PER_PIXEL)
+        .map(|texel| texel[0])
+        .collect();
+    compress_in_strips(
+        &red,
+        aligned.width,
+        RED_BYTES,
+        SINGLE_CHANNEL_BLOCK_BYTES,
+        &|strip, blocks| {
+            bc4::compress_blocks_into(
+                &RSurface {
                     data: strip.texels,
                     width: strip.width,
                     height: strip.rows,
@@ -222,7 +260,8 @@ struct Strip<'a> {
 type StripCompressor<'a> = dyn Fn(Strip<'_>, &mut [u8]) + Sync + 'a;
 
 /// Compresses texels a whole number of blocks wide and high, `texel_bytes`
-/// each, by strips of rows of blocks shared among the processors.
+/// each, into blocks of `block_bytes`, by strips of rows of blocks shared
+/// among the processors.
 ///
 /// # Errors
 ///
@@ -231,12 +270,13 @@ fn compress_in_strips(
     texels: &[u8],
     width: u32,
     texel_bytes: usize,
+    block_bytes: usize,
     compress: &StripCompressor<'_>,
 ) -> Result<Vec<u8>, InvalidEncodedTexture> {
     let side = BLOCK_SIDE as usize;
     let texel_row_bytes = width as usize * texel_bytes;
     let stride = u32::try_from(texel_row_bytes).map_err(|_| InvalidEncodedTexture)?;
-    let block_row_bytes = width as usize / side * BLOCK_BYTES;
+    let block_row_bytes = width as usize / side * block_bytes;
     let block_rows = texels.len() / (texel_row_bytes * side);
     let mut blocks = vec![0; block_rows * block_row_bytes];
     let workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -306,8 +346,13 @@ mod tests {
         let aligned_height = height.div_ceil(BLOCK_SIDE) as usize * side;
         let mut texels = vec![0; aligned_width * aligned_height * BYTES_PER_PIXEL];
         let pitch = aligned_width * BYTES_PER_PIXEL;
+        let block_bytes = if texture.encoding() == TextureEncoding::Bc4 {
+            SINGLE_CHANNEL_BLOCK_BYTES
+        } else {
+            BLOCK_BYTES
+        };
         for (index, block) in texture.levels()[level as usize]
-            .chunks_exact(BLOCK_BYTES)
+            .chunks_exact(block_bytes)
             .enumerate()
         {
             let (column, row) = (index % blocks_wide, index / blocks_wide);
@@ -322,6 +367,15 @@ mod tests {
                             + ((place / side) * aligned_width + place % side) * BYTES_PER_PIXEL;
                         texels[at..at + BYTES_PER_PIXEL]
                             .copy_from_slice(&[pair[0], pair[1], 0, OPAQUE]);
+                    }
+                }
+                TextureEncoding::Bc4 => {
+                    let mut red = [0_u8; 4 * 4 * RED_BYTES];
+                    bcdec_rs::bc4(block, &mut red, side * RED_BYTES, false);
+                    for (place, value) in red.into_iter().enumerate() {
+                        let at = start
+                            + ((place / side) * aligned_width + place % side) * BYTES_PER_PIXEL;
+                        texels[at..at + BYTES_PER_PIXEL].copy_from_slice(&[value, 0, 0, OPAQUE]);
                     }
                 }
                 TextureEncoding::Rgba8 => unreachable!("not compressed"),
@@ -386,6 +440,10 @@ mod tests {
             encoding_for(TextureRole::Normal, Compression::Automatic),
             TextureEncoding::Bc5
         );
+        assert_eq!(
+            encoding_for(TextureRole::Height, Compression::Automatic),
+            TextureEncoding::Bc4
+        );
         for role in TextureRole::ALL {
             assert_eq!(
                 encoding_for(role, Compression::Uncompressed),
@@ -394,6 +452,7 @@ mod tests {
         }
         assert!(has_qualities(TextureEncoding::Bc7));
         assert!(!has_qualities(TextureEncoding::Bc5));
+        assert!(!has_qualities(TextureEncoding::Bc4));
         assert!(!has_qualities(TextureEncoding::Rgba8));
     }
 
@@ -438,6 +497,33 @@ mod tests {
         );
         for (level, source) in (0..).zip(mips.levels()) {
             let error = mean_error(source, &decode(&texture, level), 0..2);
+            assert!(error < error_bound(level), "level {level}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_height_map_keeps_its_red_in_bc4_at_an_eighth_of_the_memory() {
+        let mips = MipChain::build(painted(SIDE, SIDE, false), TextureRole::Height, None);
+        let texture = encode(&mips, TextureEncoding::Bc4, CompressionQuality::Fast).unwrap();
+        assert_eq!(
+            texture,
+            encode(&mips, TextureEncoding::Bc4, CompressionQuality::High).unwrap()
+        );
+        // The full level, a whole number of blocks: smaller ones count a
+        // block that reaches past the edge whole.
+        assert_eq!(
+            texture.levels()[0].len() * 8,
+            mips.levels()[0].pixels().len()
+        );
+        for (level, source) in (0..).zip(mips.levels()) {
+            let error = mean_error(source, &decode(&texture, level), 0..1);
+            assert!(error < error_bound(level), "level {level}: {error}");
+        }
+        let odd = MipChain::build(painted(13, 6, false), TextureRole::Height, None);
+        let texture = encode(&odd, TextureEncoding::Bc4, CompressionQuality::High).unwrap();
+        assert_eq!(texture.levels().len(), 4);
+        for (level, source) in (0..).zip(odd.levels()) {
+            let error = mean_error(source, &decode(&texture, level), 0..1);
             assert!(error < error_bound(level), "level {level}: {error}");
         }
     }

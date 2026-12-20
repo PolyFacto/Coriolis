@@ -844,3 +844,24 @@ Reason: decided while building step 8's second branch. A thread of its own would
 The renderer reads only the red and green of a normal map and works out the third from them, a normal being unit length. BC5 keeps two channels; an uncompressed normal map is read the same way.
 Reason: decided while building step 8's second branch, so that a normal map is read one way whatever its compression.
 
+
+
+## 2026-12-20 — Layers mix by a height lerp, sharpness as a contrast from 1 to 16
+
+A layer laid with a paint `p` (the red or green of the vertex) over what stands at height `b` reaches `clamp((h - b + 1) / 2 + 2p - 1)` where its own height is `h`, then that is sharpened around its middle by a contrast of `1 + 15 × sharpness`. A layer without height map takes the paint as it is, and a material without one stands at mid-grey. The second layer goes over the first, the third over what the first two make. The same rule is written in Rust (`shading.rs`, where it is tested) and in the shader.
+Reason: decided while building step 8's third branch. It is Unreal's `HeightLerp` with its contrast: half a paint shows the layer where it stands higher than what it covers, which puts dirt in the joints of a brick first; no paint never shows a layer and full paint always does, whatever the heights.
+
+## 2026-12-20 — A layered material takes four places in the table of materials
+
+A layered material is a head (a flag, its contrast) followed by its three layers, one after the other in the table the shaders read; a layered instance names the head. The same layers with the same sharpness share their four places; a layer that is also worn alone keeps its place apart.
+Reason: decided while building step 8's third branch. The shader finds the layers next to the head without a second table, and an instance keeps one material index. Sharing a layer with its own place would need the layers apart from the head, for a few records saved.
+
+## 2026-12-20 — The textures of the sample layers are generated once and committed as PNG
+
+The brick, plaster and dirt of the gallery's layered wall are made by `coriolis_samples`, written once as 512-pixel PNG files under `content/samples/layers/` (2.7 MB) by an example of `coriolis_import`, and read by the engine like textures exported from Substance Painter. A test fails when they no longer match what the code generates. The district's materials stay generated at launch.
+Reason: asked by the owner on 2026-12-20, so that the engine generates no texture for imported content and the layered material goes through the same path as the owner's own exports.
+
+## 2026-12-20 — The drawing file goes up a version whenever import makes something else
+
+Any change to what import writes or to how it makes it (levels of detail included) raises the version of the drawing file, so that every cache is rebuilt.
+Reason: found while building step 8's third branch. The first branch changed how levels of detail weigh vertex values without raising the version; the owner's cache kept the old levels, and four reference views of the test ground were drawn from them. Raising the version for the layers rebuilt the cache and moved those views, by the same pixels `main` draws from an empty cache.

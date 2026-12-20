@@ -18,6 +18,9 @@ pub const BLOCK_SIDE: u32 = 4;
 /// Bytes of one block of BC5 or BC7.
 const BLOCK_BYTES: usize = 16;
 
+/// Bytes of one block of BC4, which holds one channel: half a block of BC5.
+const SINGLE_CHANNEL_BLOCK_BYTES: usize = 8;
+
 /// How the texels of a texture are laid out, on the graphics card as in
 /// the cache. Whether colours are sRGB follows from what the texture holds,
 /// not from this.
@@ -33,11 +36,14 @@ pub enum TextureEncoding {
     /// BC7: red, green, blue and alpha, 16 bytes per block of 4 by 4
     /// texels.
     Bc7,
+    /// BC4: red only, 8 bytes per block of 4 by 4 texels. For height maps
+    /// and masks, which hold one value.
+    Bc4,
 }
 
 impl TextureEncoding {
     /// Every encoding, in this order.
-    pub const ALL: [Self; 3] = [Self::Rgba8, Self::Bc5, Self::Bc7];
+    pub const ALL: [Self; 4] = [Self::Rgba8, Self::Bc5, Self::Bc7, Self::Bc4];
 
     /// Whether texels are grouped in blocks of [`BLOCK_SIDE`] by
     /// [`BLOCK_SIDE`].
@@ -45,7 +51,16 @@ impl TextureEncoding {
     pub fn is_compressed(self) -> bool {
         match self {
             Self::Rgba8 => false,
-            Self::Bc5 | Self::Bc7 => true,
+            Self::Bc5 | Self::Bc7 | Self::Bc4 => true,
+        }
+    }
+
+    /// Bytes of one block, or of one texel when it is not compressed.
+    fn unit_bytes(self) -> usize {
+        match self {
+            Self::Rgba8 => BYTES_PER_PIXEL,
+            Self::Bc5 | Self::Bc7 => BLOCK_BYTES,
+            Self::Bc4 => SINGLE_CHANNEL_BLOCK_BYTES,
         }
     }
 
@@ -54,18 +69,12 @@ impl TextureEncoding {
     #[must_use]
     pub fn level_bytes(self, width: u32, height: u32) -> usize {
         // A size read from a damaged file must not overflow.
-        let (units, unit_bytes) = if self.is_compressed() {
-            (
-                blocks_along(width).saturating_mul(blocks_along(height)),
-                BLOCK_BYTES,
-            )
+        let units = if self.is_compressed() {
+            blocks_along(width).saturating_mul(blocks_along(height))
         } else {
-            (
-                (width as usize).saturating_mul(height as usize),
-                BYTES_PER_PIXEL,
-            )
+            (width as usize).saturating_mul(height as usize)
         };
-        units.saturating_mul(unit_bytes)
+        units.saturating_mul(self.unit_bytes())
     }
 
     /// The number that stands for the encoding in a file.
@@ -74,6 +83,7 @@ impl TextureEncoding {
             Self::Rgba8 => 0,
             Self::Bc5 => 1,
             Self::Bc7 => 2,
+            Self::Bc4 => 3,
         }
     }
 
@@ -280,6 +290,14 @@ mod tests {
         assert_eq!(TextureEncoding::Bc5.level_bytes(5, 4), 2 * BLOCK_BYTES);
         assert_eq!(TextureEncoding::Bc7.level_bytes(8, 9), 2 * 3 * BLOCK_BYTES);
         assert_eq!(
+            TextureEncoding::Bc4.level_bytes(8, 9),
+            2 * 3 * SINGLE_CHANNEL_BLOCK_BYTES
+        );
+        assert_eq!(
+            TextureEncoding::Bc4.level_bytes(1, 1),
+            SINGLE_CHANNEL_BLOCK_BYTES
+        );
+        assert_eq!(
             TextureEncoding::Rgba8.level_bytes(5, 3),
             5 * 3 * BYTES_PER_PIXEL
         );
@@ -336,6 +354,21 @@ mod tests {
     fn a_texture_is_read_back_from_its_bytes() {
         let texture = compressed();
         assert_eq!(EncodedTexture::from_bytes(&texture.to_bytes()), Ok(texture));
+        let single_channel = EncodedTexture::new(
+            TextureEncoding::Bc4,
+            5,
+            3,
+            vec![
+                vec![1; 2 * SINGLE_CHANNEL_BLOCK_BYTES],
+                vec![2; SINGLE_CHANNEL_BLOCK_BYTES],
+                vec![3; SINGLE_CHANNEL_BLOCK_BYTES],
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            EncodedTexture::from_bytes(&single_channel.to_bytes()),
+            Ok(single_channel)
+        );
     }
 
     #[test]

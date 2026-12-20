@@ -49,5 +49,9 @@
         // Turned east enough to leave out the still target of the lane,
         // whose edge may move a pixel from one run to the next.
         (name: "material_gallery", scene: "test_ground", mode: "lit", position: (24.0, 10.0, 4.0), yaw: -0.183, pitch: -0.14),
+        // The layered wall of the gallery, close: bricks, plaster and dirt
+        // mixed by vertex colour, the plaster and the dirt first in the
+        // joints of the bricks.
+        (name: "layered_wall", scene: "test_ground", mode: "lit", position: (35.0, 17.5, 1.5), yaw: 0.0, pitch: 0.0),
     ],
 )

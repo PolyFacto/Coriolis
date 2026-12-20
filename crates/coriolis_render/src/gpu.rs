@@ -40,6 +40,9 @@ pub(crate) const LINEAR_BC7_FORMAT: vk::Format = vk::Format::BC7_UNORM_BLOCK;
 /// Format of compressed normal maps: BC5, two linear channels.
 pub(crate) const BC5_FORMAT: vk::Format = vk::Format::BC5_UNORM_BLOCK;
 
+/// Format of compressed height maps and masks: BC4, one linear channel.
+pub(crate) const BC4_FORMAT: vk::Format = vk::Format::BC4_UNORM_BLOCK;
+
 /// Format of the sky prefiltered by roughness: linear light in half floats.
 pub(crate) const SKY_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
@@ -53,7 +56,7 @@ pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 /// What the renderer does with each format it draws into or samples
 /// whatever the window, and what the graphics card must allow for it.
-const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 12] = [
+const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 13] = [
     // Shaders read the depth buffer to build the pyramid of depths and to
     // light the scene.
     (
@@ -81,6 +84,10 @@ const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 12] = [
     ),
     (
         BC5_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        BC4_FORMAT,
         vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
     ),
     (

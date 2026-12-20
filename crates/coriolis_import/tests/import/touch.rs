@@ -490,8 +490,8 @@ fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     }
     // The three sample models, the seven ice axes of the LOD alley and its
     // copy at a tenth of the size, and the seven models of the material
-    // gallery.
-    assert_eq!(update.collisions.len(), 18);
+    // gallery with its layered wall.
+    assert_eq!(update.collisions.len(), 19);
     // The test models of the gallery are only there to be looked at: their
     // materials have no file, and they stand away from what is touched.
     let mut collisions = update.collisions;

@@ -16,7 +16,7 @@ use crate::interface::{
     MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES, RUN_LEVEL_SHIFT, RUN_STARTS_INSTANCE, RunRecord,
     TANGENT_COMPONENT_BITS, TANGENT_SIGN_SHIFT, VertexRecord,
 };
-use crate::material::{Material, MaterialTable};
+use crate::material::{Look, MaterialTable};
 use crate::vanishing::placed_size;
 
 /// Number of values in a vector of four.
@@ -96,13 +96,13 @@ pub(crate) enum BatchKind {
 }
 
 /// One mesh placed in the world.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     /// The mesh.
     pub mesh: MeshHandle,
-    /// How it is drawn. Instances that wear equal materials share one in
-    /// graphics memory.
-    pub material: Material,
+    /// How it is drawn: one material, or layers. Instances that wear equal
+    /// materials share one in graphics memory.
+    pub material: Look,
     /// Linear colour multiplied with the base colour of its material.
     pub tint: Vec3,
     /// Placement of the mesh in the world. It may move, rotate and scale
@@ -384,7 +384,7 @@ impl Batch {
             if instance.levels.fade && kind == BatchKind::Scene {
                 flags |= INSTANCE_FADES;
             }
-            if instance.material.two_sided {
+            if instance.material.two_sided() {
                 flags |= INSTANCE_TWO_SIDED;
             }
             batch.instances.push(InstanceRecord {
@@ -489,7 +489,7 @@ mod tests {
     use coriolis_samples::ObjectModel;
 
     use super::*;
-    use crate::material::MaterialMap;
+    use crate::material::{Material, MaterialMap};
 
     fn clustered(model: ObjectModel) -> ClusteredMesh {
         ClusteredMesh::build(&model.mesh().unwrap()).unwrap()
@@ -503,7 +503,7 @@ mod tests {
     fn instance(mesh: MeshHandle, world_from_local: Mat4) -> Instance {
         Instance {
             mesh,
-            material: Material::plain(Vec3::ONE),
+            material: Material::plain(Vec3::ONE).into(),
             tint: Vec3::ONE,
             world_from_local,
             levels: LevelSettings::default(),
@@ -714,13 +714,14 @@ mod tests {
                     second_uv: false,
                 }),
                 ..Material::plain(Vec3::ONE)
-            },
+            }
+            .into(),
             ..instance(barrel, Mat4::IDENTITY)
         };
         assert!(matches!(
             Batch::new(
                 &geometry,
-                &[unknown_texture],
+                std::slice::from_ref(&unknown_texture),
                 BatchKind::Scene,
                 &mut MaterialTable::default(),
                 |place| place < 3
@@ -970,8 +971,8 @@ mod tests {
             two_sided: true,
             ..red
         };
-        let wearing = |material| Instance {
-            material,
+        let wearing = |material: Material| Instance {
+            material: material.into(),
             ..instance(mesh, Mat4::IDENTITY)
         };
         let mut materials = MaterialTable::starting_at(2);
