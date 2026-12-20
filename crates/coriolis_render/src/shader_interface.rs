@@ -64,6 +64,10 @@ shader_interface! {
         /// Quad Overdraw: what draws a pixel over and over, as leaves or
         /// panes one behind the other, shows hot.
         VIEW_OVERDRAW = 14;
+        /// View mode: how much of the sky each surface sees, in grey: white
+        /// where it sees the whole sky, black where it sees none, as Unreal's
+        /// Ambient Occlusion visualisation.
+        VIEW_SKY_OCCLUSION = 15;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -264,6 +268,9 @@ shader_interface! {
         TRANSMITTANCE_BINDING = 17;
         /// Binding of the colour map of the moon, sampled.
         MOON_BINDING = 18;
+        /// Binding of how much of the sky each pixel sees, from 0 to 1, which
+        /// the passes of sky occlusion leave for the lighting pass.
+        SKY_VISIBILITY_BINDING = 19;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -396,6 +403,45 @@ shader_interface! {
         SKY_PASS_CUBE_TARGETS_BINDING = 9;
         /// Binding of the spherical harmonics of the sky, written.
         SKY_PASS_IRRADIANCE_TARGET_BINDING = 10;
+
+        /// Descriptor set of the passes of sky occlusion, after the frame
+        /// set and the geometry set.
+        SKY_OCCLUSION_SET = 2;
+        /// Binding of the acceleration structure of the scene, around the
+        /// camera.
+        SKY_OCCLUSION_SCENE_BINDING = 0;
+        /// Binding of the instances cut out by their alpha, each its
+        /// material and the place of its first triangle among the traced
+        /// corners: what the custom index of such an instance names.
+        SKY_OCCLUSION_CUTOUTS_BINDING = 1;
+        /// Binding of the corners of the traced triangles of the meshes cut
+        /// out by their alpha, three places among the vertices of every
+        /// mesh per triangle.
+        SKY_OCCLUSION_CORNERS_BINDING = 2;
+        /// Binding of what the traced pixels stand on: their normal, then
+        /// their distance from the camera, zero where the sky shows.
+        SKY_OCCLUSION_GUIDE_BINDING = 3;
+        /// Binding of how much of the sky each traced pixel sees, as traced
+        /// and once blurred down.
+        SKY_OCCLUSION_TRACED_BINDING = 4;
+        /// Binding of the same once blurred across.
+        SKY_OCCLUSION_BLURRED_BINDING = 5;
+        /// Binding of how much of the sky each pixel of the picture sees.
+        SKY_OCCLUSION_VISIBILITY_BINDING = 6;
+        /// Number of texels along each side of the square one group of a
+        /// pass of sky occlusion writes.
+        SKY_OCCLUSION_GROUP_SIDE = 8;
+        /// Number of pixels along each side of the square over which the
+        /// directions of the rays of sky occlusion are shared out: each of
+        /// its pixels casts its own share, each square turns the pattern its
+        /// own way, the same in every frame, and the blur gathers them.
+        SKY_RAY_TILE_SIDE = 4;
+        /// Number of halvings between the picture and the images the rays
+        /// of sky occlusion are traced into: one, half its width and height.
+        SKY_OCCLUSION_RESOLUTION_SHIFT = 1;
+        /// Flag of a pass of the blur of sky occlusion that runs down the
+        /// picture; without it, it runs across.
+        SKY_BLUR_DOWN = 1;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -765,6 +811,38 @@ shader_interface! {
         tap_count: uint,
         /// Flags of the pass.
         flags: uint,
+    }
+
+    /// Values of one pass of sky occlusion: the rules of `sky_occlusion.rs`.
+    struct SkyOcclusionConstants {
+        /// How far a ray looks before it counts as seeing the sky, in
+        /// metres; how far above its surface it starts, in metres, and how
+        /// much farther per metre between the surface and the camera; the
+        /// cosine of the widest angle between the normals of two pixels the
+        /// blur mixes.
+        tracing: float4,
+        /// The farthest a pixel may stand from the plane of another for the
+        /// blur to mix them, as a share of its distance from the camera; the
+        /// standard deviation of the blur, in texels; what a weight of the
+        /// upsampling may fall to before the nearest traced pixel is taken
+        /// alone; an unused value.
+        blur: float4,
+        /// Rays each traced pixel casts.
+        rays_per_pixel: uint,
+        /// Texels the blur reads on each side of each texel.
+        blur_radius: uint,
+        /// Flags of the pass.
+        flags: uint,
+        /// Width of the images the rays are traced into.
+        traced_width: uint,
+        /// Their height.
+        traced_height: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+        /// Unused.
+        padding_2: uint,
     }
 
     /// The state of the exposure, kept on the graphics card from one frame

@@ -12,12 +12,12 @@ use coriolis_core::texture::{TextureRole, mean_luminance};
 use coriolis_import::decode_png;
 use coriolis_render::{
     AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, MAX_BLOOM_BLURS,
-    Picture, Renderer, SkyLights, Star, horizontal_illuminance,
+    Picture, Renderer, SkyLights, SkyOcclusionSettings, Star, horizontal_illuminance,
 };
 use coriolis_sim::astronomy::sky_bodies;
 use coriolis_sim::calendar::CalendarDate;
 use coriolis_sim::clock::WorldTime;
-use coriolis_sim::{BloomTuning, ExposureTuning, LightingTuning};
+use coriolis_sim::{BloomTuning, ExposureTuning, LightingTuning, SkyOcclusionTuning};
 
 use crate::app::ClientError;
 use crate::scene::encoded_at_high_quality;
@@ -51,6 +51,8 @@ pub(crate) struct SceneLight {
     pub(crate) celestial: CelestialSphere,
     /// How the light becomes the picture.
     pub(crate) picture: Picture,
+    /// How much of the sky each pixel sees is worked out.
+    pub(crate) sky_occlusion: SkyOcclusionSettings,
 }
 
 impl SceneLight {
@@ -80,7 +82,19 @@ impl SceneLight {
                 bloom: bloom_settings(&lighting.bloom),
                 eye_adapts: true,
             },
+            sky_occlusion: sky_occlusion_settings(&lighting.sky_occlusion),
         }
+    }
+}
+
+/// The sky occlusion values of the lighting file as the renderer takes them.
+fn sky_occlusion_settings(tuning: &SkyOcclusionTuning) -> SkyOcclusionSettings {
+    SkyOcclusionSettings {
+        rays_per_pixel: tuning.rays_per_pixel,
+        max_distance: tuning.max_distance,
+        blur_radius: tuning.blur_radius,
+        depth_threshold: tuning.depth_threshold,
+        normal_threshold_degrees: tuning.normal_threshold,
     }
 }
 
@@ -230,7 +244,15 @@ mod tests {
         values.exposure.night_darkness = 0.25;
         values.bloom.intensity = 2.0;
         values.bloom.blurs.truncate(2);
+        values.sky_occlusion.rays_per_pixel = 5;
+        values.sky_occlusion.normal_threshold = 45.0;
         let light = SceneLight::at(FIXED_AFTERNOON, &place(), &values);
+        assert_eq!(light.sky_occlusion.rays_per_pixel, 5);
+        assert_eq!(light.sky_occlusion.normal_threshold_degrees, 45.0);
+        assert_eq!(
+            light.sky_occlusion.max_distance,
+            values.sky_occlusion.max_distance
+        );
         assert_eq!(light.picture.exposure.night_darkness, 0.25);
         assert_eq!(light.picture.bloom.intensity, 2.0);
         assert_eq!(

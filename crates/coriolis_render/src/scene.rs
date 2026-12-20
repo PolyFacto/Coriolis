@@ -54,6 +54,14 @@ const COLOUR_CHANNEL_LARGEST: f32 = ((1_u32 << COLOUR_CHANNEL_BITS) - 1) as f32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshHandle(usize);
 
+impl MeshHandle {
+    /// The place of the mesh among every mesh ever added to its renderer:
+    /// the same for as long as the mesh is held.
+    pub(crate) fn place(self) -> usize {
+        self.0
+    }
+}
+
 /// A texture added to a [`crate::Renderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureHandle(pub(crate) u32);
@@ -298,6 +306,21 @@ impl Geometry {
             later.first_cluster -= removed.cluster_count;
         }
         Ok(())
+    }
+
+    /// The clusters of one level of detail of a mesh, the full mesh at
+    /// level 0, as the tables hold them; none when the handle names no mesh
+    /// the tables hold or the mesh has no such level.
+    pub(crate) fn level_clusters(
+        &self,
+        mesh: MeshHandle,
+        level: usize,
+    ) -> Option<&[ClusterRecord]> {
+        let entry = self.meshes.get(mesh.0)?.as_ref()?;
+        let level = entry.levels.get(level)?;
+        let first = (entry.first_cluster + level.first_cluster) as usize;
+        self.clusters
+            .get(first..first + level.cluster_count as usize)
     }
 
     /// Whether a handle names a mesh the tables hold.

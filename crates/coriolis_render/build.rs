@@ -152,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 24] = [
+const STAGES: [ShaderStage; 27] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -284,6 +284,24 @@ const STAGES: [ShaderStage; 24] = [
         entry_point: "irradiance_main",
         kind: "compute",
         output: "sky_irradiance.comp.spv",
+    },
+    ShaderStage {
+        source: "sky_occlusion.slang",
+        entry_point: "trace_main",
+        kind: "compute",
+        output: "sky_trace.comp.spv",
+    },
+    ShaderStage {
+        source: "sky_occlusion.slang",
+        entry_point: "blur_main",
+        kind: "compute",
+        output: "sky_blur.comp.spv",
+    },
+    ShaderStage {
+        source: "sky_occlusion.slang",
+        entry_point: "upsample_main",
+        kind: "compute",
+        output: "sky_upsample.comp.spv",
     },
     ShaderStage {
         source: "lines.slang",

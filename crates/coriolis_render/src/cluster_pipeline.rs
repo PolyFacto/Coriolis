@@ -22,14 +22,15 @@ use crate::interface::{
     GBUFFER_NORMAL_BINDING, GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET,
     INSTANCES_BINDING, LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING,
     OVERDRAW_BINDING, PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
-    SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING,
-    VERTICES_BINDING, VISIBILITY_BINDING,
+    SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, SKY_VISIBILITY_BINDING,
+    TEXTURES_BINDING, TRANSMITTANCE_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
     vertex_attribute,
 };
 use crate::sky::{SKY_LAYOUT, SkyViews};
+use crate::sky_occlusion::SKY_OCCLUSION_LAYOUT;
 
 /// Compiled task stage of `shaders/clusters.slang`.
 const TASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.task.spv"));
@@ -75,13 +76,13 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
 const FRAME_BUFFER_COUNT: u32 = 5;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
-/// depths, the images of the G-buffer and the scene colour, and the depth
-/// buffer.
+/// depths, the images of the G-buffer and the scene colour, the depth
+/// buffer and how much of the sky each pixel sees.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the geometry images are a handful, far within u32"
 )]
-const FRAME_IMAGE_COUNT: u32 = 2 + GEOMETRY_IMAGE_COUNT as u32;
+const FRAME_IMAGE_COUNT: u32 = 3 + GEOMETRY_IMAGE_COUNT as u32;
 
 /// Number of images a frame set samples: the sky prefiltered by roughness,
 /// the table of the environment BRDF, the sky seen from the camera, the
@@ -112,12 +113,21 @@ pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFla
     vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
-/// Every stage of the pipelines: the vertex stage is the stars'.
+/// Every stage of the pipelines: the vertex stage is the stars', the
+/// compute stage the passes' of sky occlusion, which read the frame set and
+/// the geometry set too.
 const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw()
         | vk::ShaderStageFlags::TASK_EXT.as_raw()
         | vk::ShaderStageFlags::MESH_EXT.as_raw()
-        | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+        | vk::ShaderStageFlags::FRAGMENT.as_raw()
+        | vk::ShaderStageFlags::COMPUTE.as_raw(),
+);
+
+/// The stages that read what the passes of sky occlusion read besides the
+/// fragment shaders: theirs.
+const FRAGMENT_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
 /// The two stages that read clusters.
@@ -322,6 +332,26 @@ impl ClusterPipeline {
     /// read.
     pub(crate) fn frame_set_layout(&self) -> vk::DescriptorSetLayout {
         self.set_layouts[FRAME_SET as usize]
+    }
+
+    /// The layout of the set of the geometry, which the passes of sky
+    /// occlusion also read.
+    pub(crate) fn geometry_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layouts[GEOMETRY_SET as usize]
+    }
+
+    /// Points a frame set to how much of the sky each pixel sees, which the
+    /// passes of sky occlusion leave in the general layout. No frame that
+    /// uses the set may still be drawing.
+    pub(crate) fn write_sky_visibility(&self, set: vk::DescriptorSet, view: vk::ImageView) {
+        self.write_image(
+            set,
+            SKY_VISIBILITY_BINDING,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(SKY_OCCLUSION_LAYOUT),
+        );
     }
 
     /// Creates the descriptor set of one frame in flight: its values, the
@@ -603,11 +633,11 @@ impl ClusterPipeline {
             binding(COUNTERS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
             binding(PYRAMID_BINDING, image, 1, vk::ShaderStageFlags::TASK_EXT),
             binding(AIMED_BINDING, storage, 1, fragment),
-            binding(MATERIALS_BINDING, storage, 1, fragment),
+            binding(MATERIALS_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
             binding(GBUFFER_BASE_COLOUR_BINDING, image, 1, fragment),
-            binding(GBUFFER_NORMAL_BINDING, image, 1, fragment),
+            binding(GBUFFER_NORMAL_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
             binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
-            binding(SCENE_DEPTH_BINDING, image, 1, fragment),
+            binding(SCENE_DEPTH_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
             binding(SCENE_COLOUR_BINDING, image, 1, fragment),
             binding(SKY_BINDING, sampled, 1, fragment),
             binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
@@ -618,10 +648,12 @@ impl ClusterPipeline {
             binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
             binding(TRANSMITTANCE_BINDING, sampled, 1, fragment),
             binding(MOON_BINDING, sampled, 1, fragment),
+            binding(SKY_VISIBILITY_BINDING, image, 1, fragment),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
+        let mesh_and_compute = mesh | vk::ShaderStageFlags::COMPUTE;
         let geometry = [
-            binding(VERTICES_BINDING, storage, 1, mesh),
+            binding(VERTICES_BINDING, storage, 1, mesh_and_compute),
             binding(CLUSTER_VERTICES_BINDING, storage, 1, mesh),
             binding(CLUSTER_TRIANGLES_BINDING, storage, 1, mesh),
             binding(CLUSTERS_BINDING, storage, 1, TASK_AND_MESH),
@@ -629,7 +661,7 @@ impl ClusterPipeline {
                 TEXTURES_BINDING,
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 MAX_TEXTURES,
-                vk::ShaderStageFlags::FRAGMENT,
+                FRAGMENT_AND_COMPUTE,
             ),
         ];
         // Textures are added while frames are drawn, and not every place is

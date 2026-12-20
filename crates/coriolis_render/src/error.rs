@@ -32,6 +32,18 @@ pub enum RenderError {
         /// Name of the card.
         card: String,
     },
+    /// The graphics card cannot trace rays, which the light of the sky is
+    /// shaded with.
+    #[error(
+        "the graphics card {card} does not support hardware ray tracing (the Vulkan \
+         extensions VK_KHR_acceleration_structure and VK_KHR_ray_query, with buffer device \
+         addresses), which the engine lights the scene with: a GeForce RTX 2000, a Radeon \
+         RX 6000, an Intel Arc or a newer card is needed, with an up-to-date driver"
+    )]
+    RayTracingMissing {
+        /// Name of the card.
+        card: String,
+    },
     /// Graphics memory could not be reserved or released.
     #[error("graphics memory allocation failed: {0}")]
     Allocation(#[from] gpu_allocator::AllocationError),
