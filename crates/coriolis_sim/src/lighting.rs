@@ -1,9 +1,10 @@
-//! The values of exposure and bloom.
+//! The values of exposure, bloom and the shadows of the sun and the moon.
 //!
-//! How bright the picture is made and how much the brightest light spreads
-//! decide what a player can see in the dark and through glare, so these are
-//! the server's values, sent to its clients as the other tuning values are:
-//! nobody sees better than the others. The renderer applies them.
+//! How bright the picture is made, how much the brightest light spreads and
+//! how far shadows reach decide what a player can see in the dark, through
+//! glare and in the shade of a distant building, so these are the server's
+//! values, sent to its clients as the other tuning values are: nobody sees
+//! better than the others. The renderer applies them.
 
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,24 @@ const MAX_DUSK_EV100: f32 = 20.0;
 const MAX_ADAPTATION_STOPS: f32 = 10.0;
 /// Whole of the histogram, in percent.
 const WHOLE_PERCENT: f32 = 100.0;
+
+/// Number of fine cascades of the shadows of the sun and the moon, as
+/// Unreal's Dynamic Shadow Cascades; the far cascade comes beyond them.
+pub const FINE_SHADOW_CASCADES: usize = 4;
+
+/// Farthest the far cascade may reach, in metres: beyond, its texels would
+/// be too coarse for any shadow to mean something.
+const MAX_FAR_SHADOW_DISTANCE: f32 = 10_000.0;
+
+/// Most frames the far cascade may wait before it is drawn again: about a
+/// second at sixty frames per second.
+const MAX_FAR_SHADOW_INTERVAL: u32 = 60;
+
+/// Largest bias of the shadows, in texels of a cascade.
+const MAX_SHADOW_BIAS_TEXELS: f32 = 16.0;
+
+/// Longest contact shadow, in metres: they are for small detail.
+const MAX_CONTACT_SHADOW_LENGTH: f32 = 2.0;
 
 /// How the exposure of the picture follows the light, as Unreal's
 /// Auto Exposure Histogram in two stages: a base that follows the light of
@@ -77,7 +96,41 @@ pub struct BloomTuning {
     pub blurs: Vec<BloomBlur>,
 }
 
-/// The values of exposure and bloom.
+/// How far the sun and the moon cast shadows and how those shadows are kept
+/// clean, as Unreal's Cascaded Shadow Maps of a Directional Light, with its
+/// Far Shadow Cascades and its Contact Shadow Length.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTuning {
+    /// Where each fine cascade ends, in metres ahead of the camera, the
+    /// nearest first: the splits Unreal works out from its Dynamic Shadow
+    /// Distance and Cascade Distribution Exponent. The last is how far the
+    /// sharp shadows reach.
+    pub cascade_ends: [f32; FINE_SHADOW_CASCADES],
+    /// How far from the camera the coarse far cascade keeps everything in
+    /// shadow, in metres, as Unreal's Far Shadow Distance. Casters are
+    /// taken as far towards the light.
+    pub far_distance: f32,
+    /// The far cascade is drawn again every this many frames: 1 draws it
+    /// every frame.
+    pub far_interval: u32,
+    /// How far the shadow test is pushed towards the light, in texels of
+    /// each cascade, as Unreal's Shadow Bias: more removes shadow acne, too
+    /// much detaches shadows from what casts them.
+    pub depth_bias: f32,
+    /// How far the point tested is pushed out of its surface, along its
+    /// normal, in texels of each cascade, as Unreal's Shadow Slope Bias:
+    /// what keeps surfaces lit at a grazing angle from shadowing
+    /// themselves.
+    pub normal_bias: f32,
+    /// Length of the contact shadows, in metres, as Unreal's Contact Shadow
+    /// Length in world space units: a short march towards the light in the
+    /// depth of the picture, which gives small detail the shadow the
+    /// cascades are too coarse for. 0 switches them off.
+    pub contact_length: f32,
+}
+
+/// The values of exposure, bloom and shadows.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightingTuning {
@@ -85,6 +138,50 @@ pub struct LightingTuning {
     pub exposure: ExposureTuning,
     /// How light spreads around what is bright.
     pub bloom: BloomTuning,
+    /// How far the sun and the moon cast shadows.
+    pub shadows: ShadowTuning,
+}
+
+impl ShadowTuning {
+    /// Checks the values, each refused with its name under `shadows`.
+    fn validate(&self) -> Result<(), InvalidValue> {
+        let mut previous_end = 0.0;
+        for end in self.cascade_ends {
+            require(
+                end > previous_end,
+                "shadows.cascade_ends",
+                "be positive and each farther than the one before",
+            )?;
+            previous_end = end;
+        }
+        require(
+            self.far_distance > previous_end && self.far_distance <= MAX_FAR_SHADOW_DISTANCE,
+            "shadows.far_distance",
+            &format!(
+                "be farther than the last of cascade_ends and at most {MAX_FAR_SHADOW_DISTANCE} metres"
+            ),
+        )?;
+        require(
+            (1..=MAX_FAR_SHADOW_INTERVAL).contains(&self.far_interval),
+            "shadows.far_interval",
+            &format!("be from 1, every frame, to {MAX_FAR_SHADOW_INTERVAL} frames"),
+        )?;
+        for (bias, field) in [
+            (self.depth_bias, "shadows.depth_bias"),
+            (self.normal_bias, "shadows.normal_bias"),
+        ] {
+            require(
+                (0.0..=MAX_SHADOW_BIAS_TEXELS).contains(&bias),
+                field,
+                &format!("be between 0 and {MAX_SHADOW_BIAS_TEXELS} texels"),
+            )?;
+        }
+        require(
+            (0.0..=MAX_CONTACT_SHADOW_LENGTH).contains(&self.contact_length),
+            "shadows.contact_length",
+            &format!("be between 0, no contact shadow, and {MAX_CONTACT_SHADOW_LENGTH} metres"),
+        )
+    }
 }
 
 impl Record for LightingTuning {
@@ -129,7 +226,7 @@ impl Record for LightingTuning {
             require_not_negative(blur.size, "bloom.blurs.size")?;
             require_not_negative(blur.weight, "bloom.blurs.weight")?;
         }
-        Ok(())
+        self.shadows.validate()
     }
 }
 
@@ -146,6 +243,8 @@ mod tests {
             (size: 0.3, weight: 0.3465), (size: 1.0, weight: 0.138), (size: 2.0, weight: 0.1176),
             (size: 10.0, weight: 0.066), (size: 30.0, weight: 0.066), (size: 64.0, weight: 0.061),
         ]),
+        shadows: (cascade_ends: (4.0, 15.0, 50.0, 150.0), far_distance: 1000.0, far_interval: 4,
+            depth_bias: 1.0, normal_bias: 1.5, contact_length: 0.25),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -167,6 +266,12 @@ mod tests {
                 weight: 0.066
             }
         );
+        let shadows = values.shadows;
+        assert_eq!(shadows.cascade_ends.len(), FINE_SHADOW_CASCADES);
+        assert!((shadows.cascade_ends[3] - 150.0).abs() < f32::EPSILON);
+        assert!((shadows.far_distance - 1000.0).abs() < f32::EPSILON);
+        assert_eq!(shadows.far_interval, 4);
+        assert!((shadows.contact_length - 0.25).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -215,11 +320,55 @@ mod tests {
                 "blurs: [(size: 1.0, weight: 1.0),",
                 "bloom.blurs",
             ),
+            ("(4.0, 15.0,", "(0.0, 15.0,", "shadows.cascade_ends"),
+            ("15.0, 50.0,", "15.0, 12.0,", "shadows.cascade_ends"),
+            ("50.0, 150.0)", "50.0, NaN)", "shadows.cascade_ends"),
+            (
+                "far_distance: 1000.0",
+                "far_distance: 100.0",
+                "shadows.far_distance",
+            ),
+            (
+                "far_distance: 1000.0",
+                "far_distance: 20000.0",
+                "shadows.far_distance",
+            ),
+            ("far_interval: 4", "far_interval: 0", "shadows.far_interval"),
+            (
+                "far_interval: 4",
+                "far_interval: 61",
+                "shadows.far_interval",
+            ),
+            ("depth_bias: 1.0", "depth_bias: -1.0", "shadows.depth_bias"),
+            (
+                "normal_bias: 1.5",
+                "normal_bias: 17.0",
+                "shadows.normal_bias",
+            ),
+            (
+                "contact_length: 0.25",
+                "contact_length: -0.1",
+                "shadows.contact_length",
+            ),
+            (
+                "contact_length: 0.25",
+                "contact_length: 3.0",
+                "shadows.contact_length",
+            ),
         ] {
             let text = VALUES.replace(from, to);
             assert_ne!(text, VALUES, "{from}");
             assert_eq!(refused_field(&text), Some(field), "{to}");
         }
+    }
+
+    #[test]
+    fn values_without_the_shadows_are_refused() {
+        let start = VALUES.find("shadows:").unwrap();
+        let end = VALUES[start..].find("),").unwrap() + start + 2;
+        let without = format!("{}{}", &VALUES[..start], &VALUES[end..]);
+        assert!(!without.contains("shadows"));
+        assert!(parse_record::<LightingTuning>(&without).is_err());
     }
 
     #[test]
@@ -232,6 +381,8 @@ mod tests {
             exposure: (dusk_ev100: 8.0, night_darkness: 1.0, adaptation_stops: 0.0,
                 speed_up: 3.0, speed_down: 1.0, low_percent: 0.0, high_percent: 100.0),
             bloom: (intensity: 1.0, size_scale: 0.0, blurs: []),
+            shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,
+                depth_bias: 0.0, normal_bias: 0.0, contact_length: 0.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
     }

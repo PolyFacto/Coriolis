@@ -29,7 +29,10 @@ pub mod weapon;
 mod zeroing;
 
 pub use fixed_step::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
-pub use lighting::{BloomBlur, BloomTuning, ExposureTuning, LightingTuning, MAX_BLOOM_BLURS};
+pub use lighting::{
+    BloomBlur, BloomTuning, ExposureTuning, FINE_SHADOW_CASCADES, LightingTuning, MAX_BLOOM_BLURS,
+    ShadowTuning,
+};
 pub use movement_tuning::{
     Ground, Inertia, MovementTuning, Speeds, StanceShape, Stances, VaultTuning,
 };
