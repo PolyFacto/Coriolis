@@ -964,6 +964,11 @@ shader_interface! {
         /// upsampling may fall to before the nearest traced pixel is taken
         /// alone; an unused value.
         blur: float4,
+        /// Where the camera is from the anchor the top-level structure
+        /// places the instances around, in metres: what is added to a
+        /// position relative to the camera to trace from it. The last is
+        /// unused.
+        camera_offset: float4,
         /// Rays each traced pixel casts.
         rays_per_pixel: uint,
         /// Texels the blur reads on each side of each texel.

@@ -2563,9 +2563,12 @@ impl Renderer {
         self.sky_occlusion.record(
             commands,
             resources.slot,
-            frame_set,
-            self.geometry_buffers.as_ref().map(|_| self.geometry_set),
+            (
+                frame_set,
+                self.geometry_buffers.as_ref().map(|_| self.geometry_set),
+            ),
             &resources.sky_occlusion,
+            self.acceleration.camera_offset(resources.slot),
         )?;
         self.mark(commands, resources, Mark::SkyOcclusionEnd);
         self.record_fullscreen(
