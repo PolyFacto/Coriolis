@@ -13,17 +13,19 @@ use crate::error::RenderError;
 use crate::gbuffer::{GEOMETRY_FORMATS, GEOMETRY_IMAGE_COUNT, SCENE_COLOUR_FORMAT};
 use crate::gpu::Gpu;
 use crate::interface::{
-    AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING,
-    CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants, ENVIRONMENT_BRDF_BINDING, FRAME_SET,
-    FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
-    GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING,
-    LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, OVERDRAW_BINDING, PYRAMID_BINDING,
-    RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SKY_BINDING, TEXTURES_BINDING,
-    VERTICES_BINDING, VISIBILITY_BINDING,
+    AERIAL_PERSPECTIVE_BINDING, AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING,
+    CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants,
+    ENVIRONMENT_BRDF_BINDING, FRAME_SET, FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING,
+    GBUFFER_NORMAL_BINDING, GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET,
+    INSTANCES_BINDING, LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, OVERDRAW_BINDING,
+    PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SKY_BINDING,
+    SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, TEXTURES_BINDING, VERTICES_BINDING,
+    VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
 };
+use crate::sky::{SKY_LAYOUT, SkyViews};
 
 /// Compiled task stage of `shaders/clusters.slang`.
 const TASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.task.spv"));
@@ -58,9 +60,9 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
 ];
 
 /// Number of storage buffers of a frame set: the counters, what the centre
-/// of the screen shows, the materials and the count of what drew each
-/// pixel.
-const FRAME_BUFFER_COUNT: u32 = 4;
+/// of the screen shows, the materials, the count of what drew each pixel
+/// and the spherical harmonics of the sky.
+const FRAME_BUFFER_COUNT: u32 = 5;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
 /// depths, the images of the G-buffer and the scene colour, and the depth
@@ -71,9 +73,10 @@ const FRAME_BUFFER_COUNT: u32 = 4;
 )]
 const FRAME_IMAGE_COUNT: u32 = 2 + GEOMETRY_IMAGE_COUNT as u32;
 
-/// Number of images a frame set samples: the sky and the table of the
-/// environment BRDF.
-const FRAME_SAMPLED_COUNT: u32 = 2;
+/// Number of images a frame set samples: the sky prefiltered by roughness,
+/// the table of the environment BRDF, the sky seen from the camera and the
+/// haze between the camera and what it sees.
+const FRAME_SAMPLED_COUNT: u32 = 4;
 
 /// Sharpest anisotropic filtering asked for, when the card allows it.
 const MAX_ANISOTROPY: f32 = 16.0;
@@ -220,7 +223,7 @@ impl ClusterPipeline {
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &[SCENE_COLOUR_FORMAT],
-                blend: Blend::Add,
+                blend: Blend::Filter,
                 depth: DepthUse::Absent,
             },
         )?;
@@ -329,18 +332,28 @@ impl ClusterPipeline {
         );
     }
 
-    /// Points a frame set to the sky prefiltered by roughness and to the
-    /// table of the environment BRDF. No frame that uses the set may still
-    /// be drawing.
+    /// Points a frame set to the sky, its harmonics and its haze, and to
+    /// the table of the environment BRDF. No frame that uses the set may
+    /// still be drawing.
     pub(crate) fn write_environment(
         &self,
         set: vk::DescriptorSet,
-        sky: vk::ImageView,
+        sky: SkyViews,
         environment_brdf: vk::ImageView,
     ) {
-        for (place, view) in [
-            (SKY_BINDING, sky),
-            (ENVIRONMENT_BRDF_BINDING, environment_brdf),
+        for (place, view, layout) in [
+            (SKY_BINDING, sky.cube, SKY_LAYOUT),
+            (SKY_VIEW_BINDING, sky.sky_view, SKY_LAYOUT),
+            (
+                AERIAL_PERSPECTIVE_BINDING,
+                sky.aerial_perspective,
+                SKY_LAYOUT,
+            ),
+            (
+                ENVIRONMENT_BRDF_BINDING,
+                environment_brdf,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
         ] {
             self.write_image(
                 set,
@@ -349,9 +362,15 @@ impl ClusterPipeline {
                 vk::DescriptorImageInfo::default()
                     .sampler(self.environment_sampler)
                     .image_view(view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                    .image_layout(layout),
             );
         }
+        self.write_buffer(
+            set,
+            SKY_IRRADIANCE_BINDING,
+            vk::DescriptorType::STORAGE_BUFFER,
+            sky.irradiance,
+        );
     }
 
     /// Creates the descriptor set of the geometry and the textures, with
@@ -528,6 +547,9 @@ impl ClusterPipeline {
             binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
             binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
             binding(OVERDRAW_BINDING, storage, 1, fragment),
+            binding(SKY_VIEW_BINDING, sampled, 1, fragment),
+            binding(AERIAL_PERSPECTIVE_BINDING, sampled, 1, fragment),
+            binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
         let geometry = [

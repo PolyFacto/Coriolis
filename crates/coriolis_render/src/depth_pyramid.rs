@@ -11,7 +11,7 @@ use crate::interface::{
     PYRAMID_GROUP_SIDE, PYRAMID_SOURCE_BINDING, PYRAMID_TARGET_BINDING, PyramidConstants,
 };
 use crate::occlusion::GridSize;
-use crate::pipeline::{SHADER_ENTRY_POINT, ShaderModule, size_as_u32};
+use crate::pipeline::{create_compute_pipeline, size_as_u32};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, LayoutChange, change_layout,
     subresource_range,
@@ -126,11 +126,6 @@ impl PyramidPipeline {
         let push_constants = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(size_as_u32::<PyramidConstants>()?)];
-        let module = ShaderModule::new(gpu, REDUCE_SHADER)?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module.handle())
-            .name(SHADER_ENTRY_POINT);
         // SAFETY: the device is alive and every structure given to it lives
         // until the call it is given to returns. Each object is stored as
         // soon as it exists, so a later failure still destroys it on drop.
@@ -143,17 +138,8 @@ impl PyramidPipeline {
                 .set_layouts(&set_layouts)
                 .push_constant_ranges(&push_constants);
             pipeline.layout = gpu.device.create_pipeline_layout(&layout_info, None)?;
-            let create_info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(pipeline.layout);
-            pipeline.pipeline = gpu
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[create_info], None)
-                .map_err(|(_, error)| error)?
-                .first()
-                .copied()
-                .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
         }
+        pipeline.pipeline = create_compute_pipeline(gpu, pipeline.layout, REDUCE_SHADER)?;
         Ok(pipeline)
     }
 }

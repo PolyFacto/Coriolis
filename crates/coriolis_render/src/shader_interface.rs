@@ -3,8 +3,8 @@
 // turns it into Rust constants and structures (see `interface.rs`); the
 // build script turns it into the Slang file the shaders include.
 //
-// A structure only holds `uint`, `float4`, `float4x4` and arrays of
-// `float4`, ordered so that no padding is needed; the build script checks
+// A structure only holds `uint`, `float`, `float4`, `float4x4` and arrays
+// of `float4`, ordered so that no padding is needed; the build script checks
 // it.
 
 shader_interface! {
@@ -242,6 +242,18 @@ shader_interface! {
         /// Binding of the count of how many times each pixel was drawn,
         /// one word per pixel, row by row: what the overdraw view shows.
         OVERDRAW_BINDING = 13;
+        /// Binding of the table of the sky seen from the camera, by
+        /// azimuth across and by angle from the zenith down.
+        SKY_VIEW_BINDING = 14;
+        /// Binding of the haze between the camera and what it sees: a
+        /// volume over the screen and the distance, the light it adds and
+        /// what it lets through.
+        AERIAL_PERSPECTIVE_BINDING = 15;
+        /// Binding of the light a white Lambert surface reflects from the
+        /// sky, as spherical harmonics, each coefficient already multiplied
+        /// by the factor of its harmonic: what multiplies 1, y, z, x, xy,
+        /// yz, 3z^2 - 1, xz and x^2 - y^2 of the unit normal.
+        SKY_IRRADIANCE_BINDING = 16;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -316,6 +328,64 @@ shader_interface! {
         /// Flag of a pass of the bloom that replaces what the bloom holds
         /// instead of adding to it.
         BLOOM_REPLACES = 1;
+
+        /// Width of the table of transmittance: what crosses the air from
+        /// any height in any direction.
+        TRANSMITTANCE_WIDTH = 256;
+        /// Height of that table.
+        TRANSMITTANCE_HEIGHT = 64;
+        /// Steps a ray is marched in to fill the table of transmittance.
+        TRANSMITTANCE_STEPS = 40;
+        /// Side of the table of the light scattered more than once.
+        MULTIPLE_SCATTERING_SIZE = 32;
+        /// Steps each of its rays is marched in.
+        MULTIPLE_SCATTERING_STEPS = 20;
+        /// Rings of equal area of the directions it gathers light from.
+        MULTIPLE_SCATTERING_RINGS = 8;
+        /// Directions per ring.
+        MULTIPLE_SCATTERING_AZIMUTHS = 8;
+        /// Width of the table of the sky seen from the camera, a turn of
+        /// azimuth.
+        SKY_VIEW_WIDTH = 192;
+        /// Its height, from the zenith to the nadir.
+        SKY_VIEW_HEIGHT = 108;
+        /// Steps each of its rays is marched in.
+        SKY_VIEW_STEPS = 32;
+        /// Side and depth of the volume of the haze between the camera and
+        /// what it sees.
+        AERIAL_PERSPECTIVE_SIZE = 32;
+        /// Side of a face of the first level of the sky prefiltered by
+        /// roughness, in texels.
+        SKY_FACE_SIZE = 32;
+        /// Number of its levels, from a mirror to a roughness of 1.
+        SKY_LEVEL_COUNT = 6;
+        /// Number of texels along each side of the square one group of a
+        /// shader that fills a table of the sky writes.
+        SKY_GROUP_SIDE = 8;
+
+        /// Binding of the values of the frame, for the shaders of the sky.
+        SKY_PASS_FRAME_BINDING = 0;
+        /// Binding of the table of transmittance, read.
+        SKY_PASS_TRANSMITTANCE_BINDING = 1;
+        /// Binding of the table of multiple scattering, read.
+        SKY_PASS_MULTIPLE_SCATTERING_BINDING = 2;
+        /// Binding of the table of the sky seen from the camera, read.
+        SKY_PASS_SKY_VIEW_BINDING = 3;
+        /// Binding of the sky as a cube, read.
+        SKY_PASS_CUBE_BINDING = 4;
+        /// Binding of the table of transmittance, written.
+        SKY_PASS_TRANSMITTANCE_TARGET_BINDING = 5;
+        /// Binding of the table of multiple scattering, written.
+        SKY_PASS_MULTIPLE_SCATTERING_TARGET_BINDING = 6;
+        /// Binding of the table of the sky seen from the camera, written.
+        SKY_PASS_SKY_VIEW_TARGET_BINDING = 7;
+        /// Binding of the volume of the haze, written.
+        SKY_PASS_AERIAL_PERSPECTIVE_TARGET_BINDING = 8;
+        /// Binding of the levels of the sky as a cube, written, one view
+        /// per level.
+        SKY_PASS_CUBE_TARGETS_BINDING = 9;
+        /// Binding of the spherical harmonics of the sky, written.
+        SKY_PASS_IRRADIANCE_TARGET_BINDING = 10;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -343,24 +413,35 @@ shader_interface! {
         /// Unit vector that viewpoint looks along, then the distance of
         /// its near plane.
         view_forward: float4,
-        /// Unit vector from any surface towards the sun.
+        /// Unit vector from any surface towards the sun, then the
+        /// illuminance the sun gives above the atmosphere, in lux.
         direction_to_sun: float4,
-        /// Light received by a surface that faces the sun.
-        sun_radiance: float4,
-        /// PROVISIONAL (step 9 replaces the sky): the radiance of the sky
-        /// straight up.
-        sky_zenith: float4,
-        /// The radiance of the sky at the horizon.
-        sky_horizon: float4,
-        /// The radiance of the ground below the horizon, then the angle,
-        /// in radians, of the band below the horizon over which the sky
-        /// goes from the horizon's to the ground's.
-        sky_ground_band: float4,
-        /// The light a white Lambert surface reflects from the sky, as
-        /// second-order spherical harmonics, each coefficient already
-        /// multiplied by the factor of its harmonic: what multiplies 1, y,
-        /// z, x, xy, yz, 3z^2 - 1, xz and x^2 - y^2 of the unit normal.
-        sky_irradiance: [float4; 9],
+        /// The illuminance of the sun at the camera, through the
+        /// atmosphere, in lux, red, green and blue. The last is unused.
+        sun_illuminance: float4,
+        /// The same as `direction_to_sun` for the moon.
+        direction_to_moon: float4,
+        /// The same as `sun_illuminance` for the moon.
+        moon_illuminance: float4,
+        /// The radius of the ground and of the top of the atmosphere, the
+        /// altitude of the camera, all in kilometres, and the share of
+        /// light the ground reflects.
+        atmosphere_planet: float4,
+        /// The Rayleigh scattering of the air at the ground, per kilometre,
+        /// red, green and blue, then the height over which it falls by e.
+        atmosphere_rayleigh: float4,
+        /// The Mie scattering and absorption of the haze at the ground, per
+        /// kilometre, the height over which they fall by e, and how much
+        /// the haze scatters forward.
+        atmosphere_mie: float4,
+        /// The absorption of the ozone layer where it is densest, per
+        /// kilometre, red, green and blue, then the altitude of its peak.
+        atmosphere_ozone: float4,
+        /// How far above and below its peak the ozone layer reaches, the
+        /// cosine of the angular radius of the sun's disc, and the distance
+        /// the haze between the camera and what it sees is worked out to,
+        /// in kilometres. The last is unused.
+        atmosphere_layers: float4,
         /// The roughness below which highlights are clamped, the
         /// reflectance of a dielectric at normal incidence, the smallest
         /// cosine the specular terms take, and the exponent of Schlick's
@@ -406,8 +487,10 @@ shader_interface! {
         target_width: uint,
         /// Height of those images.
         target_height: uint,
-        /// Unused.
-        padding_0: uint,
+        /// What every light written to the scene colour is multiplied by,
+        /// so that the brightest stay within what half floats hold: the
+        /// exposure the picture is expected to be shown at.
+        pre_exposure: float,
         /// Unused.
         padding_1: uint,
         /// Unused.
@@ -416,10 +499,6 @@ shader_interface! {
         /// as its place, the last for that many times or more, in the
         /// colours of the screen: the ramp of `shading.rs`.
         overdraw_ramp: [float4; 6],
-        /// What every light written into the scene colour is multiplied by,
-        /// the exposure of a recent frame, so that it stays within what half
-        /// floats hold. The last three are unused.
-        pre_exposure: float4,
     }
 
     /// One vertex of a mesh.
@@ -572,6 +651,23 @@ shader_interface! {
         instance_offset: uint,
         /// Flags of the call.
         flags: uint,
+    }
+
+    /// Values that change with each pass that fills a table of the sky.
+    struct SkyPassConstants {
+        /// What each sum of the sky by a spherical harmonic is multiplied
+        /// by, in their order: the factor of its harmonic, squared, times
+        /// its convolution by the clamped cosine. The last three are
+        /// unused.
+        harmonic_weights: [float4; 3],
+        /// The level of the sky as a cube the pass writes.
+        level: uint,
+        /// The side of a face of that level, in texels.
+        level_size: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
     }
 
     /// Values of the building of one level of the pyramid of depths.

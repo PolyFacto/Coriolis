@@ -2,45 +2,41 @@
 // pass of `deferred.slang`, which lights the G-buffer, and the pass of
 // `clusters.slang` that draws what is seen through. The file that includes
 // this one declares `frame`, the values of the frame, `sky`, the sky
-// prefiltered by roughness, and `environment_brdf`, the table of the
-// environment BRDF.
+// prefiltered by roughness, `sky_harmonics`, its spherical harmonics, and
+// `environment_brdf`, the table of the environment BRDF. Everything it
+// returns is pre-exposed, as the sky is.
 //
 // The rules are those of `shading.rs`, where they are tested; the frame
 // gives the constants they share.
 
+#include "harmonics.slang"
+
 static const float PI = 3.14159265358979;
-
-// What multiplies z^2 in the zonal harmonic of the second band, 3z^2 - 1.
-static const float ZONAL_HARMONIC_SLOPE = 3.0;
-
-// PROVISIONAL (step 9 replaces the sky): the radiance of the sky looking
-// along `direction`, as `SkyGradient::radiance`.
-float3 sky_radiance(float3 direction)
-{
-    float up = normalize(direction).z;
-    if (up >= 0.0)
-    {
-        return lerp(frame.sky_horizon.rgb, frame.sky_zenith.rgb, sqrt(up));
-    }
-    float below = asin(-up) / frame.sky_ground_band.w;
-    return lerp(frame.sky_horizon.rgb, frame.sky_ground_band.rgb, smoothstep(0.0, 1.0, below));
-}
 
 // The light a white Lambert surface of unit `normal` reflects from the sky,
 // from its spherical harmonics.
 float3 sky_irradiance(float3 normal)
 {
-    float3 n = normal;
-    float harmonics[SKY_IRRADIANCE_COEFFICIENTS] = {
-        1.0, n.y, n.z, n.x, n.x * n.y, n.y * n.z, ZONAL_HARMONIC_SLOPE * n.z * n.z - 1.0, n.x * n.z,
-        n.x * n.x - n.y * n.y
-    };
+    float harmonics[SKY_IRRADIANCE_COEFFICIENTS];
+    harmonic_polynomials(normal, harmonics);
     float3 sum = float3(0.0);
     for (uint place = 0; place < SKY_IRRADIANCE_COEFFICIENTS; place++)
     {
-        sum += frame.sky_irradiance[place].rgb * harmonics[place];
+        sum += sky_harmonics[place].rgb * harmonics[place];
     }
     return max(sum, 0.0);
+}
+
+// The light of the sun at the camera, pre-exposed.
+float3 sun_light()
+{
+    return frame.sun_illuminance.rgb * frame.pre_exposure;
+}
+
+// The light of the moon at the camera, pre-exposed.
+float3 moon_light()
+{
+    return frame.moon_illuminance.rgb * frame.pre_exposure;
 }
 
 // The alpha of GGX for a roughness: its square, roughness clamped.
@@ -99,7 +95,7 @@ float3 specular_colour(Surface surface)
     return lerp(float3(frame.shading_rules.y), surface.base_colour, surface.metal);
 }
 
-// The light a surface reflects towards the viewer from the sun, as
+// The light a surface reflects towards the viewer from one light, as
 // `shading::direct_light`.
 float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 radiance)
 {
@@ -119,38 +115,41 @@ float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 r
     return radiance * (diffuse + specular) * n_dot_l;
 }
 
-// The light a surface reflects towards the viewer from the sun and the sky,
-// the sky's darkened by ambient occlusion.
+// The light a surface reflects towards the viewer from the sun, the moon
+// and the sky, the sky's darkened by ambient occlusion.
 float3 reflected_light(Surface surface, float occlusion, float3 to_viewer)
 {
-    float3 sun = direct_light(surface, to_viewer, frame.direction_to_sun.xyz, frame.sun_radiance.rgb);
+    float3 lights = direct_light(surface, to_viewer, frame.direction_to_sun.xyz, sun_light())
+        + direct_light(surface, to_viewer, frame.direction_to_moon.xyz, moon_light());
     float3 ambient = sky_irradiance(surface.normal) * surface.base_colour * (1.0 - surface.metal);
     float n_dot_v = clamp(dot(surface.normal, to_viewer), frame.shading_rules.z, 1.0);
     float level = saturate(surface.roughness) * frame.environment.x;
     float3 prefiltered = sky.SampleLevel(reflect(-to_viewer, surface.normal), level).rgb;
     float2 brdf = environment_brdf.SampleLevel(float2(n_dot_v, saturate(surface.roughness)), 0.0).rg;
     float3 reflection = prefiltered * (specular_colour(surface) * brdf.x + brdf.y);
-    return sun + (ambient + reflection) * occlusion;
+    return lights + (ambient + reflection) * occlusion;
 }
 
 // The light a leaf of unit `normal` lets through towards the viewer from
-// the sun behind it, as `shading::foliage_transmission`: Unreal's Two
+// one light behind it, as `shading::foliage_transmission`: Unreal's Two
 // Sided Foliage.
-float3 foliage_transmission(float3 normal, float3 to_viewer, float3 subsurface)
+float3 foliage_transmission(float3 normal, float3 to_viewer, float3 to_light, float3 light, float3 subsurface)
 {
-    float3 to_light = frame.direction_to_sun.xyz;
     float wrap = frame.environment.z;
     float wrapped = saturate((wrap - dot(normal, to_light)) / ((1.0 + wrap) * (1.0 + wrap)));
     float scatter = ggx_lobe(-dot(to_viewer, to_light), frame.environment.w);
-    return frame.sun_radiance.rgb * wrapped * scatter * subsurface;
+    return light * wrapped * scatter * subsurface;
 }
 
-// The light a leaf lets through towards the viewer: the sun's behind it,
-// and the sky's from behind it, darkened by ambient occlusion.
+// The light a leaf lets through towards the viewer: the sun's and the
+// moon's behind it, and the sky's from behind it, darkened by ambient
+// occlusion.
 float3 foliage_light(float3 normal, float3 to_viewer, float3 subsurface, float occlusion)
 {
     float3 sky_behind = sky_irradiance(-normal) * subsurface * occlusion;
-    return foliage_transmission(normal, to_viewer, subsurface) + sky_behind;
+    return foliage_transmission(normal, to_viewer, frame.direction_to_sun.xyz, sun_light(), subsurface)
+        + foliage_transmission(normal, to_viewer, frame.direction_to_moon.xyz, moon_light(), subsurface)
+        + sky_behind;
 }
 
 // The share of each colour of the light from behind that comes through

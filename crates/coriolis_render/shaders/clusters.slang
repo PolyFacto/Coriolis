@@ -48,6 +48,9 @@
 [[vk::binding(SKY_BINDING, FRAME_SET)]] SamplerCube<float4> sky;
 [[vk::binding(ENVIRONMENT_BRDF_BINDING, FRAME_SET)]] Sampler2D<float4> environment_brdf;
 [[vk::binding(OVERDRAW_BINDING, FRAME_SET)]] RWStructuredBuffer<uint> overdraw;
+[[vk::binding(SKY_VIEW_BINDING, FRAME_SET)]] Sampler2D<float4> sky_view_table;
+[[vk::binding(AERIAL_PERSPECTIVE_BINDING, FRAME_SET)]] Sampler3D<float4> aerial_perspective;
+[[vk::binding(SKY_IRRADIANCE_BINDING, FRAME_SET)]] StructuredBuffer<float4> sky_harmonics;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(CLUSTER_VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<uint> cluster_vertices;
@@ -63,6 +66,7 @@
 [[vk::push_constant]] ConstantBuffer<DrawConstants> draw;
 
 #include "lighting.slang"
+#include "atmosphere.slang"
 
 // Number of bits a corner of a triangle takes in the word that packs three.
 static const uint CORNER_BITS = 8;
@@ -1113,7 +1117,7 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
         metal = surface.metal;
         if (shows_emissive(frame.view_mode))
         {
-            output.emitted = float4(surface.emitted * frame.pre_exposure.x, 0.0);
+            output.emitted = float4(surface.emitted * frame.pre_exposure, 0.0);
         }
         // Foliage lights up from behind in its subsurface colour, which
         // may take the colour of its face.
@@ -1193,7 +1197,18 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         dirt = base_colour;
         clear = tint * clear_opacity;
     }
-    output.light = float4((lerp(clear, dirt, saturate(coverage)) + surface.emitted) * frame.pre_exposure.x, 0.0);
-    output.filter = float4(glass_transmittance(coverage, clear_opacity, tint, dot(normal, to_viewer)), 1.0);
+    float3 light = lerp(clear, dirt, saturate(coverage)) + surface.emitted * frame.pre_exposure;
+    float3 filter = glass_transmittance(coverage, clear_opacity, tint, dot(normal, to_viewer));
+    if (is_lit)
+    {
+        // What is behind already holds the haze in front of the glass,
+        // which the glass must not filter: what it holds back of that haze
+        // is added again.
+        float2 screen_share = input.clip_position.xy / float2(frame.target_width, frame.target_height);
+        float4 haze = aerial_perspective_at(aerial_perspective, screen_share, length(input.relative_position));
+        light = light * haze.a + haze.rgb * (1.0 - filter);
+    }
+    output.light = float4(light, 0.0);
+    output.filter = float4(filter, 1.0);
     return output;
 }

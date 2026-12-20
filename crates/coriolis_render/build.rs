@@ -56,6 +56,7 @@ fn slang_field(structure: &str, field: &Field) -> Result<(String, usize, usize),
     let Field { name, kind } = field;
     match *kind {
         "uint" => Ok((format!("uint {name}"), WORD_BYTES, WORD_BYTES)),
+        "float" => Ok((format!("float {name}"), WORD_BYTES, WORD_BYTES)),
         "float4" => Ok((format!("float4 {name}"), VECTOR_BYTES, VECTOR_BYTES)),
         "float4x4" => Ok((format!("float4x4 {name}"), VECTOR_BYTES, MATRIX_BYTES)),
         array => array
@@ -151,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 15] = [
+const STAGES: [ShaderStage; 22] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -229,6 +230,48 @@ const STAGES: [ShaderStage; 15] = [
         entry_point: "reduce_main",
         kind: "compute",
         output: "depth_pyramid.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "transmittance_main",
+        kind: "compute",
+        output: "sky_transmittance.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "multiple_scattering_main",
+        kind: "compute",
+        output: "sky_multiple_scattering.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "sky_view_main",
+        kind: "compute",
+        output: "sky_view.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "aerial_perspective_main",
+        kind: "compute",
+        output: "sky_aerial_perspective.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "sky_cube_main",
+        kind: "compute",
+        output: "sky_cube.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "prefilter_main",
+        kind: "compute",
+        output: "sky_prefilter.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "irradiance_main",
+        kind: "compute",
+        output: "sky_irradiance.comp.spv",
     },
     ShaderStage {
         source: "lines.slang",
