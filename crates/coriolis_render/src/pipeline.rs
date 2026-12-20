@@ -69,8 +69,6 @@ pub(crate) enum DepthUse {
 pub(crate) enum Blend {
     /// They replace it.
     Replace,
-    /// They are added to it.
-    Add,
     /// The fragment shader gives two colours: the first is added to what
     /// the image holds once that is multiplied by the second, what lets
     /// through each colour of the light from behind.
@@ -224,14 +222,6 @@ fn shader_stages<'a>(
 fn blend_attachment(blend: Blend) -> vk::PipelineColorBlendAttachmentState {
     match blend {
         Blend::Replace => vk::PipelineColorBlendAttachmentState::default(),
-        Blend::Add => vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-            .alpha_blend_op(vk::BlendOp::ADD),
         Blend::Filter => vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
             .src_color_blend_factor(vk::BlendFactor::ONE)
@@ -242,6 +232,33 @@ fn blend_attachment(blend: Blend) -> vk::PipelineColorBlendAttachmentState {
             .alpha_blend_op(vk::BlendOp::ADD),
     }
     .color_write_mask(vk::ColorComponentFlags::RGBA)
+}
+
+/// Builds a compute pipeline of `layout` from a compiled compute stage.
+pub(crate) fn create_compute_pipeline(
+    gpu: &Arc<Gpu>,
+    layout: vk::PipelineLayout,
+    spirv: &[u8],
+) -> Result<vk::Pipeline, RenderError> {
+    let module = ShaderModule::new(gpu, spirv)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module.handle())
+        .name(SHADER_ENTRY_POINT);
+    let create_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: the module and the layout belong to this device and every
+    // structure `create_info` points to lives until the call returns.
+    let pipelines = unsafe {
+        gpu.device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[create_info], None)
+            .map_err(|(_, error)| error)?
+    };
+    pipelines
+        .first()
+        .copied()
+        .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))
 }
 
 /// A compiled shader stage, needed only while a pipeline is being built.

@@ -49,7 +49,7 @@ use crate::look::{LeftPress, LookControl};
 use crate::notice;
 use crate::predicted::Predicted;
 use crate::report::{self, Figures, Setting};
-use crate::scene::LIGHTING;
+use crate::scene::SKY_LIGHTS;
 use crate::settings::SETTINGS_FILE;
 use crate::stage::Stage;
 
@@ -1160,7 +1160,7 @@ pub(crate) fn frame_of<'a>(
             forward: view.forward(),
             vertical_fov: VERTICAL_FOV,
         },
-        lighting: LIGHTING,
+        sky: SKY_LIGHTS,
         moving,
         lines,
         overlay,

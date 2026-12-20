@@ -13,7 +13,8 @@ use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer, Transmission,
+    AtmosphereLight, Instance, LevelSettings, Material, MaterialMap, MeshHandle, Renderer,
+    SkyLights, Transmission,
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
@@ -25,21 +26,33 @@ use coriolis_sim::hit_zones::{HitZone, HitZones};
 
 use crate::app::ClientError;
 
-/// Direction from the scene towards the sun, before normalisation: high in
-/// the sky, to the south-west, so that each face of a box gets its own shade.
+/// Direction from the scene towards the sun, before normalisation: an
+/// afternoon sun 53 degrees high, to the south-west, so that each face of a
+/// box gets its own shade.
 const DIRECTION_TO_SUN: Vec3 = Vec3::new(-0.45, -0.6, 0.8);
 
-/// Light of the sun, linear: a white surface facing it shows this divided
-/// by pi, as in Unreal's Default Lit, on top of the light of the sky
-/// (`rendering.sky` in `data/client.ron`). PROVISIONAL until the sun and
-/// the exposure of step 9.
-const SUN_RADIANCE: Vec3 = Vec3::new(2.3, 2.15, 1.9);
+/// Illuminance of the sun above the atmosphere, in lux.
+const SUN_ILLUMINANCE_LUX: f32 = 120_000.0;
 
-/// The light of the sample scenes: a fixed sun, no shadows. The sky lights
-/// the rest.
-pub(crate) const LIGHTING: Lighting = Lighting {
-    direction_to_sun: DIRECTION_TO_SUN,
-    sun_radiance: SUN_RADIANCE,
+/// Direction from the scene towards the moon, before normalisation: below
+/// the horizon, opposite the sun.
+const DIRECTION_TO_MOON: Vec3 = Vec3::new(0.45, 0.6, -0.8);
+
+/// Illuminance of a full moon above the atmosphere, in lux.
+const MOON_ILLUMINANCE_LUX: f32 = 0.26;
+
+/// PROVISIONAL until the clock of step 9 moves them: the lights of the
+/// sample scenes, a fixed afternoon sun and the moon below the horizon, no
+/// shadows. The sky they light lights the rest.
+pub(crate) const SKY_LIGHTS: SkyLights = SkyLights {
+    sun: AtmosphereLight {
+        direction: DIRECTION_TO_SUN,
+        illuminance_lux: SUN_ILLUMINANCE_LUX,
+    },
+    moon: AtmosphereLight {
+        direction: DIRECTION_TO_MOON,
+        illuminance_lux: MOON_ILLUMINANCE_LUX,
+    },
 };
 
 /// The tint that leaves a material as it is.

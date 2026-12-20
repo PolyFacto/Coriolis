@@ -15,6 +15,7 @@ use egui_ash_renderer::{DynamicRendering, Options, RenderMode};
 use gpu_allocator::MemoryLocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use crate::atmosphere::SkyLights;
 use crate::buffer::Buffer;
 use crate::cluster_pipeline::{
     ClusterPipeline, DRAW_CONSTANT_STAGES, FrameImages, GeometryTables, Remembered,
@@ -25,9 +26,7 @@ use crate::detail::{DetailProjection, HYSTERESIS};
 use crate::error::RenderError;
 use crate::fade::UNKNOWN_STATE;
 use crate::gbuffer::{GBuffer, GEOMETRY_IMAGE_COUNT};
-use crate::gpu::{
-    DEPTH_FORMAT, DeviceInfo, ENVIRONMENT_BRDF_FORMAT, Gpu, IMAGE_FORMAT, SKY_FORMAT,
-};
+use crate::gpu::{DEPTH_FORMAT, DeviceInfo, ENVIRONMENT_BRDF_FORMAT, Gpu, IMAGE_FORMAT};
 use crate::image_target::ImageTarget;
 use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
@@ -35,9 +34,9 @@ use crate::interface::{
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
     DRAW_KEEPS_LEVELS, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
     InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
-    SKY_IRRADIANCE_COEFFICIENTS, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS,
-    VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
-    VIEW_OVERDRAW, VIEW_ROUGHNESS, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHTING_ONLY, VIEW_LIT,
+    VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
+    VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
@@ -49,11 +48,10 @@ use crate::scene::{
     table_place,
 };
 use crate::shading::{
-    CUBE_FACE_COUNT, DIELECTRIC_REFLECTANCE, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP, FRESNEL_EXPONENT,
-    GROUND_BAND_ANGLE, HARMONIC_FACTORS, IRRADIANCE_COEFFICIENT_COUNT, MIN_COSINE, MIN_ROUGHNESS,
-    OVERDRAW_RAMP, PrefilteredSky, SkyGradient, environment_brdf_table, f16_bits,
-    irradiance_coefficients,
+    DIELECTRIC_REFLECTANCE, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP, FRESNEL_EXPONENT, MIN_COSINE,
+    MIN_ROUGHNESS, OVERDRAW_RAMP, environment_brdf_table, f16_bits,
 };
+use crate::sky::{Sky, SkyUniforms};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
@@ -96,19 +94,10 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            each object at the level of detail the graphics card chose for it, \
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
-                           lit once per pixel by the sun and the provisional sky, leaves lit \
-                           from behind too; then glass, one draw per object from the farthest \
+                           lit once per pixel by the sun, the moon and the computed sky, \
+                           leaves lit from behind too, seen through the haze of the \
+                           atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it (step 8)";
-
-/// Side of a face of the first level of the prefiltered sky, in texels.
-const SKY_FACE_SIZE: u32 = 32;
-
-/// Number of levels of the prefiltered sky, from a mirror to a roughness
-/// of 1.
-const SKY_LEVEL_COUNT: u32 = 6;
-
-/// Directions sampled per texel to prefilter the sky.
-const SKY_SAMPLES: u32 = 128;
 
 /// Number of texels along each side of the table of the environment BRDF.
 const ENVIRONMENT_BRDF_SIZE: u32 = 32;
@@ -117,17 +106,9 @@ const ENVIRONMENT_BRDF_SIZE: u32 = 32;
 /// BRDF.
 const ENVIRONMENT_BRDF_SAMPLES: u32 = 128;
 
-/// Radiance of the sky before the program gives one: a neutral grey from
-/// every direction.
-const NEUTRAL_SKY_RADIANCE: Vec3 = Vec3::splat(0.5);
-
-/// The sky until [`Renderer::set_sky`] gives one: a neutral grey from every
-/// direction, so that surfaces show their colours under it.
-const NEUTRAL_SKY: SkyGradient = SkyGradient {
-    zenith: NEUTRAL_SKY_RADIANCE,
-    horizon: NEUTRAL_SKY_RADIANCE,
-    ground: NEUTRAL_SKY_RADIANCE,
-};
+/// PROVISIONAL (exposure is another branch of step 9): what every light
+/// written to the scene colour is multiplied by, until exposure sets it.
+const PRE_EXPOSURE: f32 = 1.0;
 
 /// Texels per metre the texel-density view calls ideal until the program
 /// says otherwise, as Unreal's default.
@@ -498,17 +479,6 @@ pub struct Camera {
     pub vertical_fov: f32,
 }
 
-/// The light of the sun. Colours are linear, not sRGB. The sky, given by
-/// [`Renderer::set_sky`], adds its own light and shows where nothing is
-/// drawn.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Lighting {
-    /// Unit vector from the scene towards the sun.
-    pub direction_to_sun: Vec3,
-    /// Light received by a surface that faces the sun.
-    pub sun_radiance: Vec3,
-}
-
 /// One straight debug line to draw in a frame, hidden by what stands in
 /// front of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -550,8 +520,9 @@ pub struct DetailSettings {
 pub struct Frame<'a> {
     /// Where the scene is seen from.
     pub camera: Camera,
-    /// The light that reaches the scene.
-    pub lighting: Lighting,
+    /// The sun and the moon, which light the scene and its sky through the
+    /// atmosphere.
+    pub sky: SkyLights,
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
     /// The debug lines to draw.
@@ -1012,93 +983,6 @@ impl Surface {
     }
 }
 
-/// PROVISIONAL (step 9 replaces it with the computed atmosphere): the sky
-/// the scene is lit by and reflects, as the graphics card holds it.
-struct Sky {
-    gradient: SkyGradient,
-    /// The light a white Lambert surface reflects from it, as spherical
-    /// harmonics, each coefficient multiplied by the factor of its
-    /// harmonic.
-    irradiance: [Vec3; IRRADIANCE_COEFFICIENT_COUNT],
-    /// The sky prefiltered by roughness, a cube image whose levels go from
-    /// a mirror to a roughness of 1.
-    cube: GpuImage,
-    /// The level of that image a roughness of 1 reads.
-    top_level: f32,
-}
-
-impl Sky {
-    /// Prefilters `gradient` and copies it to graphics memory. Blocks until
-    /// the copy is done.
-    fn new(
-        gpu: &Arc<Gpu>,
-        upload_pool: vk::CommandPool,
-        gradient: &SkyGradient,
-    ) -> Result<Self, RenderError> {
-        let prefiltered =
-            PrefilteredSky::build(gradient, SKY_FACE_SIZE, SKY_LEVEL_COUNT, SKY_SAMPLES);
-        let opaque = f16_bits(1.0);
-        let mut faces = Vec::new();
-        for level in 0..prefiltered.level_count() {
-            for face in 0..CUBE_FACE_COUNT {
-                let texels: Vec<u16> = prefiltered
-                    .texels(level, face)
-                    .iter()
-                    .flat_map(|texel| {
-                        [
-                            f16_bits(texel.x),
-                            f16_bits(texel.y),
-                            f16_bits(texel.z),
-                            opaque,
-                        ]
-                    })
-                    .collect();
-                faces.push((level, face, texels));
-            }
-        }
-        let mut parts = Vec::with_capacity(faces.len());
-        for (level, face, texels) in &faces {
-            let side = (prefiltered.face_size() >> level).max(1);
-            parts.push(ImagePart {
-                level: *level,
-                layer: u32::try_from(*face).map_err(|_| RenderError::ResourceTooLarge)?,
-                extent: vk::Extent2D {
-                    width: side,
-                    height: side,
-                },
-                texels: bytemuck::cast_slice(texels),
-            });
-        }
-        let cube = upload_image(
-            gpu,
-            upload_pool,
-            &ImageDescription {
-                name: "prefiltered sky",
-                format: SKY_FORMAT,
-                extent: vk::Extent2D {
-                    width: prefiltered.face_size(),
-                    height: prefiltered.face_size(),
-                },
-                mip_levels: prefiltered.level_count(),
-                usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                aspect: vk::ImageAspectFlags::COLOR,
-                kind: ImageKind::Cube,
-            },
-            &parts,
-        )?;
-        let mut irradiance = irradiance_coefficients(gradient);
-        for (coefficient, factor) in irradiance.iter_mut().zip(HARMONIC_FACTORS) {
-            *coefficient *= factor;
-        }
-        Ok(Self {
-            gradient: *gradient,
-            irradiance,
-            cube,
-            top_level: prefiltered.roughness_level(1.0),
-        })
-    }
-}
-
 /// Builds the table of the environment BRDF and copies it to graphics
 /// memory. Blocks until the copy is done.
 fn upload_environment_brdf(
@@ -1238,10 +1122,15 @@ pub struct Renderer {
     /// The images of the G-buffer and the scene colour, once there is an
     /// output to draw to.
     gbuffer: Option<GBuffer>,
-    /// PROVISIONAL: the sky the scene is lit by and reflects.
+    /// The sky the scene is lit by, reflects and is seen through, filled
+    /// anew at the start of every frame.
     sky: Sky,
     /// The table of the environment BRDF, which the reflection of the sky
-    /// is weighed with.
+    /// is weighed with, kept for as long as the frame sets sample it.
+    #[expect(
+        dead_code,
+        reason = "only the frame sets read it; the renderer keeps it alive"
+    )]
     environment_brdf: GpuImage,
     /// Texels per metre the texel-density view calls ideal.
     texel_density_target: f32,
@@ -1329,9 +1218,11 @@ impl Renderer {
             frames.push(FrameSlot::new(&gpu, &pipeline)?);
         }
         let environment_brdf = upload_environment_brdf(&gpu, upload_pool.handle)?;
-        let sky = Sky::new(&gpu, upload_pool.handle, &NEUTRAL_SKY)?;
+        let frame_uniforms: Vec<vk::Buffer> =
+            frames.iter().map(|slot| slot.uniforms.handle()).collect();
+        let sky = Sky::new(&gpu, upload_pool.handle, &frame_uniforms)?;
         for slot in &frames {
-            pipeline.write_environment(slot.frame_set, sky.cube.view(), environment_brdf.view());
+            pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
         }
         let overlay = egui_ash_renderer::Renderer::with_gpu_allocator(
             gpu.shared_allocator(),
@@ -1626,31 +1517,6 @@ impl Renderer {
         self.scene_generation += 1;
         self.aimed = None;
         self.upload_scene()
-    }
-
-    /// PROVISIONAL (step 9 replaces it with the computed atmosphere): the
-    /// sky the scene is lit by and reflects, and which shows where nothing
-    /// is drawn, kept until the next call. Until the first call the sky is
-    /// a neutral grey from every direction. Blocks while the sky is
-    /// prefiltered and copied to graphics memory.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the graphics driver reports an error.
-    pub fn set_sky(&mut self, sky: &SkyGradient) -> Result<(), RenderError> {
-        let replacement = Sky::new(&self.gpu, self.upload_pool.handle, sky)?;
-        // SAFETY: the device is alive. Waiting makes it safe to replace the
-        // image the frames in flight sample.
-        unsafe { self.gpu.device.device_wait_idle()? };
-        for slot in &self.frames {
-            self.pipeline.write_environment(
-                slot.frame_set,
-                replacement.cube.view(),
-                self.environment_brdf.view(),
-            );
-        }
-        self.sky = replacement;
-        Ok(())
     }
 
     /// Sets the texels per metre the texel-density view calls ideal, from
@@ -1987,9 +1853,7 @@ impl Renderer {
             frame,
             content,
             &FrameEnvironment {
-                sky: &self.sky.gradient,
-                irradiance: &self.sky.irradiance,
-                sky_top_level: self.sky.top_level,
+                sky_top_level: Sky::top_level(),
                 texel_density_target: self.texel_density_target,
             },
         );
@@ -2080,6 +1944,7 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
+        self.sky.record(commands, slot_index)?;
         self.record_frame(
             commands,
             destination,
@@ -3035,14 +2900,8 @@ fn grid_size(extent: vk::Extent2D) -> GridSize {
     }
 }
 
-/// What a frame is lit by besides the sun, and the target of the
-/// texel-density view.
-struct FrameEnvironment<'a> {
-    /// PROVISIONAL: the sky.
-    sky: &'a SkyGradient,
-    /// Its spherical harmonics, each coefficient multiplied by the factor
-    /// of its harmonic.
-    irradiance: &'a [Vec3; IRRADIANCE_COEFFICIENT_COUNT],
+/// How the sky is read, and the target of the texel-density view.
+struct FrameEnvironment {
     /// The level of the prefiltered sky a roughness of 1 reads.
     sky_top_level: f32,
     /// Texels per metre the texel-density view calls ideal.
@@ -3103,15 +2962,11 @@ fn draw_call_count(
 fn frame_uniforms(
     frame: &Frame<'_>,
     content: &FrameContent,
-    environment: &FrameEnvironment<'_>,
+    environment: &FrameEnvironment,
 ) -> FrameUniforms {
-    let lighting = &frame.lighting;
     let culling = &content.culling;
     let screen = ScreenProjection::new(culling.clip_from_viewpoint_relative, culling.depth_size);
-    let mut sky_irradiance = [[0.0; 4]; SKY_IRRADIANCE_COEFFICIENTS as usize];
-    for (slot, coefficient) in sky_irradiance.iter_mut().zip(environment.irradiance) {
-        *slot = coefficient.extend(0.0).to_array();
-    }
+    let sky = SkyUniforms::new(&frame.sky, frame.camera.position);
     #[expect(
         clippy::cast_precision_loss,
         reason = "a small exponent, which a float holds exactly"
@@ -3126,16 +2981,15 @@ fn frame_uniforms(
         screen_right: screen.right_and_scale(),
         screen_down: screen.down_and_scale(),
         view_forward: screen.forward_and_near(),
-        direction_to_sun: lighting
-            .direction_to_sun
-            .normalize_or_zero()
-            .extend(0.0)
-            .to_array(),
-        sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
-        sky_zenith: environment.sky.zenith.extend(0.0).to_array(),
-        sky_horizon: environment.sky.horizon.extend(0.0).to_array(),
-        sky_ground_band: environment.sky.ground.extend(GROUND_BAND_ANGLE).to_array(),
-        sky_irradiance,
+        direction_to_sun: sky.direction_to_sun,
+        sun_illuminance: sky.sun_illuminance,
+        direction_to_moon: sky.direction_to_moon,
+        moon_illuminance: sky.moon_illuminance,
+        atmosphere_planet: sky.planet,
+        atmosphere_rayleigh: sky.rayleigh,
+        atmosphere_mie: sky.mie,
+        atmosphere_ozone: sky.ozone,
+        atmosphere_layers: sky.layers,
         shading_rules: [
             MIN_ROUGHNESS,
             DIELECTRIC_REFLECTANCE,
@@ -3166,7 +3020,7 @@ fn frame_uniforms(
         chooses_levels: u32::from(!content.is_frozen),
         target_width: content.extent.width,
         target_height: content.extent.height,
-        padding_0: 0,
+        pre_exposure: PRE_EXPOSURE,
         padding_1: 0,
         padding_2: 0,
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
@@ -3195,15 +3049,22 @@ mod tests {
     use coriolis_core::math::{Vec4, WORLD_FORWARD};
 
     use super::*;
+    use crate::atmosphere::AtmosphereLight;
 
     const TOLERANCE: f32 = 1e-3;
 
     fn frame(camera: Camera) -> Frame<'static> {
         Frame {
             camera,
-            lighting: Lighting {
-                direction_to_sun: Vec3::new(0.0, 0.0, 5.0),
-                sun_radiance: Vec3::ONE,
+            sky: SkyLights {
+                sun: AtmosphereLight {
+                    direction: Vec3::new(0.0, 0.0, 5.0),
+                    illuminance_lux: SUN_LUX,
+                },
+                moon: AtmosphereLight {
+                    direction: Vec3::new(1.0, 0.0, -1.0),
+                    illuminance_lux: MOON_LUX,
+                },
             },
             moving: &[],
             lines: &[],
@@ -3227,13 +3088,11 @@ mod tests {
         height: 800,
     };
 
-    /// A sky as the provisional one: blue above, light at the horizon, dark
-    /// grey below.
-    const SKY: SkyGradient = SkyGradient {
-        zenith: Vec3::new(0.2, 0.4, 1.0),
-        horizon: Vec3::new(0.8, 0.85, 0.9),
-        ground: Vec3::new(0.1, 0.1, 0.1),
-    };
+    /// Illuminance of the sun of the tests above the atmosphere, in lux.
+    const SUN_LUX: f32 = 120_000.0;
+
+    /// Illuminance of the moon of the tests above the atmosphere, in lux.
+    const MOON_LUX: f32 = 0.26;
 
     /// What a frame drawn through `clip_from_camera_relative` and culled
     /// from `culling` holds, whose levels of detail are read from the word
@@ -3259,15 +3118,12 @@ mod tests {
         }
     }
 
-    /// The shader values of `frame` of `content`, under the sky of the
-    /// tests.
+    /// The shader values of `frame` of `content`.
     fn uniforms_of(frame: &Frame<'_>, content: &FrameContent) -> FrameUniforms {
         frame_uniforms(
             frame,
             content,
             &FrameEnvironment {
-                sky: &SKY,
-                irradiance: &[Vec3::new(0.5, 0.25, 0.125); IRRADIANCE_COEFFICIENT_COUNT],
                 sky_top_level: 5.0,
                 texel_density_target: 512.0,
             },
@@ -3420,18 +3276,16 @@ mod tests {
         let back =
             Mat4::from_cols_array(&uniforms.camera_relative_from_clip) * (projected / projected.w);
         assert!((back.truncate() / back.w).abs_diff_eq(ahead, TOLERANCE));
-        assert_eq!(uniforms.sky_zenith[..3], SKY.zenith.to_array());
-        assert_eq!(uniforms.sky_horizon[..3], SKY.horizon.to_array());
-        assert_eq!(
-            uniforms.sky_ground_band,
-            SKY.ground.extend(GROUND_BAND_ANGLE).to_array()
-        );
-        assert!(
-            uniforms
-                .sky_irradiance
-                .iter()
-                .all(|coefficient| *coefficient == [0.5, 0.25, 0.125, 0.0])
-        );
+        // The lights and the atmosphere, seen from the camera's altitude.
+        let sky = SkyUniforms::new(&frame(camera).sky, camera.position);
+        assert_eq!(uniforms.direction_to_sun, sky.direction_to_sun);
+        assert_eq!(uniforms.direction_to_sun[3], SUN_LUX);
+        assert_eq!(uniforms.sun_illuminance, sky.sun_illuminance);
+        assert_eq!(uniforms.direction_to_moon[3], MOON_LUX);
+        assert_eq!(uniforms.moon_illuminance, sky.moon_illuminance);
+        assert_eq!(uniforms.atmosphere_planet, sky.planet);
+        assert_eq!(uniforms.atmosphere_layers, sky.layers);
+        assert_eq!(uniforms.pre_exposure, PRE_EXPOSURE);
         assert_eq!(
             uniforms.shading_rules,
             [MIN_ROUGHNESS, DIELECTRIC_REFLECTANCE, MIN_COSINE, 5.0]

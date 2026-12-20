@@ -3,9 +3,9 @@
 //! The renderer holds the whole scene in graphics memory, as meshes cut
 //! into clusters of triangles, and lets the graphics card decide which
 //! clusters are worth drawing. It draws them deferred: each surface with
-//! its material into a G-buffer, then lit once per pixel by one sun and a
-//! provisional sky, with debug lines and an optional debug overlay, into a
-//! window. It knows nothing about windowing libraries beyond the raw
+//! its material into a G-buffer, then lit once per pixel by the sun, the
+//! moon and the sky of a computed atmosphere, seen through its haze, with
+//! debug lines and an optional debug overlay, into a window. It knows nothing about windowing libraries beyond the raw
 //! handles of the window it draws to.
 
 #![expect(
@@ -13,6 +13,7 @@
     reason = "this crate wraps the Vulkan API, whose every call is unsafe"
 )]
 
+pub mod atmosphere;
 mod buffer;
 mod cluster_pipeline;
 pub mod culling;
@@ -32,11 +33,13 @@ mod projection;
 mod renderer;
 mod scene;
 pub mod shading;
+mod sky;
 mod swapchain;
 mod texture;
 mod transparency;
 pub mod vanishing;
 
+pub use atmosphere::{AtmosphereLight, SkyLights, horizontal_illuminance};
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
 pub use material::{
@@ -44,7 +47,7 @@ pub use material::{
 };
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
-    FrameFigures, Lighting, Line, Pacing, Renderer, SurfaceSize,
+    FrameFigures, Line, Pacing, Renderer, SurfaceSize,
 };
 pub use scene::{Instance, LevelSettings, MeshHandle, TextureHandle};
 pub use vanishing::Vanishing;

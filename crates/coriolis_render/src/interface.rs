@@ -9,6 +9,9 @@ macro_rules! shader_type {
     (uint) => {
         u32
     };
+    (float) => {
+        f32
+    };
     (float4) => {
         [f32; 4]
     };
