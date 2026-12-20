@@ -20,7 +20,7 @@ use crate::source::SourcePart;
 /// what import produces does, which makes every model import again.
 pub const DRAWING_KIND: CacheKind = CacheKind {
     magic: *b"CORIDRAW",
-    version: 6,
+    version: 7,
 };
 
 /// Bytes a vertex takes in a drawing file: position, normal, texture

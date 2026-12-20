@@ -17,7 +17,7 @@ use coriolis_core::math::{Aabb, Vec3};
 use coriolis_core::solid::{Heading, Solid};
 
 use super::models::{ObjectModel, PlacedObject};
-use super::{DistrictBlock, DistrictKind};
+use super::{DistrictBlock, DistrictKind, Pane};
 
 /// Thickness of every wall.
 const WALL_THICKNESS: f32 = 0.2;
@@ -362,6 +362,8 @@ pub struct Building {
 pub(super) struct Site<'a> {
     pub(super) blocks: &'a mut Vec<DistrictBlock>,
     pub(super) objects: &'a mut Vec<PlacedObject>,
+    /// The panes of the windows of the facades of the building.
+    pub(super) panes: &'a mut Vec<Pane>,
 }
 
 impl Building {
@@ -482,7 +484,8 @@ impl Building {
 
     /// Adds a wall of one storey, pierced by `openings`, which follow each
     /// other along the wall without touching. `along` is its extent in the
-    /// direction it runs in and `across` its thickness.
+    /// direction it runs in and `across` its thickness. The windows of a
+    /// facade get a pane in the middle of the wall's thickness.
     #[expect(
         clippy::too_many_arguments,
         reason = "what a wall is: where it goes, how thick, on which floor, and its openings"
@@ -505,6 +508,7 @@ impl Building {
             self.add(site, kind, u, v, (floor + z.0, floor + z.1));
         };
         let mut pier_start = along.0;
+        let mut panes = Vec::new();
         for opening in openings {
             let sides = (
                 opening.center - opening.width / 2.0,
@@ -513,11 +517,48 @@ impl Building {
             piece((pier_start, sides.0), (0.0, CEILING_HEIGHT));
             if opening.sill > 0.0 {
                 piece(sides, (0.0, opening.sill));
+                if kind == DistrictKind::Facade {
+                    panes.push(self.pane(run, sides, across, floor, opening));
+                }
             }
             piece(sides, (opening.head, CEILING_HEIGHT));
             pier_start = sides.1;
         }
         piece((pier_start, along.1), (0.0, CEILING_HEIGHT));
+        site.panes.extend(panes);
+    }
+
+    /// The pane of a window of a facade, in the middle of the thickness of
+    /// its wall, facing out of the building.
+    fn pane(&self, run: WallRun, sides: Span, across: Span, floor: f32, opening: &Opening) -> Pane {
+        let middle = f32::midpoint(across.0, across.1);
+        let (bottom, top) = (floor + opening.sill, floor + opening.head);
+        let (corners, inwards) = match run {
+            WallRun::AlongU => (
+                [
+                    (sides.0, middle, bottom),
+                    (sides.1, middle, bottom),
+                    (sides.1, middle, top),
+                    (sides.0, middle, top),
+                ],
+                self.frame.point(0.0, BUILDING_DEPTH / 2.0, 0.0)
+                    - self.frame.point(0.0, middle, 0.0),
+            ),
+            WallRun::AlongV => (
+                [
+                    (middle, sides.0, bottom),
+                    (middle, sides.1, bottom),
+                    (middle, sides.1, top),
+                    (middle, sides.0, top),
+                ],
+                self.frame.point(Self::length_of(self.bays) / 2.0, 0.0, 0.0)
+                    - self.frame.point(middle, 0.0, 0.0),
+            ),
+        };
+        Pane {
+            corners: corners.map(|(u, v, z)| self.frame.point(u, v, z)),
+            outwards: -inwards.normalize_or_zero(),
+        }
     }
 
     /// The walls of a storey: the two ends, with a door on the ground floor
@@ -757,10 +798,11 @@ mod tests {
     #[test]
     fn a_wall_with_a_window_is_made_of_two_piers_a_sill_and_a_lintel() {
         let building = Building::new(Vec3::ZERO, Axis::X, 2, 3);
-        let (mut blocks, mut objects) = (Vec::new(), Vec::new());
+        let (mut blocks, mut objects, mut panes) = (Vec::new(), Vec::new(), Vec::new());
         let mut site = Site {
             blocks: &mut blocks,
             objects: &mut objects,
+            panes: &mut panes,
         };
         building.add_wall(
             &mut site,
@@ -772,6 +814,17 @@ mod tests {
             &[Opening::window(5.0)],
         );
         assert_eq!(blocks.len(), 4);
+        // Its pane fills the opening, in the middle of the wall, and faces
+        // out of the building: south, since the wall is its south side.
+        assert_eq!(panes.len(), 1);
+        let pane = panes[0];
+        assert_eq!(pane.outwards, Vec3::NEG_Y);
+        for corner in pane.corners {
+            assert!((corner.y - WALL_THICKNESS / 2.0).abs() < TOLERANCE);
+            assert!((corner.x - 5.0).abs() <= WINDOW_WIDTH / 2.0 + TOLERANCE);
+            assert!(corner.z >= WINDOW_SILL - TOLERANCE && corner.z <= WINDOW_HEAD + TOLERANCE);
+        }
+        assert!((pane.area() - WINDOW_WIDTH * (WINDOW_HEAD - WINDOW_SILL)).abs() < 1e-4);
         let volume: f32 = blocks
             .iter()
             .map(|block| block.solid.bounds().size().element_product())
@@ -788,11 +841,24 @@ mod tests {
         let building = Building::new(Vec3::ZERO, Axis::Y, BAYS, STOREYS);
         let rooms = usize::from(STOREYS) * (2 * usize::from(BAYS) - 1);
         assert_eq!(building.room_count(), rooms);
-        let (mut blocks, mut objects) = (Vec::new(), Vec::new());
+        let (mut blocks, mut objects, mut panes) = (Vec::new(), Vec::new(), Vec::new());
         building.build(&mut Site {
             blocks: &mut blocks,
             objects: &mut objects,
+            panes: &mut panes,
         });
+        // A window per room on the facades, the staircase's side aside, and
+        // one at each end of the corridor above the ground floor.
+        let side_windows = usize::from(STOREYS) * (2 * usize::from(BAYS) - 1);
+        let end_windows = 2 * usize::from(STOREYS - 1);
+        assert_eq!(panes.len(), side_windows + end_windows);
+        // Every pane faces away from the middle of the building.
+        let middle = building.bounds().center();
+        for pane in &panes {
+            let centre = pane.corners.iter().sum::<Vec3>() / 4.0;
+            assert!((centre - middle).dot(pane.outwards) > 0.0);
+            assert!(pane.outwards.z.abs() < TOLERANCE);
+        }
         let expected: usize = building
             .rooms()
             .map(|(storey, bay, row)| room_plan(bay, row, storey).len())

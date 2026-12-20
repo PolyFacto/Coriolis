@@ -13,7 +13,7 @@ use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer,
+    Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer, Transmission,
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
@@ -115,6 +115,20 @@ const BED_TINT: Vec3 = Vec3::new(0.75, 0.4, 0.38);
 /// Radius and height of the round meshes as given to the renderer. Drawing scales them
 /// to the size of each character.
 const UNIT: f32 = 1.0;
+
+/// Colour that clean window glass of the district gives what is seen
+/// through it: the faint green of float glass.
+const WINDOW_GLASS_TINT: Vec3 = Vec3::new(0.9, 0.96, 0.94);
+
+/// How much of what lies behind the window glass of the district it hides,
+/// from 0, none, to 1, all.
+const WINDOW_GLASS_OPACITY: f32 = 0.05;
+
+/// Roughness of the window glass of the district: polished.
+const WINDOW_GLASS_ROUGHNESS: f32 = 0.05;
+
+/// Name of the window glass of the district, as the debug panel shows it.
+const WINDOW_GLASS_MATERIAL: &str = "generated/window_glass";
 
 /// Name of the material of the prototype grid, as the debug panel shows it.
 const GRID_MATERIAL: &str = "generated/prototype_grid";
@@ -318,6 +332,8 @@ pub(crate) struct SceneMaterials {
     /// The materials of the district, in the order of
     /// [`GeneratedMaterial::DISTRICT`].
     generated: Vec<Material>,
+    /// The clean glass of the windows of the district.
+    window_glass: Material,
 }
 
 impl SceneMaterials {
@@ -407,7 +423,26 @@ pub(crate) fn upload_materials(renderer: &mut Renderer) -> Result<SceneMaterials
         missing,
         white: Material::plain(PLAIN),
         generated,
+        window_glass: window_glass(),
     })
+}
+
+/// The clean glass of the windows of the district: no dirt covers it, so
+/// it lets through all it does not reflect, tinted, and is seen from both
+/// sides.
+fn window_glass() -> Material {
+    Material {
+        // How much dirt covers it: none.
+        opacity: 0.0,
+        roughness: WINDOW_GLASS_ROUGHNESS,
+        two_sided: true,
+        transmission: Transmission::Glass {
+            tint: WINDOW_GLASS_TINT,
+            opacity: WINDOW_GLASS_OPACITY,
+            tinted_by_base_colour: false,
+        },
+        ..Material::plain(PLAIN)
+    }
 }
 
 /// A scene loaded for drawing and for prediction. What draws it is in the
@@ -552,7 +587,8 @@ fn test_ground(
 }
 
 /// The district: one mesh per kind of block, then each repeated object as
-/// an instance of the mesh of its model.
+/// an instance of the mesh of its model, then the panes of each building as
+/// one mesh, which nothing collides with.
 fn district(
     renderer: &mut Renderer,
     materials: &SceneMaterials,
@@ -580,6 +616,14 @@ fn district(
                 object.world_from_local(),
             ));
         }
+    }
+    for panes in district.glass_meshes()? {
+        let mesh = add_scenery_mesh(renderer, &panes)?;
+        instances.push(Generated {
+            instance: scenery_instance(mesh, materials.window_glass, PLAIN, Mat4::IDENTITY),
+            material: WINDOW_GLASS_MATERIAL,
+            surface: None,
+        });
     }
     Ok((
         instances,

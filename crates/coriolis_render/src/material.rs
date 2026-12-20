@@ -10,8 +10,9 @@ use coriolis_core::math::{Vec2, Vec3};
 use crate::error::RenderError;
 use crate::interface::{
     MATERIAL_BASE_COLOUR_UV1, MATERIAL_CUTOUT, MATERIAL_EMISSIVE_UV1, MATERIAL_FLIP_GREEN,
-    MATERIAL_HEIGHT_UV1, MATERIAL_LAYERED, MATERIAL_NORMAL_UV1, MATERIAL_OCCLUSION_UV1,
-    MATERIAL_ROUGHNESS_METAL_UV1, MATERIAL_TWO_SIDED, MAX_MATERIALS, MaterialRecord, NO_TEXTURE,
+    MATERIAL_FOLIAGE, MATERIAL_GLASS, MATERIAL_HEIGHT_UV1, MATERIAL_LAYERED, MATERIAL_NORMAL_UV1,
+    MATERIAL_OCCLUSION_UV1, MATERIAL_ROUGHNESS_METAL_UV1, MATERIAL_SUBSURFACE_UV1,
+    MATERIAL_TINT_BY_BASE_COLOUR, MATERIAL_TWO_SIDED, MAX_MATERIALS, MaterialRecord, NO_TEXTURE,
 };
 use crate::scene::{MISSING_TEXTURE, TextureHandle, table_place};
 use crate::shading::layer_contrast;
@@ -38,6 +39,38 @@ pub struct MaterialMap {
     /// Read through the second texture coordinates (`uv1`) rather than
     /// the first.
     pub second_uv: bool,
+}
+
+/// How light goes through a surface besides what it reflects.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Transmission {
+    /// None: the surface is opaque, or cut out.
+    #[default]
+    Opaque,
+    /// Foliage, Unreal's Two Sided Foliage: where the sun is behind it, it
+    /// lights up in its subsurface colour.
+    Foliage {
+        /// The linear subsurface colour, multiplying its map.
+        colour: Vec3,
+        /// The subsurface map (sRGB).
+        map: Option<MaterialMap>,
+        /// Whether that colour is multiplied with the base colour too.
+        tinted_by_base_colour: bool,
+    },
+    /// Glass, Unreal's Translucent: what is behind shows through, filtered
+    /// by its tint, under a reflection that grows at grazing angles. Its
+    /// opacity, times the alpha of its base colour map unless it is cut
+    /// out, is how much of it is covered by what its maps say, dirt or
+    /// mist, lit as an opaque surface.
+    Glass {
+        /// The share of each colour of what is behind that comes through
+        /// its clear part, linear.
+        tint: Vec3,
+        /// How much that clear part hides what is behind it, from 0 to 1.
+        opacity: f32,
+        /// Whether the tint is multiplied with the base colour too.
+        tinted_by_base_colour: bool,
+    },
 }
 
 /// How a surface is drawn: the engine's standard material, Unreal's Default
@@ -90,6 +123,8 @@ pub struct Material {
     /// The height map, read in its red channel: what a layered material
     /// lays this one by when it is one of its layers.
     pub height_map: Option<MaterialMap>,
+    /// How light goes through it.
+    pub transmission: Transmission,
 }
 
 impl Material {
@@ -115,7 +150,14 @@ impl Material {
             cutout: None,
             two_sided: false,
             height_map: None,
+            transmission: Transmission::Opaque,
         }
+    }
+
+    /// Whether what is behind it shows through: glass.
+    #[must_use]
+    pub fn is_transparent(&self) -> bool {
+        matches!(self.transmission, Transmission::Glass { .. })
     }
 
     /// Whether one of its maps reads `texture`.
@@ -127,8 +169,12 @@ impl Material {
     }
 
     /// Its maps: base colour, normal, occlusion, roughness and metal,
-    /// emissive, height.
-    fn maps(&self) -> [Option<MaterialMap>; 6] {
+    /// emissive, height, subsurface.
+    fn maps(&self) -> [Option<MaterialMap>; 7] {
+        let subsurface = match self.transmission {
+            Transmission::Foliage { map, .. } => map,
+            Transmission::Opaque | Transmission::Glass { .. } => None,
+        };
         [
             self.base_colour_map,
             self.normal_map,
@@ -136,6 +182,7 @@ impl Material {
             self.roughness_metal_map,
             self.emissive_map,
             self.height_map,
+            subsurface,
         ]
     }
 
@@ -168,15 +215,41 @@ impl Material {
             MATERIAL_ROUGHNESS_METAL_UV1,
             MATERIAL_EMISSIVE_UV1,
             MATERIAL_HEIGHT_UV1,
+            MATERIAL_SUBSURFACE_UV1,
         ]) {
             if map.is_some_and(|map| map.second_uv) {
                 flags |= flag;
             }
         }
+        let (transmission, subsurface_map, transmission_flag, is_tinted) = match self.transmission {
+            Transmission::Opaque => ([0.0; 4], None, 0, false),
+            Transmission::Foliage {
+                colour,
+                map,
+                tinted_by_base_colour,
+            } => (
+                colour.extend(0.0).to_array(),
+                map,
+                MATERIAL_FOLIAGE,
+                tinted_by_base_colour,
+            ),
+            Transmission::Glass {
+                tint,
+                opacity,
+                tinted_by_base_colour,
+            } => (
+                tint.extend(opacity).to_array(),
+                None,
+                MATERIAL_GLASS,
+                tinted_by_base_colour,
+            ),
+        };
+        flags |= transmission_flag;
         for (is_set, flag) in [
             (self.two_sided, MATERIAL_TWO_SIDED),
             (self.cutout.is_some(), MATERIAL_CUTOUT),
             (self.flip_green, MATERIAL_FLIP_GREEN),
+            (is_tinted, MATERIAL_TINT_BY_BASE_COLOUR),
         ] {
             if is_set {
                 flags |= flag;
@@ -194,6 +267,7 @@ impl Material {
                 self.cutout.unwrap_or(0.0),
             ],
             tiling: [self.tiling.x, self.tiling.y, 0.0, 0.0],
+            transmission,
             base_colour_map: place(self.base_colour_map, MISSING_TEXTURE)?,
             normal_map: place(self.normal_map, NO_TEXTURE)?,
             occlusion_map: place(self.occlusion_map, NO_TEXTURE)?,
@@ -201,7 +275,7 @@ impl Material {
             emissive_map: place(self.emissive_map, NO_TEXTURE)?,
             flags,
             height_map: place(self.height_map, NO_TEXTURE)?,
-            padding: 0,
+            subsurface_map: place(subsurface_map, NO_TEXTURE)?,
         })
     }
 }
@@ -231,6 +305,7 @@ impl LayeredMaterial {
             emissive_map: NO_TEXTURE,
             flags: MATERIAL_LAYERED,
             height_map: NO_TEXTURE,
+            subsurface_map: NO_TEXTURE,
             ..bytemuck::Zeroable::zeroed()
         }
     }
@@ -257,6 +332,15 @@ impl Look {
     pub fn two_sided(&self) -> bool {
         match self {
             Self::Standard(material) => material.two_sided,
+            Self::Layered(_) => false,
+        }
+    }
+
+    /// Whether what is behind it shows through: never for layers.
+    #[must_use]
+    pub fn is_transparent(&self) -> bool {
+        match self {
+            Self::Standard(material) => material.is_transparent(),
             Self::Layered(_) => false,
         }
     }
@@ -413,6 +497,7 @@ mod tests {
             cutout: Some(0.5),
             two_sided: true,
             height_map: Some(map(6, true)),
+            transmission: Transmission::Opaque,
         };
         let record = material.record(|place| place < 7).unwrap();
         assert_eq!(record.base_colour_opacity, [0.5, 0.25, 1.0, 0.75]);
@@ -448,12 +533,60 @@ mod tests {
             (MATERIAL_ROUGHNESS_METAL_UV1, MATERIAL_EMISSIVE_UV1),
             (MATERIAL_EMISSIVE_UV1, MATERIAL_HEIGHT_UV1),
             (MATERIAL_HEIGHT_UV1, MATERIAL_LAYERED),
+            (MATERIAL_LAYERED, MATERIAL_FOLIAGE),
+            (MATERIAL_FOLIAGE, MATERIAL_GLASS),
+            (MATERIAL_GLASS, MATERIAL_TINT_BY_BASE_COLOUR),
+            (MATERIAL_TINT_BY_BASE_COLOUR, MATERIAL_SUBSURFACE_UV1),
         ] {
             assert_eq!(one & other, 0);
         }
+        assert_eq!(record.transmission, [0.0; 4]);
+        assert_eq!(record.subsurface_map, NO_TEXTURE);
         assert!(material.uses(TextureHandle(4)));
         assert!(material.uses(TextureHandle(6)));
         assert!(!material.uses(TextureHandle(7)));
+    }
+
+    #[test]
+    #[expect(clippy::float_cmp, reason = "the values are copied unchanged")]
+    fn foliage_and_glass_reach_the_shaders_with_their_colours() {
+        let leaf = Material {
+            two_sided: true,
+            cutout: Some(0.5),
+            transmission: Transmission::Foliage {
+                colour: Vec3::new(0.5, 1.0, 0.25),
+                map: Some(map(8, true)),
+                tinted_by_base_colour: false,
+            },
+            ..Material::plain(RED)
+        };
+        assert!(!leaf.is_transparent());
+        assert!(leaf.uses(TextureHandle(8)));
+        let record = leaf.record(|_| true).unwrap();
+        assert_eq!(record.transmission, [0.5, 1.0, 0.25, 0.0]);
+        assert_eq!(record.subsurface_map, 8);
+        assert_eq!(
+            record.flags,
+            MATERIAL_TWO_SIDED | MATERIAL_CUTOUT | MATERIAL_FOLIAGE | MATERIAL_SUBSURFACE_UV1
+        );
+        let pane = Material {
+            opacity: 0.1,
+            transmission: Transmission::Glass {
+                tint: Vec3::new(0.6, 0.85, 1.0),
+                opacity: 0.2,
+                tinted_by_base_colour: true,
+            },
+            ..Material::plain(RED)
+        };
+        assert!(pane.is_transparent());
+        assert!(Look::from(pane).is_transparent());
+        let record = pane.record(|_| true).unwrap();
+        assert_eq!(record.transmission, [0.6, 0.85, 1.0, 0.2]);
+        assert_eq!(record.base_colour_opacity[3], 0.1);
+        assert_eq!(record.subsurface_map, NO_TEXTURE);
+        assert_eq!(record.flags, MATERIAL_GLASS | MATERIAL_TINT_BY_BASE_COLOUR);
+        // Layers are never seen through.
+        assert!(!layered(1.0).is_transparent());
     }
 
     #[test]

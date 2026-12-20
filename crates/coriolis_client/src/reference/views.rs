@@ -234,9 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_eleven_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_twelve_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 11);
+        assert_eq!(views.views.len(), 12);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -254,6 +254,13 @@ mod tests {
         assert!(views.views.iter().any(|view| view.mode == DebugView::Lods));
         // The layered wall of the material gallery is watched close.
         assert!(views.views.iter().any(|view| view.name == "layered_wall"));
+        // Foliage and glass are watched against the sun.
+        assert!(
+            views
+                .views
+                .iter()
+                .any(|view| view.name == "foliage_and_glass")
+        );
         let overview = views
             .views
             .iter()

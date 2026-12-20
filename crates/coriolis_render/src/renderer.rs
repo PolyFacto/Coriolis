@@ -1,5 +1,6 @@
 //! The renderer: owns every GPU resource and draws frames.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,11 +33,11 @@ use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
     COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
-    DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET, InstanceRecord,
-    MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
+    DRAW_KEEPS_LEVELS, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
+    InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
     SKY_IRRADIANCE_COEFFICIENTS, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS,
     VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
-    VIEW_ROUGHNESS, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    VIEW_OVERDRAW, VIEW_ROUGHNESS, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
@@ -48,15 +49,17 @@ use crate::scene::{
     table_place,
 };
 use crate::shading::{
-    CUBE_FACE_COUNT, DIELECTRIC_REFLECTANCE, FRESNEL_EXPONENT, GROUND_BAND_ANGLE, HARMONIC_FACTORS,
-    IRRADIANCE_COEFFICIENT_COUNT, MIN_COSINE, MIN_ROUGHNESS, PrefilteredSky, SkyGradient,
-    environment_brdf_table, f16_bits, irradiance_coefficients,
+    CUBE_FACE_COUNT, DIELECTRIC_REFLECTANCE, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP, FRESNEL_EXPONENT,
+    GROUND_BAND_ANGLE, HARMONIC_FACTORS, IRRADIANCE_COEFFICIENT_COUNT, MIN_COSINE, MIN_ROUGHNESS,
+    OVERDRAW_RAMP, PrefilteredSky, SkyGradient, environment_brdf_table, f16_bits,
+    irradiance_coefficients,
 };
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
     subresource_range, upload_image, upload_texture,
 };
+use crate::transparency::{TransparentRuns, farthest_first};
 use crate::vanishing::Vanishing;
 
 /// Number of frames the CPU may prepare while the GPU is still drawing.
@@ -93,7 +96,9 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            each object at the level of detail the graphics card chose for it, \
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
-                           lit once per pixel by the sun and the provisional sky (step 8)";
+                           lit once per pixel by the sun and the provisional sky, leaves lit \
+                           from behind too; then glass, one draw per object from the farthest \
+                           to the nearest, filtering what is behind it (step 8)";
 
 /// Side of a face of the first level of the prefiltered sky, in texels.
 const SKY_FACE_SIZE: u32 = 32;
@@ -351,11 +356,16 @@ pub enum DebugView {
     /// the first in red, the second in green, the third in blue; every
     /// other surface grey. Lit.
     Layers,
+    /// How many times each pixel was drawn, as Unreal's Quad Overdraw:
+    /// black for none, dark blue for once, then green, yellow, red, and
+    /// white for five times or more. Leaves and panes one behind the other
+    /// show hot.
+    Overdraw,
 }
 
 impl DebugView {
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -371,6 +381,7 @@ impl DebugView {
         Self::Unlit,
         Self::TexelDensity,
         Self::Layers,
+        Self::Overdraw,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -392,6 +403,7 @@ impl DebugView {
             Self::Unlit => "unlit",
             Self::TexelDensity => "texel_density",
             Self::Layers => "layers",
+            Self::Overdraw => "overdraw",
         }
     }
 
@@ -418,6 +430,7 @@ impl DebugView {
             Self::Unlit => VIEW_UNLIT,
             Self::TexelDensity => VIEW_TEXEL_DENSITY,
             Self::Layers => VIEW_LAYERS,
+            Self::Overdraw => VIEW_OVERDRAW,
         }
     }
 }
@@ -641,14 +654,35 @@ struct SceneBatch {
     _visibility: Buffer,
     /// The level of detail each instance showed.
     _levels: Buffer,
+    /// Number of the runs the geometry passes draw: those of the opaque
+    /// instances.
     run_count: u32,
+    /// The runs of each instance seen through.
+    transparent: Vec<TransparentRuns>,
     totals: Totals,
+}
+
+/// One draw call of an instance seen through.
+#[derive(Clone, Copy)]
+struct TransparentDraw {
+    /// The set of its batch.
+    set: vk::DescriptorSet,
+    /// Place of the first instance of its batch among the instances of
+    /// both batches.
+    instance_offset: u32,
+    /// Its runs in the table of its batch.
+    first_run: u32,
+    run_count: u32,
+    /// Whether it keeps the level of detail its instance shows for the
+    /// next frame.
+    keeps_levels: bool,
 }
 
 /// One batch to draw in a frame.
 #[derive(Clone, Copy)]
 struct BatchDraw {
     set: vk::DescriptorSet,
+    /// Number of the runs the geometry passes draw, from the first.
     run_count: u32,
     /// Place of its first instance among the instances of both batches.
     instance_offset: u32,
@@ -928,6 +962,9 @@ struct FrameResources {
     /// Whether the culling is frozen: nothing is remembered and the
     /// pyramid of depths is not built again.
     is_frozen: bool,
+    /// Whether the frame shows how many times each pixel was drawn: the
+    /// counts are cleared before it and read at the end.
+    shows_overdraw: bool,
 }
 
 /// What a frame draws that is worked out before the frame is begun.
@@ -963,6 +1000,8 @@ struct Surface {
     geometry_images: [vk::Image; GEOMETRY_IMAGE_COUNT],
     /// Views of the same.
     geometry_views: [vk::ImageView; GEOMETRY_IMAGE_COUNT],
+    /// The count of how many times each pixel was drawn.
+    overdraw: vk::Buffer,
 }
 
 impl Surface {
@@ -1671,7 +1710,8 @@ impl Renderer {
             _runs: runs,
             _visibility: visibility,
             _levels: levels,
-            run_count: table_place(batch.runs.len())?,
+            run_count: batch.opaque_run_count,
+            transparent: batch.transparent,
             totals: batch.totals,
         });
         Ok(())
@@ -1754,8 +1794,15 @@ impl Renderer {
         let Some(destination) = self.destination(slot_index)? else {
             return Ok(FrameFigures::default());
         };
-        let (resources, figures) = self.fill_slot(slot_index, &frame, &content)?;
-        self.record_and_submit(slot_index, surface, destination, resources, &frame)?;
+        let (resources, figures, transparent) = self.fill_slot(slot_index, &frame, &content)?;
+        self.record_and_submit(
+            slot_index,
+            surface,
+            destination,
+            resources,
+            &transparent,
+            &frame,
+        )?;
         self.next_frame = (slot_index + 1) % FRAMES_IN_FLIGHT;
         // The pyramid of depths now holds what this frame drew, and the
         // levels it chose are in the other word.
@@ -1839,6 +1886,7 @@ impl Renderer {
             depth: (depth.handle(), depth.view()),
             geometry_images,
             geometry_views,
+            overdraw: gbuffer.overdraw(),
         })
     }
 
@@ -1904,13 +1952,15 @@ impl Renderer {
     }
 
     /// Copies what a frame draws to its slot, and says what drawing it
-    /// takes. The GPU must be done with the slot's last frame.
+    /// takes, with the draw calls of what is seen through, from the
+    /// farthest to the nearest. The GPU must be done with the slot's last
+    /// frame.
     fn fill_slot(
         &mut self,
         index: usize,
         frame: &Frame<'_>,
         content: &FrameContent,
-    ) -> Result<(FrameResources, FrameFigures), RenderError> {
+    ) -> Result<(FrameResources, FrameFigures, Vec<TransparentDraw>), RenderError> {
         let scene_totals = self
             .scene
             .as_ref()
@@ -1923,6 +1973,16 @@ impl Renderer {
         });
         let max_task_groups = self.gpu.max_task_groups;
         let moving = &content.moving;
+        // The instances of the scene come first.
+        let moving_offset =
+            u32::try_from(scene_totals.objects).map_err(|_| RenderError::ResourceTooLarge)?;
+        let scene_transparent: Vec<(TransparentDraw, Vec3)> = self
+            .scene
+            .iter()
+            .flat_map(|scene| {
+                transparent_draws(self.scene_set, 0, &scene.transparent, !content.is_frozen)
+            })
+            .collect();
         let uniforms = frame_uniforms(
             frame,
             content,
@@ -1953,18 +2013,18 @@ impl Renderer {
         slot.moving_runs.write(bytemuck::cast_slice(&moving.runs))?;
         slot.line_vertices
             .write(bytemuck::cast_slice(&content.line_vertices))?;
-        let moving_batch = if moving.runs.is_empty() {
-            None
-        } else {
-            Some(BatchDraw {
-                set: slot.moving_set,
-                run_count: table_place(moving.runs.len())?,
-                // The instances of the scene come first.
-                instance_offset: u32::try_from(scene_totals.objects)
-                    .map_err(|_| RenderError::ResourceTooLarge)?,
-                remembers: false,
-            })
-        };
+        let moving_batch = (moving.opaque_run_count > 0).then_some(BatchDraw {
+            set: slot.moving_set,
+            run_count: moving.opaque_run_count,
+            instance_offset: moving_offset,
+            remembers: false,
+        });
+        let moving_transparent =
+            transparent_draws(slot.moving_set, moving_offset, &moving.transparent, false);
+        let transparent = farthest_first(
+            scene_transparent.into_iter().chain(moving_transparent),
+            frame.camera.position,
+        );
         let resources = FrameResources {
             frame_set: slot.frame_set,
             counters: frame
@@ -1977,21 +2037,15 @@ impl Renderer {
                 .map_err(|_| RenderError::TooManyLines)?,
             clip_from_camera_relative: content.clip_from_camera_relative,
             is_frozen: content.is_frozen,
+            shows_overdraw: frame.view == DebugView::Overdraw,
         };
         let figures = FrameFigures {
-            draw_calls: resources
-                .batches
-                .iter()
-                .flatten()
-                .map(|batch| {
-                    let pass_count = if batch.remembers && !content.is_frozen {
-                        REMEMBERING_PASS_COUNT
-                    } else {
-                        1
-                    };
-                    pass_count * u64::from(batch.run_count.div_ceil(max_task_groups))
-                })
-                .sum(),
+            draw_calls: draw_call_count(
+                &resources.batches,
+                &transparent,
+                max_task_groups,
+                content.is_frozen,
+            ),
             objects: scene_totals.objects + moving.totals.objects,
             clusters: scene_totals.clusters + moving.totals.clusters,
             triangles: scene_totals.triangles + moving.totals.triangles,
@@ -1999,7 +2053,7 @@ impl Renderer {
             aimed_instance: None,
         };
         slot.awaited = frame.counts_culling.then_some(figures);
-        Ok((resources, figures))
+        Ok((resources, figures, transparent))
     }
 
     /// Records the commands of a slot's frame and hands them to the GPU,
@@ -2011,6 +2065,7 @@ impl Renderer {
         surface: Surface,
         destination: Destination,
         resources: FrameResources,
+        transparent: &[TransparentDraw],
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
         let slot = self.slot(slot_index)?;
@@ -2025,7 +2080,14 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
-        self.record_frame(commands, destination, surface, resources, frame)?;
+        self.record_frame(
+            commands,
+            destination,
+            surface,
+            resources,
+            transparent,
+            frame,
+        )?;
         let Destination::Window {
             swapchain,
             index,
@@ -2184,7 +2246,11 @@ impl Renderer {
         for (slot, view) in geometry.iter_mut().zip(gbuffer.views()) {
             *slot = view;
         }
-        let images = FrameImages { geometry, depth };
+        let images = FrameImages {
+            geometry,
+            depth,
+            overdraw: gbuffer.overdraw(),
+        };
         for slot in &self.frames {
             self.pipeline.write_frame_images(slot.frame_set, &images);
         }
@@ -2221,14 +2287,16 @@ impl Renderer {
 
     /// Records every command of a frame: the early geometry pass and the
     /// pyramid of depths built from it, unless the culling is frozen, then
-    /// the late geometry pass, the lighting pass, and the pass that brings
-    /// the picture to the image shown with the lines and the overlay.
+    /// the late geometry pass, the lighting pass, what is seen through, and
+    /// the pass that brings the picture to the image shown with the lines
+    /// and the overlay.
     fn record_frame(
         &mut self,
         commands: vk::CommandBuffer,
         destination: Destination,
         surface: Surface,
         resources: FrameResources,
+        transparent: &[TransparentDraw],
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
@@ -2251,6 +2319,9 @@ impl Renderer {
 
         self.record_counter_clear(commands, resources);
         self.record_aimed_clear(commands, resources);
+        if resources.shows_overdraw {
+            self.record_overdraw_clear(commands, surface.overdraw);
+        }
         if !resources.is_frozen {
             self.record_remembered_barrier(commands);
             self.begin_geometry_pass(commands, &surface, Pass::Early);
@@ -2276,6 +2347,10 @@ impl Renderer {
         unsafe { device.cmd_end_rendering(commands) };
 
         self.record_lighting(commands, &surface, resources.frame_set);
+        self.record_transparent(commands, &surface, resources.frame_set, transparent);
+        if resources.shows_overdraw {
+            self.record_overdraw_barrier(commands);
+        }
         let device = &self.gpu.device;
         change_layout(
             device,
@@ -2317,10 +2392,9 @@ impl Renderer {
 
     /// Records the lighting pass, which adds the light every surface of the
     /// G-buffer reflects, and the sky where nothing was drawn, to the light
-    /// emitted the geometry passes left in the scene colour; then leaves
-    /// the scene colour to be read. The command buffer must be outside a
-    /// rendering scope, the images of the G-buffer and the depth buffer
-    /// where the geometry passes left them.
+    /// emitted the geometry passes left in the scene colour. The command
+    /// buffer must be outside a rendering scope, the images of the G-buffer
+    /// and the depth buffer where the geometry passes left them.
     fn record_lighting(
         &self,
         commands: vk::CommandBuffer,
@@ -2357,6 +2431,92 @@ impl Renderer {
         );
         // SAFETY: rendering was begun by `record_fullscreen` just above.
         unsafe { device.cmd_end_rendering(commands) };
+    }
+
+    /// Records the drawing of what is seen through over the lit scene
+    /// colour, one draw call per instance in the order given, tested
+    /// against the depth buffer the lighting pass read, which stays as it
+    /// is; then leaves the scene colour to be read. The command buffer must
+    /// be outside a rendering scope, just after the lighting pass.
+    fn record_transparent(
+        &self,
+        commands: vk::CommandBuffer,
+        surface: &Surface,
+        frame_set: vk::DescriptorSet,
+        transparent: &[TransparentDraw],
+    ) {
+        let device = &self.gpu.device;
+        let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
+        let (scene_colour_image, scene_colour_view) = surface.scene_colour();
+        if !transparent.is_empty() {
+            change_layout(
+                device,
+                commands,
+                scene_colour_image,
+                color_range,
+                SCENE_COLOUR_TO_BLENDED,
+            );
+            let color_attachments = [vk::RenderingAttachmentInfo::default()
+                .image_view(scene_colour_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            // Tested, never written: the depth buffer stays in the layout
+            // the lighting pass read it in.
+            let depth_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(surface.depth.1)
+                .image_layout(DEPTH_READ_LAYOUT)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::NONE);
+            let rendering_info = vk::RenderingInfo::default()
+                .render_area(surface.extent.into())
+                .layer_count(1)
+                .color_attachments(&color_attachments)
+                .depth_attachment(&depth_attachment);
+            // SAFETY: the command buffer is being recorded outside a
+            // rendering scope; the scene colour is in the layout given here
+            // and the depth buffer in the read-only one the lighting pass
+            // left it in, which the pipeline only tests; both sets belong to
+            // the pipeline's layout, and a draw of what is seen through only
+            // exists once the geometry it names is in its set.
+            unsafe {
+                device.cmd_begin_rendering(commands, &rendering_info);
+                self.set_viewport(commands, surface.extent);
+                device.cmd_bind_pipeline(
+                    commands,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.transparent(),
+                );
+                for (set, descriptors) in
+                    [(FRAME_SET, frame_set), (GEOMETRY_SET, self.geometry_set)]
+                {
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.layout(),
+                        set,
+                        &[descriptors],
+                        &[],
+                    );
+                }
+            }
+            for draw in transparent {
+                let flags = if draw.keeps_levels {
+                    DRAW_KEEPS_LEVELS
+                } else {
+                    0
+                };
+                self.record_runs(
+                    commands,
+                    draw.set,
+                    draw.instance_offset,
+                    draw.first_run..draw.first_run + draw.run_count,
+                    flags,
+                );
+            }
+            // SAFETY: rendering was begun just above.
+            unsafe { device.cmd_end_rendering(commands) };
+        }
         change_layout(
             device,
             commands,
@@ -2364,6 +2524,63 @@ impl Renderer {
             color_range,
             GEOMETRY_TO_READABLE,
         );
+    }
+
+    /// Records the clearing of the count of how many times each pixel is
+    /// drawn, once the previous frame is done reading it. The command
+    /// buffer must be outside a rendering scope.
+    fn record_overdraw_clear(&self, commands: vk::CommandBuffer, overdraw: vk::Buffer) {
+        let device = &self.gpu.device;
+        // SAFETY: the command buffer is being recorded outside a rendering
+        // scope and the buffer may be the target of a transfer. The first
+        // barrier makes the clearing wait for the previous frame's shaders,
+        // the second the fragment shaders of this frame for the clearing.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                commands,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+                &[],
+                &[],
+            );
+            device.cmd_fill_buffer(commands, overdraw, 0, vk::WHOLE_SIZE, 0);
+            device.cmd_pipeline_barrier(
+                commands,
+                TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Records that the pass that brings the picture to the screen waits
+    /// for every pass before it to be done counting what drew each pixel.
+    /// The command buffer must be outside a rendering scope.
+    fn record_overdraw_barrier(&self, commands: vk::CommandBuffer) {
+        // SAFETY: the command buffer is being recorded outside a rendering
+        // scope.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                commands,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                &[],
+                &[],
+            );
+        }
     }
 
     /// Begins a geometry pass on the G-buffer, the scene colour and the
@@ -2679,17 +2896,36 @@ impl Renderer {
                 flags |= DRAW_IS_EARLY;
             }
             // While the culling is frozen nothing is remembered: the late
-            // pass judges and draws everything.
+            // pass judges and draws everything, and each instance keeps the
+            // level it showed.
             if batch.remembers && !resources.is_frozen {
                 flags |= DRAW_REMEMBERS;
+                if pass == Pass::Late {
+                    flags |= DRAW_KEEPS_LEVELS;
+                }
             }
-            self.record_batch(commands, batch, flags);
+            self.record_runs(
+                commands,
+                batch.set,
+                batch.instance_offset,
+                0..batch.run_count,
+                flags,
+            );
         }
     }
 
-    /// Records the drawing of one batch: as few draw calls as the graphics
-    /// card allows, each starting one task shader per run of clusters.
-    fn record_batch(&self, commands: vk::CommandBuffer, batch: BatchDraw, flags: u32) {
+    /// Records the drawing of the runs `runs` of the batch of `set`, whose
+    /// first instance is at `instance_offset` among those of both batches:
+    /// as few draw calls as the graphics card allows, each starting one
+    /// task shader per run of clusters.
+    fn record_runs(
+        &self,
+        commands: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        instance_offset: u32,
+        runs: Range<u32>,
+        flags: u32,
+    ) {
         let device = &self.gpu.device;
         // SAFETY: the command buffer is recording with the cluster pipeline
         // bound, and the set belongs to the pipeline's layout and names the
@@ -2700,16 +2936,16 @@ impl Renderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline.layout(),
                 BATCH_SET,
-                &[batch.set],
+                &[set],
                 &[],
             );
         }
-        let mut first_run = 0;
-        while first_run < batch.run_count {
-            let run_count = (batch.run_count - first_run).min(self.gpu.max_task_groups);
+        let mut first_run = runs.start;
+        while first_run < runs.end {
+            let run_count = (runs.end - first_run).min(self.gpu.max_task_groups);
             let constants = DrawConstants {
                 first_run,
-                instance_offset: batch.instance_offset,
+                instance_offset,
                 flags,
             };
             // SAFETY: the push constants match the pipeline layout, the runs
@@ -2814,6 +3050,56 @@ struct FrameEnvironment<'a> {
 }
 
 /// The shader values of a frame of `content`, lit by `environment`.
+/// The draws of what a batch drawn from `set`, its instances from
+/// `instance_offset` on, sees through: one per transparent instance, with
+/// the centre it is sorted by.
+fn transparent_draws(
+    set: vk::DescriptorSet,
+    instance_offset: u32,
+    runs: &[TransparentRuns],
+    keeps_levels: bool,
+) -> impl Iterator<Item = (TransparentDraw, Vec3)> + '_ {
+    runs.iter().map(move |runs| {
+        let draw = TransparentDraw {
+            set,
+            instance_offset,
+            first_run: runs.first_run,
+            run_count: runs.run_count,
+            keeps_levels,
+        };
+        (draw, runs.centre)
+    })
+}
+
+/// How many draw calls a frame makes: each batch in as many calls as its
+/// runs need, twice for one that remembers what it saw while the view is
+/// not frozen, then each draw of what is seen through.
+fn draw_call_count(
+    batches: &[Option<BatchDraw>],
+    transparent: &[TransparentDraw],
+    max_task_groups: u32,
+    is_frozen: bool,
+) -> u64 {
+    let calls = |run_count: u32| u64::from(run_count.div_ceil(max_task_groups));
+    let opaque: u64 = batches
+        .iter()
+        .flatten()
+        .map(|batch| {
+            let pass_count = if batch.remembers && !is_frozen {
+                REMEMBERING_PASS_COUNT
+            } else {
+                1
+            };
+            pass_count * calls(batch.run_count)
+        })
+        .sum();
+    opaque
+        + transparent
+            .iter()
+            .map(|draw| calls(draw.run_count))
+            .sum::<u64>()
+}
+
 fn frame_uniforms(
     frame: &Frame<'_>,
     content: &FrameContent,
@@ -2859,8 +3145,8 @@ fn frame_uniforms(
         environment: [
             environment.sky_top_level,
             environment.texel_density_target,
-            0.0,
-            0.0,
+            FOLIAGE_WRAP,
+            FOLIAGE_SCATTER_ALPHA,
         ],
         level_choice: [
             culling.detail.error_scale(),
@@ -2883,6 +3169,7 @@ fn frame_uniforms(
         padding_0: 0,
         padding_1: 0,
         padding_2: 0,
+        overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
     }
 }
 
@@ -3091,7 +3378,8 @@ mod tests {
                 VIEW_LIGHTING_ONLY,
                 VIEW_UNLIT,
                 VIEW_TEXEL_DENSITY,
-                VIEW_LAYERS
+                VIEW_LAYERS,
+                VIEW_OVERDRAW
             ]
         );
     }
@@ -3104,6 +3392,7 @@ mod tests {
             assert_eq!(DebugView::from_name(name), Some(DebugView::ALL[place]));
         }
         assert_eq!(DebugView::default().name(), "lit");
+        assert_eq!(DebugView::from_name("overdraw"), Some(DebugView::Overdraw));
         // The view of the normals is named after the axes it is drawn in.
         assert_eq!(DebugView::from_name("normal"), None);
         assert_eq!(

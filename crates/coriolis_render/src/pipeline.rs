@@ -58,6 +58,10 @@ pub(crate) enum DepthUse {
     /// It keeps what is nearest, with the reversed depth test every
     /// pipeline of the renderer that tests shares, and writes it.
     TestedAndWritten,
+    /// It draws only what is nearer than what the depth buffer holds, with
+    /// the same test, and leaves the buffer as it is: what is seen through
+    /// leaves the depth of what is behind it.
+    Tested,
 }
 
 /// How a pipeline's colours meet what the images already hold.
@@ -67,6 +71,10 @@ pub(crate) enum Blend {
     Replace,
     /// They are added to it.
     Add,
+    /// The fragment shader gives two colours: the first is added to what
+    /// the image holds once that is multiplied by the second, what lets
+    /// through each colour of the light from behind.
+    Filter,
 }
 
 /// What distinguishes one graphics pipeline of the renderer from another.
@@ -143,10 +151,12 @@ pub(crate) fn create_graphics_pipeline(
         .line_width(LINE_WIDTH);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let tests_depth = description.depth == DepthUse::TestedAndWritten;
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(tests_depth)
-        .depth_write_enable(tests_depth)
+        .depth_test_enable(matches!(
+            description.depth,
+            DepthUse::TestedAndWritten | DepthUse::Tested
+        ))
+        .depth_write_enable(description.depth == DepthUse::TestedAndWritten)
         .depth_compare_op(vk::CompareOp::GREATER);
     let blend_attachments =
         vec![blend_attachment(description.blend); description.color_formats.len()];
@@ -156,7 +166,7 @@ pub(crate) fn create_graphics_pipeline(
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let depth_format = match description.depth {
         DepthUse::Absent => vk::Format::UNDEFINED,
-        DepthUse::Ignored | DepthUse::TestedAndWritten => DEPTH_FORMAT,
+        DepthUse::Ignored | DepthUse::TestedAndWritten | DepthUse::Tested => DEPTH_FORMAT,
     };
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(description.color_formats)
@@ -220,6 +230,14 @@ fn blend_attachment(blend: Blend) -> vk::PipelineColorBlendAttachmentState {
             .dst_color_blend_factor(vk::BlendFactor::ONE)
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD),
+        Blend::Filter => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::SRC1_COLOR)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
             .dst_alpha_blend_factor(vk::BlendFactor::ONE)
             .alpha_blend_op(vk::BlendOp::ADD),
     }

@@ -175,9 +175,64 @@ fn every_value_of_a_gltf_material_is_read() {
             emissive: Vec3::new(4.0, 2.0, 0.0),
             alpha: AlphaMode::Mask(0.25),
             double_sided: true,
+            transmission: 0.0,
+            diffuse_transmission: 0.0,
+            diffuse_transmission_colour: Vec3::ONE,
+            diffuse_transmission_texture: None,
         }
     );
     assert_eq!(model.textures(), [image]);
+}
+
+#[test]
+fn the_light_through_glass_and_leaves_is_read_from_its_extensions() {
+    let project = Project::new("transmission");
+    let mut gltf = GltfBuilder::default();
+    let png = png_of(2, 2, [255; 4]);
+    let texture = gltf.texture_in_buffer(&png, "image/png");
+    let glass = gltf.material_json(
+        r#"{"name":"glass","extensions":{"KHR_materials_transmission":{"transmissionFactor":0.9},
+        "KHR_materials_volume":{"thicknessFactor":0.01}}}"#,
+    );
+    let leaves = gltf.material_json(&format!(
+        r#"{{"name":"leaves","alphaMode":"MASK","extensions":{{
+        "KHR_materials_diffuse_transmission":{{"diffuseTransmissionFactor":0.25,
+        "diffuseTransmissionColorFactor":[1,0.5,0],
+        "diffuseTransmissionColorTexture":{{"index":{texture},"texCoord":1}}}}}}}}"#
+    ));
+    let primitives = [
+        square(&mut gltf, Some(glass)),
+        square(&mut gltf, Some(leaves)),
+    ];
+    let mesh = gltf.mesh("Mesh", &primitives);
+    gltf.node("Object", mesh, "");
+    project.write("window.glb", &gltf.glb());
+    let model = project.import("window.glb");
+    // The volume is not read, which is said.
+    assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
+    assert!(model.warnings[0].contains("volume"), "{:?}", model.warnings);
+    let part = |name: &str| {
+        &model
+            .parts
+            .iter()
+            .find(|part| part.material == name)
+            .unwrap()
+            .gltf
+    };
+    let glass = part("glass");
+    assert!(close(&[glass.transmission], &[0.9]));
+    assert!(close(&[glass.diffuse_transmission], &[0.0]));
+    let leaves = part("leaves");
+    assert!(close(&[leaves.transmission], &[0.0]));
+    assert!(close(&[leaves.diffuse_transmission], &[0.25]));
+    assert_eq!(leaves.diffuse_transmission_colour, Vec3::new(1.0, 0.5, 0.0));
+    assert_eq!(
+        leaves.diffuse_transmission_texture,
+        Some(SourceTexture::Image {
+            image: coriolis_core::fingerprint::Fingerprint::of(&png),
+            uv: 1
+        })
+    );
 }
 
 #[test]
@@ -194,7 +249,7 @@ fn triangles_without_material_are_white_rough_and_not_metallic() {
 }
 
 #[test]
-fn a_blended_material_or_a_third_uv_map_is_drawn_otherwise_and_said_so() {
+fn a_blended_material_is_read_and_a_third_uv_map_is_left_out_and_said_so() {
     let project = Project::new("unsupported_material");
     let mut gltf = GltfBuilder::default();
     let texture = gltf.texture_in_buffer(&png_of(2, 2, [255; 4]), "image/png");
@@ -212,17 +267,10 @@ fn a_blended_material_or_a_third_uv_map_is_drawn_otherwise_and_said_so() {
         model.parts[0].gltf.normal_texture,
         Some(SourceTexture::Unusable)
     );
-    assert_eq!(model.warnings.len(), 2, "{:?}", model.warnings);
+    assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
     assert!(
-        model
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("opaque"))
-    );
-    assert!(
-        model
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("UV map 2"))
+        model.warnings[0].contains("UV map 2"),
+        "{:?}",
+        model.warnings
     );
 }

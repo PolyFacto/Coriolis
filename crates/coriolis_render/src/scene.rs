@@ -17,6 +17,7 @@ use crate::interface::{
     TANGENT_COMPONENT_BITS, TANGENT_SIGN_SHIFT, VertexRecord,
 };
 use crate::material::{Look, MaterialTable};
+use crate::transparency::TransparentRuns;
 use crate::vanishing::placed_size;
 
 /// Number of values in a vector of four.
@@ -327,8 +328,15 @@ pub(crate) struct Totals {
 pub(crate) struct Batch {
     pub(crate) instances: Vec<InstanceRecord>,
     /// Every cluster of every level of detail of every instance, in runs
-    /// a task shader judges at once.
+    /// a task shader judges at once: those of the opaque instances first,
+    /// then those of each instance seen through, one after the other.
     pub(crate) runs: Vec<RunRecord>,
+    /// Number of the runs of the opaque instances, which the geometry
+    /// passes draw.
+    pub(crate) opaque_run_count: u32,
+    /// Where the runs of each instance seen through are, in the order of
+    /// the instances.
+    pub(crate) transparent: Vec<TransparentRuns>,
     pub(crate) totals: Totals,
 }
 
@@ -345,6 +353,8 @@ impl Batch {
         holds_texture: impl Fn(u32) -> bool,
     ) -> Result<Self, RenderError> {
         let mut batch = Self::default();
+        // The runs of what is seen through, which follow every other.
+        let mut transparent_runs = Vec::new();
         for instance in instances {
             let mesh = geometry
                 .meshes
@@ -406,25 +416,33 @@ impl Batch {
                 level_count: table_place(level_count)?,
                 mesh_level_count: table_place(mesh_level_count)?,
             });
-            for (level, entry) in mesh.levels.iter().take(mesh_level_count).enumerate() {
-                let level_flags = table_place(level)? << RUN_LEVEL_SHIFT;
-                let mut done = 0;
-                while done < entry.cluster_count {
-                    let cluster_count = (entry.cluster_count - done).min(CLUSTERS_PER_RUN);
-                    batch.runs.push(RunRecord {
-                        instance: place,
-                        first_cluster: mesh.first_cluster + entry.first_cluster + done,
-                        cluster_count,
-                        flags: level_flags | if done == 0 { RUN_STARTS_INSTANCE } else { 0 },
-                    });
-                    done += cluster_count;
-                }
+            let is_transparent = instance.material.is_transparent();
+            let runs = if is_transparent {
+                &mut transparent_runs
+            } else {
+                &mut batch.runs
+            };
+            let first_run = table_place(runs.len())?;
+            push_runs(runs, mesh, place, mesh_level_count)?;
+            if is_transparent {
+                batch.transparent.push(TransparentRuns {
+                    first_run,
+                    run_count: table_place(runs.len())? - first_run,
+                    centre: instance
+                        .world_from_local
+                        .transform_point3(mesh.bounds.center),
+                });
             }
             let full = mesh.levels[0];
             batch.totals.objects += 1;
             batch.totals.clusters += u64::from(full.cluster_count);
             batch.totals.triangles += u64::from(full.triangle_count);
         }
+        batch.opaque_run_count = table_place(batch.runs.len())?;
+        for runs in &mut batch.transparent {
+            runs.first_run += batch.opaque_run_count;
+        }
+        batch.runs.append(&mut transparent_runs);
         table_place(batch.runs.len())?;
         Ok(batch)
     }
@@ -476,6 +494,32 @@ pub(crate) fn pack_colour(colour: [f32; 4]) -> u32 {
         .fold(0, |packed, channel| packed | channel)
 }
 
+/// Cuts the clusters of the first `level_count` levels of `mesh` into
+/// runs of the instance at `place`, each of at most [`CLUSTERS_PER_RUN`]
+/// clusters of one level, and adds them to `runs`.
+fn push_runs(
+    runs: &mut Vec<RunRecord>,
+    mesh: &MeshEntry,
+    place: u32,
+    level_count: usize,
+) -> Result<(), RenderError> {
+    for (level, entry) in mesh.levels.iter().take(level_count).enumerate() {
+        let level_flags = table_place(level)? << RUN_LEVEL_SHIFT;
+        let mut done = 0;
+        while done < entry.cluster_count {
+            let cluster_count = (entry.cluster_count - done).min(CLUSTERS_PER_RUN);
+            runs.push(RunRecord {
+                instance: place,
+                first_cluster: mesh.first_cluster + entry.first_cluster + done,
+                cluster_count,
+                flags: level_flags | if done == 0 { RUN_STARTS_INSTANCE } else { 0 },
+            });
+            done += cluster_count;
+        }
+    }
+    Ok(())
+}
+
 /// A place in a table, as the 32 bits the shaders address it with.
 pub(crate) fn table_place(place: usize) -> Result<u32, RenderError> {
     u32::try_from(place).map_err(|_| RenderError::ResourceTooLarge)
@@ -489,7 +533,7 @@ mod tests {
     use coriolis_samples::ObjectModel;
 
     use super::*;
-    use crate::material::{Material, MaterialMap};
+    use crate::material::{Material, MaterialMap, Transmission};
 
     fn clustered(model: ObjectModel) -> ClusteredMesh {
         ClusteredMesh::build(&model.mesh().unwrap()).unwrap()
@@ -546,6 +590,75 @@ mod tests {
             geometry.vertices[place(vertex)].position_u[..3],
             skip.vertices()[place(expected)].position
         );
+    }
+
+    #[test]
+    fn the_runs_of_what_is_seen_through_follow_every_opaque_run() {
+        let skip = clustered(ObjectModel::Skip);
+        let mut cube = Mesh::default();
+        cube.push_box(Aabb::from_corners(Vec3::ZERO, Vec3::ONE))
+            .unwrap();
+        let cube = ClusteredMesh::build(&cube).unwrap();
+        let mut geometry = Geometry::default();
+        let (skip_handle, cube_handle) = (
+            geometry.add(&whole(&skip)).unwrap(),
+            geometry.add(&whole(&cube)).unwrap(),
+        );
+        let glass = Material {
+            transmission: Transmission::Glass {
+                tint: Vec3::ONE,
+                opacity: 0.0,
+                tinted_by_base_colour: false,
+            },
+            ..Material::plain(Vec3::ONE)
+        };
+        let pane = |world_from_local| Instance {
+            material: glass.into(),
+            ..instance(cube_handle, world_from_local)
+        };
+        let instances = [
+            pane(Mat4::from_translation(Vec3::new(0.0, 10.0, 0.0))),
+            instance(skip_handle, Mat4::IDENTITY),
+            pane(Mat4::from_translation(Vec3::new(0.0, 20.0, 0.0))),
+        ];
+        let batch = Batch::new(
+            &geometry,
+            &instances,
+            BatchKind::Scene,
+            &mut MaterialTable::default(),
+            |place| place < 1,
+        )
+        .unwrap();
+        // The instances keep their places; the skip's runs come first.
+        assert_eq!(batch.instances.len(), 3);
+        let skip_runs = u32::try_from(skip.clusters().len())
+            .unwrap()
+            .div_ceil(CLUSTERS_PER_RUN);
+        assert_eq!(batch.opaque_run_count, skip_runs);
+        let opaque = &batch.runs[..usize::try_from(skip_runs).unwrap()];
+        assert!(opaque.iter().all(|run| run.instance == 1));
+        // Then each pane's single run, in the order of the instances, with
+        // the centre of its cube in the world.
+        assert_eq!(
+            batch.transparent,
+            [
+                TransparentRuns {
+                    first_run: skip_runs,
+                    run_count: 1,
+                    centre: Vec3::new(0.5, 10.5, 0.5),
+                },
+                TransparentRuns {
+                    first_run: skip_runs + 1,
+                    run_count: 1,
+                    centre: Vec3::new(0.5, 20.5, 0.5),
+                },
+            ]
+        );
+        let pane_runs: Vec<u32> = batch.runs[usize::try_from(skip_runs).unwrap()..]
+            .iter()
+            .map(|run| run.instance)
+            .collect();
+        assert_eq!(pane_runs, [0, 2]);
     }
 
     #[test]

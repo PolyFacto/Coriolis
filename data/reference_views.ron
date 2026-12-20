@@ -20,7 +20,7 @@
     // is drawn as (lit, as in game, or one of the views of the debug panel:
     // clusters, objects, lods, surfaces, base_colour, world_normal,
     // roughness, metal, occlusion, emissive, lighting_only, unlit,
-    // texel_density); where the eye
+    // texel_density, layers, overdraw); where the eye
     // is, in metres (X east, Y north, Z up); where it looks, yaw and pitch
     // in radians (yaw 0 looks north, pitch below 0 looks down).
     views: [
@@ -53,5 +53,9 @@
         // mixed by vertex colour, the plaster and the dirt first in the
         // joints of the bricks.
         (name: "layered_wall", scene: "test_ground", mode: "lit", position: (35.0, 17.5, 1.5), yaw: 0.0, pitch: 0.0),
+        // The north row of the gallery, seen against the sun: leaves that
+        // let it through, glass clean and dirty, two panes of one object,
+        // and the Khronos models of transparency.
+        (name: "foliage_and_glass", scene: "test_ground", mode: "lit", position: (21.0, 58.0, 1.9), yaw: 3.0, pitch: -0.12),
     ],
 )

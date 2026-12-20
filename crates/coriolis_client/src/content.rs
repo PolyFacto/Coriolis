@@ -19,13 +19,13 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
 use coriolis_core::watch::ChangeWatcher;
 use coriolis_import::{
-    DrawnMap, DrawnMaterial, ImportedModel, MapReader, MapUpdate, MaterialDrawing, PlacedModel,
-    Refinement, TextureKey, TexturePace,
+    DrawnMap, DrawnMaterial, DrawnTransmission, ImportedModel, MapReader, MapUpdate,
+    MaterialDrawing, PlacedModel, Refinement, TextureKey, TexturePace,
 };
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
     Instance, LayeredMaterial, LevelSettings, Look, Material, MaterialMap, MeshHandle, RenderError,
-    Renderer, TextureHandle,
+    Renderer, TextureHandle, Transmission,
 };
 use coriolis_sim::surface::{MaterialSurfaces, Matter, SurfaceId, SurfaceTypes};
 
@@ -639,6 +639,27 @@ impl SceneContent {
             cutout: material.cutout,
             two_sided: material.two_sided,
             height_map: map(material.height_map),
+            transmission: match material.transmission {
+                DrawnTransmission::Opaque => Transmission::Opaque,
+                DrawnTransmission::Foliage {
+                    colour,
+                    map: subsurface,
+                    tinted_by_base_colour,
+                } => Transmission::Foliage {
+                    colour,
+                    map: map(subsurface),
+                    tinted_by_base_colour,
+                },
+                DrawnTransmission::Glass {
+                    tint,
+                    opacity,
+                    tinted_by_base_colour,
+                } => Transmission::Glass {
+                    tint,
+                    opacity,
+                    tinted_by_base_colour,
+                },
+            },
         }
     }
 }
@@ -678,6 +699,10 @@ pub(crate) fn surface_instances(
     let mut scene = DrawnScene::default();
     for generated in generated {
         let instance = match surface_view {
+            // The panes of the district are only seen: nothing touches
+            // them, so they have no type to show and leave what is behind
+            // them in view.
+            Some(_) if generated.instance.material.is_transparent() => continue,
             Some(types) => {
                 let surface = generated
                     .surface

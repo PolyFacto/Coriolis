@@ -1,0 +1,12 @@
+// The material gallery, north row: a window whose two dirty panes, one
+// behind the other, belong to one object. Clean glass lets the light
+// through, dirt is lit as a surface.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/SM_Window_Panes",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (24.6, 51.5, 0.0),
+    // Turned to face north, towards the view of foliage and glass, which
+    // looks into the sun.
+    rotation: (0.0, 0.0, 180.0),
+)

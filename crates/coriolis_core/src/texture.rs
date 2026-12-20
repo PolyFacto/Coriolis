@@ -79,23 +79,26 @@ pub enum TextureRole {
     /// Relief in grey, white high, read from the red channel alone:
     /// linear.
     Height,
+    /// The colour foliage lights up in when the sun is behind it: sRGB.
+    Subsurface,
 }
 
 impl TextureRole {
     /// Every role, in this order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BaseColour,
         Self::Normal,
         Self::Data,
         Self::Emissive,
         Self::Height,
+        Self::Subsurface,
     ];
 
     /// Whether its texels are sRGB-encoded colours.
     #[must_use]
     pub fn is_srgb(self) -> bool {
         match self {
-            Self::BaseColour | Self::Emissive => true,
+            Self::BaseColour | Self::Emissive | Self::Subsurface => true,
             Self::Normal | Self::Data | Self::Height => false,
         }
     }
@@ -122,7 +125,7 @@ impl MipChain {
     pub fn build(image: Image, role: TextureRole, cutout: Option<f32>) -> Self {
         let mut levels = vec![image];
         match role {
-            TextureRole::BaseColour | TextureRole::Emissive => {
+            TextureRole::BaseColour | TextureRole::Emissive | TextureRole::Subsurface => {
                 add_smaller_levels(&mut levels, &LightAverage::new());
             }
             TextureRole::Normal => add_smaller_levels(&mut levels, &DirectionAverage),
@@ -733,6 +736,6 @@ mod tests {
     #[test]
     fn only_colours_are_srgb() {
         let srgb: Vec<bool> = TextureRole::ALL.iter().map(|role| role.is_srgb()).collect();
-        assert_eq!(srgb, [true, false, false, true, false]);
+        assert_eq!(srgb, [true, false, false, true, false, true]);
     }
 }

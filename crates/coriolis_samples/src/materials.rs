@@ -41,6 +41,10 @@ const LAYERED_WALL: [(GeneratedMaterial, &str); 3] = [
     (GeneratedMaterial::Dirt, "Dirt"),
 ];
 
+/// The folder of the content, from its root, that holds the textures of the
+/// dirty window of the material gallery.
+const WINDOW_TEXTURES_FOLDER: &str = "samples/window";
+
 /// A colour as red, green and blue from 0 to 1, in sRGB.
 type Colour = [f32; 3];
 
@@ -100,8 +104,7 @@ impl GeneratedTextures {
 /// The textures of the layers of the layered wall of the material gallery,
 /// as the content holds them: each with its path from the root of the
 /// content, `samples/layers/T_Layer_Brick_BaseColor.png` for instance. They
-/// are written once, by the example `layer_textures` of `coriolis_import`,
-/// and imported as any exported texture is.
+/// are written once with [`sample_textures`].
 #[must_use]
 pub fn layered_wall_textures() -> Vec<(String, Image)> {
     LAYERED_WALL
@@ -120,6 +123,94 @@ pub fn layered_wall_textures() -> Vec<(String, Image)> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// The textures of the panes of the dirty window of the material gallery, as
+/// the content holds them: `samples/window/T_Window_Glass_BaseColor.png`,
+/// whose colour is that of the dirt and whose alpha is how much dirt covers
+/// the glass, and `samples/window/T_Window_Glass_OcclusionRoughnessMetallic.png`,
+/// smooth where the glass is clean and rough under the dirt. They span one
+/// pane each, without tiling: grime gathers along the frame and on the sill,
+/// rain left streaks that thicken downwards, and a faint haze covers the rest.
+#[must_use]
+pub fn window_glass_textures() -> Vec<(String, Image)> {
+    let haze = Fractal::new(
+        GLASS_HAZE_SEED,
+        GLASS_HAZE_CELLS,
+        GLASS_HAZE_CELLS,
+        GLASS_HAZE_OCTAVES,
+    );
+    let streaks = Fractal::new(
+        GLASS_STREAK_SEED,
+        GLASS_STREAK_COLUMNS,
+        GLASS_STREAK_ROWS,
+        GLASS_STREAK_OCTAVES,
+    );
+    let grit = ValueNoise::new(GLASS_GRIT_SEED, GLASS_GRIT_CELLS, GLASS_GRIT_CELLS);
+    let size = exact_f32(TEXTURE_SIZE);
+    let dirt_at = |column: u32, row: u32| {
+        // Texel centres, so that both edges of the pane get the same grime.
+        let u = (exact_f32(column) + NOISE_MIDDLE) / size;
+        let v = (exact_f32(row) + NOISE_MIDDLE) / size;
+        let haze = contrasted(haze.sample(u, v), GLASS_HAZE_CONTRAST);
+        let to_edge = u.min(1.0 - u).min(v).min(1.0 - v);
+        let edge = 1.0 - smoothstep(0.0, GLASS_EDGE_WIDTH, to_edge);
+        let sill = smoothstep(GLASS_SILL_START, 1.0, v);
+        let streak = smoothstep(GLASS_STREAK_START, GLASS_STREAK_FULL, streaks.sample(u, v)) * v;
+        let grit = grit.sample(u, v) - NOISE_MIDDLE;
+        let coverage = (GLASS_EDGE_DIRT * edge * (NOISE_MIDDLE + haze)
+            + GLASS_SILL_DIRT * sill * haze
+            + GLASS_STREAK_DIRT * streak
+            + GLASS_HAZE_DIRT * haze)
+            * (1.0 + GLASS_GRIT_SHADE * grit);
+        (coverage.clamp(0.0, 1.0), haze, grit)
+    };
+    let base_colour = Image::from_fn(TEXTURE_SIZE, TEXTURE_SIZE, |column, row| {
+        let (coverage, haze, grit) = dirt_at(column, row);
+        let [red, green, blue] = scaled(
+            GLASS_DIRT_COLOUR,
+            1.0 - GLASS_DIRT_SHADE * (haze - NOISE_MIDDLE) + GLASS_GRIT_SHADE * grit,
+        );
+        [
+            to_byte(red),
+            to_byte(green),
+            to_byte(blue),
+            to_byte(coverage),
+        ]
+    });
+    let orm = Image::from_fn(TEXTURE_SIZE, TEXTURE_SIZE, |column, row| {
+        let (coverage, _, _) = dirt_at(column, row);
+        let roughness = lerp(
+            GLASS_CLEAN_ROUGHNESS,
+            GLASS_DIRT_ROUGHNESS,
+            smoothstep(0.0, GLASS_ROUGH_COVERAGE, coverage),
+        );
+        [u8::MAX, to_byte(roughness), 0, u8::MAX]
+    });
+    [
+        ("BaseColor", base_colour),
+        ("OcclusionRoughnessMetallic", orm),
+    ]
+    .into_iter()
+    .map(|(map, image)| {
+        (
+            format!("{WINDOW_TEXTURES_FOLDER}/T_Window_Glass_{map}.png"),
+            image,
+        )
+    })
+    .collect()
+}
+
+/// Every texture the samples generate and the content holds, with its path
+/// from the root of the content: those of [`layered_wall_textures`] and of
+/// [`window_glass_textures`]. They are written once, by the example
+/// `sample_textures` of `coriolis_import`, and imported as any exported
+/// texture is.
+#[must_use]
+pub fn sample_textures() -> Vec<(String, Image)> {
+    let mut textures = layered_wall_textures();
+    textures.extend(window_glass_textures());
+    textures
 }
 
 impl GeneratedMaterial {
@@ -885,6 +976,59 @@ fn dirt() -> Vec<Surface> {
     })
 }
 
+// --- Dirty window glass -----------------------------------------------------
+
+/// Mean colour of the dirt on the glass: grey-brown dust.
+const GLASS_DIRT_COLOUR: Colour = [0.42, 0.38, 0.32];
+/// Brightness swing of the dirt with its haze: thick dust is darker.
+const GLASS_DIRT_SHADE: f32 = 0.3;
+/// Seed of the haze.
+const GLASS_HAZE_SEED: u64 = 0x0060_0001;
+/// Lattice cells of the first octave of haze along each side of a pane.
+const GLASS_HAZE_CELLS: u32 = 5;
+/// Octaves of the haze.
+const GLASS_HAZE_OCTAVES: u32 = 4;
+/// Contrast applied to the haze, which octaves average towards flat.
+const GLASS_HAZE_CONTRAST: f32 = 2.0;
+/// Coverage the haze alone gives where it is thickest.
+const GLASS_HAZE_DIRT: f32 = 0.12;
+/// Share of the pane, from each edge, along which grime gathers by the frame.
+const GLASS_EDGE_WIDTH: f32 = 0.06;
+/// Coverage of the grime against the frame.
+const GLASS_EDGE_DIRT: f32 = 0.45;
+/// Where the sill's grime starts, as a share of the pane down from its top.
+const GLASS_SILL_START: f32 = 0.82;
+/// Coverage the sill adds at the foot of the pane.
+const GLASS_SILL_DIRT: f32 = 0.5;
+/// Seed of the streaks.
+const GLASS_STREAK_SEED: u64 = 0x0060_0002;
+/// Lattice cells of the first octave of streaks across a pane: many, so
+/// that the streaks are narrow.
+const GLASS_STREAK_COLUMNS: u32 = 40;
+/// Lattice cells of the first octave of streaks down a pane: few, so that
+/// the streaks run long.
+const GLASS_STREAK_ROWS: u32 = 2;
+/// Octaves of the streaks.
+const GLASS_STREAK_OCTAVES: u32 = 3;
+/// Value of the streak noise below which there is no streak.
+const GLASS_STREAK_START: f32 = 0.64;
+/// Value of the streak noise from which a streak is at its thickest.
+const GLASS_STREAK_FULL: f32 = 0.8;
+/// Coverage of a streak at the foot of the pane; it thins upwards.
+const GLASS_STREAK_DIRT: f32 = 0.35;
+/// Seed of the grit.
+const GLASS_GRIT_SEED: u64 = 0x0060_0003;
+/// Lattice cells of the grit along each side of a pane.
+const GLASS_GRIT_CELLS: u32 = 160;
+/// Swing of the grit, on the coverage and the brightness of the dirt.
+const GLASS_GRIT_SHADE: f32 = 0.25;
+/// Roughness of clean glass.
+const GLASS_CLEAN_ROUGHNESS: f32 = 0.05;
+/// Roughness of the glass under a thick layer of dirt.
+const GLASS_DIRT_ROUGHNESS: f32 = 0.85;
+/// Coverage from which the glass is as rough as its dirt.
+const GLASS_ROUGH_COVERAGE: f32 = 0.4;
+
 // --- Shared tools -----------------------------------------------------------
 
 /// One surface per texel, row by row from the top, from a function of the
@@ -1157,6 +1301,7 @@ fn scaled(colour: Colour, factor: f32) -> Colour {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::ops::Range;
     use std::sync::OnceLock;
 
     use coriolis_core::image::BYTES_PER_PIXEL;
@@ -1468,6 +1613,66 @@ mod tests {
         assert_eq!(names.len(), textures.len());
         assert!(names.contains("samples/layers/T_Layer_Dirt_Height.png"));
         assert!(names.contains("samples/layers/T_Layer_Brick_OcclusionRoughnessMetallic.png"));
+    }
+
+    /// Mean of a channel over the texels of a rectangle of columns and rows.
+    fn mean(image: &Image, channel: usize, columns: Range<u32>, rows: Range<u32>) -> f32 {
+        let count = columns.len() * rows.len();
+        let sum: f32 = rows
+            .flat_map(|row| columns.clone().map(move |column| (column, row)))
+            .map(|(column, row)| unit(texel(image, column, row)[channel]))
+            .sum();
+        sum / exact_f32(u32::try_from(count).unwrap())
+    }
+
+    #[test]
+    fn the_window_glass_is_dirty_by_its_frame_and_its_sill_and_clean_in_its_middle() {
+        let textures = window_glass_textures();
+        let names: Vec<&str> = textures.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "samples/window/T_Window_Glass_BaseColor.png",
+                "samples/window/T_Window_Glass_OcclusionRoughnessMetallic.png",
+            ]
+        );
+        let (base_colour, orm) = (&textures[0].1, &textures[1].1);
+        for (_, image) in &textures {
+            assert_eq!(
+                (image.width(), image.height()),
+                (TEXTURE_SIZE, TEXTURE_SIZE)
+            );
+        }
+        let band = TEXTURE_SIZE / 16;
+        let middle = TEXTURE_SIZE / 2 - band..TEXTURE_SIZE / 2 + band;
+        let all = 0..TEXTURE_SIZE;
+        let centre = mean(base_colour, ALPHA, middle.clone(), middle.clone());
+        let left = mean(base_colour, ALPHA, 0..band, middle.clone());
+        let sill = mean(
+            base_colour,
+            ALPHA,
+            all.clone(),
+            TEXTURE_SIZE - band..TEXTURE_SIZE,
+        );
+        let top = mean(base_colour, ALPHA, all.clone(), band..2 * band);
+        assert!(centre < 0.2, "centre {centre}");
+        assert!(left > 2.0 * centre, "left {left}, centre {centre}");
+        assert!(sill > 2.0 * centre, "sill {sill}, centre {centre}");
+        assert!(sill > top, "sill {sill}, top {top}");
+        let clean = mean(orm, ROUGHNESS, middle.clone(), middle);
+        let dirty = mean(orm, ROUGHNESS, all, TEXTURE_SIZE - band..TEXTURE_SIZE);
+        assert!(clean < dirty, "clean {clean}, dirty {dirty}");
+        assert!(channel(orm, METAL).all(|metal| metal == 0));
+        assert!(channel(orm, OCCLUSION).all(|occlusion| occlusion == u8::MAX));
+        assert_eq!(window_glass_textures(), textures);
+    }
+
+    #[test]
+    fn the_samples_write_the_layers_and_the_window_glass() {
+        assert_eq!(
+            sample_textures(),
+            [layered_wall_textures(), window_glass_textures()].concat()
+        );
     }
 
     #[test]

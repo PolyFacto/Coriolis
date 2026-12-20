@@ -1,0 +1,13 @@
+// The material gallery, north row: a potted plant whose leaves let the sun
+// through, seen against the light.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/DiffuseTransmissionPlant/DiffuseTransmissionPlant",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (20.8, 53.0, 0.0),
+    // Turned to face north, towards the view of foliage and glass, which
+    // looks into the sun.
+    rotation: (0.0, 0.0, 180.0),
+    // How many times larger it is: a bigger plant, easier to judge.
+    scale: (1.5, 1.5, 1.5),
+)

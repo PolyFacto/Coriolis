@@ -1,6 +1,7 @@
 //! The pipelines that draw the scene: the geometry passes, which draw it
-//! cluster by cluster into the G-buffer, the lighting pass and the pass that
-//! brings the picture to the screen; with the layouts, the samplers and the
+//! cluster by cluster into the G-buffer, the lighting pass, the pass that
+//! draws what is seen through over the lit picture, and the pass that brings
+//! the picture to the screen; with the layouts, the samplers and the
 //! descriptor sets they share.
 
 use std::sync::Arc;
@@ -15,9 +16,10 @@ use crate::interface::{
     AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING,
     CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants, ENVIRONMENT_BRDF_BINDING, FRAME_SET,
     FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
-    GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING, LEVELS_BINDING, MATERIALS_BINDING,
-    MAX_TEXTURES, PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
-    SKY_BINDING, TEXTURES_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
+    GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING,
+    LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, OVERDRAW_BINDING, PYRAMID_BINDING,
+    RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SKY_BINDING, TEXTURES_BINDING,
+    VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
@@ -29,8 +31,13 @@ const TASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.ta
 /// Compiled mesh stage of `shaders/clusters.slang`.
 const MESH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.mesh.spv"));
 
-/// Compiled fragment stage of `shaders/clusters.slang`.
+/// Compiled fragment stage of `shaders/clusters.slang` that draws into the
+/// G-buffer.
 const FRAGMENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.frag.spv"));
+
+/// Compiled fragment stage of `shaders/clusters.slang` that draws what is
+/// seen through over the scene colour.
+const TRANSPARENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/transparent.frag.spv"));
 
 /// Compiled vertex stage of `shaders/deferred.slang`: the triangle that
 /// covers the screen.
@@ -48,17 +55,23 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
     GBUFFER_BASE_COLOUR_BINDING,
     GBUFFER_NORMAL_BINDING,
     GBUFFER_SURFACE_BINDING,
+    GBUFFER_SUBSURFACE_BINDING,
     SCENE_COLOUR_BINDING,
 ];
 
 /// Number of storage buffers of a frame set: the counters, what the centre
-/// of the screen shows and the materials.
-const FRAME_BUFFER_COUNT: u32 = 3;
+/// of the screen shows, the materials and the count of what drew each
+/// pixel.
+const FRAME_BUFFER_COUNT: u32 = 4;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
-/// depths, the images of the G-buffer, the depth buffer and the scene
-/// colour.
-const FRAME_IMAGE_COUNT: u32 = 6;
+/// depths, the images of the G-buffer and the scene colour, and the depth
+/// buffer.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the geometry images are a handful, far within u32"
+)]
+const FRAME_IMAGE_COUNT: u32 = 2 + GEOMETRY_IMAGE_COUNT as u32;
 
 /// Number of images a frame set samples: the sky and the table of the
 /// environment BRDF.
@@ -139,6 +152,8 @@ pub(crate) struct FrameImages {
     pub(crate) geometry: [vk::ImageView; GEOMETRY_IMAGE_COUNT],
     /// View of the depth buffer.
     pub(crate) depth: vk::ImageView,
+    /// The count of how many times each pixel was drawn.
+    pub(crate) overdraw: vk::Buffer,
 }
 
 /// The pipelines that draw the scene with the layouts, samplers and
@@ -158,6 +173,9 @@ pub(crate) struct ClusterPipeline {
     geometry: vk::Pipeline,
     /// Adds the light of each pixel to the scene colour.
     lighting: vk::Pipeline,
+    /// Draws clusters seen through over the scene colour, tested against
+    /// the depth buffer, which it leaves as it is.
+    transparent: vk::Pipeline,
     /// Brings the scene colour to the image shown.
     present: vk::Pipeline,
 }
@@ -179,6 +197,7 @@ impl ClusterPipeline {
             environment_sampler: vk::Sampler::null(),
             geometry: vk::Pipeline::null(),
             lighting: vk::Pipeline::null(),
+            transparent: vk::Pipeline::null(),
             present: vk::Pipeline::null(),
         };
         pipeline.create_set_layouts()?;
@@ -214,6 +233,23 @@ impl ClusterPipeline {
                 depth: DepthUse::Absent,
             },
         )?;
+        // What is seen through draws from both sides when its material
+        // does, as the geometry passes.
+        pipeline.transparent = create_graphics_pipeline(
+            gpu,
+            &PipelineDescription {
+                shape: Shape::Clusters {
+                    task_shader: TASK_SHADER,
+                    mesh_shader: MESH_SHADER,
+                },
+                fragment_shader: TRANSPARENT_SHADER,
+                cull_mode: vk::CullModeFlags::NONE,
+                layout: pipeline.layout,
+                color_formats: &[SCENE_COLOUR_FORMAT],
+                blend: Blend::Filter,
+                depth: DepthUse::Tested,
+            },
+        )?;
         // The lines and the overlay follow in the same scope, with the
         // depth buffer attached.
         pipeline.present = create_graphics_pipeline(
@@ -241,6 +277,11 @@ impl ClusterPipeline {
     /// The pipeline of the lighting pass.
     pub(crate) fn lighting(&self) -> vk::Pipeline {
         self.lighting
+    }
+
+    /// The pipeline that draws what is seen through.
+    pub(crate) fn transparent(&self) -> vk::Pipeline {
+        self.transparent
     }
 
     /// The pipeline that brings the picture to the image shown.
@@ -282,9 +323,16 @@ impl ClusterPipeline {
         Ok(set)
     }
 
-    /// Points a frame set to the images the passes after the geometry read.
-    /// No frame that uses the set may still be drawing.
+    /// Points a frame set to the images the passes after the geometry read,
+    /// and to the count of what drew each pixel. No frame that uses the set
+    /// may still be drawing.
     pub(crate) fn write_frame_images(&self, set: vk::DescriptorSet, images: &FrameImages) {
+        self.write_buffer(
+            set,
+            OVERDRAW_BINDING,
+            vk::DescriptorType::STORAGE_BUFFER,
+            images.overdraw,
+        );
         for (place, view) in GEOMETRY_IMAGE_BINDINGS.into_iter().zip(images.geometry) {
             self.write_image(
                 set,
@@ -502,6 +550,8 @@ impl ClusterPipeline {
             binding(SCENE_COLOUR_BINDING, image, 1, fragment),
             binding(SKY_BINDING, sampled, 1, fragment),
             binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
+            binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
+            binding(OVERDRAW_BINDING, storage, 1, fragment),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
         let geometry = [
@@ -660,7 +710,7 @@ impl Drop for ClusterPipeline {
         // handles is allowed, and the renderer waits for the device to be
         // idle before dropping resources.
         unsafe {
-            for pipeline in [self.geometry, self.lighting, self.present] {
+            for pipeline in [self.geometry, self.lighting, self.transparent, self.present] {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_sampler(self.sampler, None);
@@ -694,6 +744,7 @@ mod tests {
             TASK_SHADER,
             MESH_SHADER,
             FRAGMENT_SHADER,
+            TRANSPARENT_SHADER,
             FULLSCREEN_SHADER,
             LIGHTING_SHADER,
             PRESENT_SHADER,
