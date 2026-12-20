@@ -151,7 +151,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 10] = [
+const STAGES: [ShaderStage; 15] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -189,7 +189,37 @@ const STAGES: [ShaderStage; 10] = [
         output: "lighting.frag.spv",
     },
     ShaderStage {
-        source: "deferred.slang",
+        source: "post.slang",
+        entry_point: "histogram_main",
+        kind: "compute",
+        output: "histogram.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "adapt_main",
+        kind: "compute",
+        output: "adapt.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "downsample_main",
+        kind: "compute",
+        output: "downsample.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "blur_main",
+        kind: "compute",
+        output: "blur.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "combine_main",
+        kind: "compute",
+        output: "combine.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
         entry_point: "present_main",
         kind: "fragment",
         output: "present.frag.spv",

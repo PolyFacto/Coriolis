@@ -17,12 +17,6 @@ use crate::interface::{
 use crate::scene::{MISSING_TEXTURE, TextureHandle, table_place};
 use crate::shading::layer_contrast;
 
-/// PROVISIONAL (step 9 brings exposure): the luminance, in nits (cd/m²),
-/// that the screen shows as full white. Emissive light in nits is divided
-/// by it, so that 1000 nits shows white and anything brighter saturates
-/// until exposure exists.
-pub const PROVISIONAL_SCREEN_NITS: f32 = 1000.0;
-
 /// Roughness of a plain material: fully rough, so that the sun leaves no
 /// visible highlight on it, as on the surfaces lit before materials.
 const PLAIN_ROUGHNESS: f32 = 1.0;
@@ -257,9 +251,7 @@ impl Material {
         }
         Ok(MaterialRecord {
             base_colour_opacity: self.base_colour.extend(self.opacity).to_array(),
-            emissive_normal_scale: (self.emissive_nits / PROVISIONAL_SCREEN_NITS)
-                .extend(self.normal_scale)
-                .to_array(),
+            emissive_normal_scale: self.emissive_nits.extend(self.normal_scale).to_array(),
             factors: [
                 self.roughness,
                 self.metal,
@@ -501,8 +493,8 @@ mod tests {
         };
         let record = material.record(|place| place < 7).unwrap();
         assert_eq!(record.base_colour_opacity, [0.5, 0.25, 1.0, 0.75]);
-        // Emissive light reaches the shaders in units of the screen.
-        assert_eq!(record.emissive_normal_scale, [0.8, 0.16, 0.0, 0.5]);
+        // Emissive light reaches the shaders in nits.
+        assert_eq!(record.emissive_normal_scale, [800.0, 160.0, 0.0, 0.5]);
         assert_eq!(record.factors, [0.4, 0.9, 0.8, 0.5]);
         assert_eq!(record.tiling, [2.0, 3.0, 0.0, 0.0]);
         assert_eq!(
