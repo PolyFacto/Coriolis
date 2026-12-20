@@ -606,9 +606,9 @@ impl Shots {
                 }
             }
             RaidEvent::Notice(notice) => self.notice = Some((notice, now)),
-            // What the server collides against is the game's to follow,
-            // and shows nothing of shooting.
-            RaidEvent::Scenery(_) => {}
+            // What the server collides against and the world's clock are the
+            // game's to follow, and show nothing of shooting.
+            RaidEvent::Scenery(_) | RaidEvent::Clock(_) => {}
             RaidEvent::Compensation(compensation) => self.compensation = Some(compensation),
             RaidEvent::JudgedTarget(JudgedTarget {
                 bottom,

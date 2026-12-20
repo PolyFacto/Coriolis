@@ -52,6 +52,8 @@ pub(crate) struct DataStatus {
     pub(crate) surfaces: ReloadStatus,
     /// What may be left out of the picture when it looks small.
     pub(crate) visibility: ReloadStatus,
+    /// The values of exposure and bloom.
+    pub(crate) lighting: ReloadStatus,
 }
 
 /// A server running inside the client. Dropping it stops the server.
@@ -131,6 +133,7 @@ impl InternalServer {
                         status.shooting.clone_from(server.shooting_status());
                         status.surfaces.clone_from(server.surfaces_status());
                         status.visibility.clone_from(server.visibility_status());
+                        status.lighting.clone_from(server.lighting_status());
                     });
                 })?
         };

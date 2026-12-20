@@ -2,7 +2,7 @@
 //! test advances itself.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use coriolis_core::data::{WatchedRecord, parse_record};
@@ -16,13 +16,15 @@ use coriolis_net::{
 };
 use coriolis_samples::{SampleScene, TargetTrack};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
-    BUILT_IN_TEST_GROUND, BUILT_IN_VISIBILITY, NoRules, Rules, Scene, Server, ServerConfig,
-    ServerSettings, TestGroundRules, sample_scene,
+    BUILT_IN_LIGHTING, BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING,
+    BUILT_IN_SURFACE_TYPES, BUILT_IN_TEST_GROUND, BUILT_IN_VISIBILITY, NoRules, Rules, Scene,
+    Server, ServerConfig, ServerSettings, TestGroundRules, sample_scene,
 };
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::surface::SurfaceTypes;
-use coriolis_sim::{DEFAULT_STEPS_PER_SECOND, MovementTuning, ShootingTuning, VisibilityTuning};
+use coriolis_sim::{
+    DEFAULT_STEPS_PER_SECOND, LightingTuning, MovementTuning, ShootingTuning, VisibilityTuning,
+};
 
 /// Duration of one simulation step.
 pub(crate) const STEP: Duration = Duration::from_nanos(1_000_000_000 / 60);
@@ -130,6 +132,7 @@ pub(crate) struct DataPaths {
     pub(crate) shooting: PathBuf,
     pub(crate) surfaces: PathBuf,
     pub(crate) visibility: PathBuf,
+    pub(crate) lighting: PathBuf,
 }
 
 /// What a server of the tests is built from, with the paths of its data
@@ -146,6 +149,7 @@ pub(crate) fn server_config(
         shooting: data_file(test, "shooting", shooting),
         surfaces: data_file(test, "surface_types", BUILT_IN_SURFACE_TYPES),
         visibility: data_file(test, "visibility", BUILT_IN_VISIBILITY),
+        lighting: data_file(test, "lighting", BUILT_IN_LIGHTING),
     };
     let config = ServerConfig {
         settings,
@@ -159,6 +163,8 @@ pub(crate) fn server_config(
             &paths.visibility,
             parse_record(BUILT_IN_VISIBILITY).unwrap(),
         ),
+        lighting: WatchedRecord::open(&paths.lighting, parse_record(BUILT_IN_LIGHTING).unwrap()),
+        clock_file: None,
         scene,
         steps_per_second: DEFAULT_STEPS_PER_SECOND,
         rules,
@@ -192,6 +198,8 @@ pub(crate) struct Player {
     /// The latest values of what may be left out of the picture, with
     /// their revision.
     pub(crate) visibility: Option<(u32, VisibilityTuning)>,
+    /// The latest values of exposure and bloom, with their revision.
+    pub(crate) lighting: Option<(u32, LightingTuning)>,
     /// Puts back together the values that arrive in several packets.
     assembly: TuningAssembly,
     /// Number of packets of surface types received.
@@ -202,6 +210,8 @@ pub(crate) struct Player {
     pub(crate) acknowledges_tuning: bool,
     /// Number of return-to-start requests made.
     pub(crate) return_requests: u16,
+    /// Minutes asked, in all, to move the world's clock by.
+    pub(crate) clock_scroll: u16,
     /// The moment the client says it displays the other characters at,
     /// sent with each intent until changed.
     pub(crate) displayed: Option<ServerMoment>,
@@ -227,8 +237,10 @@ impl Player {
                 revision(self.shooting.as_ref().map(|(revision, _)| *revision)),
                 revision(self.surfaces.as_ref().map(|(revision, _)| *revision)),
                 revision(self.visibility.as_ref().map(|(revision, _)| *revision)),
+                revision(self.lighting.as_ref().map(|(revision, _)| *revision)),
             ],
             return_requests: self.return_requests,
+            clock_scroll: self.clock_scroll,
             events_received: self.inbox.received(),
         };
         let sent = SentIntent {
@@ -285,7 +297,7 @@ impl Player {
                 match record {
                     TuningRecord::Movement => self.tuning_messages += 1,
                     TuningRecord::Surfaces => self.surface_packets += 1,
-                    TuningRecord::Shooting | TuningRecord::Visibility => {}
+                    TuningRecord::Shooting | TuningRecord::Visibility | TuningRecord::Lighting => {}
                 }
                 let Some(text) = self.assembly.take(part) else {
                     return;
@@ -302,6 +314,9 @@ impl Player {
                     }
                     TuningRecord::Visibility => {
                         self.visibility = Some((revision, parse_record(&text).unwrap()));
+                    }
+                    TuningRecord::Lighting => {
+                        self.lighting = Some((revision, parse_record(&text).unwrap()));
                     }
                 }
             }
@@ -345,6 +360,7 @@ pub(crate) struct Raid {
     pub(crate) shooting_path: PathBuf,
     pub(crate) surfaces_path: PathBuf,
     pub(crate) visibility_path: PathBuf,
+    pub(crate) lighting_path: PathBuf,
 }
 
 impl Raid {
@@ -368,10 +384,33 @@ impl Raid {
         rules: Box<dyn Rules>,
         shooting: &str,
     ) -> Self {
+        let (config, paths) = server_config(test, settings, scene, rules, shooting);
+        Self::from_config(config, paths)
+    }
+
+    /// A server on the test ground that sets its clock again whenever the
+    /// `clock` block of the settings file at `clock_file` is saved
+    /// changed, as the sample scenes do.
+    pub(crate) fn with_clock_file(test: &str, clock_file: &Path) -> Self {
+        let (mut config, paths) = server_config(
+            test,
+            shipped_settings(),
+            test_ground(),
+            Box::new(NoRules),
+            BUILT_IN_SHOOTING,
+        );
+        config.clock_file = Some(WatchedRecord::open(
+            clock_file,
+            parse_record(BUILT_IN_SETTINGS).unwrap(),
+        ));
+        Self::from_config(config, paths)
+    }
+
+    /// A server built from `config`, whose data files are at `paths`.
+    fn from_config(config: ServerConfig, paths: DataPaths) -> Self {
         let network = MemoryNetwork::new();
         let transport = network.endpoint();
         let server_address = transport.address();
-        let (config, paths) = server_config(test, settings, scene, rules, shooting);
         let server = Server::new(Box::new(transport), config).unwrap();
         Self {
             network,
@@ -382,6 +421,7 @@ impl Raid {
             shooting_path: paths.shooting,
             surfaces_path: paths.surfaces,
             visibility_path: paths.visibility,
+            lighting_path: paths.lighting,
         }
     }
 
@@ -431,11 +471,13 @@ impl Raid {
             shooting: None,
             surfaces: None,
             visibility: None,
+            lighting: None,
             assembly: TuningAssembly::new(),
             surface_packets: 0,
             tuning_messages: 0,
             acknowledges_tuning: true,
             return_requests: 0,
+            clock_scroll: 0,
             displayed: None,
         };
         for message in received {

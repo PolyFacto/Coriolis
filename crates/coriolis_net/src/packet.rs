@@ -17,6 +17,7 @@ use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::clock::WorldClock;
 use coriolis_sim::hit_zones::HitZone;
 use coriolis_sim::projectile::{Passage, PassageKind};
 use coriolis_sim::surface::SurfaceId;
@@ -26,7 +27,7 @@ use coriolis_sim::weapon::WeaponState;
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 8;
+const PROTOCOL_VERSION: u16 = 9;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -112,6 +113,7 @@ const EVENT_COMPENSATION: u8 = 4;
 const EVENT_JUDGED_TARGET: u8 = 5;
 const EVENT_SCENERY: u8 = 6;
 const EVENT_PASSAGE: u8 = 7;
+const EVENT_CLOCK: u8 = 8;
 
 const PASSAGE_CROSSED: u8 = 0;
 const PASSAGE_BOUNCED: u8 = 1;
@@ -237,15 +239,18 @@ pub enum TuningRecord {
     Surfaces,
     /// What may be left out of the picture when it looks small and far.
     Visibility,
+    /// The values of exposure and bloom.
+    Lighting,
 }
 
 impl TuningRecord {
     /// Every set of values, in the order clients acknowledge them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Movement,
         Self::Shooting,
         Self::Surfaces,
         Self::Visibility,
+        Self::Lighting,
     ];
 
     /// Where the set is in [`TuningRecord::ALL`], which is also the byte
@@ -257,6 +262,7 @@ impl TuningRecord {
             Self::Shooting => 1,
             Self::Surfaces => 2,
             Self::Visibility => 3,
+            Self::Lighting => 4,
         }
     }
 
@@ -276,6 +282,7 @@ impl fmt::Display for TuningRecord {
             Self::Shooting => "shooting",
             Self::Surfaces => "surface",
             Self::Visibility => "visibility",
+            Self::Lighting => "lighting",
         })
     }
 }
@@ -291,6 +298,11 @@ pub struct ClientReport {
     /// How many times the player asked to be put back at a start point
     /// since connecting. The count wraps around.
     pub return_requests: u16,
+    /// How many minutes, in all, the player asked to move the world's clock
+    /// forwards since connecting, those asked backwards taken away. The
+    /// count wraps around; the server moves the clock by the difference
+    /// with the count it last saw.
+    pub clock_scroll: u16,
     /// Number of the last event the client received with every event
     /// before it; zero before the first.
     pub events_received: u32,
@@ -468,6 +480,7 @@ impl ClientMessage {
                     writer.u32(revision);
                 }
                 writer.u16(report.return_requests);
+                writer.u16(report.clock_scroll);
                 writer.u32(report.events_received);
                 writer.u8(u8::try_from(intents.len()).unwrap_or(u8::MAX));
                 for intent in intents {
@@ -487,6 +500,7 @@ impl ClientMessage {
                     *revision = reader.u32()?;
                 }
                 report.return_requests = reader.u16()?;
+                report.clock_scroll = reader.u16()?;
                 report.events_received = reader.u32()?;
                 let count = usize::from(reader.u8()?);
                 if count == 0 || count > MAX_INTENTS_PER_PACKET {
@@ -682,6 +696,9 @@ pub enum RaidEvent {
     /// A round went through a surface of the scenery or bounced off it,
     /// and flies on.
     Passage(ShotPassage),
+    /// The world's clock: told to a client when it arrives, and again
+    /// whenever it is set or moved.
+    Clock(WorldClock),
 }
 
 impl RaidEvent {
@@ -761,6 +778,10 @@ impl RaidEvent {
                 writer.vec3(passage.exit);
                 writer.f32(passage.speed_in);
                 writer.vec3(passage.velocity_out);
+            }
+            Self::Clock(clock) => {
+                writer.u8(EVENT_CLOCK);
+                clock.encode(writer);
             }
         }
     }
@@ -855,6 +876,7 @@ impl RaidEvent {
                     },
                 }))
             }
+            EVENT_CLOCK => Ok(Self::Clock(WorldClock::decode(reader)?)),
             _ => Err(ByteError::Invalid("event")),
         }
     }
@@ -1335,7 +1357,9 @@ impl Packet {
 #[cfg(test)]
 mod tests {
     use coriolis_core::math::Vec3;
+    use coriolis_sim::calendar::CalendarDate;
     use coriolis_sim::character::{Locomotion, Stance, StanceState};
+    use coriolis_sim::clock::WorldTime;
 
     use super::*;
 
@@ -1367,10 +1391,27 @@ mod tests {
                 count
             ],
             report: ClientReport {
-                tuning_revisions: [3, 8, 2, 5],
+                tuning_revisions: [3, 8, 2, 5, 6],
                 return_requests: 2,
+                clock_scroll: 65_000,
                 events_received: 1_000,
             },
+        }
+    }
+
+    fn clock() -> WorldClock {
+        WorldClock {
+            start: WorldTime {
+                date: CalendarDate {
+                    year: 2026,
+                    month: 6,
+                    day: 21,
+                },
+                hour: 15.25,
+            },
+            step: 4_000_000_000,
+            speed: 12.0,
+            frozen: false,
         }
     }
 
@@ -1610,6 +1651,7 @@ mod tests {
                             50,
                             RaidEvent::Passage(passage(PassageKind::Bounced { angle: 0.2 })),
                         ),
+                        (51, RaidEvent::Clock(clock())),
                     ],
                 },
             },

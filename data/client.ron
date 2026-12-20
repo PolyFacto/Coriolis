@@ -3,6 +3,11 @@
 (
     // View rotation per unit of mouse movement, in radians.
     mouse_sensitivity: 0.002,
+    // Minutes the hour of the world moves for each notch of the mouse wheel
+    // turned while T is held: forwards away from you, backwards towards you.
+    // It is a development request: the server refuses it unless its
+    // allow_development_requests is set.
+    clock_scroll_minutes: 15.0,
     free_camera: (
         // Flying speed, in metres per second.
         speed: 5.0,

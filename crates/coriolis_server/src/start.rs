@@ -15,9 +15,10 @@ use thiserror::Error;
 use crate::scene::{Scene, SceneError};
 use crate::server::{Server, ServerConfig, ServerError};
 use crate::settings::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES, BUILT_IN_VISIBILITY,
-    BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings,
-    VISIBILITY_FILE, watch_data_file,
+    BUILT_IN_LIGHTING, BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING,
+    BUILT_IN_SURFACE_TYPES, BUILT_IN_VISIBILITY, BuiltInDataError, LIGHTING_FILE, MOVEMENT_FILE,
+    SETTINGS_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE, ServerSettings, VISIBILITY_FILE,
+    watch_data_file,
 };
 use crate::test_ground::{BUILT_IN_TEST_GROUND, TEST_GROUND_FILE, TestGroundRules};
 
@@ -184,7 +185,8 @@ pub fn named_scene(settings: &ServerSettings) -> Result<SampleScene, StartError>
 /// A server that simulates the sample scene `settings` names with
 /// `scenery` placed in it, and applies the rules of the test ground there,
 /// with the values of their data files and its targets moving as
-/// `targets` says, listening on `transport`. What is
+/// `targets` says, listening on `transport`. The world's clock follows the
+/// `clock` block of the settings file while the server runs. What is
 /// wrong with the surfaces of the scene is logged: materials left without
 /// a type, files that cannot be used, names the list does not have.
 ///
@@ -218,6 +220,8 @@ pub fn start_on_sample_scene(
             shooting: watch_data_file(SHOOTING_FILE, BUILT_IN_SHOOTING)?,
             surfaces,
             visibility: watch_data_file(VISIBILITY_FILE, BUILT_IN_VISIBILITY)?,
+            lighting: watch_data_file(LIGHTING_FILE, BUILT_IN_LIGHTING)?,
+            clock_file: Some(watch_data_file(SETTINGS_FILE, BUILT_IN_SETTINGS)?),
             scene,
             steps_per_second: DEFAULT_STEPS_PER_SECOND,
             rules: Box::new(rules),

@@ -48,4 +48,23 @@
     max_display_delay: 0.15,
     // Margin on that check, for what the measure of a ping misses.
     rewind_tolerance: 0.05,
+    // The world's clock, which gives the sky its hour: the server keeps it
+    // and every client sees the same sky. The game sets it through code;
+    // these are test values for the engine's sample scenes. Saving this file
+    // sets the clock again to this block while the server runs, when the
+    // block changed; the rest of the file is read once, at start.
+    clock: (
+        // The day, which places the sun and gives the moon its phase.
+        date: (year: 2026, month: 12, day: 20),
+        // The local solar time the clock starts from, from 0 to 24: at 12
+        // the sun is at its highest.
+        hour: 14.0,
+        // How many hours of the world pass in one real hour, from 0 to
+        // 3600: 1 as the real clock, 12 a whole day in two real hours.
+        speed: 12.0,
+        // true stops the clock, to judge a light that does not move. With
+        // allow_development_requests, holding T and turning the mouse wheel
+        // moves the hour forwards and backwards.
+        frozen: false,
+    ),
 )

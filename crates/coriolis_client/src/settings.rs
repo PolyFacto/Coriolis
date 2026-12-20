@@ -34,6 +34,9 @@ const MAX_FADE_TIME: f32 = 2.0;
 pub(crate) struct ClientSettings {
     /// View rotation per unit of mouse movement, in radians.
     pub(crate) mouse_sensitivity: f32,
+    /// Minutes the world's hour is asked to move for each notch of the
+    /// mouse wheel turned while the key that scrolls the clock is held.
+    pub(crate) clock_scroll_minutes: f32,
     /// How the free camera flies.
     pub(crate) free_camera: FreeCameraSettings,
     /// How the first-person view follows the character.
@@ -312,6 +315,7 @@ impl SimulatorSettings {
 impl Record for ClientSettings {
     fn validate(&self) -> Result<(), InvalidValue> {
         require_positive(self.mouse_sensitivity, "mouse_sensitivity")?;
+        require_positive(self.clock_scroll_minutes, "clock_scroll_minutes")?;
         require_positive(
             self.rendering.level_error_pixels,
             "rendering.level_error_pixels",
