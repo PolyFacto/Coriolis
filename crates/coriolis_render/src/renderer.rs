@@ -104,10 +104,13 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
                            lit once per pixel by the sun, the moon and the computed sky, \
-                           the sky darkened by how much of it each pixel sees, traced by \
-                           hardware ray tracing at half resolution and smoothed by a blur \
-                           that depth and normals stop, leaves lit from behind too, seen \
-                           through the haze of the atmosphere; then glass, one draw per object from the farthest \
+                           the brighter of the sun and the moon shadowed by four fine \
+                           cascades and a far one drawn over four frames, its casters chosen \
+                           by the graphics card, and by contact shadows, the sky darkened by \
+                           how much of it each pixel sees, traced by hardware ray tracing at \
+                           half resolution and smoothed by a blur that depth and normals \
+                           stop, leaves lit from behind too, seen through the haze of the \
+                           atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it; then exposed around a \
                            base that follows the light, the eye adapting within its range, \
                            with Unreal's Standard bloom and filmic tone mapping (step 9)";
