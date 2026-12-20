@@ -207,6 +207,30 @@ struct PhysicalDeviceChoice {
     /// What the address of the scratch memory of a build of an acceleration
     /// structure must be a multiple of.
     scratch_alignment: vk::DeviceSize,
+    /// How its queue counts time, when it writes timestamps.
+    timestamp_clock: Option<TimestampClock>,
+}
+
+/// How the queue of a graphics card counts time in the timestamps it
+/// writes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TimestampClock {
+    /// Nanoseconds a tick of its counter lasts.
+    pub(crate) nanoseconds_per_tick: f32,
+    /// Number of low bits of a timestamp that count; the counter wraps past
+    /// them.
+    pub(crate) valid_bits: u32,
+}
+
+impl TimestampClock {
+    /// How a queue of `family` on a card of `limits` counts time; nothing
+    /// when it writes no timestamps.
+    fn of(limits: &vk::PhysicalDeviceLimits, family: &vk::QueueFamilyProperties) -> Option<Self> {
+        (family.timestamp_valid_bits > 0).then_some(Self {
+            nanoseconds_per_tick: limits.timestamp_period,
+            valid_bits: family.timestamp_valid_bits,
+        })
+    }
 }
 
 /// What became of looking at one graphics card.
@@ -249,6 +273,8 @@ pub(crate) struct Gpu {
     /// What the address of the scratch memory of a build of an acceleration
     /// structure must be a multiple of.
     pub(crate) scratch_alignment: vk::DeviceSize,
+    /// How the queue counts time, when it writes timestamps.
+    pub(crate) timestamp_clock: Option<TimestampClock>,
     has_memory_budget: bool,
     /// The surface of the window, when frames are shown in one.
     surface: Option<SurfaceGuard>,
@@ -329,6 +355,7 @@ impl Gpu {
             max_sampler_anisotropy: choice.max_sampler_anisotropy,
             max_task_groups: choice.max_task_groups,
             scratch_alignment: choice.scratch_alignment,
+            timestamp_clock: choice.timestamp_clock,
             has_memory_budget: choice.has_memory_budget,
             surface,
             instance,
@@ -751,6 +778,7 @@ fn evaluate_physical_device(
                 has_memory_budget: has_extension(memory_budget::NAME),
                 presents: surface.is_some(),
                 scratch_alignment,
+                timestamp_clock: TimestampClock::of(&properties.limits, family),
             }));
         }
     }

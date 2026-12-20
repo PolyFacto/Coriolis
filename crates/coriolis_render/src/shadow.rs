@@ -36,6 +36,7 @@ use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, LayoutChange, change_layout,
     subresource_range,
 };
+use crate::timing::Mark;
 
 /// Compiled mesh stage of `shaders/shadow_casting.slang`.
 const SHADOW_MESH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.mesh.spv"));
@@ -381,8 +382,10 @@ impl ShadowMaps {
         pass: ShadowPass,
         clusters: &ClusterPipeline,
         sets: (vk::DescriptorSet, vk::DescriptorSet),
+        mark: &dyn Fn(Mark),
         draw: &dyn Fn(u32),
     ) {
+        mark(Mark::ShadowsStart);
         let device = &self.gpu.device;
         let depth_range = subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1);
         let images = [
@@ -393,6 +396,9 @@ impl ShadowMaps {
             change_layout(device, commands, image, depth_range, SHADOW_MAP_TO_DRAWABLE);
         }
         for (view, side, cascade) in self.targets.drawn(pass) {
+            if cascade == FAR_CASCADE {
+                mark(Mark::FarCascadeStart);
+            }
             let extent = vk::Extent2D {
                 width: side,
                 height: side,
@@ -441,9 +447,13 @@ impl ShadowMaps {
             // SAFETY: rendering was begun above on this command buffer.
             unsafe { device.cmd_end_rendering(commands) };
         }
+        if !pass.draws_far {
+            mark(Mark::FarCascadeStart);
+        }
         for image in images.into_iter().flatten() {
             change_layout(device, commands, image, depth_range, SHADOW_MAP_TO_READABLE);
         }
+        mark(Mark::ShadowsEnd);
     }
 }
 
