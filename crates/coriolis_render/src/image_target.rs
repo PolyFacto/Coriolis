@@ -8,7 +8,7 @@ use coriolis_core::image::{BYTES_PER_PIXEL, Image, Rgba8};
 use crate::buffer::Buffer;
 use crate::error::RenderError;
 use crate::gpu::{Gpu, IMAGE_FORMAT};
-use crate::texture::{GpuImage, ImageDescription, depth_buffer};
+use crate::texture::{GpuImage, ImageDescription, ImageKind, depth_buffer};
 
 /// Alpha of every pixel read back: a window shows its pixels opaque,
 /// whatever the shaders wrote in alpha.
@@ -38,6 +38,7 @@ impl ImageTarget {
                 mip_levels: 1,
                 usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                 aspect: vk::ImageAspectFlags::COLOR,
+                kind: ImageKind::Flat,
             },
         )?;
         let depth = depth_buffer(gpu, extent)?;

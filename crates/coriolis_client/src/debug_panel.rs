@@ -217,6 +217,9 @@ pub(crate) struct SurfaceInfo<'a> {
     /// The name of the surface type at the centre of the screen, when a
     /// shot from there would meet something.
     pub(crate) aimed: Option<&'a str>,
+    /// The name of the material drawn at the centre of the screen, when
+    /// something is drawn there.
+    pub(crate) material: Option<&'a str>,
     /// How far a surface is looked for, in metres.
     pub(crate) reach: f32,
     /// Whether the server collides against the same placed models as this
@@ -232,10 +235,19 @@ fn surface_text(surface: &SurfaceInfo<'_>) -> String {
     }
 }
 
-/// Shows the surface type aimed at, and whether the server collides
-/// against the same content.
+/// What the panel says of the material drawn at the centre of the screen.
+fn material_text(surface: &SurfaceInfo<'_>) -> String {
+    format!(
+        "Material aimed at: {}",
+        surface.material.unwrap_or("nothing, the sky")
+    )
+}
+
+/// Shows the surface type and the material aimed at, and whether the
+/// server collides against the same content.
 fn show_surface(ui: &mut egui::Ui, surface: &SurfaceInfo<'_>) {
     ui.label(surface_text(surface));
+    ui.label(material_text(surface));
     match surface.matches_server {
         Some(true) => {
             ui.label("Placed models: the same as the server's");
@@ -729,7 +741,7 @@ fn levels_text(objects_at_level: &[u64]) -> String {
 /// Shows what drawing takes and lets the user choose what the scene is
 /// drawn as.
 fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut DebugView) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Scene drawn as:");
         for candidate in DebugView::ALL {
             ui.radio_value(view, candidate, candidate.name());
@@ -877,6 +889,7 @@ mod tests {
             clusters: 180_000,
             triangles: 13_670_004,
             culling: None,
+            aimed_instance: None,
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");

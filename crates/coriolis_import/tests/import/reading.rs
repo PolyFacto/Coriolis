@@ -1,7 +1,7 @@
 //! What import reads from a glTF file.
 
 use coriolis_core::math::Vec3;
-use coriolis_import::{DEFAULT_MATERIAL, PartTexture};
+use coriolis_import::DEFAULT_MATERIAL;
 
 use crate::common::{
     GltfBuilder, Primitive, Project, SQUARE, TOWARDS_VIEWER, TRIANGLE, TRIANGLES, UP, exported,
@@ -132,6 +132,7 @@ fn a_mesh_without_normals_is_shaded_flat() {
         indices: Some(gltf.indices(&[0, 1, 2, 0, 2, 3])),
         material: None,
         mode: TRIANGLES,
+        ..Primitive::default()
     };
     let mesh = gltf.mesh("Mesh", &[primitive]);
     gltf.node("Object", mesh, "");
@@ -165,15 +166,16 @@ fn a_model_is_cut_into_one_part_per_material() {
     // in none.
     assert_eq!(parts, [("wood", 3), ("metal", 1), (DEFAULT_MATERIAL, 1)]);
     assert_eq!(model.triangle_count(), 5);
-    // The tint is the base colour of the material.
-    assert_eq!(model.parts[0].tint, Vec3::new(0.5, 0.25, 0.125));
-    assert_eq!(model.parts[1].tint, Vec3::new(1.0, 0.0, 0.0));
-    assert_eq!(model.parts[2].tint, Vec3::ONE);
+    // Each part keeps the base colour of its material.
+    let colour = |place: usize| model.parts[place].gltf.base_colour.truncate();
+    assert_eq!(colour(0), Vec3::new(0.5, 0.25, 0.125));
+    assert_eq!(colour(1), Vec3::new(1.0, 0.0, 0.0));
+    assert_eq!(colour(2), Vec3::ONE);
     assert!(
         model
             .parts
             .iter()
-            .all(|part| part.texture == PartTexture::Plain)
+            .all(|part| part.gltf.textures().iter().all(Option::is_none))
     );
     assert!(model.warnings.is_empty());
 }

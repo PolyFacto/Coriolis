@@ -3,7 +3,7 @@
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_import::{
-    ImportedModel, MAX_TEXTURE_SIDE, PartTexture, TextureError, decode_png, encode_png,
+    ImportedModel, MAX_TEXTURE_SIDE, SourceTexture, TextureError, decode_png, encode_png,
 };
 
 use crate::common::{GltfBuilder, Project, path, png_of, square};
@@ -28,8 +28,8 @@ fn textured(image: &[u8], mime_type: &str) -> GltfBuilder {
 }
 
 fn texture_of(model: &ImportedModel) -> Fingerprint {
-    match model.parts[0].texture {
-        PartTexture::Image(fingerprint) => fingerprint,
+    match model.parts[0].gltf.base_colour_texture {
+        Some(SourceTexture::Image { image, uv: 0 }) => image,
         other => panic!("{other:?}"),
     }
 }
@@ -85,7 +85,10 @@ fn a_texture_that_is_not_png_shows_the_missing_pattern_and_says_why() {
         outcome.warnings
     );
     let model = importer.load(&path("wall")).unwrap();
-    assert_eq!(model.parts[0].texture, PartTexture::Unusable);
+    assert_eq!(
+        model.parts[0].gltf.base_colour_texture,
+        Some(SourceTexture::Unusable)
+    );
     // The warning is kept with the model: it shows again at each launch.
     assert_eq!(model.warnings, outcome.warnings);
     assert_eq!(

@@ -1,7 +1,6 @@
 //! The engine's own sample content: the models the owner exported from
 //! Blender, and the program that imports them.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -73,7 +72,7 @@ fn the_three_sample_models_import() {
         parts(&two),
         [("M_Cube".to_owned(), 12), ("M_Sphere".to_owned(), 960)]
     );
-    assert_ne!(two.parts[0].tint, two.parts[1].tint);
+    assert_ne!(two.parts[0].gltf.base_colour, two.parts[1].gltf.base_colour);
 
     for model in [&cube, &stairs, &two] {
         assert!(model.warnings.is_empty(), "{:?}", model.warnings);
@@ -83,12 +82,9 @@ fn the_three_sample_models_import() {
 #[test]
 fn the_import_program_imports_the_sample_content_then_finds_nothing_to_do() {
     let project = Project::new("program");
-    let sources = list_model_sources(&sample_content()).files;
+    project.copy_shipped_content();
+    let sources = list_model_sources(&project.folders().content).files;
     assert!(!sources.is_empty());
-    for source in &sources {
-        let bytes = fs::read(source.under(&sample_content())).unwrap();
-        project.write(source.as_str(), &bytes);
-    }
     let run = || {
         let output = Command::new(env!("CARGO_BIN_EXE_coriolis_import"))
             .current_dir(project.root())

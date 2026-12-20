@@ -6,7 +6,8 @@ use coriolis_core::content::{
     Disappearance, MaterialFiles, load_map_collisions, scenery_fingerprint,
 };
 use coriolis_core::math::Vec3;
-use coriolis_import::{MapReader, MapUpdate};
+use coriolis_core::texture::TextureRole;
+use coriolis_import::{DrawnMaterial, MapReader, MapUpdate};
 
 use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_model};
 
@@ -353,4 +354,139 @@ fn a_placed_copy_takes_the_fade_and_the_disappearance_of_its_model_unless_it_has
     let server = load_map_collisions(&project.folders(), "yard").unwrap();
     let read: Vec<Disappearance> = server.iter().map(|placed| placed.disappears).collect();
     assert_eq!(read, [allowed, never]);
+}
+
+/// The material of that name in an update.
+fn material<'a>(update: &'a MapUpdate, name: &str) -> &'a DrawnMaterial {
+    &update
+        .materials
+        .iter()
+        .find(|(known, _)| known == name)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn a_material_file_names_textures_and_saving_it_or_them_shows_at_once() {
+    let project = Project::new("map_material_file");
+    project.write("crate.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    project.write("textures/wood.png", &png_of(2, 2, [200, 150, 100, 255]));
+    project.write("textures/wood_orm.png", &png_of(2, 2, [255, 200, 0, 255]));
+    project.write(
+        "materials/wood.ron",
+        br#"(surface: "wood", base_colour: (texture: "textures/wood.png"),
+            orm: (texture: "textures/wood_orm.png"), tiling: (2.0, 2.0))"#,
+    );
+    let mut reader = reader(&project);
+    let first = reader.read();
+    assert!(first.problems.is_empty(), "{:?}", first.problems);
+    let wood = material(&first, "wood");
+    let base = wood.base_colour_map.unwrap().texture.unwrap();
+    assert_eq!(base.role, TextureRole::BaseColour);
+    assert_eq!(wood.occlusion_map, wood.roughness_metal_map);
+    let mut roles: Vec<TextureRole> = first.textures.iter().map(|(key, _)| key.role).collect();
+    roles.sort_by_key(|role| TextureRole::ALL.iter().position(|known| known == role));
+    assert_eq!(roles, [TextureRole::BaseColour, TextureRole::Data]);
+    // Every texture comes with all its smaller versions.
+    assert!(
+        first
+            .textures
+            .iter()
+            .all(|(_, mips)| mips.levels().len() == 2)
+    );
+    // The other material has no file: it is the glTF's.
+    assert!(material(&first, "metal").base_colour_map.is_none());
+
+    // A texture painted again is handed over again; the old one goes.
+    project.write("textures/wood.png", &png_of(4, 4, [90, 60, 30, 255]));
+    let repainted = reader.read();
+    assert_eq!(repainted.textures.len(), 1);
+    let new_base = material(&repainted, "wood")
+        .base_colour_map
+        .unwrap()
+        .texture
+        .unwrap();
+    assert_ne!(new_base, base);
+    assert!(repainted.models.is_empty());
+
+    // A file that names no texture any more leaves the glTF's material.
+    project.write("materials/wood.ron", br#"(surface: "wood")"#);
+    let plain = reader.read();
+    assert!(plain.textures.is_empty());
+    assert!(material(&plain, "wood").base_colour_map.is_none());
+    // And naming the texture again hands it over again.
+    project.write(
+        "materials/wood.ron",
+        br#"(surface: "wood", base_colour: (texture: "textures/wood.png"))"#,
+    );
+    assert_eq!(reader.read().textures.len(), 1);
+}
+
+#[test]
+fn two_models_that_export_one_material_differently_are_named() {
+    let project = Project::new("map_material_conflict");
+    let coloured = |colour: [f32; 3]| {
+        let mut gltf = GltfBuilder::default();
+        let material = gltf.material("paint", colour, None);
+        let primitive = square(&mut gltf, Some(material));
+        let mesh = gltf.mesh("Mesh", &[primitive]);
+        gltf.node("Object", mesh, "");
+        gltf
+    };
+    project.write("a_red.glb", &coloured([1.0, 0.0, 0.0]).glb());
+    project.write("b_blue.glb", &coloured([0.0, 0.0, 1.0]).glb());
+    project.write("c_red_again.glb", &coloured([1.0, 0.0, 0.0]).glb());
+    for (file, model) in [("a", "a_red"), ("b", "b_blue"), ("c", "c_red_again")] {
+        project.write(
+            &format!("maps/yard/{file}.ron"),
+            format!(r#"(model: "{model}", position: (0, 0, 0))"#).as_bytes(),
+        );
+    }
+    let update = reader(&project).read();
+    // The first in the order of the paths wins; the one that differs is
+    // named, the one that agrees is not.
+    assert_eq!(material(&update, "paint").base_colour, Vec3::X);
+    assert_eq!(update.problems.len(), 1, "{:?}", update.problems);
+    assert_eq!(update.problems[0].file, "b_blue");
+    assert!(update.problems[0].reason.contains("a_red"));
+}
+
+#[test]
+fn a_normal_map_over_tangents_the_export_left_out_is_said() {
+    let project = Project::new("map_missing_tangents");
+    project.write("crate.glb", &two_material_model().glb());
+    project.write(
+        "maps/yard/crate.ron",
+        r#"(model: "crate", position: (0, 0, 0))"#.as_bytes(),
+    );
+    project.write("textures/bumps.png", &png_of(2, 2, [128, 128, 255, 255]));
+    project.write(
+        "materials/wood.ron",
+        br#"(surface: "wood", normal: (texture: "textures/bumps.png"),
+            base_colour: (texture: "textures/missing.png", uv: 1))"#,
+    );
+    let update = reader(&project).read();
+    let reasons: Vec<&str> = update
+        .problems
+        .iter()
+        .map(|problem| problem.reason.as_str())
+        .collect();
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(reasons.iter().any(|reason| reason.contains("Tangents")));
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("second UV map"))
+    );
+    assert!(
+        update
+            .problems
+            .iter()
+            .any(|problem| problem.file == "materials/wood.ron"
+                && problem.reason.contains("textures/missing.png"))
+    );
 }

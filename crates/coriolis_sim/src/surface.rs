@@ -337,8 +337,8 @@ mod tests {
         let types: SurfaceTypes = parse_record(LIST).unwrap();
         let named = |surface: &str, sheet_thickness_cm: Option<f32>| {
             Ok(Some(MaterialSettings {
-                surface: surface.to_owned(),
                 sheet_thickness_cm,
+                ..MaterialSettings::of_surface(surface)
             }))
         };
         let files = MaterialFiles {

@@ -1,0 +1,1083 @@
+//! The shading rules of the engine's standard material, as Unreal's Default
+//! Lit shading model: a Lambert diffuse and a GGX specular lit by the sun,
+//! and the sky as ambient light and reflection through the split-sum
+//! approximation (Karis 2013, "Real Shading in Unreal Engine 4").
+//!
+//! The graphics card applies these rules in its shaders, pixel by pixel.
+//! They are written here too, in the same terms, so that they are tested
+//! without a graphics card. A change to one side is a change to the other.
+//! What does not depend on the pixel is computed here once, at launch, and
+//! handed to the shaders: the table of the environment BRDF, the light the
+//! sky gives a matte surface as spherical harmonics, and the sky blurred by
+//! roughness as a cube image.
+
+use std::f32::consts::{PI, TAU};
+
+use coriolis_core::math::{Vec2, Vec3};
+
+/// Roughness below which highlights are clamped, so that a mirror still
+/// has a finite highlight from the sun.
+pub const MIN_ROUGHNESS: f32 = 0.03;
+
+/// Reflectance of a dielectric at normal incidence (4 %), mixed with the
+/// base colour by metal.
+pub const DIELECTRIC_REFLECTANCE: f32 = 0.04;
+
+/// Number of faces of a cube image, in Vulkan's order: +X, -X, +Y, -Y, +Z,
+/// -Z.
+pub const CUBE_FACE_COUNT: usize = 6;
+
+/// Number of coefficients of second-order spherical harmonics: one for the
+/// constant band, three for the linear band, five for the quadratic band.
+pub const IRRADIANCE_COEFFICIENT_COUNT: usize = 9;
+
+/// Smallest cosine between the normal and the viewer or the light that the
+/// specular terms take, as Unreal's: a surface seen edge on keeps a finite
+/// highlight instead of a division by zero.
+pub(crate) const MIN_COSINE: f32 = 1e-5;
+
+/// Exponent of Schlick's approximation of Fresnel's equations.
+pub(crate) const FRESNEL_EXPONENT: i32 = 5;
+
+/// Position of the centre of a texel or of a cell of a grid within it.
+const CELL_CENTRE: f32 = 0.5;
+
+/// Angle below the horizon over which the sky goes from the colour of the
+/// horizon to that of the ground, in radians: the haze of a distant ground.
+pub(crate) const GROUND_BAND_ANGLE: f32 = 5.0_f32.to_radians();
+
+/// Bits of the radical inverse kept for the second coordinate of a
+/// Hammersley point: as many as a 32-bit float holds exactly, so that the
+/// coordinate stays below 1.
+const RADICAL_INVERSE_BITS: u32 = f32::MANTISSA_DIGITS;
+
+/// Rings of equal area, from the nadir to the zenith, of the grid of
+/// directions over which the sky is integrated into spherical harmonics.
+const IRRADIANCE_RINGS: u32 = 64;
+
+/// Directions per ring of that grid, evenly spread in azimuth.
+const IRRADIANCE_AZIMUTHS: u32 = 128;
+
+/// The spherical harmonic of the constant band: 1 / (2 sqrt(pi)).
+const HARMONIC_CONSTANT: f32 = 0.282_095;
+
+/// The factor of the three harmonics of the linear band: sqrt(3) / (2 sqrt(pi)).
+const HARMONIC_LINEAR: f32 = 0.488_603;
+
+/// The factor of the harmonics xy, yz and xz: sqrt(15) / (2 sqrt(pi)).
+const HARMONIC_PRODUCT: f32 = 1.092_548;
+
+/// The factor of the harmonic 3z^2 - 1: sqrt(5) / (4 sqrt(pi)).
+const HARMONIC_ZONAL: f32 = 0.315_392;
+
+/// The factor of the harmonic x^2 - y^2: sqrt(15) / (4 sqrt(pi)).
+const HARMONIC_DIFFERENCE: f32 = 0.546_274;
+
+/// Ramamoorthi and Hanrahan's convolution of each coefficient by the
+/// clamped cosine (pi, 2 pi / 3, pi / 4 for bands 0, 1 and 2), divided by
+/// pi so that the result is the radiance a white Lambert surface reflects.
+const LAMBERT_CONVOLUTION: [f32; IRRADIANCE_COEFFICIENT_COUNT] = [
+    1.0,
+    2.0 / 3.0,
+    2.0 / 3.0,
+    2.0 / 3.0,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+];
+
+/// Each face of a cube image, in Vulkan's order, as the axis it is centred
+/// on, the direction its horizontal texture coordinate grows along and the
+/// direction its vertical one grows along (Vulkan's table "Cube map face
+/// selection", read backwards).
+const CUBE_FACE_AXES: [[Vec3; 3]; CUBE_FACE_COUNT] = [
+    [Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y],
+    [Vec3::NEG_X, Vec3::Z, Vec3::NEG_Y],
+    [Vec3::Y, Vec3::X, Vec3::Z],
+    [Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z],
+    [Vec3::Z, Vec3::X, Vec3::NEG_Y],
+    [Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y],
+];
+
+/// Bits of the mantissa of a 32-bit float.
+const F32_MANTISSA_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+
+/// Mask of the mantissa of a 32-bit float.
+const F32_MANTISSA_MASK: u32 = (1 << F32_MANTISSA_BITS) - 1;
+
+/// Mask of the exponent of a 32-bit float, once shifted down.
+const F32_EXPONENT_MASK: u32 = 0xFF;
+
+/// Bits of the mantissa of a half-precision float.
+const F16_MANTISSA_BITS: u32 = 10;
+
+/// Bits of the mantissa a 32-bit float loses in a half.
+const MANTISSA_SHIFT: u32 = F32_MANTISSA_BITS - F16_MANTISSA_BITS;
+
+/// Shift that takes the sign of a 32-bit float to that of a half.
+const SIGN_SHIFT: u32 = 16;
+
+/// The sign bit of a half.
+const F16_SIGN: u32 = 0x8000;
+
+/// The bits of a positive infinite half.
+const F16_INFINITY: u32 = 0x7C00;
+
+/// The bit that makes a half not-a-number quiet, so that it never reads as
+/// infinity whatever mantissa it keeps.
+const F16_QUIET_BIT: u32 = 0x0200;
+
+/// Biased exponent of a 32-bit float minus that of the same value as a half
+/// (127 - 15).
+const EXPONENT_REBIAS: u32 = 112;
+
+/// Smallest biased exponent of a 32-bit float that is a normal half.
+const F16_MIN_NORMAL_EXPONENT: u32 = EXPONENT_REBIAS + 1;
+
+/// Smallest biased exponent of a 32-bit float that is an infinite half
+/// whatever its mantissa: a half's largest exponent, 31, is infinity.
+const F16_OVERFLOW_EXPONENT: u32 = EXPONENT_REBIAS + 31;
+
+/// Smallest biased exponent of a 32-bit float that may round to a nonzero
+/// half: that of half the smallest subnormal half, 2^-25.
+const F16_MIN_SUBNORMAL_EXPONENT: u32 = EXPONENT_REBIAS - F16_MANTISSA_BITS;
+
+/// What a surface is made of at a pixel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    /// Base colour, linear.
+    pub base_colour: Vec3,
+    /// Metal, between 0 (dielectric) and 1 (metal).
+    pub metal: f32,
+    /// Roughness, between 0 (mirror) and 1.
+    pub roughness: f32,
+    /// Unit normal, in the axes of the world.
+    pub normal: Vec3,
+}
+
+impl Surface {
+    /// Colour of the Lambert diffuse: a metal has none.
+    #[must_use]
+    pub fn diffuse_colour(&self) -> Vec3 {
+        self.base_colour * (1.0 - self.metal)
+    }
+
+    /// Reflectance at normal incidence: 4 % for a dielectric, the base
+    /// colour for a metal.
+    #[must_use]
+    pub fn specular_colour(&self) -> Vec3 {
+        Vec3::splat(DIELECTRIC_REFLECTANCE).lerp(self.base_colour, self.metal)
+    }
+}
+
+/// Schlick's approximation of the share of light reflected at an angle of
+/// cosine `cos_theta` by a surface of reflectance `f0` at normal incidence.
+#[must_use]
+pub fn fresnel_schlick(f0: Vec3, cos_theta: f32) -> Vec3 {
+    f0 + (Vec3::ONE - f0) * fresnel_weight(cos_theta)
+}
+
+/// GGX / Trowbridge-Reitz normal distribution, alpha = roughness^2
+/// (roughness clamped to [`MIN_ROUGHNESS`]).
+#[must_use]
+pub fn ggx_distribution(n_dot_h: f32, roughness: f32) -> f32 {
+    let alpha_squared = alpha(roughness).powi(2);
+    let n_dot_h = n_dot_h.clamp(0.0, 1.0);
+    let denominator = n_dot_h * n_dot_h * (alpha_squared - 1.0) + 1.0;
+    alpha_squared / (PI * denominator * denominator)
+}
+
+/// Height-correlated Smith visibility term V = G / (4 n.l n.v), Unreal's
+/// `Vis_SmithJointApprox`. Both cosines are taken at least 1e-5, as Unreal
+/// does, so that a surface seen edge on keeps a finite highlight.
+#[must_use]
+pub fn smith_visibility(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let alpha = alpha(roughness);
+    let n_dot_v = n_dot_v.clamp(MIN_COSINE, 1.0);
+    let n_dot_l = n_dot_l.clamp(MIN_COSINE, 1.0);
+    let view = n_dot_l * (n_dot_v * (1.0 - alpha) + alpha);
+    let light = n_dot_v * (n_dot_l * (1.0 - alpha) + alpha);
+    0.5 / (view + light)
+}
+
+/// Light a surface reflects towards the viewer from a directional light of
+/// `radiance` (Lambert + GGX), given the unit direction to the viewer and
+/// the unit direction to the light. Diffuse is
+/// `(1 - metal) * base_colour / PI`; the specular reflectance at normal
+/// incidence is `mix(DIELECTRIC_REFLECTANCE, base_colour, metal)`. Returns
+/// `radiance * (diffuse + specular) * n.l`, zero when the light is behind
+/// the surface.
+#[must_use]
+pub fn direct_light(surface: &Surface, to_viewer: Vec3, to_light: Vec3, radiance: Vec3) -> Vec3 {
+    let n_dot_l = surface.normal.dot(to_light);
+    if n_dot_l <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let n_dot_v = surface.normal.dot(to_viewer);
+    let half = (to_viewer + to_light).normalize_or(surface.normal);
+    let n_dot_h = surface.normal.dot(half);
+    let v_dot_h = to_viewer.dot(half);
+    let specular = fresnel_schlick(surface.specular_colour(), v_dot_h)
+        * ggx_distribution(n_dot_h, surface.roughness)
+        * smith_visibility(n_dot_v, n_dot_l, surface.roughness);
+    radiance * (surface.diffuse_colour() / PI + specular) * n_dot_l
+}
+
+/// The split-sum environment BRDF (Karis 2013): (scale, bias) such that the
+/// specular reflection of the environment is prefiltered * (f0 * scale +
+/// bias). Importance-samples GGX with `samples` samples (at least one) of
+/// the Hammersley set, so the result is deterministic.
+#[must_use]
+pub fn environment_brdf(n_dot_v: f32, roughness: f32, samples: u32) -> [f32; 2] {
+    let n_dot_v = n_dot_v.clamp(MIN_COSINE, 1.0);
+    // The normal is +Z and the viewer in the plane XZ.
+    let view = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
+    let alpha = alpha(roughness);
+    let count = samples.max(1);
+    let mut scale = 0.0;
+    let mut bias = 0.0;
+    for index in 0..count {
+        let half = ggx_half_vector(hammersley(index, count), alpha);
+        let v_dot_h = view.dot(half);
+        let n_dot_l = (2.0 * v_dot_h * half - view).z;
+        if n_dot_l > 0.0 {
+            // The specular times n.l over the probability of the light
+            // direction, D n.h / (4 v.h), with Fresnel left out.
+            let weight =
+                smith_visibility(n_dot_v, n_dot_l, roughness) * 4.0 * n_dot_l * v_dot_h / half.z;
+            let fresnel = fresnel_weight(v_dot_h);
+            scale += (1.0 - fresnel) * weight;
+            bias += fresnel * weight;
+        }
+    }
+    [scale / as_f32(count), bias / as_f32(count)]
+}
+
+/// The table of [`environment_brdf`] over `size` x `size` texel centres:
+/// `index = roughness_row * size + n_dot_v_column`, both from
+/// `(i + 0.5) / size`.
+#[must_use]
+pub fn environment_brdf_table(size: u32, samples: u32) -> Vec<[f32; 2]> {
+    (0..size)
+        .flat_map(|row| {
+            (0..size).map(move |column| {
+                environment_brdf(cell_centre(column, size), cell_centre(row, size), samples)
+            })
+        })
+        .collect()
+}
+
+/// PROVISIONAL (step 9 replaces it with the computed atmosphere): a fixed
+/// sky gradient, blue above, light at the horizon, dark grey below, as the
+/// Sky Light of an empty Unreal level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyGradient {
+    /// Radiance straight up, linear.
+    pub zenith: Vec3,
+    /// Radiance at the horizon, linear.
+    pub horizon: Vec3,
+    /// Radiance of the ground, below the band of haze under the horizon,
+    /// linear.
+    pub ground: Vec3,
+}
+
+impl SkyGradient {
+    /// Radiance (linear) seen looking along unit `direction`. Above the
+    /// horizon it goes from the horizon's to the zenith's as the square
+    /// root of the sine of the elevation: the light of the horizon stays in
+    /// a thin band, as a clear sky's haze, and the sky is mostly blue by
+    /// 30 degrees up. Below, it goes from the horizon's to the ground's
+    /// along a smoothstep of the angle over a band of 5 degrees, then stays
+    /// the ground's. It is continuous everywhere.
+    #[must_use]
+    pub fn radiance(&self, direction: Vec3) -> Vec3 {
+        let up = direction.normalize_or_zero().z;
+        if up >= 0.0 {
+            self.horizon.lerp(self.zenith, up.sqrt())
+        } else {
+            let below = (-up).asin() / GROUND_BAND_ANGLE;
+            self.horizon.lerp(self.ground, smoothstep(below))
+        }
+    }
+}
+
+/// Second-order spherical harmonics of the light a white Lambert surface
+/// reflects, as a function of its normal: [`evaluate_irradiance`] of them
+/// gives (1/PI) * integral of radiance * max(n.l, 0), so that a constant
+/// sky of radiance L gives L. The sky's radiance is projected by numerical
+/// integration over a fixed grid of directions (rings of equal area times
+/// azimuths), then convolved with Ramamoorthi and Hanrahan's constants.
+#[must_use]
+pub fn irradiance_coefficients(sky: &SkyGradient) -> [Vec3; IRRADIANCE_COEFFICIENT_COUNT] {
+    let mut sums = [Vec3::ZERO; IRRADIANCE_COEFFICIENT_COUNT];
+    for ring in 0..IRRADIANCE_RINGS {
+        let up = 2.0 * cell_centre(ring, IRRADIANCE_RINGS) - 1.0;
+        let across = (1.0 - up * up).sqrt();
+        for azimuth in 0..IRRADIANCE_AZIMUTHS {
+            let (sin, cos) = (TAU * cell_centre(azimuth, IRRADIANCE_AZIMUTHS)).sin_cos();
+            let direction = Vec3::new(across * cos, across * sin, up);
+            let radiance = sky.radiance(direction);
+            for (sum, harmonic) in sums.iter_mut().zip(harmonics(direction)) {
+                *sum += radiance * harmonic;
+            }
+        }
+    }
+    // The whole sphere, 4 pi, shared evenly between the directions.
+    let solid_angle = 2.0 * TAU / as_f32(IRRADIANCE_RINGS * IRRADIANCE_AZIMUTHS);
+    for (sum, convolution) in sums.iter_mut().zip(LAMBERT_CONVOLUTION) {
+        *sum *= solid_angle * convolution;
+    }
+    sums
+}
+
+/// The light a white Lambert surface of unit `normal` reflects, from the
+/// coefficients of [`irradiance_coefficients`].
+#[must_use]
+pub fn evaluate_irradiance(
+    coefficients: &[Vec3; IRRADIANCE_COEFFICIENT_COUNT],
+    normal: Vec3,
+) -> Vec3 {
+    coefficients
+        .iter()
+        .zip(harmonics(normal))
+        .map(|(coefficient, harmonic)| *coefficient * harmonic)
+        .sum()
+}
+
+/// The unit direction through the texel at (`u`, `v`) in 0..1 (u right,
+/// v down, as texel rows) of a face, following Vulkan's cube map selection
+/// rules (+X: sc=-z, tc=-y; -X: sc=+z, tc=-y; +Y: sc=+x, tc=+z; -Y: sc=+x,
+/// tc=-z; +Z: sc=+x, tc=-y; -Z: sc=-x, tc=-y; s = (sc/|ma| + 1)/2, t =
+/// (tc/|ma| + 1)/2). Directions are those the shaders sample with, in the
+/// axes of the world: the +Z face is the sky straight up.
+///
+/// # Panics
+///
+/// When `face` is not below [`CUBE_FACE_COUNT`].
+#[must_use]
+pub fn cube_direction(face: usize, u: f32, v: f32) -> Vec3 {
+    let [axis, across, down] = CUBE_FACE_AXES[face];
+    (axis + across * (2.0 * u - 1.0) + down * (2.0 * v - 1.0)).normalize()
+}
+
+/// The sky as a cube image with levels of decreasing size, each blurred by
+/// a rougher GGX lobe: what the shaders sample, at the level of a pixel's
+/// roughness, for its reflection of the sky.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefilteredSky {
+    /// Side of a face of the first level, in texels.
+    face_size: u32,
+    /// Number of levels.
+    level_count: u32,
+    /// Texels of each face of each level, level after level, the faces of
+    /// a level in Vulkan's order, each row by row from the top.
+    faces: Vec<Vec<Vec3>>,
+}
+
+impl PrefilteredSky {
+    /// Builds the sky as a cube image of `level_count` levels (at least
+    /// one, at most a full chain of mip levels), the first `face_size`
+    /// texels a side (at least one), each next level half the one before.
+    /// Level k is the sky prefiltered by the GGX lobe of roughness
+    /// `k / (level_count - 1)`, by importance sampling with `samples` samples per
+    /// texel (at least one), view = normal = reflection direction as in
+    /// Karis' split sum, weighted by n.l. Level 0 is the sky itself at texel
+    /// centres. Texels are linear RGB radiance.
+    #[must_use]
+    pub fn build(sky: &SkyGradient, face_size: u32, level_count: u32, samples: u32) -> Self {
+        let face_size = face_size.max(1);
+        let full_chain = u32::BITS - face_size.leading_zeros();
+        let level_count = level_count.clamp(1, full_chain);
+        let samples = samples.max(1);
+        let mut faces = Vec::new();
+        for level in 0..level_count {
+            let size = (face_size >> level).max(1);
+            let alpha = alpha(roughness_of_level(level, level_count));
+            for face in 0..CUBE_FACE_COUNT {
+                let texels = (0..size)
+                    .flat_map(|row| {
+                        (0..size).map(move |column| {
+                            cube_direction(face, cell_centre(column, size), cell_centre(row, size))
+                        })
+                    })
+                    .map(|direction| {
+                        if level == 0 {
+                            sky.radiance(direction)
+                        } else {
+                            prefiltered_radiance(sky, direction, alpha, samples)
+                        }
+                    })
+                    .collect();
+                faces.push(texels);
+            }
+        }
+        Self {
+            face_size,
+            level_count,
+            faces,
+        }
+    }
+
+    /// Side of a face of the first level, in texels.
+    #[must_use]
+    pub fn face_size(&self) -> u32 {
+        self.face_size
+    }
+
+    /// Number of levels.
+    #[must_use]
+    pub fn level_count(&self) -> u32 {
+        self.level_count
+    }
+
+    /// Texels of one face of one level, row by row from the top, as linear
+    /// RGB. A face of level k is `face_size >> k` texels a side, at least one.
+    ///
+    /// # Panics
+    ///
+    /// When `level` is not below the number of levels or `face` not below
+    /// [`CUBE_FACE_COUNT`].
+    #[must_use]
+    pub fn texels(&self, level: u32, face: usize) -> &[Vec3] {
+        assert!(
+            level < self.level_count && face < CUBE_FACE_COUNT,
+            "no face {face} of level {level}"
+        );
+        &self.faces[level as usize * CUBE_FACE_COUNT + face]
+    }
+
+    /// Roughness the level `level` stands for: `level / (level_count - 1)`.
+    #[must_use]
+    pub fn level_roughness(&self, level: u32) -> f32 {
+        roughness_of_level(level, self.level_count)
+    }
+
+    /// The level, fractional, to sample for a surface of `roughness`: the
+    /// inverse of [`Self::level_roughness`].
+    #[must_use]
+    pub fn roughness_level(&self, roughness: f32) -> f32 {
+        roughness.clamp(0.0, 1.0) * as_f32(self.level_count - 1)
+    }
+}
+
+/// The bits of the half-precision float nearest to `value`: rounded to
+/// nearest even, infinite when too large, signed zero below half the
+/// smallest subnormal, and not-a-number when `value` is.
+#[must_use]
+pub fn f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = (bits >> SIGN_SHIFT) & F16_SIGN;
+    let exponent = (bits >> F32_MANTISSA_BITS) & F32_EXPONENT_MASK;
+    let mantissa = bits & F32_MANTISSA_MASK;
+    let magnitude = if exponent == F32_EXPONENT_MASK {
+        if mantissa == 0 {
+            F16_INFINITY
+        } else {
+            F16_INFINITY | F16_QUIET_BIT | (mantissa >> MANTISSA_SHIFT)
+        }
+    } else if exponent >= F16_OVERFLOW_EXPONENT {
+        F16_INFINITY
+    } else if exponent >= F16_MIN_NORMAL_EXPONENT {
+        // A carry out of the mantissa raises the exponent, up to infinity.
+        let truncated =
+            ((exponent - EXPONENT_REBIAS) << F16_MANTISSA_BITS) | (mantissa >> MANTISSA_SHIFT);
+        round_to_nearest_even(truncated, mantissa, MANTISSA_SHIFT)
+    } else if exponent >= F16_MIN_SUBNORMAL_EXPONENT {
+        // The implicit leading one becomes explicit in a subnormal half.
+        let shift = MANTISSA_SHIFT + F16_MIN_NORMAL_EXPONENT - exponent;
+        let full = mantissa | (1 << F32_MANTISSA_BITS);
+        round_to_nearest_even(full >> shift, full, shift)
+    } else {
+        0
+    };
+    let [_, _, high, low] = (sign | magnitude).to_be_bytes();
+    u16::from_be_bytes([high, low])
+}
+
+/// `truncated`, the bits of `full` above its lowest `shift` bits, rounded
+/// to nearest even by those bits.
+fn round_to_nearest_even(truncated: u32, full: u32, shift: u32) -> u32 {
+    let halfway = 1 << (shift - 1);
+    let rest = full & ((1 << shift) - 1);
+    if rest > halfway || (rest == halfway && truncated & 1 == 1) {
+        truncated + 1
+    } else {
+        truncated
+    }
+}
+
+/// The alpha of GGX for a roughness: its square, roughness clamped to
+/// [`MIN_ROUGHNESS`].
+fn alpha(roughness: f32) -> f32 {
+    roughness.clamp(MIN_ROUGHNESS, 1.0).powi(2)
+}
+
+/// The weight of the grazing reflectance in Schlick's approximation.
+fn fresnel_weight(cos_theta: f32) -> f32 {
+    (1.0 - cos_theta.clamp(0.0, 1.0)).powi(FRESNEL_EXPONENT)
+}
+
+/// A smooth step from 0 to 1 as `x` goes from 0 to 1, flat at both ends.
+fn smoothstep(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The factor of each second-order spherical harmonic, in the order of
+/// [`harmonic_polynomials`]. The renderer multiplies the coefficients by
+/// them, so that the shaders evaluate the polynomials alone.
+pub(crate) const HARMONIC_FACTORS: [f32; IRRADIANCE_COEFFICIENT_COUNT] = [
+    HARMONIC_CONSTANT,
+    HARMONIC_LINEAR,
+    HARMONIC_LINEAR,
+    HARMONIC_LINEAR,
+    HARMONIC_PRODUCT,
+    HARMONIC_PRODUCT,
+    HARMONIC_ZONAL,
+    HARMONIC_PRODUCT,
+    HARMONIC_DIFFERENCE,
+];
+
+/// The second-order spherical harmonics in a unit direction without their
+/// factors, in the order the shaders read them: (l, m) = (0, 0), (1, -1),
+/// (1, 0), (1, 1), (2, -2), (2, -1), (2, 0), (2, 1), (2, 2), that is 1, y,
+/// z, x, xy, yz, 3z^2 - 1, xz, x^2 - y^2.
+pub(crate) fn harmonic_polynomials(direction: Vec3) -> [f32; IRRADIANCE_COEFFICIENT_COUNT] {
+    let Vec3 { x, y, z } = direction;
+    [
+        1.0,
+        y,
+        z,
+        x,
+        x * y,
+        y * z,
+        3.0 * z * z - 1.0,
+        x * z,
+        x * x - y * y,
+    ]
+}
+
+/// The second-order spherical harmonics in a unit direction, in the order
+/// of [`harmonic_polynomials`], with their factors.
+fn harmonics(direction: Vec3) -> [f32; IRRADIANCE_COEFFICIENT_COUNT] {
+    let mut values = harmonic_polynomials(direction);
+    for (value, factor) in values.iter_mut().zip(HARMONIC_FACTORS) {
+        *value *= factor;
+    }
+    values
+}
+
+/// Colour of the texel-density view for a density an octave or more below
+/// the target.
+pub const DENSITY_TOO_LOW: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+/// Colour of the texel-density view for a density on the target.
+pub const DENSITY_ON_TARGET: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+
+/// Colour of the texel-density view for a density an octave or more above
+/// the target.
+pub const DENSITY_TOO_HIGH: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+
+/// Colour of the texel-density view for a surface without a base colour
+/// map: a neutral grey.
+pub const NO_DENSITY_GREY: Vec3 = Vec3::splat(0.5);
+
+/// The colour the texel-density view gives a surface that shows
+/// `texels_per_metre` texels of its base colour map per metre, against
+/// `target`: blue an octave or more under, green on it, red an octave or
+/// more above, mixed in between along the octaves. The shaders lay a
+/// checker of the texels over it.
+#[must_use]
+pub fn texel_density_colour(texels_per_metre: f32, target: f32) -> Vec3 {
+    let octaves = (texels_per_metre / target).log2().clamp(-1.0, 1.0);
+    if octaves < 0.0 {
+        DENSITY_ON_TARGET.lerp(DENSITY_TOO_LOW, -octaves)
+    } else {
+        DENSITY_ON_TARGET.lerp(DENSITY_TOO_HIGH, octaves)
+    }
+}
+
+/// Point `index` of a Hammersley set of `count` points in the unit square.
+fn hammersley(index: u32, count: u32) -> Vec2 {
+    let radical_inverse = as_f32(index.reverse_bits() >> (u32::BITS - RADICAL_INVERSE_BITS))
+        / as_f32(1 << RADICAL_INVERSE_BITS);
+    Vec2::new(as_f32(index) / as_f32(count), radical_inverse)
+}
+
+/// A half vector drawn from the GGX distribution of `alpha` around +Z, from
+/// a point of the unit square.
+fn ggx_half_vector(point: Vec2, alpha: f32) -> Vec3 {
+    let (sin_phi, cos_phi) = (TAU * point.x).sin_cos();
+    let cos_theta = ((1.0 - point.y) / (1.0 + (alpha * alpha - 1.0) * point.y)).sqrt();
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    Vec3::new(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta)
+}
+
+/// The sky seen in unit direction `normal` through the GGX lobe of
+/// `alpha`, with the viewer and the reflection along the normal.
+fn prefiltered_radiance(sky: &SkyGradient, normal: Vec3, alpha: f32, samples: u32) -> Vec3 {
+    let (tangent, bitangent) = normal.any_orthonormal_pair();
+    let mut sum = Vec3::ZERO;
+    let mut weight = 0.0;
+    for index in 0..samples {
+        let local = ggx_half_vector(hammersley(index, samples), alpha);
+        let half = tangent * local.x + bitangent * local.y + normal * local.z;
+        let light = 2.0 * normal.dot(half) * half - normal;
+        let n_dot_l = normal.dot(light);
+        if n_dot_l > 0.0 {
+            sum += sky.radiance(light) * n_dot_l;
+            weight += n_dot_l;
+        }
+    }
+    if weight > 0.0 {
+        sum / weight
+    } else {
+        sky.radiance(normal)
+    }
+}
+
+/// Roughness level `level` of `level_count` stands for: 0 for the only
+/// level of one.
+fn roughness_of_level(level: u32, level_count: u32) -> f32 {
+    if level_count > 1 {
+        as_f32(level) / as_f32(level_count - 1)
+    } else {
+        0.0
+    }
+}
+
+/// Where the centre of cell `index` of `count` lies, from 0 to 1.
+fn cell_centre(index: u32, count: u32) -> f32 {
+    (as_f32(index) + CELL_CENTRE) / as_f32(count)
+}
+
+/// A count as a float.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts of texels, cells and samples stay below 2^24, where floats are exact"
+)]
+fn as_f32(count: u32) -> f32 {
+    count as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Relative tolerance of a numerical integral.
+    const TOLERANCE: f32 = 0.01;
+
+    /// A sky as the provisional one: blue above, light at the horizon, dark
+    /// grey below.
+    const SKY: SkyGradient = SkyGradient {
+        zenith: Vec3::new(0.15, 0.3, 0.8),
+        horizon: Vec3::new(0.7, 0.75, 0.8),
+        ground: Vec3::new(0.1, 0.1, 0.1),
+    };
+
+    /// A sky of the same radiance everywhere.
+    const CONSTANT_SKY: SkyGradient = SkyGradient {
+        zenith: Vec3::new(0.4, 0.5, 0.6),
+        horizon: Vec3::new(0.4, 0.5, 0.6),
+        ground: Vec3::new(0.4, 0.5, 0.6),
+    };
+
+    fn close(a: Vec3, b: Vec3, tolerance: f32) -> bool {
+        (a - b).abs().max_element() <= tolerance * b.abs().max_element().max(1.0)
+    }
+
+    /// Midpoint-rule integral of `f` over the hemisphere around +Z, on a
+    /// grid of rings of equal area times azimuths.
+    fn integrate_hemisphere(rings: u32, azimuths: u32, f: impl Fn(Vec3) -> f32) -> f32 {
+        let mut sum = 0.0;
+        for ring in 0..rings {
+            let up = cell_centre(ring, rings);
+            let across = (1.0 - up * up).sqrt();
+            for azimuth in 0..azimuths {
+                let (sin, cos) = (TAU * cell_centre(azimuth, azimuths)).sin_cos();
+                sum += f(Vec3::new(across * cos, across * sin, up));
+            }
+        }
+        sum * TAU / as_f32(rings * azimuths)
+    }
+
+    /// The face and coordinates Vulkan's selection rules give a direction.
+    fn face_and_coordinates(d: Vec3) -> (usize, f32, f32) {
+        let a = d.abs();
+        let (face, sc, tc, ma) = if a.x >= a.y && a.x >= a.z {
+            if d.x > 0.0 {
+                (0, -d.z, -d.y, a.x)
+            } else {
+                (1, d.z, -d.y, a.x)
+            }
+        } else if a.y >= a.z {
+            if d.y > 0.0 {
+                (2, d.x, d.z, a.y)
+            } else {
+                (3, d.x, -d.z, a.y)
+            }
+        } else if d.z > 0.0 {
+            (4, d.x, -d.y, a.z)
+        } else {
+            (5, -d.x, -d.y, a.z)
+        };
+        (
+            face,
+            f32::midpoint(sc / ma, 1.0),
+            f32::midpoint(tc / ma, 1.0),
+        )
+    }
+
+    #[test]
+    fn fresnel_is_f0_head_on_and_tends_to_one_at_grazing_incidence() {
+        let f0 = Vec3::new(0.04, 0.5, 0.9);
+        assert!(close(fresnel_schlick(f0, 1.0), f0, 1e-6));
+        assert!(close(fresnel_schlick(f0, 0.0), Vec3::ONE, 1e-6));
+        let near_grazing = fresnel_schlick(f0, 0.01);
+        assert!(near_grazing.cmpgt(Vec3::splat(0.95)).all());
+    }
+
+    #[test]
+    fn ggx_covers_the_projected_hemisphere_exactly_once() {
+        const STEPS: u32 = 20_000;
+        for roughness in [0.2, 0.5, 1.0] {
+            let step = PI / 2.0 / as_f32(STEPS);
+            let integral: f32 = (0..STEPS)
+                .map(|index| {
+                    let theta = (as_f32(index) + CELL_CENTRE) * step;
+                    let (sin, cos) = theta.sin_cos();
+                    ggx_distribution(cos, roughness) * cos * sin * TAU * step
+                })
+                .sum();
+            assert!((integral - 1.0).abs() < 0.02, "{roughness}: {integral}");
+        }
+    }
+
+    #[test]
+    fn the_specular_lobe_never_reflects_more_than_it_receives() {
+        // A perfect mirror (f0 = 1): what it reflects of a uniform light is
+        // the integral of the specular times n.l over the light directions.
+        for roughness in [0.3, 0.6, 1.0] {
+            for n_dot_v in [0.1_f32, 0.5, 1.0] {
+                let view = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
+                let albedo = integrate_hemisphere(512, 512, |light| {
+                    let half = (view + light).normalize();
+                    ggx_distribution(half.z, roughness)
+                        * smith_visibility(n_dot_v, light.z, roughness)
+                        * light.z
+                });
+                let [scale, bias] = environment_brdf(n_dot_v, roughness, 4096);
+                assert!(albedo <= 1.0 + TOLERANCE, "{roughness} {n_dot_v}: {albedo}");
+                // Importance sampling finds the same integral.
+                assert!(
+                    (scale + bias - albedo).abs() < 0.02,
+                    "{roughness} {n_dot_v}: {albedo} against {}",
+                    scale + bias
+                );
+            }
+        }
+        // A smooth mirror reflects most of the light.
+        for n_dot_v in [0.2, 0.5, 1.0] {
+            let [scale, bias] = environment_brdf(n_dot_v, 0.1, 1024);
+            assert!(scale + bias > 0.5, "{n_dot_v}: {}", scale + bias);
+        }
+    }
+
+    #[test]
+    fn the_environment_brdf_stays_within_bounds() {
+        for [scale, bias] in environment_brdf_table(16, 256) {
+            assert!((0.0..=1.0).contains(&scale), "{scale}");
+            assert!((0.0..=1.0).contains(&bias), "{bias}");
+            assert!(scale + bias <= 1.01, "{scale} + {bias}");
+        }
+        // A mirror seen head on reflects f0, untouched.
+        let [scale, bias] = environment_brdf(1.0, 0.0, 256);
+        assert!((scale - 1.0).abs() < TOLERANCE, "{scale}");
+        assert!(bias.abs() < TOLERANCE, "{bias}");
+    }
+
+    #[test]
+    fn the_environment_brdf_table_is_laid_out_by_roughness_rows() {
+        let table = environment_brdf_table(4, 64);
+        assert_eq!(table.len(), 16);
+        let [scale, bias] = environment_brdf(0.375, 0.625, 64);
+        assert_eq!(
+            table[2 * 4 + 1].map(f32::to_bits),
+            [scale.to_bits(), bias.to_bits()]
+        );
+    }
+
+    #[test]
+    fn no_light_comes_from_behind_the_surface() {
+        let surface = Surface {
+            base_colour: Vec3::ONE,
+            metal: 0.0,
+            roughness: 0.5,
+            normal: Vec3::Z,
+        };
+        let below = Vec3::new(0.3, 0.0, -1.0).normalize();
+        assert_eq!(
+            direct_light(&surface, Vec3::Z, below, Vec3::ONE),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            direct_light(&surface, Vec3::Z, Vec3::X, Vec3::ONE),
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn a_white_rough_dielectric_lit_head_on_reflects_its_diffuse_and_a_faint_highlight() {
+        let surface = Surface {
+            base_colour: Vec3::ONE,
+            metal: 0.0,
+            roughness: 1.0,
+            normal: Vec3::Z,
+        };
+        let radiance = Vec3::new(3.0, 2.0, 1.0);
+        let reflected = direct_light(&surface, Vec3::Z, Vec3::Z, radiance);
+        // D = 1 / PI and V = 1 / 4 at roughness 1, head on: the highlight
+        // adds 4 % of a quarter, 1 %, to the diffuse.
+        let expected = radiance / PI * (1.0 + DIELECTRIC_REFLECTANCE / 4.0);
+        assert!(
+            close(reflected, expected, 1e-5),
+            "{reflected} against {expected}"
+        );
+        // A metal has no diffuse: it reflects only its highlight, tinted.
+        let gold = Surface {
+            base_colour: Vec3::new(1.0, 0.8, 0.3),
+            metal: 1.0,
+            ..surface
+        };
+        let reflected = direct_light(&gold, Vec3::Z, Vec3::Z, Vec3::ONE);
+        assert!(
+            close(reflected, gold.base_colour / (4.0 * PI), 1e-5),
+            "{reflected}"
+        );
+    }
+
+    #[test]
+    fn the_sky_is_continuous_and_reaches_its_colours() {
+        let at = |up: f32| SKY.radiance(Vec3::new((1.0 - up * up).sqrt(), 0.0, up));
+        assert!(close(SKY.radiance(Vec3::Z), SKY.zenith, 1e-6));
+        assert!(close(SKY.radiance(Vec3::NEG_Z), SKY.ground, 1e-6));
+        assert!(close(at(0.0), SKY.horizon, 1e-6));
+        let tiny = 1e-6;
+        assert!(close(at(tiny), at(-tiny), TOLERANCE));
+        let band_end = GROUND_BAND_ANGLE.sin();
+        assert!(close(at(-band_end * (1.0 - tiny)), SKY.ground, TOLERANCE));
+        assert!(close(at(-band_end * (1.0 + tiny)), SKY.ground, 1e-6));
+        // No jump anywhere: neighbouring directions see neighbouring colours.
+        let steps = 2000;
+        for step in 0..steps {
+            let up = 2.0 * as_f32(step) / as_f32(steps) - 1.0;
+            let next = up + 2.0 / as_f32(steps);
+            assert!(close(at(up), at(next), 0.05), "{up}");
+        }
+    }
+
+    #[test]
+    fn a_constant_sky_gives_its_own_radiance_to_any_surface() {
+        let coefficients = irradiance_coefficients(&CONSTANT_SKY);
+        for normal in [
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::X,
+            Vec3::new(1.0, -2.0, 0.5).normalize(),
+        ] {
+            let light = evaluate_irradiance(&coefficients, normal);
+            assert!(
+                close(light, CONSTANT_SKY.zenith, TOLERANCE),
+                "{normal}: {light}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_facing_up_receives_more_blue_than_one_facing_down() {
+        let coefficients = irradiance_coefficients(&SKY);
+        let up = evaluate_irradiance(&coefficients, Vec3::Z);
+        let down = evaluate_irradiance(&coefficients, Vec3::NEG_Z);
+        assert!(up.z > down.z, "{up} against {down}");
+        // The harmonics follow the integral of the sky they stand for.
+        for normal in [Vec3::Z, Vec3::NEG_Z, Vec3::X] {
+            let (tangent, bitangent) = normal.any_orthonormal_pair();
+            let channel = |pick: fn(Vec3) -> f32| {
+                integrate_hemisphere(256, 256, |local| {
+                    let light = tangent * local.x + bitangent * local.y + normal * local.z;
+                    pick(SKY.radiance(light)) * local.z
+                }) / PI
+            };
+            let direct = Vec3::new(channel(|c| c.x), channel(|c| c.y), channel(|c| c.z));
+            let harmonic = evaluate_irradiance(&coefficients, normal);
+            assert!(
+                close(harmonic, direct, 0.05),
+                "{normal}: {harmonic} against {direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_face_of_the_cube_is_centred_on_its_axis_and_keeps_its_directions() {
+        let axes = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        let size = 8;
+        for (face, axis) in axes.into_iter().enumerate() {
+            assert!(close(cube_direction(face, 0.5, 0.5), axis, 1e-6));
+            for row in 0..size {
+                for column in 0..size {
+                    let (u, v) = (cell_centre(column, size), cell_centre(row, size));
+                    let direction = cube_direction(face, u, v);
+                    assert!((direction.length() - 1.0).abs() < 1e-6);
+                    let (found, s, t) = face_and_coordinates(direction);
+                    assert_eq!(found, face, "{direction}");
+                    assert!(
+                        (s - u).abs() < 1e-5 && (t - v).abs() < 1e-5,
+                        "{face} {u} {v}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_level_of_the_prefiltered_sky_is_the_sky_itself() {
+        let prefiltered = PrefilteredSky::build(&SKY, 8, 4, 16);
+        assert_eq!(prefiltered.face_size(), 8);
+        assert_eq!(prefiltered.level_count(), 4);
+        for face in 0..CUBE_FACE_COUNT {
+            let texels = prefiltered.texels(0, face);
+            assert_eq!(texels.len(), 64);
+            for (index, texel) in (0..).zip(texels) {
+                let (row, column) = (index / 8, index % 8);
+                let direction = cube_direction(face, cell_centre(column, 8), cell_centre(row, 8));
+                assert_eq!(*texel, SKY.radiance(direction));
+            }
+        }
+        assert_eq!(prefiltered.texels(3, 0).len(), 1);
+        assert!((prefiltered.level_roughness(3) - 1.0).abs() < 1e-6);
+        assert!((prefiltered.roughness_level(prefiltered.level_roughness(2)) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_prefiltered_sky_keeps_its_light() {
+        let constant = PrefilteredSky::build(&CONSTANT_SKY, 8, 4, 64);
+        for level in 0..constant.level_count() {
+            for face in 0..CUBE_FACE_COUNT {
+                for texel in constant.texels(level, face) {
+                    assert!(close(*texel, CONSTANT_SKY.zenith, 1e-4), "{level}: {texel}");
+                }
+            }
+        }
+        // Blurring moves light around the sphere without adding or losing
+        // any: the average over the sphere, each texel weighed by the solid
+        // angle it covers, stays that of the sky.
+        let gradient = PrefilteredSky::build(&SKY, 32, 4, 64);
+        let average = |level: u32| {
+            let size = gradient.face_size() >> level;
+            let mut sum = Vec3::ZERO;
+            let mut solid_angle = 0.0;
+            for face in 0..CUBE_FACE_COUNT {
+                for (index, texel) in (0..).zip(gradient.texels(level, face)) {
+                    let u = 2.0 * cell_centre(index % size, size) - 1.0;
+                    let v = 2.0 * cell_centre(index / size, size) - 1.0;
+                    let weight = (1.0 + u * u + v * v).powf(-1.5);
+                    sum += *texel * weight;
+                    solid_angle += weight;
+                }
+            }
+            sum / solid_angle
+        };
+        let sky = average(0);
+        for level in 1..gradient.level_count() {
+            let blurred = average(level);
+            let difference = ((blurred - sky) / sky).abs().max_element();
+            assert!(difference < 0.03, "{level}: {blurred} against {sky}");
+        }
+    }
+
+    #[test]
+    fn levels_never_fall_below_one_texel() {
+        let prefiltered = PrefilteredSky::build(&SKY, 4, 10, 8);
+        assert_eq!(prefiltered.level_count(), 3);
+        assert_eq!(prefiltered.texels(2, 5).len(), 1);
+    }
+
+    #[test]
+    fn floats_become_the_nearest_half() {
+        assert_eq!(f16_bits(1.0), 0x3C00);
+        assert_eq!(f16_bits(-2.0), 0xC000);
+        assert_eq!(f16_bits(0.5), 0x3800);
+        assert_eq!(f16_bits(65504.0), 0x7BFF);
+        assert_eq!(f16_bits(1e6), 0x7C00);
+        assert_eq!(f16_bits(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(f16_bits(0.0), 0);
+        assert_eq!(f16_bits(-0.0), 0x8000);
+        // The smallest normal half, the smallest subnormal and its double.
+        assert_eq!(f16_bits(2.0_f32.powi(-14)), 0x0400);
+        assert_eq!(f16_bits(2.0_f32.powi(-24)), 0x0001);
+        assert_eq!(f16_bits(2.0_f32.powi(-23)), 0x0002);
+        // Halfway cases go to the even neighbour; others to the nearest.
+        assert_eq!(f16_bits(2.0_f32.powi(-25)), 0);
+        assert_eq!(f16_bits(1.5 * 2.0_f32.powi(-24)), 0x0002);
+        assert_eq!(f16_bits(1.0 + 2.0_f32.powi(-11)), 0x3C00);
+        assert_eq!(f16_bits(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3C02);
+        assert_eq!(f16_bits(65520.0), 0x7C00);
+        // Below half the smallest subnormal, zero keeps its sign.
+        assert_eq!(f16_bits(-(2.0_f32.powi(-26))), 0x8000);
+        let nan = f16_bits(f32::NAN);
+        assert_eq!(nan & 0x7C00, 0x7C00);
+        assert_ne!(nan & 0x03FF, 0);
+    }
+
+    #[test]
+    fn the_shaders_evaluate_the_same_irradiance_from_folded_coefficients() {
+        let coefficients = irradiance_coefficients(&SKY);
+        let folded: Vec<Vec3> = coefficients
+            .iter()
+            .zip(HARMONIC_FACTORS)
+            .map(|(coefficient, factor)| *coefficient * factor)
+            .collect();
+        for normal in [
+            Vec3::Z,
+            -Vec3::Z,
+            Vec3::X,
+            Vec3::new(0.3, -0.5, 0.8).normalize(),
+        ] {
+            let shader: Vec3 = folded
+                .iter()
+                .zip(harmonic_polynomials(normal))
+                .map(|(coefficient, polynomial)| *coefficient * polynomial)
+                .sum();
+            assert!(close(
+                shader,
+                evaluate_irradiance(&coefficients, normal),
+                1e-5
+            ));
+        }
+    }
+
+    #[test]
+    fn texel_density_is_green_on_target_blue_under_and_red_over() {
+        const TARGET: f32 = 1024.0;
+        assert_eq!(texel_density_colour(TARGET, TARGET), DENSITY_ON_TARGET);
+        assert_eq!(texel_density_colour(TARGET / 2.0, TARGET), DENSITY_TOO_LOW);
+        assert_eq!(texel_density_colour(TARGET / 16.0, TARGET), DENSITY_TOO_LOW);
+        assert_eq!(texel_density_colour(TARGET * 2.0, TARGET), DENSITY_TOO_HIGH);
+        assert_eq!(
+            texel_density_colour(TARGET * 16.0, TARGET),
+            DENSITY_TOO_HIGH
+        );
+        // Half an octave under is half way between green and blue.
+        let between = texel_density_colour(TARGET / 2.0_f32.sqrt(), TARGET);
+        assert!(close(between, Vec3::new(0.0, 0.5, 0.5), 1e-5));
+    }
+}

@@ -2,19 +2,24 @@
 //! map places, with the models and the textures that draw them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use coriolis_core::content::{
-    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, ModelCollision,
-    ModelSettings, PlacedCollision, PlacedObject, read_map,
+    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, MaterialFiles,
+    ModelCollision, ModelSettings, PlacedCollision, PlacedObject, material_file, read_map,
 };
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
 use coriolis_core::math::Mat4;
+use coriolis_core::texture::MipChain;
 
+use crate::drawn::{DrawnMaterial, ImageSource, TextureKey, resolve_material};
 use crate::import::Importer;
+use crate::material::GltfMaterial;
 use crate::model::ImportedModel;
+use crate::texture::decode_png;
 
 /// One model placed in the world.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,8 +49,14 @@ pub struct PlacedModel {
 pub struct MapUpdate {
     /// The models to draw from now on under their name, new or changed.
     pub models: Vec<(ContentPath, ImportedModel)>,
-    /// The textures those models wear that were not handed over yet.
-    pub textures: Vec<(Fingerprint, Image)>,
+    /// The textures the materials of the placed models read that were not
+    /// handed over yet, with their smaller versions.
+    pub textures: Vec<(TextureKey, MipChain)>,
+    /// Every material the placed models wear now, by name, with the
+    /// content's material file laid over the glTF's. A texture named here
+    /// was handed over in this update or an earlier one, unless it could
+    /// not be read; textures no material names any more can be let go of.
+    pub materials: Vec<(String, DrawnMaterial)>,
     /// Everything the map places now. A model named here was handed over
     /// in this update or an earlier one; models that are no longer named
     /// can be let go of, and textures no model wears any more as well.
@@ -59,12 +70,30 @@ pub struct MapUpdate {
     pub duration: Duration,
 }
 
+/// What a part of a model says of its material.
+#[derive(Debug, Clone)]
+struct PartMaterial {
+    name: String,
+    gltf: GltfMaterial,
+    tangents_computed: bool,
+    has_second_uvs: bool,
+}
+
+/// A PNG file of the content as last fingerprinted: the time it was
+/// written and its length tell whether it must be read again.
+#[derive(Debug, Clone, Copy)]
+struct KnownFile {
+    modified: SystemTime,
+    length: u64,
+    fingerprint: Fingerprint,
+}
+
 /// A model as it was last handed over.
 #[derive(Debug, Clone)]
 struct HandedOver {
     /// Which version of the model in the cache.
     identity: Fingerprint,
-    textures: Vec<Fingerprint>,
+    parts: Vec<PartMaterial>,
     collision: Arc<ModelCollision>,
     /// Which version of its collision in the cache.
     collision_identity: Fingerprint,
@@ -81,7 +110,10 @@ pub struct MapReader {
     /// What each file of the map last placed when it could be read.
     placements: BTreeMap<ContentPath, PlacedObject>,
     models: HashMap<ContentPath, HandedOver>,
-    textures: HashSet<Fingerprint>,
+    /// The textures handed over and still named by a material.
+    textures: HashSet<TextureKey>,
+    /// The PNG files of the content that material files name.
+    files: HashMap<ContentPath, KnownFile>,
     /// The settings of each placed model as last read when they could be:
     /// what is read when a model is drawn needs no import.
     settings: HashMap<ContentPath, ModelSettings>,
@@ -97,6 +129,7 @@ impl MapReader {
             placements: BTreeMap::new(),
             models: HashMap::new(),
             textures: HashSet::new(),
+            files: HashMap::new(),
             settings: HashMap::new(),
         }
     }
@@ -191,12 +224,7 @@ impl MapReader {
         self.models.retain(|model, _| placed_models.contains(model));
         self.settings
             .retain(|model, _| placed_models.contains(model));
-        let worn: HashSet<Fingerprint> = self
-            .models
-            .values()
-            .flat_map(|model| model.textures.iter().copied())
-            .collect();
-        self.textures.retain(|texture| worn.contains(texture));
+        self.resolve_materials(&mut update);
         update.problems.sort();
         update.problems.dedup();
         update.duration = started.elapsed();
@@ -249,8 +277,8 @@ impl MapReader {
         }
     }
 
-    /// Adds a model to an update, with the textures it wears, unless that
-    /// version of it was handed over already.
+    /// Adds a model to an update unless that version of it was handed over
+    /// already.
     fn hand_over(&mut self, model: &ContentPath, version: Fingerprint, update: &mut MapUpdate) {
         if self
             .models
@@ -277,30 +305,224 @@ impl MapReader {
                 return;
             }
         };
-        let textures = drawn.textures();
-        for texture in &textures {
-            if self.textures.contains(texture) {
-                continue;
-            }
-            match self.importer.load_texture(*texture) {
-                Ok(image) => {
-                    update.textures.push((*texture, image));
-                    self.textures.insert(*texture);
-                }
-                Err(problem) => update
-                    .problems
-                    .push(ContentProblem::new(model.as_str(), &problem)),
-            }
-        }
         self.models.insert(
             model.clone(),
             HandedOver {
                 identity: version,
-                textures,
+                parts: drawn
+                    .parts
+                    .iter()
+                    .map(|part| PartMaterial {
+                        name: part.material.clone(),
+                        gltf: part.gltf.clone(),
+                        tangents_computed: part.tangents_computed,
+                        has_second_uvs: part.has_second_uvs,
+                    })
+                    .collect(),
                 collision: Arc::new(collided.collision),
                 collision_identity: collided.identity,
             },
         );
         update.models.push((model.clone(), drawn));
     }
+
+    /// Resolves every material the placed models wear, adds them to an
+    /// update with the textures they read that were not handed over yet,
+    /// and lets go of the textures no material reads any more.
+    fn resolve_materials(&mut self, update: &mut MapUpdate) {
+        // Models are looked at in the order of their names, so that the
+        // same content always gives the same material when two models
+        // describe one differently.
+        let mut models: Vec<(&ContentPath, &HandedOver)> = self.models.iter().collect();
+        models.sort_unstable_by_key(|(model, _)| *model);
+        let mut described: BTreeMap<&str, (&ContentPath, &GltfMaterial)> = BTreeMap::new();
+        for (model, handed) in &models {
+            for part in &handed.parts {
+                match described.get(part.name.as_str()) {
+                    None => {
+                        described.insert(&part.name, (model, &part.gltf));
+                    }
+                    Some((first, gltf)) if **gltf != part.gltf => {
+                        update.problems.push(ContentProblem::new(
+                            model.as_str(),
+                            &format!(
+                                "its material \"{}\" is not exported as {first} exports it: \
+                                 {first}'s is drawn (give both the same material in Blender, \
+                                 or name them apart)",
+                                part.name
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let content = self.importer.folders().content.clone();
+        let files = MaterialFiles::read(&content, described.keys().copied());
+        let mut sources: HashMap<Fingerprint, ImageSource> = HashMap::new();
+        let mut materials: HashMap<String, DrawnMaterial> = HashMap::new();
+        for (name, read) in files.materials {
+            let Some((_, gltf)) = described.get(name.as_str()) else {
+                continue;
+            };
+            let where_ =
+                material_file(&name).map_or_else(|_| name.clone(), |file| file.to_string());
+            let file = read.unwrap_or_else(|reason| {
+                update.problems.push(ContentProblem::new(
+                    where_.clone(),
+                    &format!("{reason} (the material is drawn as the model exports it)"),
+                ));
+                None
+            });
+            let resolved = resolve_material(gltf, file.as_ref(), &mut |path| {
+                fingerprint_of(&mut self.files, &content, path)
+            });
+            update.problems.extend(
+                resolved
+                    .problems
+                    .iter()
+                    .map(|problem| ContentProblem::new(where_.clone(), problem)),
+            );
+            sources.extend(resolved.images);
+            materials.insert(name, resolved.material);
+        }
+        for (model, handed) in &models {
+            for part in &handed.parts {
+                let Some(material) = materials.get(&part.name) else {
+                    continue;
+                };
+                update.problems.extend(
+                    part_problems(part, material)
+                        .map(|problem| ContentProblem::new(model.as_str(), &problem)),
+                );
+            }
+        }
+
+        let needed: HashSet<TextureKey> = materials.values().flat_map(drawn_textures).collect();
+        for key in &needed {
+            if self.textures.contains(key) {
+                continue;
+            }
+            let Some(source) = sources.get(&key.image) else {
+                continue;
+            };
+            match self.load_image(source, &content) {
+                Ok(image) => {
+                    update
+                        .textures
+                        .push((*key, MipChain::build(image, key.role, key.cutout())));
+                    self.textures.insert(*key);
+                }
+                Err((file, reason)) => update.problems.push(ContentProblem::new(file, &reason)),
+            }
+        }
+        self.textures.retain(|key| needed.contains(key));
+        let named: HashSet<&ContentPath> = sources
+            .values()
+            .filter_map(|source| match source {
+                ImageSource::Content(path) => Some(path),
+                ImageSource::Cache(_) => None,
+            })
+            .collect();
+        self.files.retain(|path, _| named.contains(path));
+        let mut materials: Vec<(String, DrawnMaterial)> = materials.into_iter().collect();
+        materials.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        update.materials = materials;
+    }
+
+    /// Reads the image of a texture, or says which file could not be read
+    /// and why.
+    fn load_image(
+        &self,
+        source: &ImageSource,
+        content: &std::path::Path,
+    ) -> Result<Image, (String, String)> {
+        match source {
+            ImageSource::Cache(image) => self
+                .importer
+                .load_texture(*image)
+                .map_err(|problem| (problem.to_string(), problem.to_string())),
+            ImageSource::Content(path) => {
+                let read = path
+                    .locate(content)
+                    .map_err(|error| error.to_string())
+                    .and_then(|file| fs::read(file).map_err(|error| error.to_string()))
+                    .and_then(|bytes| decode_png(&bytes).map_err(|error| error.to_string()));
+                read.map_err(|reason| (path.to_string(), reason))
+            }
+        }
+    }
+}
+
+/// Every texture a material reads.
+fn drawn_textures(material: &DrawnMaterial) -> impl Iterator<Item = TextureKey> + '_ {
+    [
+        material.base_colour_map,
+        material.normal_map,
+        material.occlusion_map,
+        material.roughness_metal_map,
+        material.emissive_map,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|map| map.texture)
+}
+
+/// What looks wrong when a part wears a material: a second UV map the
+/// model does not have, or a normal map over tangents the export left out.
+fn part_problems(part: &PartMaterial, material: &DrawnMaterial) -> impl Iterator<Item = String> {
+    let reads_second_uvs = [
+        material.base_colour_map,
+        material.normal_map,
+        material.occlusion_map,
+        material.roughness_metal_map,
+        material.emissive_map,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|map| map.second_uv);
+    let name = &part.name;
+    let missing_uvs = (reads_second_uvs && !part.has_second_uvs).then(|| {
+        format!(
+            "its material \"{name}\" reads a second UV map, which the model does not have: the \
+             first stands in (add a second UV map in Blender)"
+        )
+    });
+    let computed = (material.normal_map.is_some() && part.tangents_computed).then(|| {
+        format!(
+            "its material \"{name}\" has a normal map but the model was exported without \
+             tangents: they were worked out, which may show seams where the normal map was baked \
+             otherwise (tick Data > Mesh > Tangents in Blender's glTF export)"
+        )
+    });
+    missing_uvs.into_iter().chain(computed)
+}
+
+/// The fingerprint of a PNG file of the content, read again only when it
+/// changed since it was last fingerprinted.
+fn fingerprint_of(
+    known: &mut HashMap<ContentPath, KnownFile>,
+    content: &std::path::Path,
+    path: &ContentPath,
+) -> Result<Fingerprint, String> {
+    let file = path.locate(content).map_err(|error| error.to_string())?;
+    let metadata = fs::metadata(&file).map_err(|error| error.to_string())?;
+    let modified = metadata.modified().map_err(|error| error.to_string())?;
+    if let Some(found) = known
+        .get(path)
+        .filter(|found| found.modified == modified && found.length == metadata.len())
+    {
+        return Ok(found.fingerprint);
+    }
+    let bytes = fs::read(&file).map_err(|error| error.to_string())?;
+    let fingerprint = Fingerprint::of(&bytes);
+    known.insert(
+        path.clone(),
+        KnownFile {
+            modified,
+            length: metadata.len(),
+            fingerprint,
+        },
+    );
+    Ok(fingerprint)
 }

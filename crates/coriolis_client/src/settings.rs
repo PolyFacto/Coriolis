@@ -7,6 +7,7 @@ use std::time::Duration;
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
 use coriolis_core::math::Vec3;
 use coriolis_net::{ConnectionSettings, LinkConditions, MAX_INTENTS_PER_PACKET, Version};
+use coriolis_render::shading::SkyGradient;
 use serde::Deserialize;
 
 use crate::shots::MarkKind;
@@ -61,6 +62,36 @@ pub(crate) struct RenderingSettings {
     /// How long an object cross-fades between two levels of detail, in
     /// seconds; 0 changes level at once.
     pub(crate) fade_time: f32,
+    /// Texels per metre the texture density view shows in green.
+    pub(crate) texel_density_target: f32,
+    /// PROVISIONAL, until the computed sky of step 9: the colours of the
+    /// sky, which light the scene and are reflected by it.
+    pub(crate) sky: SkySettings,
+}
+
+/// The fixed sky gradient that stands in for the sky until step 9, as an
+/// empty Unreal level's Sky Light: the light, linear, seen straight up, at
+/// the horizon and below it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkySettings {
+    /// Straight up.
+    pub(crate) zenith: Colour,
+    /// At the horizon.
+    pub(crate) horizon: Colour,
+    /// Below the horizon: the ground, which lights surfaces facing down.
+    pub(crate) ground: Colour,
+}
+
+impl SkySettings {
+    /// The sky as the renderer takes it.
+    pub(crate) fn gradient(&self) -> SkyGradient {
+        SkyGradient {
+            zenith: Vec3::from(self.zenith),
+            horizon: Vec3::from(self.horizon),
+            ground: Vec3::from(self.ground),
+        }
+    }
 }
 
 /// How the content folder is followed while the client runs.
@@ -290,6 +321,24 @@ impl Record for ClientSettings {
             "rendering.fade_time",
             &format!("be between 0, no fade, and {MAX_FADE_TIME} seconds"),
         )?;
+        require_positive(
+            self.rendering.texel_density_target,
+            "rendering.texel_density_target",
+        )?;
+        let sky = &self.rendering.sky;
+        for ((red, green, blue), field) in [
+            (sky.zenith, "rendering.sky.zenith"),
+            (sky.horizon, "rendering.sky.horizon"),
+            (sky.ground, "rendering.sky.ground"),
+        ] {
+            require(
+                [red, green, blue]
+                    .iter()
+                    .all(|value| value.is_finite() && *value >= 0.0),
+                field,
+                "be three numbers of at least 0",
+            )?;
+        }
         require_positive(self.free_camera.speed, "free_camera.speed")?;
         require_positive(
             self.free_camera.fast_speed_factor,

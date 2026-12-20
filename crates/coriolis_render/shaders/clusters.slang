@@ -1,5 +1,6 @@
-// Draws the scene: textured meshes cut into clusters of triangles, lit by one
-// sun and a constant ambient light.
+// Draws the scene into the G-buffer: meshes cut into clusters of triangles,
+// each with its material, as `gbuffer.slang` lays it out. The lighting pass
+// of `deferred.slang` lights them afterwards.
 //
 // One task shader judges a run of clusters of one level of detail of one
 // instance. It works out the level the instance shows, and the level it
@@ -7,9 +8,11 @@
 // run is of neither, or when the instance looks too small to be drawn.
 // Otherwise the instance, then each cluster, is left out when it is out of
 // view or hidden behind something else, and a cluster also when it faces
-// away. One mesh shader draws each cluster that is left; while the instance
-// fades, the fragment shader keeps the pixels of each of the two levels
-// through complementary patterns. The rules are those of `detail.rs`,
+// away, unless its material is drawn from both sides. One mesh shader draws
+// each cluster that is left, without the triangles that face away from a
+// material drawn from one side; while the instance fades, the fragment
+// shader keeps the pixels of each of the two levels through complementary
+// patterns, and discards those a cutout material leaves out. The rules are those of `detail.rs`,
 // `fade.rs`, `vanishing.rs`, `culling.rs` and `occlusion.rs`, where they
 // are tested.
 //
@@ -32,10 +35,13 @@
 // Lighting is computed in world space.
 
 #include "shader_interface.slang"
+#include "gbuffer.slang"
 
 [[vk::binding(FRAME_UNIFORMS_BINDING, FRAME_SET)]] ConstantBuffer<FrameUniforms> frame;
 [[vk::binding(COUNTERS_BINDING, FRAME_SET)]] RWStructuredBuffer<uint> counters;
 [[vk::binding(PYRAMID_BINDING, FRAME_SET)]] Texture2D<float> pyramid;
+[[vk::binding(AIMED_BINDING, FRAME_SET)]] RWStructuredBuffer<uint64_t> aimed;
+[[vk::binding(MATERIALS_BINDING, FRAME_SET)]] StructuredBuffer<MaterialRecord> materials;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(CLUSTER_VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<uint> cluster_vertices;
@@ -429,7 +435,7 @@ void task_main(uint3 group : SV_GroupID)
             float ignored_share;
             objects_fading = is_fading(state, ignored_share) ? 1 : 0;
         }
-        bool judges_facing = (instance.flags & INSTANCE_IS_STRETCHED) == 0;
+        bool judges_facing = (instance.flags & (INSTANCE_IS_STRETCHED | INSTANCE_TWO_SIDED)) == 0;
         for (uint place = 0; place < run.cluster_count; place++)
         {
             uint bit = 1u << place;
@@ -504,11 +510,35 @@ void task_main(uint3 group : SV_GroupID)
     DispatchMesh(handed, 1, 1, payload);
 }
 
+// Number of bits of a 32-bit word.
+static const uint WORD_BITS = 32;
+
+// The tangent packed in a vertex: three signed normalised components, then
+// the sign that orients the third axis of the surface.
+float4 unpack_tangent(uint packed)
+{
+    uint unused_bits = WORD_BITS - TANGENT_COMPONENT_BITS;
+    // Each component is moved to the top of the word, then back down with
+    // its sign.
+    int3 raw = int3(
+        asint(packed << unused_bits),
+        asint(packed << (unused_bits - TANGENT_COMPONENT_BITS)),
+        asint(packed << (unused_bits - 2 * TANGENT_COMPONENT_BITS))) >> unused_bits;
+    float largest = float((1u << (TANGENT_COMPONENT_BITS - 1)) - 1);
+    float sign = (asint(packed) >> TANGENT_SIGN_SHIFT) < 0 ? -1.0 : 1.0;
+    return float4(max(float3(raw) / largest, -1.0), sign);
+}
+
 struct VertexOutput
 {
     float4 clip_position : SV_Position;
+    // Position relative to the camera, in the axes of the world.
+    float3 relative_position : POSITION;
     float3 world_normal : NORMAL;
-    float2 uv : TEXCOORD;
+    // Tangent in the axes of the world, then its sign.
+    float4 world_tangent : TANGENT;
+    // The first texture coordinates, then the second.
+    float4 uvs : TEXCOORD;
     // Place of the instance in its batch.
     nointerpolation uint instance : INSTANCE;
     // Place of the cluster among the clusters.
@@ -522,6 +552,26 @@ struct VertexOutput
     nointerpolation float share : SHARE;
 };
 
+// What the mesh shader says of each triangle besides its corners.
+struct PrimitiveOutput
+{
+    // Whether the triangle is left out: it faces away from the camera and
+    // its material is drawn from one side only.
+    bool culled : SV_CullPrimitive;
+};
+
+// Positions of the vertices of the cluster relative to the camera, shared
+// by the threads of a mesh shader to judge which way each triangle faces.
+groupshared float3 corner_positions[MAX_CLUSTER_VERTICES];
+
+// Whether the camera, at the origin, sees a triangle placed relative to it
+// from behind: its corners turn clockwise seen from the camera. The rule is
+// that of `culling.rs`, where it is tested.
+bool faces_away(float3 a, float3 b, float3 c)
+{
+    return dot(cross(b - a, c - a), a) >= 0.0;
+}
+
 // Each thread writes one vertex, then the triangles whose rank is its own
 // plus a multiple of the number of threads.
 [shader("mesh")]
@@ -532,35 +582,48 @@ void mesh_main(
     uint3 group : SV_GroupID,
     in payload RunPayload payload,
     OutputVertices<VertexOutput, MAX_CLUSTER_VERTICES> out_vertices,
-    OutputIndices<uint3, MAX_CLUSTER_TRIANGLES> out_triangles)
+    OutputIndices<uint3, MAX_CLUSTER_TRIANGLES> out_triangles,
+    OutputPrimitives<PrimitiveOutput, MAX_CLUSTER_TRIANGLES> out_primitives)
 {
     uint cluster_place = payload.clusters[group.x];
     ClusterRecord cluster = clusters[cluster_place];
+    InstanceRecord instance = instances[payload.instance];
     SetMeshOutputCounts(cluster.vertex_count, cluster.triangle_count);
 
     if (thread < cluster.vertex_count)
     {
-        InstanceRecord instance = instances[payload.instance];
         VertexRecord vertex = vertices[cluster_vertices[cluster.first_vertex + thread]];
+        float4 tangent = unpack_tangent(vertex.tangent);
         VertexOutput output;
         float3 position = to_camera_relative(instance, vertex.position_u.xyz);
         output.clip_position = mul(frame.clip_from_camera_relative, float4(position, 1.0));
+        output.relative_position = position;
         output.world_normal = to_world_axes(instance, vertex.normal_v.xyz);
-        output.uv = float2(vertex.position_u.w, vertex.normal_v.w);
+        output.world_tangent = float4(to_world_axes(instance, tangent.xyz), tangent.w);
+        output.uvs = float4(
+            vertex.position_u.w, vertex.normal_v.w, asfloat(vertex.uv1_u), asfloat(vertex.uv1_v));
         output.instance = payload.instance;
         output.cluster = cluster_place;
         output.level = payload.level;
         output.coverage = payload.coverage;
         output.share = payload.share;
         out_vertices[thread] = output;
+        corner_positions[thread] = position;
     }
+    GroupMemoryBarrierWithGroupSync();
+    bool culls_back_faces = (instance.flags & INSTANCE_TWO_SIDED) == 0;
     for (uint triangle = thread; triangle < cluster.triangle_count; triangle += MAX_CLUSTER_VERTICES)
     {
         uint corners = cluster_triangles[cluster.first_triangle + triangle];
-        out_triangles[triangle] = uint3(
+        uint3 corner = uint3(
             corners & CORNER_MASK,
             (corners >> CORNER_BITS) & CORNER_MASK,
             (corners >> (2 * CORNER_BITS)) & CORNER_MASK);
+        out_triangles[triangle] = corner;
+        PrimitiveOutput primitive;
+        primitive.culled = culls_back_faces
+            && faces_away(corner_positions[corner.x], corner_positions[corner.y], corner_positions[corner.z]);
+        out_primitives[triangle] = primitive;
     }
 }
 
@@ -616,36 +679,195 @@ bool is_arriving_pixel(float2 position, float share)
     return (order + 0.5) / float(DITHER_SIDE * DITHER_SIDE) < share;
 }
 
-[shader("fragment")]
-float4 fragment_main(VertexOutput input) : SV_Target
+// The texture coordinates a map of a material is read at: the second ones
+// when the material's flag `second_uv` says so, else the first ones times
+// the material's tiling.
+float2 map_uv(MaterialRecord material, uint second_uv, float4 uvs)
 {
+    return (material.flags & second_uv) != 0 ? uvs.zw : uvs.xy * material.tiling.xy;
+}
+
+// A map of a material at its texture coordinates, or `absent` when the
+// material has no such map.
+float4 read_map(uint map, float2 uv, float4 absent)
+{
+    return map == NO_TEXTURE ? absent : textures[NonUniformResourceIndex(map)].Sample(uv);
+}
+
+// What the texel-density view gives a surface without a base colour map:
+// a neutral grey, as `shading.rs` says.
+static const float3 NO_DENSITY_GREY = float3(0.5, 0.5, 0.5);
+
+// Colours of a density an octave or more below the target, at the target,
+// and an octave or more above it, as `shading.rs` gives them.
+static const float3 DENSITY_TOO_LOW = float3(0.0, 0.0, 1.0);
+static const float3 DENSITY_ON_TARGET = float3(0.0, 1.0, 0.0);
+static const float3 DENSITY_TOO_HIGH = float3(1.0, 0.0, 0.0);
+
+// Number of texels along each side of a square of the checker the
+// texel-density view lays over the colour, so that the texels of the map
+// can be counted, and the brightness of its darker squares.
+static const float DENSITY_CHECKER_TEXELS = 32.0;
+static const float DENSITY_CHECKER_DARK = 0.7;
+
+// Smallest area, in square metres, a pixel is taken to cover: a surface
+// seen edge on covers none.
+static const float SMALLEST_PIXEL_AREA = 1e-12;
+
+// The colour of a surface in the texel-density view: how many texels of its
+// base colour map it shows per metre against the target, blue an octave or
+// more under, green on it, red an octave or more above, mixed in between,
+// with a checker of the texels over it.
+float3 texel_density_colour(MaterialRecord material, float4 uvs, float3 position)
+{
+    if (material.base_colour_map == NO_TEXTURE)
+    {
+        return NO_DENSITY_GREY;
+    }
+    uint width;
+    uint height;
+    textures[NonUniformResourceIndex(material.base_colour_map)].GetDimensions(width, height);
+    float2 texels = map_uv(material, MATERIAL_BASE_COLOUR_UV1, uvs) * float2(width, height);
+    // Areas covered by the pixel, in texels and in square metres.
+    float2 texels_across = ddx(texels);
+    float2 texels_down = ddy(texels);
+    float texel_area = abs(texels_across.x * texels_down.y - texels_across.y * texels_down.x);
+    float metre_area = max(length(cross(ddx(position), ddy(position))), SMALLEST_PIXEL_AREA);
+    float density = sqrt(texel_area / metre_area);
+    float octaves = clamp(log2(density / frame.environment.y), -1.0, 1.0);
+    float3 colour = octaves < 0.0
+        ? lerp(DENSITY_ON_TARGET, DENSITY_TOO_LOW, -octaves)
+        : lerp(DENSITY_ON_TARGET, DENSITY_TOO_HIGH, octaves);
+    int2 square = int2(floor(texels / DENSITY_CHECKER_TEXELS));
+    return ((square.x + square.y) & 1) == 0 ? colour : colour * DENSITY_CHECKER_DARK;
+}
+
+// The unit normal of a surface in the axes of the world, the normal map of
+// its material applied in the frame of the interpolated normal and tangent.
+float3 mapped_normal(MaterialRecord material, float3 normal, float4 tangent, float4 stored)
+{
+    if (material.normal_map == NO_TEXTURE)
+    {
+        return normal;
+    }
+    float3 local = (stored.xyz - NORMAL_ENCODING_OFFSET) / NORMAL_ENCODING_SCALE;
+    if ((material.flags & MATERIAL_FLIP_GREEN) != 0)
+    {
+        local.y = -local.y;
+    }
+    local.xy *= material.emissive_normal_scale.w;
+    local = normalize(local);
+    // The tangent, made square to the normal; a vertex without one keeps
+    // its normal.
+    float3 along = tangent.xyz - normal * dot(normal, tangent.xyz);
+    float along_length = length(along);
+    if (!(along_length > 0.0))
+    {
+        return normal;
+    }
+    along /= along_length;
+    float3 up = cross(normal, along) * (tangent.w < 0.0 ? -1.0 : 1.0);
+    return normalize(along * local.x + up * local.y + normal * local.z);
+}
+
+// What the geometry passes write: the G-buffer and the light emitted.
+struct GBufferOutput
+{
+    float4 base_colour_occlusion : SV_Target0;
+    float4 normal : SV_Target1;
+    float4 surface : SV_Target2;
+    float4 emitted : SV_Target3;
+};
+
+// Roughness and metal of the surfaces of the views that colour them for
+// debugging: fully rough, not metal, so that their colours read plainly.
+static const float DEBUG_ROUGHNESS = 1.0;
+static const float DEBUG_METAL = 0.0;
+
+[shader("fragment")]
+GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
+{
+    InstanceRecord instance = instances[input.instance];
+    MaterialRecord material = materials[instance.material];
+    // Every map is read before any pixel is discarded, so that each pixel
+    // still has the neighbours its level of mip is worked out from.
+    float4 base_colour = read_map(
+        material.base_colour_map, map_uv(material, MATERIAL_BASE_COLOUR_UV1, input.uvs), float4(1.0));
+    float4 stored_normal = read_map(
+        material.normal_map, map_uv(material, MATERIAL_NORMAL_UV1, input.uvs), float4(0.0));
+    float4 occlusion = read_map(
+        material.occlusion_map, map_uv(material, MATERIAL_OCCLUSION_UV1, input.uvs), float4(1.0));
+    float4 roughness_metal = read_map(
+        material.roughness_metal_map, map_uv(material, MATERIAL_ROUGHNESS_METAL_UV1, input.uvs), float4(1.0));
+    float4 emissive = read_map(
+        material.emissive_map, map_uv(material, MATERIAL_EMISSIVE_UV1, input.uvs), float4(1.0));
+    float3 density_colour = float3(0.0);
+    if (frame.view_mode == VIEW_TEXEL_DENSITY)
+    {
+        density_colour = texel_density_colour(material, input.uvs, input.relative_position);
+    }
+
     // While an instance fades, each of its two levels keeps its own pixels.
     if (input.coverage != COVERAGE_WHOLE
         && is_arriving_pixel(input.clip_position.xy, input.share) != (input.coverage == COVERAGE_ARRIVING))
     {
         discard;
     }
-    InstanceRecord instance = instances[input.instance];
-    float3 normal = normalize(input.world_normal);
-    float sun_amount = max(dot(normal, frame.direction_to_sun.xyz), 0.0);
-    float3 light = frame.ambient_radiance.rgb + frame.sun_radiance.rgb * sun_amount;
+    float alpha = base_colour.a * material.base_colour_opacity.a;
+    if ((material.flags & MATERIAL_CUTOUT) != 0 && alpha < material.factors.w)
+    {
+        discard;
+    }
 
-    float4 albedo;
+    // The nearest surface at the centre of the screen tells which instance
+    // it belongs to: reversed depth grows towards the camera.
+    uint2 centre = uint2(frame.target_width, frame.target_height) / 2;
+    if (all(uint2(input.clip_position.xy) == centre))
+    {
+        uint64_t depth = asuint(input.clip_position.z);
+        InterlockedMax(aimed[0], (depth << WORD_BITS) | uint64_t(draw.instance_offset + input.instance));
+    }
+
+    // A material drawn from both sides turns its frame around on the back.
+    float facing = (!is_front && (material.flags & MATERIAL_TWO_SIDED) != 0) ? -1.0 : 1.0;
+    float3 vertex_normal = normalize(input.world_normal);
+    GBufferOutput output;
+    output.emitted = float4(0.0);
+    float3 colour;
+    float3 normal = vertex_normal;
+    float ambient_occlusion = 1.0;
+    float roughness = DEBUG_ROUGHNESS;
+    float metal = DEBUG_METAL;
     if (frame.view_mode == VIEW_CLUSTERS)
     {
-        albedo = float4(color_of(input.cluster), 1.0);
+        colour = color_of(input.cluster);
     }
     else if (frame.view_mode == VIEW_OBJECTS)
     {
-        albedo = float4(color_of(draw.color_offset + input.instance), 1.0);
+        colour = color_of(draw.instance_offset + input.instance);
     }
     else if (frame.view_mode == VIEW_LODS)
     {
-        albedo = float4(LEVEL_COLORS[min(input.level, MAX_DETAIL_LEVELS - 1)], 1.0);
+        colour = LEVEL_COLORS[min(input.level, MAX_DETAIL_LEVELS - 1)];
+    }
+    else if (frame.view_mode == VIEW_TEXEL_DENSITY)
+    {
+        colour = density_colour;
     }
     else
     {
-        albedo = textures[NonUniformResourceIndex(instance.texture)].Sample(input.uv) * instance.tint;
+        colour = material.base_colour_opacity.rgb * base_colour.rgb * instance.tint.rgb;
+        normal = mapped_normal(material, vertex_normal, input.world_tangent, stored_normal);
+        ambient_occlusion = lerp(1.0, occlusion.r, material.factors.z);
+        roughness = material.factors.x * roughness_metal.g;
+        metal = material.factors.y * roughness_metal.b;
+        if (shows_emissive(frame.view_mode))
+        {
+            output.emitted = float4(material.emissive_normal_scale.rgb * emissive.rgb, 0.0);
+        }
     }
-    return float4(albedo.rgb * light, albedo.a);
+    output.base_colour_occlusion = float4(colour, ambient_occlusion);
+    output.normal = float4(encode_normal(normal * facing), 0.0);
+    output.surface = float4(roughness, metal, 0.0, encode_shading_model(SHADING_MODEL_DEFAULT_LIT));
+    return output;
 }

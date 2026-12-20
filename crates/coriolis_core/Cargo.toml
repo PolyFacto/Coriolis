@@ -23,5 +23,9 @@ criterion.workspace = true
 name = "ecs"
 harness = false
 
+[[bench]]
+name = "mips"
+harness = false
+
 [lints]
 workspace = true

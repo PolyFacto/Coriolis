@@ -13,7 +13,8 @@ use crate::interface::{
 use crate::occlusion::GridSize;
 use crate::pipeline::{SHADER_ENTRY_POINT, ShaderModule, size_as_u32};
 use crate::texture::{
-    DEPTH_STAGES, GpuImage, ImageDescription, LayoutChange, change_layout, subresource_range,
+    DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, LayoutChange, change_layout,
+    subresource_range,
 };
 
 /// Compiled stage of `shaders/depth_pyramid.slang`.
@@ -27,8 +28,10 @@ const PYRAMID_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
 /// others in the same frame.
 const PYRAMID_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
-/// Layout of the depth buffer while the first level is built from it.
-const DEPTH_READ_LAYOUT: vk::ImageLayout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+/// Layout of the depth buffer while shaders read it: to build the first
+/// level of the pyramid, and to light the scene.
+pub(crate) const DEPTH_READ_LAYOUT: vk::ImageLayout =
+    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 
 /// Stages that read the pyramid: the shader that builds the next level and
 /// the task shaders that judge what is hidden.
@@ -207,6 +210,7 @@ impl DepthPyramid {
                 mip_levels: level_count,
                 usage: vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
                 aspect: vk::ImageAspectFlags::COLOR,
+                kind: ImageKind::Flat,
             },
         )?;
         let mut pyramid = Self {

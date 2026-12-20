@@ -18,7 +18,8 @@ pub enum RenderError {
     /// No graphics card offers what the renderer relies on.
     #[error(
         "no graphics card on this machine supports Vulkan 1.3 with dynamic rendering, \
-         32-bit depth, filtered sRGB textures and arrays of textures indexed by shaders"
+         32-bit depth, filtered sRGB textures, arrays of textures indexed by shaders \
+         and 64-bit atomic operations on buffers"
     )]
     NoSuitableDevice,
     /// The graphics card cannot run mesh shaders, which draw the scene.
@@ -67,6 +68,10 @@ pub enum RenderError {
     /// More textures were added than the renderer can hold.
     #[error("more textures were added than the renderer can hold")]
     TooManyTextures,
+    /// The scene and what moves in a frame use more distinct materials
+    /// than the renderer can hold.
+    #[error("the scene and what moves use more distinct materials than the renderer can hold")]
+    TooManyMaterials,
     /// A mesh or a texture the scene still draws was to be removed.
     #[error("a mesh or a texture that the scene still draws cannot be removed")]
     StillDrawn,

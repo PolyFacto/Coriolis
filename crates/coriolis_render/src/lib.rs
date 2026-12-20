@@ -2,10 +2,11 @@
 //!
 //! The renderer holds the whole scene in graphics memory, as meshes cut
 //! into clusters of triangles, and lets the graphics card decide which
-//! clusters are worth drawing. It draws them lit by one sun and an ambient
-//! light, with debug lines and an optional debug overlay, into a window. It
-//! knows nothing about windowing libraries beyond the raw handles of the
-//! window it draws to.
+//! clusters are worth drawing. It draws them deferred: each surface with
+//! its material into a G-buffer, then lit once per pixel by one sun and a
+//! provisional sky, with debug lines and an optional debug overlay, into a
+//! window. It knows nothing about windowing libraries beyond the raw
+//! handles of the window it draws to.
 
 #![expect(
     unsafe_code,
@@ -19,21 +20,25 @@ mod depth_pyramid;
 pub mod detail;
 mod error;
 pub mod fade;
+mod gbuffer;
 mod gpu;
 mod image_target;
 mod interface;
 mod line_pipeline;
+mod material;
 pub mod occlusion;
 mod pipeline;
 mod projection;
 mod renderer;
 mod scene;
+pub mod shading;
 mod swapchain;
 mod texture;
 pub mod vanishing;
 
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
+pub use material::{Material, MaterialMap, PROVISIONAL_SCREEN_NITS};
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
     FrameFigures, Lighting, Line, Pacing, Renderer, SurfaceSize,

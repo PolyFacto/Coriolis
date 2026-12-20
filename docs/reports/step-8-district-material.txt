@@ -1,0 +1,34 @@
+Coriolis flight report
+
+Flight: data/flights/district.ron (6168 frames)
+Scene: district
+Engine build: Coriolis 0.1.0
+Renderer: clusters of triangles through mesh shaders, culled by the graphics card when out of view, facing away or hidden behind what the previous frame showed, in two passes around a pyramid of depths, each object at the level of detail the graphics card chose for it, cross-faded from one level to the next, small distant objects left out; deferred: the standard material written to a G-buffer, then lit once per pixel by the sun and the provisional sky (step 8)
+Graphics card: NVIDIA GeForce RTX 4070 Ti
+Driver: NVIDIA 616.92
+Resolution: 1920 x 1080
+Presentation: not waiting for the display
+
+Frame time, mean: 0.788 ms
+Frame time, worst: 2.057 ms
+Frame time, worst without the slowest 1 %: 1.540 ms
+Video memory, peak: 99.6 MiB
+Objects in the scene: 5078
+Clusters in the scene: 170303
+Triangles in the scene: 13670004
+Objects left after culling: mean 452, peak 2360
+Clusters culled, out of view: mean 22748, peak 37386
+Clusters culled, facing away: mean 60, peak 577
+Clusters culled, hidden: mean 9941, peak 21231
+Clusters drawn: mean 3565, peak 17763
+Triangles drawn: mean 171898, peak 870461
+Objects drawn at level of detail 0: mean 6, peak 10
+Objects drawn at level of detail 1: mean 1, peak 4
+Objects drawn at level of detail 2: mean 13, peak 60
+Objects drawn at level of detail 3: mean 225, peak 993
+Objects drawn at level of detail 4: mean 208, peak 1382
+Objects fading between two levels: mean 51, peak 454
+Objects left out as too small: mean 0, peak 0
+(Counted by the graphics card and read back a few frames late: the first view of
+the flight stands in for its last few.)
+Draw calls: mean 2, peak 2

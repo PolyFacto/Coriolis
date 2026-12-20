@@ -141,5 +141,19 @@
         // fade shows as a grain on the object. 0 changes level at once; a
         // model or a placed object can also say "fade: false".
         fade_time: 0.25,
+        // Texels per metre the "texel_density" view shows in green: blue
+        // below half of it, red above twice it. 1024 is a 2K texture over
+        // 2 metres.
+        texel_density_target: 1024.0,
+        // PROVISIONAL until the sky of step 9: a fixed sky, as the Sky
+        // Light of an empty Unreal level. It lights the scene from every
+        // direction and is what shiny surfaces reflect. Linear colours,
+        // seen straight up, at the horizon and below it (the ground, which
+        // lights surfaces facing down).
+        sky: (
+            zenith: (0.18, 0.32, 0.65),
+            horizon: (0.5, 0.56, 0.62),
+            ground: (0.12, 0.11, 0.1),
+        ),
     ),
 )

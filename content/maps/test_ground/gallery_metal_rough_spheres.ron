@@ -1,0 +1,10 @@
+// The material gallery: spheres from rough (bottom) to smooth (top), and
+// from dielectric (left) to metal (right).
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/MetalRoughSpheresNoTextures",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (29.0, 22.0, 0.3),
+    // How many times larger it is: the file is in millimetres
+    scale: (500, 500, 500),
+)

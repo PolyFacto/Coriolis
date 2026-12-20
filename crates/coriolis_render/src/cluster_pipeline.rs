@@ -1,20 +1,27 @@
-//! The pipeline that draws the scene cluster by cluster, with the layouts,
-//! the sampler and the descriptor sets it needs.
+//! The pipelines that draw the scene: the geometry passes, which draw it
+//! cluster by cluster into the G-buffer, the lighting pass and the pass that
+//! brings the picture to the screen; with the layouts, the samplers and the
+//! descriptor sets they share.
 
 use std::sync::Arc;
 
 use ash::vk;
 
-use crate::depth_pyramid::DepthPyramid;
+use crate::depth_pyramid::{DEPTH_READ_LAYOUT, DepthPyramid};
 use crate::error::RenderError;
+use crate::gbuffer::{GEOMETRY_FORMATS, GEOMETRY_IMAGE_COUNT, SCENE_COLOUR_FORMAT};
 use crate::gpu::Gpu;
 use crate::interface::{
-    BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING,
-    COUNTERS_BINDING, DrawConstants, FRAME_SET, FRAME_UNIFORMS_BINDING, GEOMETRY_SET,
-    INSTANCES_BINDING, LEVELS_BINDING, PYRAMID_BINDING, RUNS_BINDING, TEXTURES_BINDING,
-    VERTICES_BINDING, VISIBILITY_BINDING,
+    AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING,
+    CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants, ENVIRONMENT_BRDF_BINDING, FRAME_SET,
+    FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
+    GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING, LEVELS_BINDING, MATERIALS_BINDING,
+    MAX_TEXTURES, PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
+    SKY_BINDING, TEXTURES_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
 };
-use crate::pipeline::{PipelineDescription, Shape, create_graphics_pipeline, size_as_u32};
+use crate::pipeline::{
+    Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
+};
 
 /// Compiled task stage of `shaders/clusters.slang`.
 const TASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.task.spv"));
@@ -25,9 +32,37 @@ const MESH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.me
 /// Compiled fragment stage of `shaders/clusters.slang`.
 const FRAGMENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.frag.spv"));
 
-/// Most textures that can exist at once, the missing-texture pattern
-/// included.
-pub(crate) const MAX_TEXTURES: u32 = 1024;
+/// Compiled vertex stage of `shaders/deferred.slang`: the triangle that
+/// covers the screen.
+const FULLSCREEN_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deferred.vert.spv"));
+
+/// Compiled fragment stage of the lighting pass in `shaders/deferred.slang`.
+const LIGHTING_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lighting.frag.spv"));
+
+/// Compiled fragment stage of the present pass in `shaders/deferred.slang`.
+const PRESENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present.frag.spv"));
+
+/// Bindings of the images of the G-buffer and of the scene colour, in the
+/// order of [`GEOMETRY_FORMATS`].
+const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
+    GBUFFER_BASE_COLOUR_BINDING,
+    GBUFFER_NORMAL_BINDING,
+    GBUFFER_SURFACE_BINDING,
+    SCENE_COLOUR_BINDING,
+];
+
+/// Number of storage buffers of a frame set: the counters, what the centre
+/// of the screen shows and the materials.
+const FRAME_BUFFER_COUNT: u32 = 3;
+
+/// Number of images a frame set reads without a sampler: the pyramid of
+/// depths, the images of the G-buffer, the depth buffer and the scene
+/// colour.
+const FRAME_IMAGE_COUNT: u32 = 6;
+
+/// Number of images a frame set samples: the sky and the table of the
+/// environment BRDF.
+const FRAME_SAMPLED_COUNT: u32 = 2;
 
 /// Sharpest anisotropic filtering asked for, when the card allows it.
 const MAX_ANISOTROPY: f32 = 16.0;
@@ -96,19 +131,39 @@ fn binding(
         .stage_flags(stages)
 }
 
-/// The cluster pipeline with the layouts, sampler and descriptor pool it
-/// needs.
+/// The images the passes after the geometry passes read.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameImages {
+    /// Views of the G-buffer and of the scene colour, in the order of
+    /// [`GEOMETRY_FORMATS`].
+    pub(crate) geometry: [vk::ImageView; GEOMETRY_IMAGE_COUNT],
+    /// View of the depth buffer.
+    pub(crate) depth: vk::ImageView,
+}
+
+/// The pipelines that draw the scene with the layouts, samplers and
+/// descriptor pool they share.
 pub(crate) struct ClusterPipeline {
     gpu: Arc<Gpu>,
     set_layouts: [vk::DescriptorSetLayout; SET_COUNT],
     layout: vk::PipelineLayout,
     descriptor_pool: vk::DescriptorPool,
+    /// Samples the textures of materials: repeated, filtered across mip
+    /// levels and anisotropically.
     sampler: vk::Sampler,
-    pipeline: vk::Pipeline,
+    /// Samples the sky and the table of the environment BRDF: clamped to
+    /// their edges, filtered across mip levels.
+    environment_sampler: vk::Sampler,
+    /// Draws clusters into the G-buffer and the depth buffer.
+    geometry: vk::Pipeline,
+    /// Adds the light of each pixel to the scene colour.
+    lighting: vk::Pipeline,
+    /// Brings the scene colour to the image shown.
+    present: vk::Pipeline,
 }
 
 impl ClusterPipeline {
-    /// Builds the pipeline for a colour target of the given format, with
+    /// Builds the pipelines for a picture of the given colour format, with
     /// room for the sets of `frame_count` frames in flight.
     pub(crate) fn new(
         gpu: &Arc<Gpu>,
@@ -121,11 +176,16 @@ impl ClusterPipeline {
             layout: vk::PipelineLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             sampler: vk::Sampler::null(),
-            pipeline: vk::Pipeline::null(),
+            environment_sampler: vk::Sampler::null(),
+            geometry: vk::Pipeline::null(),
+            lighting: vk::Pipeline::null(),
+            present: vk::Pipeline::null(),
         };
         pipeline.create_set_layouts()?;
-        pipeline.create_layout_pool_and_sampler(frame_count)?;
-        pipeline.pipeline = create_graphics_pipeline(
+        pipeline.create_layout_pool_and_samplers(frame_count)?;
+        // Every triangle reaches the mesh shader, which leaves out those
+        // facing away from a material drawn from one side.
+        pipeline.geometry = create_graphics_pipeline(
             gpu,
             &PipelineDescription {
                 shape: Shape::Clusters {
@@ -133,17 +193,59 @@ impl ClusterPipeline {
                     mesh_shader: MESH_SHADER,
                 },
                 fragment_shader: FRAGMENT_SHADER,
-                cull_mode: vk::CullModeFlags::BACK,
+                cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
-                color_format,
+                color_formats: &GEOMETRY_FORMATS,
+                blend: Blend::Replace,
+                depth: DepthUse::TestedAndWritten,
+            },
+        )?;
+        pipeline.lighting = create_graphics_pipeline(
+            gpu,
+            &PipelineDescription {
+                shape: Shape::Fullscreen {
+                    vertex_shader: FULLSCREEN_SHADER,
+                },
+                fragment_shader: LIGHTING_SHADER,
+                cull_mode: vk::CullModeFlags::NONE,
+                layout: pipeline.layout,
+                color_formats: &[SCENE_COLOUR_FORMAT],
+                blend: Blend::Add,
+                depth: DepthUse::Absent,
+            },
+        )?;
+        // The lines and the overlay follow in the same scope, with the
+        // depth buffer attached.
+        pipeline.present = create_graphics_pipeline(
+            gpu,
+            &PipelineDescription {
+                shape: Shape::Fullscreen {
+                    vertex_shader: FULLSCREEN_SHADER,
+                },
+                fragment_shader: PRESENT_SHADER,
+                cull_mode: vk::CullModeFlags::NONE,
+                layout: pipeline.layout,
+                color_formats: &[color_format],
+                blend: Blend::Replace,
+                depth: DepthUse::Ignored,
             },
         )?;
         Ok(pipeline)
     }
 
-    /// The Vulkan handle of the pipeline.
-    pub(crate) fn handle(&self) -> vk::Pipeline {
-        self.pipeline
+    /// The pipeline of the geometry passes.
+    pub(crate) fn geometry(&self) -> vk::Pipeline {
+        self.geometry
+    }
+
+    /// The pipeline of the lighting pass.
+    pub(crate) fn lighting(&self) -> vk::Pipeline {
+        self.lighting
+    }
+
+    /// The pipeline that brings the picture to the image shown.
+    pub(crate) fn present(&self) -> vk::Pipeline {
+        self.present
     }
 
     /// The layout descriptor sets and push constants are bound against.
@@ -151,13 +253,17 @@ impl ClusterPipeline {
         self.layout
     }
 
-    /// Creates the descriptor set of one frame in flight: its values and
-    /// the counters its shaders add to. The pyramid of depths is written
-    /// to it once it exists.
+    /// Creates the descriptor set of one frame in flight: its values, the
+    /// counters its shaders add to, where the centre of the screen is
+    /// reported and its materials. The pyramid of depths, the images the
+    /// passes after the geometry read and the sky are written to it once
+    /// they exist.
     pub(crate) fn create_frame_set(
         &self,
         uniforms: vk::Buffer,
         counters: vk::Buffer,
+        aimed: vk::Buffer,
+        materials: vk::Buffer,
     ) -> Result<vk::DescriptorSet, RenderError> {
         let set = self.allocate_set(FRAME_SET)?;
         self.write_buffer(
@@ -166,13 +272,62 @@ impl ClusterPipeline {
             vk::DescriptorType::UNIFORM_BUFFER,
             uniforms,
         );
-        self.write_buffer(
-            set,
-            COUNTERS_BINDING,
-            vk::DescriptorType::STORAGE_BUFFER,
-            counters,
-        );
+        for (place, buffer) in [
+            (COUNTERS_BINDING, counters),
+            (AIMED_BINDING, aimed),
+            (MATERIALS_BINDING, materials),
+        ] {
+            self.write_buffer(set, place, vk::DescriptorType::STORAGE_BUFFER, buffer);
+        }
         Ok(set)
+    }
+
+    /// Points a frame set to the images the passes after the geometry read.
+    /// No frame that uses the set may still be drawing.
+    pub(crate) fn write_frame_images(&self, set: vk::DescriptorSet, images: &FrameImages) {
+        for (place, view) in GEOMETRY_IMAGE_BINDINGS.into_iter().zip(images.geometry) {
+            self.write_image(
+                set,
+                place,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            );
+        }
+        self.write_image(
+            set,
+            SCENE_DEPTH_BINDING,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorImageInfo::default()
+                .image_view(images.depth)
+                .image_layout(DEPTH_READ_LAYOUT),
+        );
+    }
+
+    /// Points a frame set to the sky prefiltered by roughness and to the
+    /// table of the environment BRDF. No frame that uses the set may still
+    /// be drawing.
+    pub(crate) fn write_environment(
+        &self,
+        set: vk::DescriptorSet,
+        sky: vk::ImageView,
+        environment_brdf: vk::ImageView,
+    ) {
+        for (place, view) in [
+            (SKY_BINDING, sky),
+            (ENVIRONMENT_BRDF_BINDING, environment_brdf),
+        ] {
+            self.write_image(
+                set,
+                place,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorImageInfo::default()
+                    .sampler(self.environment_sampler)
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            );
+        }
     }
 
     /// Creates the descriptor set of the geometry and the textures, with
@@ -202,18 +357,14 @@ impl ClusterPipeline {
     /// Points a frame set to the pyramid of depths. No frame that uses
     /// the set may still be drawing.
     pub(crate) fn write_pyramid(&self, set: vk::DescriptorSet, pyramid: &DepthPyramid) {
-        let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(pyramid.view())
-            .image_layout(DepthPyramid::layout())];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
-            .dst_binding(PYRAMID_BINDING)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(&image_info);
-        // SAFETY: the set and the view belong to this device, the binding
-        // has this type in the layout of the set, and callers only write a
-        // set no frame still draws with.
-        unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+        self.write_image(
+            set,
+            PYRAMID_BINDING,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorImageInfo::default()
+                .image_view(pyramid.view())
+                .image_layout(DepthPyramid::layout()),
+        );
     }
 
     /// Points a batch set to the tables of its batch, and to what the
@@ -269,6 +420,26 @@ impl ClusterPipeline {
         unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
     }
 
+    /// Points one binding of a set, which holds one image, to an image.
+    fn write_image(
+        &self,
+        set: vk::DescriptorSet,
+        place: u32,
+        descriptor_type: vk::DescriptorType,
+        image_info: vk::DescriptorImageInfo,
+    ) {
+        let image_infos = [image_info];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(place)
+            .descriptor_type(descriptor_type)
+            .image_info(&image_infos);
+        // SAFETY: the set, the view and any sampler belong to this device,
+        // the binding has this type in the layout of the set, and callers
+        // only write a set no frame still draws with.
+        unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+    }
+
     /// Points one binding of a set to the whole of a buffer.
     fn write_buffer(
         &self,
@@ -310,6 +481,9 @@ impl ClusterPipeline {
 
     fn create_set_layouts(&mut self) -> Result<(), RenderError> {
         let storage = vk::DescriptorType::STORAGE_BUFFER;
+        let image = vk::DescriptorType::SAMPLED_IMAGE;
+        let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+        let fragment = vk::ShaderStageFlags::FRAGMENT;
         let frame = [
             binding(
                 FRAME_UNIFORMS_BINDING,
@@ -318,12 +492,16 @@ impl ClusterPipeline {
                 ALL_STAGES,
             ),
             binding(COUNTERS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
-            binding(
-                PYRAMID_BINDING,
-                vk::DescriptorType::SAMPLED_IMAGE,
-                1,
-                vk::ShaderStageFlags::TASK_EXT,
-            ),
+            binding(PYRAMID_BINDING, image, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(AIMED_BINDING, storage, 1, fragment),
+            binding(MATERIALS_BINDING, storage, 1, fragment),
+            binding(GBUFFER_BASE_COLOUR_BINDING, image, 1, fragment),
+            binding(GBUFFER_NORMAL_BINDING, image, 1, fragment),
+            binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
+            binding(SCENE_DEPTH_BINDING, image, 1, fragment),
+            binding(SCENE_COLOUR_BINDING, image, 1, fragment),
+            binding(SKY_BINDING, sampled, 1, fragment),
+            binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
         let geometry = [
@@ -404,7 +582,7 @@ impl ClusterPipeline {
         Ok(())
     }
 
-    fn create_layout_pool_and_sampler(&mut self, frame_count: u32) -> Result<(), RenderError> {
+    fn create_layout_pool_and_samplers(&mut self, frame_count: u32) -> Result<(), RenderError> {
         let push_constants = [vk::PushConstantRange::default()
             .stage_flags(DRAW_CONSTANT_STAGES)
             .size(size_as_u32::<DrawConstants>()?)];
@@ -423,15 +601,16 @@ impl ClusterPipeline {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(
-                    frame_count + GEOMETRY_BUFFER_COUNT + batch_sets * BATCH_BUFFER_COUNT,
+                    frame_count * FRAME_BUFFER_COUNT
+                        + GEOMETRY_BUFFER_COUNT
+                        + batch_sets * BATCH_BUFFER_COUNT,
                 ),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(MAX_TEXTURES),
-            // The pyramid of depths, in the set of each frame.
+                .descriptor_count(MAX_TEXTURES + frame_count * FRAME_SAMPLED_COUNT),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(frame_count),
+                .descriptor_count(frame_count * FRAME_IMAGE_COUNT),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
@@ -452,6 +631,14 @@ impl ClusterPipeline {
             .anisotropy_enable(anisotropy.is_some())
             .max_anisotropy(anisotropy.unwrap_or(NO_ANISOTROPY))
             .max_lod(vk::LOD_CLAMP_NONE);
+        let environment_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(vk::LOD_CLAMP_NONE);
 
         let device = &self.gpu.device;
         // SAFETY: the device is alive, the set layouts were created from it,
@@ -460,6 +647,7 @@ impl ClusterPipeline {
             self.layout = device.create_pipeline_layout(&layout_info, None)?;
             self.descriptor_pool = device.create_descriptor_pool(&pool_info, None)?;
             self.sampler = device.create_sampler(&sampler_info, None)?;
+            self.environment_sampler = device.create_sampler(&environment_sampler_info, None)?;
         }
         Ok(())
     }
@@ -472,8 +660,11 @@ impl Drop for ClusterPipeline {
         // handles is allowed, and the renderer waits for the device to be
         // idle before dropping resources.
         unsafe {
-            device.destroy_pipeline(self.pipeline, None);
+            for pipeline in [self.geometry, self.lighting, self.present] {
+                device.destroy_pipeline(pipeline, None);
+            }
             device.destroy_sampler(self.sampler, None);
+            device.destroy_sampler(self.environment_sampler, None);
             device.destroy_descriptor_pool(self.descriptor_pool, None);
             device.destroy_pipeline_layout(self.layout, None);
             for layout in self.set_layouts {
@@ -499,7 +690,14 @@ mod tests {
 
     #[test]
     fn embedded_shaders_are_whole_spirv_words() {
-        for shader in [TASK_SHADER, MESH_SHADER, FRAGMENT_SHADER] {
+        for shader in [
+            TASK_SHADER,
+            MESH_SHADER,
+            FRAGMENT_SHADER,
+            FULLSCREEN_SHADER,
+            LIGHTING_SHADER,
+            PRESENT_SHADER,
+        ] {
             assert!(ash::util::read_spv(&mut Cursor::new(shader)).is_ok());
         }
     }

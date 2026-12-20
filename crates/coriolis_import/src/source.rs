@@ -10,22 +10,31 @@ use std::fs;
 use std::path::Path;
 
 use coriolis_core::content::{
-    ContentPath, Dependency, DependencyReading, LocateError, file_name_problem,
+    ContentPath, DEFAULT_CUTOUT_THRESHOLD, Dependency, DependencyReading, LocateError,
+    SECOND_UV_SET, file_name_problem,
 };
 use coriolis_core::fingerprint::Fingerprint;
-use coriolis_core::math::{Mat3, Mat4, Vec2, Vec3};
-use coriolis_core::mesh::{InvalidMesh, Mesh, Vertex};
+use coriolis_core::math::{Mat3, Mat4, Vec2, Vec3, Vec4};
+use coriolis_core::mesh::{InvalidMesh, Mesh, UNPAINTED, Vertex};
 use gltf::accessor::{Accessor, DataType, Dimensions};
 use gltf::mesh::{Mode, Primitive, Semantic};
 use gltf::{Document, Gltf, Material, Node, buffer, image};
 use thiserror::Error;
 
 use crate::hull::Hull;
+use crate::material::{AlphaMode, GltfMaterial, SourceTexture};
 use crate::texture::{TextureError, decode_png};
 
 /// Start of the name of a node that is a simple collision volume, not
 /// something to draw: Unreal's convention for convex collision.
 pub const COLLISION_PREFIX: &str = "UCX_";
+
+/// The intensity, in nits (candelas per square metre), an emissive colour
+/// of 1 stands for in a glTF file, whose emission has no unit. Blender's
+/// exporter writes its Emission Strength into the colour, then into
+/// `KHR_materials_emissive_strength` past 1. PROVISIONAL: set with the
+/// owner once the exposure of step 9 makes nits mean something on screen.
+pub const GLTF_EMISSIVE_NITS: f32 = 1000.0;
 
 /// Name given to the material of triangles that have none.
 pub const DEFAULT_MATERIAL: &str = "default";
@@ -36,6 +45,10 @@ const EMBEDDED_PREFIX: &str = "data:";
 
 /// What introduces an encoded byte in a reference of a glTF file.
 const PERCENT: char = '%';
+
+/// What happens to a texture that cannot be used.
+const UNUSABLE_CONSEQUENCE: &str =
+    "a base colour shows the missing-texture pattern in its place, any other map is left out";
 
 /// Number of corners of a triangle.
 const TRIANGLE_CORNERS: usize = 3;
@@ -141,27 +154,19 @@ pub enum SourceProblem {
     NothingToDraw,
 }
 
-/// What a part of a model is textured with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartTexture {
-    /// Nothing: the part shows the plain colour of its tint.
-    Plain,
-    /// The texture with this fingerprint.
-    Image(Fingerprint),
-    /// A texture that could not be used; the missing-texture pattern
-    /// shows in its place.
-    Unusable,
-}
-
 /// The triangles of a model that share a material.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SourcePart {
     /// The name of the material, as in Blender.
     pub(crate) material: String,
     pub(crate) mesh: Mesh,
-    /// Linear colour multiplied with the texture: the base colour factor.
-    pub(crate) tint: Vec3,
-    pub(crate) texture: PartTexture,
+    /// The material, as the file describes it.
+    pub(crate) gltf: GltfMaterial,
+    /// Whether the tangents of the part were worked out by the engine
+    /// rather than exported.
+    pub(crate) tangents_computed: bool,
+    /// Whether the part has second texture coordinates of its own.
+    pub(crate) has_second_uvs: bool,
 }
 
 /// What a glTF file holds that the engine draws.
@@ -254,24 +259,25 @@ pub(crate) fn read_source(
         if parts.iter().any(|part| part.material == name) {
             return Err(SourceProblem::DuplicateMaterial(name));
         }
-        let (tint, texture) = match &material {
-            Some(material) => (
-                tint_of(material),
-                reading.texture_of(material, &buffers, &mut image_textures)?,
-            ),
-            None => (Vec3::ONE, PartTexture::Plain),
+        let gltf = match &material {
+            Some(material) => reading.material_of(material, &buffers, &mut image_textures)?,
+            None => GltfMaterial::default(),
         };
-        let mesh = Mesh::from_parts(builder.vertices, builder.indices).map_err(|reason| {
+        let mut mesh = Mesh::from_parts(builder.vertices, builder.indices).map_err(|reason| {
             SourceProblem::Mesh {
                 mesh: name.clone(),
                 reason,
             }
         })?;
+        if builder.lacks_tangents {
+            mesh.compute_tangents();
+        }
         parts.push(SourcePart {
             material: name,
             mesh,
-            tint,
-            texture,
+            gltf,
+            tangents_computed: builder.lacks_tangents,
+            has_second_uvs: !builder.lacks_second_uvs,
         });
     }
     if parts.iter().all(|part| part.mesh.is_empty()) {
@@ -325,15 +331,26 @@ fn material_name(material: Option<&Material<'_>>) -> Result<String, SourceProble
     }
 }
 
-/// The linear colour a material multiplies its texture with.
-fn tint_of(material: &Material<'_>) -> Vec3 {
-    let [red, green, blue, _] = material.pbr_metallic_roughness().base_color_factor();
-    let tint = Vec3::new(red, green, blue);
-    if tint.is_finite() {
-        tint.max(Vec3::ZERO)
-    } else {
-        Vec3::ONE
-    }
+/// The texture a material slot reads, its set of texture coordinates and
+/// whether it is moved, turned or scaled.
+fn info(info: Option<gltf::texture::Info<'_>>) -> Option<(gltf::Texture<'_>, u32, bool)> {
+    info.map(|info| {
+        let is_moved = info.texture_transform().is_some();
+        (info.texture(), info.tex_coord(), is_moved)
+    })
+}
+
+/// A colour whose every channel is finite, its negative channels raised
+/// to zero; none when one is not finite.
+fn finite_colour(colour: Vec4) -> Option<Vec4> {
+    colour.is_finite().then(|| colour.max(Vec4::ZERO))
+}
+
+/// A number from 0 to 1, when it is given and finite.
+fn finite_in_unit(value: Option<f32>) -> Option<f32> {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
 }
 
 /// Every node of the scene of a file with what takes its own space to the
@@ -397,6 +414,15 @@ struct Triangles {
     normals: Option<Vec<Vec3>>,
     /// One per position, when the file has them.
     uvs: Option<Vec<Vec2>>,
+    /// One per position, when the file has them: the direction along the
+    /// surface, then the sign of the third axis.
+    tangents: Option<Vec<Vec4>>,
+    /// The second texture coordinates, one per position, when the file has
+    /// them.
+    second_uvs: Option<Vec<Vec2>>,
+    /// The colour painted on the vertices, linear with its alpha, when the
+    /// file has one.
+    colours: Option<Vec<Vec4>>,
     /// Triplets of places in `positions`.
     indices: Vec<u32>,
 }
@@ -433,15 +459,44 @@ impl Triangles {
             .map(|accessor| buffers.vectors::<2, Vec2>(&accessor))
             .transpose()
             .map_err(problem("texture coordinates"))?;
+        let tangents = primitive
+            .get(&Semantic::Tangents)
+            .map(|accessor| buffers.vectors::<4, Vec4>(&accessor))
+            .transpose()
+            .map_err(problem("tangents"))?;
+        let second_uvs = primitive
+            .get(&Semantic::TexCoords(SECOND_UV_SET))
+            .map(|accessor| buffers.vectors::<2, Vec2>(&accessor))
+            .transpose()
+            .map_err(problem("second texture coordinates"))?;
+        let colours = primitive
+            .get(&Semantic::Colors(0))
+            .map(|accessor| match accessor.dimensions() {
+                Dimensions::Vec3 => buffers.vectors::<3, Vec3>(&accessor).map(|colours| {
+                    colours
+                        .into_iter()
+                        .map(|colour| colour.extend(1.0))
+                        .collect()
+                }),
+                _ => buffers.vectors::<4, Vec4>(&accessor),
+            })
+            .transpose()
+            .map_err(problem("vertex colours"))?;
         let has_one_per_position =
             |count: Option<usize>| count.is_none_or(|count| count == positions.len());
-        if !has_one_per_position(normals.as_ref().map(Vec::len)) {
-            return Err(problem("normals")("there is not one per position"));
-        }
-        if !has_one_per_position(uvs.as_ref().map(Vec::len)) {
-            return Err(problem("texture coordinates")(
-                "there is not one per position",
-            ));
+        for (what, count) in [
+            ("normals", normals.as_ref().map(Vec::len)),
+            ("texture coordinates", uvs.as_ref().map(Vec::len)),
+            ("tangents", tangents.as_ref().map(Vec::len)),
+            (
+                "second texture coordinates",
+                second_uvs.as_ref().map(Vec::len),
+            ),
+            ("vertex colours", colours.as_ref().map(Vec::len)),
+        ] {
+            if !has_one_per_position(count) {
+                return Err(problem(what)("there is not one per position"));
+            }
         }
         let position_count = u32::try_from(positions.len())
             .map_err(|_| problem("positions")("there are too many"))?;
@@ -461,6 +516,9 @@ impl Triangles {
             positions,
             normals,
             uvs,
+            tangents,
+            second_uvs,
+            colours,
             indices,
         })
     }
@@ -491,6 +549,12 @@ impl Triangles {
 struct PartBuilder {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
+    /// Whether some of the triangles came without tangents, which are then
+    /// worked out for the whole part.
+    lacks_tangents: bool,
+    /// Whether some of the triangles came without second texture
+    /// coordinates, which then repeat the first.
+    lacks_second_uvs: bool,
 }
 
 impl PartBuilder {
@@ -498,13 +562,43 @@ impl PartBuilder {
     fn push(&mut self, triangles: &Triangles, placement: &Placement) -> Result<(), InvalidMesh> {
         let place = |index: u32| triangles.positions.get(index as usize).copied();
         let moved = |position: Vec3| placement.world_from_node.transform_point3(position);
-        let uv_of = |index: u32| {
-            triangles
-                .uvs
+        let of = |values: &Option<Vec<Vec2>>, index: u32| {
+            values
                 .as_ref()
-                .and_then(|uvs| uvs.get(index as usize))
-                .map_or([0.0; 2], Vec2::to_array)
+                .and_then(|values| values.get(index as usize).copied())
         };
+        let uv_of = |index: u32| of(&triangles.uvs, index).unwrap_or(Vec2::ZERO);
+        let corner = |position: Vec3, normal: Vec3, index: u32| {
+            let uv = uv_of(index);
+            let tangent = triangles
+                .tangents
+                .as_ref()
+                .and_then(|tangents| tangents.get(index as usize))
+                .map_or(Vec4::ZERO, |tangent| {
+                    // A tangent goes along the surface: it is stretched as
+                    // positions are. A mirror turns the third axis around.
+                    let along = placement
+                        .world_from_node
+                        .transform_vector3(tangent.truncate())
+                        .normalize_or_zero();
+                    let sign = if placement.is_mirrored {
+                        -tangent.w
+                    } else {
+                        tangent.w
+                    };
+                    along.extend(sign)
+                });
+            Vertex {
+                uv1: of(&triangles.second_uvs, index).unwrap_or(uv).to_array(),
+                colour: triangles
+                    .colours
+                    .as_ref()
+                    .and_then(|colours| colours.get(index as usize))
+                    .map_or(UNPAINTED, Vec4::to_array),
+                ..Vertex::new(position, normal, uv, tangent)
+            }
+        };
+        self.lacks_second_uvs |= triangles.second_uvs.is_none();
         let corners = triangles
             .indices
             .chunks_exact(TRIANGLE_CORNERS)
@@ -516,8 +610,10 @@ impl PartBuilder {
                 }
             });
         let Some(normals) = &triangles.normals else {
-            // Without normals the format asks for flat shading: each
-            // triangle gets corners of its own, facing the way it does.
+            // Without normals the format asks for flat shading, and for
+            // the tangents to be worked out: each triangle gets corners of
+            // its own, facing the way it does.
+            self.lacks_tangents = true;
             for [a, b, c] in corners {
                 let (Some(a_at), Some(b_at), Some(c_at)) = (place(a), place(b), place(c)) else {
                     return Err(InvalidMesh::UnknownVertex);
@@ -526,26 +622,18 @@ impl PartBuilder {
                 let normal = (b_at - a_at).cross(c_at - a_at).normalize_or_zero();
                 let first = self.next_index()?;
                 for (position, index) in [(a_at, a), (b_at, b), (c_at, c)] {
-                    self.vertices.push(Vertex {
-                        position: position.to_array(),
-                        normal: normal.to_array(),
-                        uv: uv_of(index),
-                    });
+                    self.vertices.push(corner(position, normal, index));
                 }
                 self.next_index()?;
                 self.indices.extend([first, first + 1, first + 2]);
             }
             return Ok(());
         };
+        self.lacks_tangents |= triangles.tangents.is_none();
         let first = self.next_index()?;
         for ((position, normal), index) in triangles.positions.iter().zip(normals).zip(0..) {
-            self.vertices.push(Vertex {
-                position: moved(*position).to_array(),
-                normal: (placement.normal_matrix * *normal)
-                    .normalize_or_zero()
-                    .to_array(),
-                uv: uv_of(index),
-            });
+            let normal = (placement.normal_matrix * *normal).normalize_or_zero();
+            self.vertices.push(corner(moved(*position), normal, index));
         }
         self.next_index()?;
         self.indices
@@ -597,15 +685,16 @@ impl Buffers<'_> {
     }
 
     /// The elements of an accessor as vectors of `N` finite numbers.
-    /// Texture coordinates may be stored as whole numbers that stand for
-    /// zero to one.
+    /// Texture coordinates and colours may be stored as whole numbers that
+    /// stand for zero to one.
     fn vectors<const N: usize, V: From<[f32; N]>>(
         &self,
         accessor: &Accessor<'_>,
     ) -> Result<Vec<V>, &'static str> {
         let dimensions = match N {
             2 => Dimensions::Vec2,
-            _ => Dimensions::Vec3,
+            3 => Dimensions::Vec3,
+            _ => Dimensions::Vec4,
         };
         if accessor.dimensions() != dimensions {
             return Err("it does not hold vectors of the expected size");
@@ -729,35 +818,114 @@ impl Reading<'_> {
         Ok(Buffers(buffers))
     }
 
-    /// What a material is textured with. `known` remembers the images
-    /// already looked at, so that each is read and reported once.
-    fn texture_of(
+    /// The material as the file describes it. `known` remembers the
+    /// images already looked at, so that each is read and reported once.
+    fn material_of(
         &mut self,
         material: &Material<'_>,
         buffers: &Buffers<'_>,
-        known: &mut BTreeMap<usize, PartTexture>,
-    ) -> Result<PartTexture, SourceProblem> {
-        let Some(info) = material.pbr_metallic_roughness().base_color_texture() else {
-            return Ok(PartTexture::Plain);
-        };
+        known: &mut BTreeMap<usize, Fingerprint>,
+    ) -> Result<GltfMaterial, SourceProblem> {
         let name = material.name().unwrap_or(DEFAULT_MATERIAL);
-        if info.tex_coord() != 0 {
+        let pbr = material.pbr_metallic_roughness();
+        let mut slot = |texture: Option<(gltf::Texture<'_>, u32, bool)>, map: &str| {
+            texture
+                .map(|(texture, uv, is_moved)| {
+                    if is_moved {
+                        self.warnings.push(format!(
+                            "the material \"{name}\" moves, turns or scales its {map} (a \
+                             Mapping node in Blender), which is not read: the texture shows as \
+                             its UV map places it"
+                        ));
+                    }
+                    self.image_of(&texture, uv, name, map, buffers, known)
+                })
+                .transpose()
+        };
+        let base_colour_texture = slot(info(pbr.base_color_texture()), "base colour")?;
+        let metal_roughness_texture = slot(
+            info(pbr.metallic_roughness_texture()),
+            "metal and roughness map",
+        )?;
+        let normal = material.normal_texture();
+        let normal_texture = slot(
+            normal
+                .as_ref()
+                .map(|normal| (normal.texture(), normal.tex_coord(), false)),
+            "normal map",
+        )?;
+        let occlusion = material.occlusion_texture();
+        let occlusion_texture = slot(
+            occlusion
+                .as_ref()
+                .map(|occlusion| (occlusion.texture(), occlusion.tex_coord(), false)),
+            "occlusion map",
+        )?;
+        let emissive_texture = slot(info(material.emissive_texture()), "emissive map")?;
+        let strength = material.emissive_strength().unwrap_or(1.0);
+        let alpha = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => AlphaMode::Mask(
+                finite_in_unit(material.alpha_cutoff()).unwrap_or(DEFAULT_CUTOUT_THRESHOLD),
+            ),
+            gltf::material::AlphaMode::Blend => {
+                self.warnings.push(format!(
+                    "the material \"{name}\" is exported with the Blend mode, which is not drawn \
+                     yet: it shows opaque"
+                ));
+                AlphaMode::Blend
+            }
+        };
+        let defaults = GltfMaterial::default();
+        Ok(GltfMaterial {
+            base_colour: finite_colour(Vec4::from_array(pbr.base_color_factor()))
+                .unwrap_or(defaults.base_colour),
+            base_colour_texture,
+            normal_texture,
+            normal_scale: normal
+                .map(|normal| normal.scale())
+                .filter(|scale| scale.is_finite())
+                .unwrap_or(defaults.normal_scale),
+            occlusion_texture,
+            occlusion_strength: finite_in_unit(occlusion.map(|occlusion| occlusion.strength()))
+                .unwrap_or(defaults.occlusion_strength),
+            metal_roughness_texture,
+            metal: finite_in_unit(Some(pbr.metallic_factor())).unwrap_or(defaults.metal),
+            roughness: finite_in_unit(Some(pbr.roughness_factor())).unwrap_or(defaults.roughness),
+            emissive_texture,
+            emissive: finite_colour(
+                (Vec3::from_array(material.emissive_factor()) * strength).extend(1.0),
+            )
+            .map_or(defaults.emissive, Vec4::truncate),
+            alpha,
+            double_sided: material.double_sided(),
+        })
+    }
+
+    /// The image a texture of a material reads through the set of texture
+    /// coordinates `uv`, reading it the first time it is met.
+    fn image_of(
+        &mut self,
+        texture: &gltf::Texture<'_>,
+        uv: u32,
+        material: &str,
+        map: &str,
+        buffers: &Buffers<'_>,
+        known: &mut BTreeMap<usize, Fingerprint>,
+    ) -> Result<SourceTexture, SourceProblem> {
+        if uv > SECOND_UV_SET {
             self.warnings.push(format!(
-                "the material \"{name}\" maps its base colour with a second UV map, which is \
-                 not read yet: it shows the missing-texture pattern"
+                "the material \"{material}\" reads its {map} through UV map {uv}, but only the \
+                 first two are read: {UNUSABLE_CONSEQUENCE}"
             ));
-            return Ok(PartTexture::Unusable);
+            return Ok(SourceTexture::Unusable);
         }
-        if info.texture_transform().is_some() {
-            self.warnings.push(format!(
-                "the material \"{name}\" moves, turns or scales its base colour texture \
-                 (a Mapping node in Blender), which is not read yet: the texture shows as its \
-                 UV map places it"
-            ));
-        }
-        let image = info.texture().source();
-        if let Some(texture) = known.get(&image.index()) {
-            return Ok(*texture);
+        let image = texture.source();
+        if let Some(fingerprint) = known.get(&image.index()) {
+            return Ok(SourceTexture::Image {
+                image: *fingerprint,
+                uv,
+            });
         }
         let (label, bytes) = match image.source() {
             image::Source::View { view, .. } => (
@@ -783,24 +951,25 @@ impl Reading<'_> {
             )),
             Err(error) => Err(error.to_string()),
         });
-        let texture = match decoded {
+        match decoded {
             Ok(bytes) => {
                 let fingerprint = Fingerprint::of(&bytes);
                 if !self.textures.iter().any(|(known, _)| *known == fingerprint) {
                     self.textures.push((fingerprint, bytes));
                 }
-                PartTexture::Image(fingerprint)
+                known.insert(image.index(), fingerprint);
+                Ok(SourceTexture::Image {
+                    image: fingerprint,
+                    uv,
+                })
             }
             Err(reason) => {
                 self.warnings.push(format!(
-                    "{label} cannot be used ({reason}): what wears it shows the \
-                     missing-texture pattern"
+                    "{label} cannot be used ({reason}): {UNUSABLE_CONSEQUENCE}"
                 ));
-                PartTexture::Unusable
+                Ok(SourceTexture::Unusable)
             }
-        };
-        known.insert(image.index(), texture);
-        Ok(texture)
+        }
     }
 }
 

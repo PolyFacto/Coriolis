@@ -5,47 +5,52 @@
         "avenue": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "firing_lane": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "lod_alley": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "lod_alley_lods": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
+        ),
+        "material_gallery": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-20",
         ),
         "overview": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "overview_clusters": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "room": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "sample_models": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
         "street": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
-            validated: "2026-12-19",
+            validated: "2026-12-20",
         ),
     },
 )

@@ -1,9 +1,10 @@
 //! Helpers shared by the import tests: glTF files built by the tests and
 //! projects in Cargo's directory for test files.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use coriolis_core::content::{ContentFolders, ContentPath};
 use coriolis_core::image::Image;
@@ -17,6 +18,10 @@ pub(crate) const TRIANGLES: u32 = 4;
 
 /// glTF's code for a primitive made of lines.
 pub(crate) const LINES: u32 = 1;
+
+/// The name of the folders of the content that git ignores, for private
+/// models.
+const PRIVATE_FOLDER: &str = "local";
 
 /// A point given in Blender's axes, as Blender's exporter writes it in
 /// glTF's: Z up becomes Y up.
@@ -64,6 +69,28 @@ impl Project {
         fs::write(path, bytes).unwrap();
     }
 
+    /// Copies the repository's content folder into the project, except
+    /// the private `local` folders, so that a test reads what every
+    /// machine has.
+    pub(crate) fn copy_shipped_content(&self) {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let mut folders = vec![shipped.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap().path();
+                if entry.is_dir() {
+                    if entry.file_name() != Some(OsStr::new(PRIVATE_FOLDER)) {
+                        folders.push(entry);
+                    }
+                    continue;
+                }
+                let relative = entry.strip_prefix(&shipped).unwrap();
+                let relative = relative.to_str().unwrap().replace('\\', "/");
+                self.write(&relative, &fs::read(&entry).unwrap());
+            }
+        }
+    }
+
     /// Writes a model as a `.gltf` file with its buffer beside it.
     pub(crate) fn write_separate(&self, model: &str, gltf: &GltfBuilder) {
         let buffer = format!("{}.bin", model.rsplit('/').next().unwrap());
@@ -88,11 +115,14 @@ pub(crate) fn path(text: &str) -> ContentPath {
 }
 
 /// One primitive of a glTF mesh, as places among the accessors.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Primitive {
     pub(crate) positions: usize,
     pub(crate) normals: Option<usize>,
     pub(crate) uvs: Option<usize>,
+    pub(crate) tangents: Option<usize>,
+    pub(crate) second_uvs: Option<usize>,
+    pub(crate) colours: Option<usize>,
     pub(crate) indices: Option<usize>,
     pub(crate) material: Option<usize>,
     pub(crate) mode: u32,
@@ -177,6 +207,16 @@ impl GltfBuilder {
         self.accessor(view, values.len(), "VEC2", 5126, "")
     }
 
+    pub(crate) fn vec4s(&mut self, values: &[[f32; 4]]) -> usize {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let view = self.view(&bytes);
+        self.accessor(view, values.len(), "VEC4", 5126, "")
+    }
+
     pub(crate) fn indices(&mut self, values: &[u16]) -> usize {
         let bytes: Vec<u8> = values
             .iter()
@@ -221,6 +261,12 @@ impl GltfBuilder {
         self.materials.len() - 1
     }
 
+    /// A material written out in full, as JSON.
+    pub(crate) fn material_json(&mut self, json: &str) -> usize {
+        self.materials.push(json.to_owned());
+        self.materials.len() - 1
+    }
+
     pub(crate) fn mesh(&mut self, name: &str, primitives: &[Primitive]) -> usize {
         let primitives: Vec<String> = primitives
             .iter()
@@ -229,8 +275,15 @@ impl GltfBuilder {
                 if let Some(normals) = primitive.normals {
                     write!(text, r#","NORMAL":{normals}"#).unwrap();
                 }
-                if let Some(uvs) = primitive.uvs {
-                    write!(text, r#","TEXCOORD_0":{uvs}"#).unwrap();
+                for (attribute, accessor) in [
+                    ("TEXCOORD_0", primitive.uvs),
+                    ("TANGENT", primitive.tangents),
+                    ("TEXCOORD_1", primitive.second_uvs),
+                    ("COLOR_0", primitive.colours),
+                ] {
+                    if let Some(accessor) = accessor {
+                        write!(text, r#","{attribute}":{accessor}"#).unwrap();
+                    }
                 }
                 write!(text, r#"}},"mode":{}"#, primitive.mode).unwrap();
                 if let Some(indices) = primitive.indices {
@@ -346,6 +399,7 @@ pub(crate) fn square(gltf: &mut GltfBuilder, material: Option<usize>) -> Primiti
         indices: Some(gltf.indices(&SQUARE_INDICES)),
         material,
         mode: TRIANGLES,
+        ..Primitive::default()
     }
 }
 
@@ -401,6 +455,7 @@ pub(crate) fn wavy_grid(gltf: &mut GltfBuilder, material: Option<usize>) -> Prim
         indices: Some(gltf.indices(&indices)),
         material,
         mode: TRIANGLES,
+        ..Primitive::default()
     }
 }
 
@@ -423,6 +478,7 @@ pub(crate) fn triangle(gltf: &mut GltfBuilder, material: Option<usize>) -> Primi
         indices: None,
         material,
         mode: TRIANGLES,
+        ..Primitive::default()
     }
 }
 
@@ -461,6 +517,7 @@ pub(crate) fn box_volume(gltf: &mut GltfBuilder, low: [f32; 3], high: [f32; 3]) 
         indices: Some(gltf.indices(&BOX_INDICES)),
         material: None,
         mode: TRIANGLES,
+        ..Primitive::default()
     }
 }
 

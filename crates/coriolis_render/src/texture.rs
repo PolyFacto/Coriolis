@@ -1,16 +1,16 @@
 //! Textures sampled by shaders, and the image plumbing shared with the
-//! depth buffer.
+//! depth buffer and the other images the renderer draws into.
 
 use std::sync::Arc;
 
 use ash::vk;
-use coriolis_core::image::Image;
+use coriolis_core::texture::{MipChain, TextureRole};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 
 use crate::buffer::{Buffer, free_allocation};
 use crate::error::RenderError;
-use crate::gpu::{DEPTH_FORMAT, Gpu, TEXTURE_FORMAT};
+use crate::gpu::{DEPTH_FORMAT, Gpu, LINEAR_TEXTURE_FORMAT, SRGB_TEXTURE_FORMAT};
 
 /// A change of layout of part of an image, with the accesses and pipeline
 /// stages on each side of it.
@@ -40,27 +40,7 @@ const PREPARE_FOR_COPY: LayoutChange = LayoutChange {
     destination_stage: vk::PipelineStageFlags::TRANSFER,
 };
 
-/// Mip level just written, about to be read to build the next one.
-const WRITTEN_TO_COPY_SOURCE: LayoutChange = LayoutChange {
-    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-    source_access: vk::AccessFlags::TRANSFER_WRITE,
-    destination_access: vk::AccessFlags::TRANSFER_READ,
-    source_stage: vk::PipelineStageFlags::TRANSFER,
-    destination_stage: vk::PipelineStageFlags::TRANSFER,
-};
-
-/// Mip level that served as a copy source, now ready for shaders.
-const COPY_SOURCE_TO_SAMPLED: LayoutChange = LayoutChange {
-    old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    source_access: vk::AccessFlags::TRANSFER_READ,
-    destination_access: vk::AccessFlags::SHADER_READ,
-    source_stage: vk::PipelineStageFlags::TRANSFER,
-    destination_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
-};
-
-/// Last mip level, written but never read back, now ready for shaders.
+/// Image whose every level was written, now ready for shaders.
 const WRITTEN_TO_SAMPLED: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
     new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -70,6 +50,19 @@ const WRITTEN_TO_SAMPLED: LayoutChange = LayoutChange {
     destination_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
 };
 
+/// Whether an image is one picture or the six faces of a cube.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageKind {
+    /// One picture, seen as such.
+    Flat,
+    /// Six faces of the same size, in Vulkan's order, seen as a cube that
+    /// shaders sample along a direction.
+    Cube,
+}
+
+/// Number of faces of a cube image.
+const CUBE_FACES: u32 = 6;
+
 /// What a new image looks like.
 pub(crate) struct ImageDescription<'a> {
     pub(crate) name: &'a str,
@@ -78,6 +71,7 @@ pub(crate) struct ImageDescription<'a> {
     pub(crate) mip_levels: u32,
     pub(crate) usage: vk::ImageUsageFlags,
     pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) kind: ImageKind,
 }
 
 /// A Vulkan image, the memory behind it and a view of all of it.
@@ -94,12 +88,21 @@ impl GpuImage {
         gpu: &Arc<Gpu>,
         description: &ImageDescription<'_>,
     ) -> Result<Self, RenderError> {
+        let (layers, flags, view_type) = match description.kind {
+            ImageKind::Flat => (1, vk::ImageCreateFlags::empty(), vk::ImageViewType::TYPE_2D),
+            ImageKind::Cube => (
+                CUBE_FACES,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                vk::ImageViewType::CUBE,
+            ),
+        };
         let create_info = vk::ImageCreateInfo::default()
+            .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
             .format(description.format)
             .extent(description.extent.into())
             .mip_levels(description.mip_levels)
-            .array_layers(1)
+            .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(description.usage)
@@ -125,7 +128,7 @@ impl GpuImage {
         })?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(handle)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(view_type)
             .format(description.format)
             .subresource_range(subresource_range(
                 description.aspect,
@@ -150,7 +153,7 @@ impl GpuImage {
         self.handle
     }
 
-    /// A view of every mip level of the image.
+    /// A view of every mip level and layer of the image.
     pub(crate) fn view(&self) -> vk::ImageView {
         self.view
     }
@@ -181,11 +184,13 @@ pub(crate) fn depth_buffer(gpu: &Arc<Gpu>, extent: vk::Extent2D) -> Result<GpuIm
             mip_levels: 1,
             usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             aspect: vk::ImageAspectFlags::DEPTH,
+            kind: ImageKind::Flat,
         },
     )
 }
 
-/// Mip levels `first_level..first_level + level_count` of a single-layer image.
+/// Mip levels `first_level..first_level + level_count` of every layer of an
+/// image.
 pub(crate) fn subresource_range(
     aspect: vk::ImageAspectFlags,
     first_level: u32,
@@ -195,7 +200,7 @@ pub(crate) fn subresource_range(
         .aspect_mask(aspect)
         .base_mip_level(first_level)
         .level_count(level_count)
-        .layer_count(1)
+        .layer_count(vk::REMAINING_ARRAY_LAYERS)
 }
 
 /// Records a layout change of part of an image.
@@ -230,162 +235,147 @@ pub(crate) fn change_layout(
     }
 }
 
-/// Number of mip levels of a full chain down to one pixel.
-fn mip_level_count(extent: vk::Extent2D) -> u32 {
-    u32::BITS - extent.width.max(extent.height).leading_zeros()
+/// The format a texture of `role` is stored in on the graphics card: sRGB
+/// for colours, linear for the rest.
+pub(crate) fn texture_format(role: TextureRole) -> vk::Format {
+    if role.is_srgb() {
+        SRGB_TEXTURE_FORMAT
+    } else {
+        LINEAR_TEXTURE_FORMAT
+    }
 }
 
-/// Size of a mip level, as the far corner of a blit region.
-fn mip_corner(extent: vk::Extent2D, level: u32) -> Result<vk::Offset3D, RenderError> {
-    let side = |full: u32| {
-        i32::try_from((full >> level).max(1)).map_err(|_| RenderError::ResourceTooLarge)
-    };
-    Ok(vk::Offset3D {
-        x: side(extent.width)?,
-        y: side(extent.height)?,
-        z: 1,
-    })
-}
-
-/// Creates a sampled texture from an image, with a full chain of mip levels.
-/// Blocks until the upload is done.
+/// Creates a sampled texture of `role` from every level of a chain of mip
+/// levels, as they are. Blocks until the upload is done.
 pub(crate) fn upload_texture(
     gpu: &Arc<Gpu>,
     upload_pool: vk::CommandPool,
-    image: &Image,
+    mips: &MipChain,
+    role: TextureRole,
 ) -> Result<GpuImage, RenderError> {
-    let extent = vk::Extent2D {
-        width: image.width(),
-        height: image.height(),
-    };
-    if extent.width == 0 || extent.height == 0 {
+    let levels = mips.levels();
+    let Some(full) = levels.first() else {
         return Err(RenderError::EmptyResource);
+    };
+    let mut parts = Vec::with_capacity(levels.len());
+    for (level, image) in (0..).zip(levels) {
+        parts.push(ImagePart {
+            level,
+            layer: 0,
+            extent: vk::Extent2D {
+                width: image.width(),
+                height: image.height(),
+            },
+            texels: image.pixels(),
+        });
     }
-    let mip_levels = mip_level_count(extent);
-    let mut corners = Vec::new();
-    for level in 0..mip_levels {
-        corners.push(mip_corner(extent, level)?);
-    }
-
-    let mut staging = Buffer::cpu_writable(
+    upload_image(
         gpu,
-        "texture upload",
-        image.pixels().len(),
-        vk::BufferUsageFlags::TRANSFER_SRC,
-    )?;
-    staging.write(image.pixels())?;
-    let texture = GpuImage::new(
-        gpu,
+        upload_pool,
         &ImageDescription {
             name: "texture",
-            format: TEXTURE_FORMAT,
-            extent,
-            mip_levels,
-            usage: vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::TRANSFER_SRC,
+            format: texture_format(role),
+            extent: vk::Extent2D {
+                width: full.width(),
+                height: full.height(),
+            },
+            mip_levels: u32::try_from(levels.len()).map_err(|_| RenderError::ResourceTooLarge)?,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             aspect: vk::ImageAspectFlags::COLOR,
+            kind: ImageKind::Flat,
         },
-    )?;
-
-    gpu.run_commands(upload_pool, |commands| {
-        record_upload(
-            &gpu.device,
-            commands,
-            staging.handle(),
-            texture.handle(),
-            extent,
-            &corners,
-        );
-    })?;
-    Ok(texture)
+        &parts,
+    )
 }
 
-/// Records the copy of the pixels into the first mip level, then the
-/// successive halvings that fill the others.
-fn record_upload(
-    device: &ash::Device,
-    commands: vk::CommandBuffer,
-    staging: vk::Buffer,
-    texture: vk::Image,
-    extent: vk::Extent2D,
-    corners: &[vk::Offset3D],
-) {
-    let color = vk::ImageAspectFlags::COLOR;
-    let layers = |level: u32| {
-        vk::ImageSubresourceLayers::default()
-            .aspect_mask(color)
-            .mip_level(level)
-            .layer_count(1)
-    };
-    let level_range = |level: u32| subresource_range(color, level, 1);
+/// One level of one layer of an image to upload.
+pub(crate) struct ImagePart<'a> {
+    /// The mip level.
+    pub(crate) level: u32,
+    /// The layer: a face of a cube image, in Vulkan's order.
+    pub(crate) layer: u32,
+    /// Its size in texels.
+    pub(crate) extent: vk::Extent2D,
+    /// Its texels, row by row from the top, tightly packed in the format of
+    /// the image.
+    pub(crate) texels: &'a [u8],
+}
 
-    change_layout(
-        device,
-        commands,
-        texture,
-        subresource_range(color, 0, vk::REMAINING_MIP_LEVELS),
-        PREPARE_FOR_COPY,
-    );
-    let copy = vk::BufferImageCopy::default()
-        .image_subresource(layers(0))
-        .image_extent(extent.into());
-    // SAFETY: the staging buffer holds one tightly packed pixel per texel of
-    // level 0, which is in the layout the copy expects.
-    unsafe {
-        device.cmd_copy_buffer_to_image(
-            commands,
-            staging,
-            texture,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[copy],
-        );
+/// Creates a sampled image and fills the levels and layers `parts` name.
+/// Blocks until the upload is done.
+pub(crate) fn upload_image(
+    gpu: &Arc<Gpu>,
+    upload_pool: vk::CommandPool,
+    description: &ImageDescription<'_>,
+    parts: &[ImagePart<'_>],
+) -> Result<GpuImage, RenderError> {
+    if description.extent.width == 0
+        || description.extent.height == 0
+        || parts.iter().any(|part| part.texels.is_empty())
+    {
+        return Err(RenderError::EmptyResource);
     }
-
-    let mut last_level = 0;
-    for (level, pair) in (1u32..).zip(corners.windows(2)) {
-        let source = level - 1;
-        change_layout(
-            device,
-            commands,
-            texture,
-            level_range(source),
-            WRITTEN_TO_COPY_SOURCE,
+    let bytes: Vec<u8> = parts
+        .iter()
+        .flat_map(|part| part.texels.iter().copied())
+        .collect();
+    let mut copies = Vec::with_capacity(parts.len());
+    let mut offset = 0;
+    for part in parts {
+        copies.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(
+                    vk::DeviceSize::try_from(offset).map_err(|_| RenderError::ResourceTooLarge)?,
+                )
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(part.level)
+                        .base_array_layer(part.layer)
+                        .layer_count(1),
+                )
+                .image_extent(part.extent.into()),
         );
-        let blit = vk::ImageBlit::default()
-            .src_subresource(layers(source))
-            .src_offsets([vk::Offset3D::default(), pair[0]])
-            .dst_subresource(layers(level))
-            .dst_offsets([vk::Offset3D::default(), pair[1]]);
-        // SAFETY: both levels exist, are in the layouts given here, and the
-        // format was checked to support linear blits at device selection.
+        offset += part.texels.len();
+    }
+    let mut staging = Buffer::cpu_writable(
+        gpu,
+        "image upload",
+        bytes.len(),
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    staging.write(&bytes)?;
+    let image = GpuImage::new(gpu, description)?;
+    let whole = subresource_range(vk::ImageAspectFlags::COLOR, 0, vk::REMAINING_MIP_LEVELS);
+    gpu.run_commands(upload_pool, |commands| {
+        change_layout(
+            &gpu.device,
+            commands,
+            image.handle(),
+            whole,
+            PREPARE_FOR_COPY,
+        );
+        // SAFETY: the staging buffer holds every part, tightly packed one
+        // after the other at the offsets of the copies, and the image is in
+        // the layout the copies expect.
         unsafe {
-            device.cmd_blit_image(
+            gpu.device.cmd_copy_buffer_to_image(
                 commands,
-                texture,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                texture,
+                staging.handle(),
+                image.handle(),
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[blit],
-                vk::Filter::LINEAR,
+                &copies,
             );
         }
         change_layout(
-            device,
+            &gpu.device,
             commands,
-            texture,
-            level_range(source),
-            COPY_SOURCE_TO_SAMPLED,
+            image.handle(),
+            whole,
+            WRITTEN_TO_SAMPLED,
         );
-        last_level = level;
-    }
-    change_layout(
-        device,
-        commands,
-        texture,
-        level_range(last_level),
-        WRITTEN_TO_SAMPLED,
-    );
+    })?;
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -393,20 +383,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mip_chain_goes_down_to_one_pixel() {
-        let level_count = |width, height| mip_level_count(vk::Extent2D { width, height });
-        assert_eq!(level_count(1, 1), 1);
-        assert_eq!(level_count(512, 512), 10);
-        assert_eq!(level_count(300, 20), 9);
-    }
-
-    #[test]
-    fn mip_levels_halve_and_never_reach_zero() {
-        let extent = vk::Extent2D {
-            width: 8,
-            height: 2,
-        };
-        let corner = mip_corner(extent, 2).unwrap();
-        assert_eq!((corner.x, corner.y, corner.z), (2, 1, 1));
+    fn colours_are_stored_as_srgb_and_data_as_linear() {
+        for role in TextureRole::ALL {
+            let expected = if role.is_srgb() {
+                vk::Format::R8G8B8A8_SRGB
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            };
+            assert_eq!(texture_format(role), expected);
+        }
     }
 }

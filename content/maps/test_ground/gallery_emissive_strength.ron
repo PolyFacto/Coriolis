@@ -1,0 +1,8 @@
+// The material gallery, back row: cubes giving off 1, 2, 4, 8 and 16 times
+// the same light, in front of a backdrop and a grid of metres.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/EmissiveStrengthTest",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (27.0, 36.0, 6.0),
+)

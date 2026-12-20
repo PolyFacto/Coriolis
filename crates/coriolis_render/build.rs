@@ -151,7 +151,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 6] = [
+const STAGES: [ShaderStage; 9] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -169,6 +169,24 @@ const STAGES: [ShaderStage; 6] = [
         entry_point: "fragment_main",
         kind: "fragment",
         output: "clusters.frag.spv",
+    },
+    ShaderStage {
+        source: "deferred.slang",
+        entry_point: "fullscreen_main",
+        kind: "vertex",
+        output: "deferred.vert.spv",
+    },
+    ShaderStage {
+        source: "deferred.slang",
+        entry_point: "lighting_main",
+        kind: "fragment",
+        output: "lighting.frag.spv",
+    },
+    ShaderStage {
+        source: "deferred.slang",
+        entry_point: "present_main",
+        kind: "fragment",
+        output: "present.frag.spv",
     },
     ShaderStage {
         source: "depth_pyramid.slang",

@@ -333,6 +333,7 @@ mod tests {
                         objects_fading: u64::from(number % 3),
                         objects_vanished: 7,
                     }),
+                    aimed_instance: None,
                 },
                 memory: u64::from(number) * 1_048_576,
             })

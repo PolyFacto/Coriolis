@@ -234,9 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_nine_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_ten_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 9);
+        assert_eq!(views.views.len(), 10);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(

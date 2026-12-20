@@ -1,0 +1,8 @@
+// The material gallery: normal maps whose texture is mirrored on half of
+// the model. Both halves must look lit the same way.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/NormalTangentMirrorTest",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (20.3, 22.0, 1.4),
+)

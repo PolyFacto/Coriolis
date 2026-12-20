@@ -12,6 +12,7 @@ use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::error::RenderError;
+use crate::gbuffer::{BASE_COLOUR_FORMAT, NORMAL_FORMAT, SCENE_COLOUR_FORMAT, SURFACE_FORMAT};
 use crate::interface::{CLUSTERS_PER_RUN, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES};
 
 /// Layer that checks every Vulkan call in development builds.
@@ -23,13 +24,68 @@ const REQUIRED_API_VERSION: u32 = vk::API_VERSION_1_3;
 /// Format of the depth buffer: 32-bit float, for reversed depth.
 pub(crate) const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
-/// Format of colour textures: 8 bits per channel, sRGB.
-pub(crate) const TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
+/// Format of textures that hold colours: 8 bits per channel, sRGB.
+pub(crate) const SRGB_TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
+
+/// Format of textures that hold values other than colours: 8 bits per
+/// channel, linear.
+pub(crate) const LINEAR_TEXTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// Format of the sky prefiltered by roughness: linear light in half floats.
+pub(crate) const SKY_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+/// Format of the table of the environment BRDF: two half floats.
+pub(crate) const ENVIRONMENT_BRDF_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
 
 /// Format of the image a renderer without a window draws into: the one a
 /// window is drawn in whenever its surface offers it, so that the picture
 /// is the one the window shows.
 pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
+
+/// What the renderer does with each format it draws into or samples
+/// whatever the window, and what the graphics card must allow for it.
+const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 9] = [
+    // Shaders read the depth buffer to build the pyramid of depths and to
+    // light the scene.
+    (
+        DEPTH_FORMAT,
+        vk::FormatFeatureFlags::from_raw(
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT.as_raw()
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw(),
+        ),
+    ),
+    (
+        SRGB_TEXTURE_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        LINEAR_TEXTURE_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        SKY_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (
+        ENVIRONMENT_BRDF_FORMAT,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ),
+    (BASE_COLOUR_FORMAT, G_BUFFER_FEATURES),
+    (NORMAL_FORMAT, G_BUFFER_FEATURES),
+    (SURFACE_FORMAT, G_BUFFER_FEATURES),
+    (SCENE_COLOUR_FORMAT, SCENE_COLOUR_FEATURES),
+];
+
+/// What an image of the G-buffer is used for: drawn into, then read.
+const G_BUFFER_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+    vk::FormatFeatureFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw(),
+);
+
+/// What the scene colour is used for besides: the lighting pass adds to it.
+const SCENE_COLOUR_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+    G_BUFFER_FEATURES.as_raw() | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND.as_raw(),
+);
 
 /// Priority of the single queue the renderer uses.
 const QUEUE_PRIORITY: f32 = 1.0;
@@ -499,18 +555,27 @@ fn evaluate_physical_device(
         .push_next(&mut features13);
     // SAFETY: `device` was enumerated from this instance, and the queried
     // structures live until the calls return.
-    let (properties, extensions, queue_families, formats) = unsafe {
+    let (properties, extensions, queue_families, image_format, has_formats) = unsafe {
         instance.get_physical_device_features2(device, &mut features);
         (
             instance.get_physical_device_properties(device),
             instance.enumerate_device_extension_properties(device)?,
             instance.get_physical_device_queue_family_properties(device),
-            [DEPTH_FORMAT, TEXTURE_FORMAT, IMAGE_FORMAT]
-                .map(|format| instance.get_physical_device_format_properties(device, format)),
+            instance.get_physical_device_format_properties(device, IMAGE_FORMAT),
+            REQUIRED_FORMATS.iter().all(|(format, needed)| {
+                instance
+                    .get_physical_device_format_properties(device, *format)
+                    .optimal_tiling_features
+                    .contains(*needed)
+            }),
         )
     };
-    let [depth_format, texture_format, image_format] = formats;
     let has_anisotropy = features.features.sampler_anisotropy == vk::TRUE;
+    // The fragment shaders keep the nearest surface at the centre of the
+    // screen by a 64-bit atomic maximum.
+    let has_64_bit_atomics = features.features.shader_int64 == vk::TRUE
+        && features.features.fragment_stores_and_atomics == vk::TRUE
+        && features12.shader_buffer_int64_atomics == vk::TRUE;
     let has_dynamic_rendering = features13.dynamic_rendering == vk::TRUE;
     let has_texture_arrays = [
         features12.runtime_descriptor_array,
@@ -524,15 +589,6 @@ fn evaluate_physical_device(
     let has_swapchain = extensions
         .iter()
         .any(|extension| name_matches(extension.extension_name_as_c_str(), swapchain::NAME));
-    // Shaders read the depth buffer to build the pyramid of depths.
-    let has_depth = depth_format.optimal_tiling_features.contains(
-        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
-    );
-    let has_textures = texture_format.optimal_tiling_features.contains(
-        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
-            | vk::FormatFeatureFlags::BLIT_SRC
-            | vk::FormatFeatureFlags::BLIT_DST,
-    );
     // Without a window, frames are drawn into an image that is copied back.
     let has_output = if surface.is_some() {
         has_swapchain
@@ -542,7 +598,11 @@ fn evaluate_physical_device(
         )
     };
     if properties.api_version < REQUIRED_API_VERSION
-        || !(has_dynamic_rendering && has_texture_arrays && has_output && has_depth && has_textures)
+        || !(has_dynamic_rendering
+            && has_texture_arrays
+            && has_64_bit_atomics
+            && has_output
+            && has_formats)
     {
         return Ok(Evaluation::Unsuitable);
     }
@@ -632,8 +692,11 @@ fn create_device(
         extensions.push(memory_budget::NAME.as_ptr());
     }
     let features = vk::PhysicalDeviceFeatures::default()
-        .sampler_anisotropy(choice.max_sampler_anisotropy.is_some());
+        .sampler_anisotropy(choice.max_sampler_anisotropy.is_some())
+        .shader_int64(true)
+        .fragment_stores_and_atomics(true);
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+        .shader_buffer_int64_atomics(true)
         .runtime_descriptor_array(true)
         .shader_sampled_image_array_non_uniform_indexing(true)
         .descriptor_binding_partially_bound(true)

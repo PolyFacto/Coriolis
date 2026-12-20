@@ -12,7 +12,7 @@
 use std::mem::{offset_of, size_of};
 
 use coriolis_core::content::{self, DEFAULT_REDUCTION};
-use coriolis_core::mesh::{Mesh, Vertex};
+use coriolis_core::mesh::{Mesh, UNPAINTED, Vertex};
 use meshopt::{
     SimplifyOptions, VertexDataAdapter, simplify_with_attributes_and_locks, typed_to_bytes,
 };
@@ -44,21 +44,85 @@ const MAX_RELATIVE_ERROR: f32 = 0.05;
 /// change of shading counts against a change of shape.
 const NORMAL_WEIGHT: f32 = 0.5;
 
-/// Weight of the texture coordinates in the same error.
+/// Weight of each set of texture coordinates in the same error.
 const UV_WEIGHT: f32 = 0.5;
 
-/// Number of values per vertex the simplifier weighs besides its position:
-/// the normal, then the texture coordinates.
-const ATTRIBUTE_COUNT: usize = 5;
+/// Weight of the colour painted on the vertices in the same error: the
+/// layers it blends must not slide over the surface.
+const COLOUR_WEIGHT: f32 = 0.5;
 
-/// Weights of those values, in that order.
-const ATTRIBUTE_WEIGHTS: [f32; ATTRIBUTE_COUNT] = [
+/// Weights of the values per vertex the simplifier always weighs besides
+/// its position: the normal and the first set of texture coordinates. The
+/// tangent follows the normal and the texture coordinates it is made from.
+const BASE_WEIGHTS: [f32; 5] = [
     NORMAL_WEIGHT,
     NORMAL_WEIGHT,
     NORMAL_WEIGHT,
     UV_WEIGHT,
     UV_WEIGHT,
 ];
+
+/// Weights of the second set of texture coordinates, weighed only when a
+/// mesh has one of its own: a copy of the first would only slow the
+/// simplifier down.
+const SECOND_UV_WEIGHTS: [f32; 2] = [UV_WEIGHT, UV_WEIGHT];
+
+/// Weights of the colour, weighed only when a mesh is painted.
+const COLOUR_WEIGHTS: [f32; 4] = [COLOUR_WEIGHT; 4];
+
+/// Whether two lists of values are the very same numbers: a copy, not a
+/// close value.
+fn same_bits(first: &[f32], second: &[f32]) -> bool {
+    first
+        .iter()
+        .zip(second)
+        .all(|(first, second)| first.to_bits() == second.to_bits())
+}
+
+/// Which values of a vertex the simplifier weighs for one mesh.
+struct WeighedValues {
+    second_uv: bool,
+    colour: bool,
+}
+
+impl WeighedValues {
+    /// Weighs the second set of texture coordinates and the colour only
+    /// where some vertex of the mesh carries one.
+    fn of(vertices: &[Vertex]) -> Self {
+        Self {
+            second_uv: vertices
+                .iter()
+                .any(|vertex| !same_bits(&vertex.uv1, &vertex.uv)),
+            colour: vertices
+                .iter()
+                .any(|vertex| !same_bits(&vertex.colour, &UNPAINTED)),
+        }
+    }
+
+    /// The weights of the values, in the order `values` gives them.
+    fn weights(&self) -> Vec<f32> {
+        let mut weights = BASE_WEIGHTS.to_vec();
+        if self.second_uv {
+            weights.extend(SECOND_UV_WEIGHTS);
+        }
+        if self.colour {
+            weights.extend(COLOUR_WEIGHTS);
+        }
+        weights
+    }
+
+    /// The values of one vertex the simplifier weighs.
+    fn values(&self, vertex: &Vertex, into: &mut Vec<f32>) {
+        into.extend(vertex.normal);
+        into.extend(vertex.uv);
+        if self.second_uv {
+            into.extend(vertex.uv1);
+        }
+        if self.colour {
+            into.extend(vertex.colour);
+        }
+    }
+}
 
 /// The first level whose seams may melt when a model allows it: the two
 /// nearest keep them whatever the model says.
@@ -431,14 +495,12 @@ fn simplify(
         offset_of!(Vertex, position),
     )
     .map_err(|error| GeometryError::Clustering(error.to_string()))?;
-    let attributes: Vec<f32> = vertices
-        .iter()
-        .flat_map(|vertex| {
-            let [nx, ny, nz] = vertex.normal;
-            let [u, v] = vertex.uv;
-            [nx, ny, nz, u, v]
-        })
-        .collect();
+    let weighed = WeighedValues::of(vertices);
+    let weights = weighed.weights();
+    let mut attributes = Vec::with_capacity(vertices.len() * weights.len());
+    for vertex in vertices {
+        weighed.values(vertex, &mut attributes);
+    }
     let locks = vec![false; vertices.len()];
     let mut options = SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute;
     if permissive {
@@ -449,8 +511,8 @@ fn simplify(
         mesh.indices(),
         &adapter,
         &attributes,
-        &ATTRIBUTE_WEIGHTS,
-        ATTRIBUTE_COUNT * size_of::<f32>(),
+        &weights,
+        weights.len() * size_of::<f32>(),
         &locks,
         target_triangles * TRIANGLE_CORNERS,
         max_error,
@@ -489,7 +551,7 @@ fn compact(vertices: &[Vertex], indices: &[u32]) -> Result<Mesh, GeometryError> 
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use coriolis_core::math::{Aabb, Vec2, Vec3};
+    use coriolis_core::math::{Aabb, Vec2, Vec3, Vec4};
 
     use super::*;
     use crate::distance::distance_to_triangle;
@@ -554,10 +616,12 @@ mod tests {
                     }
                     None => Vec2::new(x, y),
                 };
+                // The second texture coordinates and the colour vary
+                // too, so that a level that kept them wrong would show.
                 vertices.push(Vertex {
-                    position: [x, y, height(x, y)],
-                    normal: normal(x, y).to_array(),
-                    uv: uv.to_array(),
+                    uv1: (uv * 0.5).to_array(),
+                    colour: [x.fract(), y.fract(), 0.5, 1.0],
+                    ..Vertex::new(Vec3::new(x, y, height(x, y)), normal(x, y), uv, Vec4::X)
                 });
                 u32::try_from(vertices.len() - 1).unwrap()
             })
@@ -581,14 +645,20 @@ mod tests {
         position.map(f32::to_bits)
     }
 
+    /// Number of values a vertex holds.
+    const VERTEX_VALUES: usize = 18;
+
     /// Everything a vertex holds, as bits to compare exactly.
-    fn bits(vertex: &Vertex) -> [u32; 8] {
-        let mut bits = [0; 8];
+    fn bits(vertex: &Vertex) -> [u32; VERTEX_VALUES] {
+        let mut bits = [0; VERTEX_VALUES];
         let values = vertex
             .position
             .iter()
             .chain(&vertex.normal)
-            .chain(&vertex.uv);
+            .chain(&vertex.uv)
+            .chain(&vertex.tangent)
+            .chain(&vertex.uv1)
+            .chain(&vertex.colour);
         for (slot, value) in bits.iter_mut().zip(values) {
             *slot = value.to_bits();
         }
@@ -615,8 +685,8 @@ mod tests {
     /// The positions of a mesh where corners meet with different normals
     /// or texture coordinates, each with those corners: its seams and hard
     /// edges.
-    fn seams(mesh: &Mesh) -> HashMap<[u32; 3], Vec<[u32; 8]>> {
-        let mut variants: HashMap<[u32; 3], Vec<[u32; 8]>> = HashMap::new();
+    fn seams(mesh: &Mesh) -> HashMap<[u32; 3], Vec<[u32; VERTEX_VALUES]>> {
+        let mut variants: HashMap<[u32; 3], Vec<[u32; VERTEX_VALUES]>> = HashMap::new();
         for vertex in mesh.vertices() {
             let bits = bits(vertex);
             let found = variants.entry(key(vertex.position)).or_default();
@@ -821,7 +891,8 @@ mod tests {
         let islands = grid(0, GRID_QUADS, Some(ISLAND_QUADS));
         let full_seams = seams(&islands);
         assert!(!full_seams.is_empty());
-        let originals: HashSet<[u32; 8]> = islands.vertices().iter().map(bits).collect();
+        let originals: HashSet<[u32; VERTEX_VALUES]> =
+            islands.vertices().iter().map(bits).collect();
         let kept = reduce(std::slice::from_ref(&islands));
         for level in &kept.levels[0] {
             for vertex in level.vertices() {

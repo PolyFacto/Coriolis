@@ -32,8 +32,9 @@ pub use collision::{
 };
 pub use map::{MAPS_DIRECTORY, MapFile, MapFiles, PLACED_OBJECT_EXTENSION, read_map};
 pub use material::{
-    MATERIAL_EXTENSION, MATERIALS_DIRECTORY, MaterialFiles, MaterialSettings, material_file,
-    read_material,
+    ColourMap, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, MATERIAL_EXTENSION, MATERIALS_DIRECTORY,
+    MaterialFiles, MaterialMode, MaterialSettings, NormalMap, OrmMap, SECOND_UV_SET,
+    TEXTURE_EXTENSION, TextureMap, material_file, read_material,
 };
 pub use path::{ContentPath, InvalidContentPath, LocateError, PATH_SEPARATOR, file_name_problem};
 pub use placed::PlacedObject;
