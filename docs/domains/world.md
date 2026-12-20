@@ -73,6 +73,8 @@ Settled while building step 6b, where the plan was silent; told to the owner in 
 - Thicknesses are written in centimetres in files, with the unit in the name of the field (`sheet_thickness_cm`, `SpeedLossPerCm`), and held in metres in memory.
 - The test panels: west of the middle of the lane, rows of wood (2, 10, 40 and 60 cm), plasterboard (1.25 cm, 12.5 cm, 1 m and 2.2 m) and glass (6 mm, 5 cm and 1 m); east of it, concrete (5, 10, 15 and 20 cm), metal (3, 6, 10 and 15 mm) and two plasterboards 10 cm apart, as a partition. They stand 10 m from the firing line, each with a silhouette 50 cm behind, and leave the middle of the lane clear. A 10 cm concrete panel stands again at 255 m: it is crossed from near and not from the firing line. Four plates stand at 16 m, behind the outer rows: metal at 15 and 25 degrees, concrete at 8 and 16 degrees, one under and one above the angle of its type, each with a wall behind that catches what bounces.
 
+- The world clock is the engine's mechanism, built in the first branch of step 9: the server keeps the date, the hour, a speed and whether it is frozen, and every client draws the same sky from it (see `networking.md`). How the hour of a raid is chosen and how fast it runs are the game's rule, set through `Server::set_clock`; the sample scenes start from test values in `data/server.ron`. Each map declares its latitude and north (see `editor.md`), from which the sun, the moon and the stars are placed.
+
 ## Open questions
 
 - Panel size and data layout for destructible walls; debris.

@@ -1,0 +1,34 @@
+Coriolis flight report
+
+Flight: data/flights/district_on_foot.ron (6189 frames)
+Scene: district
+Engine build: Coriolis 0.1.0
+Renderer: clusters of triangles through mesh shaders, culled by the graphics card when out of view, facing away or hidden behind what the previous frame showed, in two passes around a pyramid of depths, each object at the level of detail the graphics card chose for it, cross-faded from one level to the next, small distant objects left out; deferred: the standard material written to a G-buffer, then lit once per pixel by the sun, the moon and the computed sky, leaves lit from behind too, seen through the haze of the atmosphere; then glass, one draw per object from the farthest to the nearest, filtering what is behind it; then exposed around a base that follows the light, the eye adapting within its range, with Unreal's Standard bloom and filmic tone mapping (step 9)
+Graphics card: NVIDIA GeForce RTX 4070 Ti
+Driver: NVIDIA 616.92
+Resolution: 1920 x 1080
+Presentation: not waiting for the display
+
+Frame time, mean: 1.116 ms
+Frame time, worst: 9.128 ms
+Frame time, worst without the slowest 1 %: 2.783 ms
+Video memory, peak: 128.8 MiB
+Objects in the scene: 5098
+Clusters in the scene: 170443
+Triangles in the scene: 13674076
+Objects left after culling: mean 309, peak 964
+Clusters culled, out of view: mean 23489, peak 34523
+Clusters culled, facing away: mean 19, peak 56
+Clusters culled, hidden: mean 9585, peak 21308
+Clusters drawn: mean 2318, peak 6643
+Triangles drawn: mean 108959, peak 312534
+Objects drawn at level of detail 0: mean 15, peak 24
+Objects drawn at level of detail 1: mean 1, peak 7
+Objects drawn at level of detail 2: mean 12, peak 40
+Objects drawn at level of detail 3: mean 161, peak 550
+Objects drawn at level of detail 4: mean 120, peak 431
+Objects fading between two levels: mean 18, peak 96
+Objects left out as too small: mean 0, peak 0
+(Counted by the graphics card and read back a few frames late: the first view of
+the flight stands in for its last few.)
+Draw calls: mean 22, peak 22
