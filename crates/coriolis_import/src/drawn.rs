@@ -3,8 +3,9 @@
 
 use coriolis_core::bytes::ByteWriter;
 use coriolis_core::content::{
-    Compression, ContentPath, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, LAYER_COUNT, LayerSettings,
-    MaterialMode, MaterialSettings, SECOND_UV_SET, TextureMap, material_file,
+    Compression, ContentPath, DEFAULT_CUTOUT_THRESHOLD, DEFAULT_GLASS_OPACITY, EmissiveMap,
+    LAYER_COUNT, LayerSettings, MaterialMode, MaterialSettings, SECOND_UV_SET, TextureMap,
+    material_file,
 };
 use coriolis_core::encoded_texture::TextureEncoding;
 use coriolis_core::fingerprint::Fingerprint;
@@ -22,6 +23,11 @@ const DEFAULT_TILING: Vec2 = Vec2::ONE;
 /// The colour of an emissive map the material file names without a
 /// colour: the map alone decides.
 const PLAIN_EMISSIVE: Vec3 = Vec3::ONE;
+
+/// The subsurface colour of foliage whose map gives the colour alone, or
+/// that says nothing: white, Unreal's default Subsurface Color, which the
+/// base colour then tints.
+const PLAIN_SUBSURFACE: Vec3 = Vec3::ONE;
 
 /// One texture as the renderer holds it: an image, what it is used for,
 /// for a base colour that is cut out the threshold its smaller versions
@@ -108,6 +114,33 @@ pub struct DrawnMap {
     pub second_uv: bool,
 }
 
+/// How light goes through a drawn material besides what it reflects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrawnTransmission {
+    /// None: the material is opaque or cut out.
+    Opaque,
+    /// Foliage, Unreal's Two Sided Foliage: lit through from behind.
+    Foliage {
+        /// The linear colour it lights up in, multiplied with its map.
+        colour: Vec3,
+        /// Its map, sRGB.
+        map: Option<DrawnMap>,
+        /// Whether that colour is multiplied with the base colour too.
+        tinted_by_base_colour: bool,
+    },
+    /// Glass, Unreal's Translucent: what is behind shows through.
+    Glass {
+        /// The share of each colour of what is behind that comes through
+        /// clear glass, linear.
+        tint: Vec3,
+        /// How much clear glass hides what is behind it, from 0 to 1.
+        opacity: f32,
+        /// Whether the tint is multiplied with the base colour too, as
+        /// glTF's transmission is.
+        tinted_by_base_colour: bool,
+    },
+}
+
 /// A material as the engine draws it. Every value multiplies the map of the
 /// same name, as in glTF and Unreal's material instances.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,7 +148,9 @@ pub struct DrawnMaterial {
     /// Linear base colour.
     pub base_colour: Vec3,
     /// Opacity multiplied with the alpha of the base colour map, which a
-    /// cut-out material compares with its threshold.
+    /// cut-out material compares with its threshold. On glass, how much of
+    /// it is covered by what its maps say (dirt, mist), the rest being
+    /// clear: multiplied with that alpha unless the glass is cut out.
     pub opacity: f32,
     /// The base colour map, sRGB with its alpha.
     pub base_colour_map: Option<DrawnMap>,
@@ -153,6 +188,8 @@ pub struct DrawnMaterial {
     /// The height map, read from its red channel: what a layered material
     /// lays its layers by.
     pub height_map: Option<DrawnMap>,
+    /// How light goes through it.
+    pub transmission: DrawnTransmission,
 }
 
 impl DrawnMaterial {
@@ -170,9 +207,13 @@ impl DrawnMaterial {
     }
 
     /// Its maps: base colour, normal, occlusion, roughness and metal,
-    /// emissive, height.
+    /// emissive, height, subsurface.
     #[must_use]
-    pub fn maps(&self) -> [Option<DrawnMap>; 6] {
+    pub fn maps(&self) -> [Option<DrawnMap>; 7] {
+        let subsurface = match self.transmission {
+            DrawnTransmission::Foliage { map, .. } => map,
+            DrawnTransmission::Opaque | DrawnTransmission::Glass { .. } => None,
+        };
         [
             self.base_colour_map,
             self.normal_map,
@@ -180,7 +221,14 @@ impl DrawnMaterial {
             self.roughness_metal_map,
             self.emissive_map,
             self.height_map,
+            subsurface,
         ]
+    }
+
+    /// Whether what is behind it shows through: glass.
+    #[must_use]
+    pub fn is_transparent(&self) -> bool {
+        matches!(self.transmission, DrawnTransmission::Glass { .. })
     }
 }
 
@@ -259,7 +307,8 @@ pub fn resolve_material(
         images: Vec::new(),
         problems: Vec::new(),
     };
-    let cutout = cutout_threshold(gltf, file);
+    let mode = mode_of(gltf, file);
+    let cutout = cutout_threshold(gltf, file, mode);
 
     let base = file.and_then(|file| file.base_colour.as_ref());
     let base_colour_map = resolving.map(
@@ -315,11 +364,16 @@ pub fn resolve_material(
         "height",
     );
 
+    let transmission = resolving.transmission(gltf, file, mode);
+    let opacity = match transmission {
+        DrawnTransmission::Glass { .. } => glass_coverage(gltf, file, cutout, base_colour_map),
+        DrawnTransmission::Opaque | DrawnTransmission::Foliage { .. } => gltf.base_colour.w,
+    };
     let material = DrawnMaterial {
         base_colour: base
             .and_then(|map| map.colour)
             .map_or_else(|| gltf.base_colour.truncate(), Vec3::from_array),
-        opacity: gltf.base_colour.w,
+        opacity,
         base_colour_map,
         normal_map,
         normal_scale: gltf.normal_scale,
@@ -343,10 +397,14 @@ pub fn resolve_material(
             .and_then(|file| file.tiling)
             .map_or(DEFAULT_TILING, Vec2::from_array),
         cutout,
-        two_sided: file
-            .and_then(|file| file.two_sided)
-            .unwrap_or(gltf.double_sided),
+        // Foliage is always drawn from both sides, as Unreal's Two Sided
+        // Foliage.
+        two_sided: mode == MaterialMode::Foliage
+            || file
+                .and_then(|file| file.two_sided)
+                .unwrap_or(gltf.double_sided),
         height_map,
+        transmission,
     };
     Resolved {
         material,
@@ -355,23 +413,79 @@ pub fn resolve_material(
     }
 }
 
-/// The alpha below which a material is cut out, or nothing when it is not:
-/// the file's mode and threshold, each standing in for the glTF's.
-fn cutout_threshold(gltf: &GltfMaterial, file: Option<&MaterialSettings>) -> Option<f32> {
-    match file.and_then(|file| file.mode) {
-        Some(MaterialMode::Opaque) => None,
-        Some(MaterialMode::Cutout) => Some(DEFAULT_CUTOUT_THRESHOLD),
-        None => match gltf.alpha {
-            AlphaMode::Mask(threshold) => Some(threshold),
-            // Blending comes with glass, in a later step: until then such a
-            // material is drawn opaque, which the import says.
-            AlphaMode::Opaque | AlphaMode::Blend => None,
-        },
-    }
-    .map(|threshold| {
-        file.and_then(|file| file.cutout_threshold)
-            .unwrap_or(threshold)
+/// The mode a material is drawn in: its file's, else what its glTF says.
+/// A transmission or the Blend mode make glass, a diffuse transmission
+/// foliage, the Mask mode a cutout.
+fn mode_of(gltf: &GltfMaterial, file: Option<&MaterialSettings>) -> MaterialMode {
+    file.and_then(|file| file.mode).unwrap_or({
+        if gltf.transmission > 0.0 || gltf.alpha == AlphaMode::Blend {
+            MaterialMode::Glass
+        } else if gltf.diffuse_transmission > 0.0 {
+            MaterialMode::Foliage
+        } else if matches!(gltf.alpha, AlphaMode::Mask(_)) {
+            MaterialMode::Cutout
+        } else {
+            MaterialMode::Opaque
+        }
     })
+}
+
+/// The alpha below which a material in `mode` is cut out, or nothing when
+/// it is not: the file's threshold, else the glTF's when the glTF chose the
+/// mode, else the default one. Glass is cut only where a threshold is set,
+/// in its file or by its glTF's Mask mode: holes in a pane.
+fn cutout_threshold(
+    gltf: &GltfMaterial,
+    file: Option<&MaterialSettings>,
+    mode: MaterialMode,
+) -> Option<f32> {
+    let gltf_threshold = match gltf.alpha {
+        AlphaMode::Mask(threshold) if file.and_then(|file| file.mode).is_none() => Some(threshold),
+        AlphaMode::Opaque | AlphaMode::Mask(_) | AlphaMode::Blend => None,
+    };
+    let file_threshold = file.and_then(|file| file.cutout_threshold);
+    match mode {
+        MaterialMode::Opaque => None,
+        MaterialMode::Cutout | MaterialMode::Foliage => Some(
+            file_threshold
+                .or(gltf_threshold)
+                .unwrap_or(DEFAULT_CUTOUT_THRESHOLD),
+        ),
+        MaterialMode::Glass => file_threshold.or(gltf_threshold),
+    }
+}
+
+/// How much of a glass material is covered by what its maps say, where it
+/// is not cut out. Glass its file sets up is clear but where the alpha of
+/// its base colour map says it is dirty; glass its glTF sets up is covered
+/// by its alpha, as Blender's Blend mode, less what its transmission lets
+/// through.
+fn glass_coverage(
+    gltf: &GltfMaterial,
+    file: Option<&MaterialSettings>,
+    cutout: Option<f32>,
+    base_colour_map: Option<DrawnMap>,
+) -> f32 {
+    if is_glass_of_the_file(file) {
+        if cutout.is_some() || base_colour_map.is_none() {
+            0.0
+        } else {
+            gltf.base_colour.w
+        }
+    } else {
+        let alpha = if gltf.alpha == AlphaMode::Blend {
+            gltf.base_colour.w
+        } else {
+            1.0
+        };
+        alpha * (1.0 - gltf.transmission)
+    }
+}
+
+/// Whether the file of a material sets it up as glass, rather than leaving
+/// that to its glTF.
+fn is_glass_of_the_file(file: Option<&MaterialSettings>) -> bool {
+    file.is_some_and(|file| file.mode == Some(MaterialMode::Glass) || file.glass.is_some())
 }
 
 /// A material resolved, with the images its maps read and what is wrong
@@ -434,13 +548,17 @@ pub fn resolve_layers(
         };
         let layer = resolve_material(&gltf(name).unwrap_or_default(), Some(&file), fingerprint);
         let mut material = layer.material;
-        if material.cutout.is_some() || material.two_sided {
+        if material.cutout.is_some()
+            || material.two_sided
+            || material.transmission != DrawnTransmission::Opaque
+        {
             problems.push(format!(
-                "its layer \"{name}\" is cut out or drawn from both sides, which a layer is \
-                 not: it is drawn opaque, from one side"
+                "its layer \"{name}\" is cut out, drawn from both sides, foliage or glass, \
+                 which a layer is not: it is drawn opaque, from one side"
             ));
             material.cutout = None;
             material.two_sided = false;
+            material.transmission = DrawnTransmission::Opaque;
         }
         problems.extend(
             layer
@@ -496,6 +614,88 @@ struct Resolving<'a> {
 }
 
 impl Resolving<'_> {
+    /// How light goes through a material drawn in `mode`, and what of its
+    /// file is not used because it is drawn in another.
+    fn transmission(
+        &mut self,
+        gltf: &GltfMaterial,
+        file: Option<&MaterialSettings>,
+        mode: MaterialMode,
+    ) -> DrawnTransmission {
+        let subsurface = file.and_then(|file| file.subsurface.as_ref());
+        let glass = file.and_then(|file| file.glass);
+        for (is_unused, field, needed) in [
+            (
+                subsurface.is_some() && mode != MaterialMode::Foliage,
+                "subsurface colour",
+                "Foliage",
+            ),
+            (
+                glass.is_some() && mode != MaterialMode::Glass,
+                "glass",
+                "Glass",
+            ),
+        ] {
+            if is_unused {
+                self.problems.push(format!(
+                    "its {field} is not used: the material is not drawn in the {needed} mode \
+                     (set mode: {needed})"
+                ));
+            }
+        }
+        match mode {
+            MaterialMode::Opaque | MaterialMode::Cutout => DrawnTransmission::Opaque,
+            MaterialMode::Foliage => {
+                let has_gltf_colour = gltf.diffuse_transmission > 0.0;
+                let map = self.map(
+                    subsurface.map(|map| map as &dyn TextureMap),
+                    gltf.diffuse_transmission_texture
+                        .filter(|_| has_gltf_colour),
+                    TextureRole::Subsurface,
+                    None,
+                    "subsurface",
+                );
+                let file_colour = subsurface.and_then(|map| map.colour).map(Vec3::from_array);
+                let names_texture = subsurface.is_some_and(|map| map.texture.is_some());
+                let colour = match file_colour {
+                    Some(colour) => colour,
+                    None if names_texture => PLAIN_SUBSURFACE,
+                    None if has_gltf_colour => {
+                        gltf.diffuse_transmission_colour * gltf.diffuse_transmission
+                    }
+                    None => PLAIN_SUBSURFACE,
+                };
+                DrawnTransmission::Foliage {
+                    colour,
+                    map,
+                    // Leaves that say nothing of the light through them
+                    // take the colour of their face.
+                    tinted_by_base_colour: file_colour.is_none()
+                        && map.is_none()
+                        && !has_gltf_colour,
+                }
+            }
+            MaterialMode::Glass => {
+                if is_glass_of_the_file(file) {
+                    let glass = glass.unwrap_or_default();
+                    DrawnTransmission::Glass {
+                        tint: Vec3::from_array(glass.tint),
+                        opacity: glass.opacity,
+                        tinted_by_base_colour: false,
+                    }
+                } else {
+                    // glTF's transmission is tinted by the base colour;
+                    // its Blend mode is not tinted.
+                    DrawnTransmission::Glass {
+                        tint: Vec3::ONE,
+                        opacity: DEFAULT_GLASS_OPACITY,
+                        tinted_by_base_colour: gltf.transmission > 0.0,
+                    }
+                }
+            }
+        }
+    }
+
     /// One map: the texture the file names, else the glTF's.
     fn map(
         &mut self,
@@ -559,7 +759,9 @@ impl Resolving<'_> {
 
 #[cfg(test)]
 mod tests {
-    use coriolis_core::content::{ColourMap, EmissiveMap, HeightMap, NormalMap, OrmMap};
+    use coriolis_core::content::{
+        ColourMap, EmissiveMap, GlassSettings, HeightMap, NormalMap, OrmMap,
+    };
     use coriolis_core::math::Vec4;
 
     use super::*;
@@ -590,6 +792,7 @@ mod tests {
             emissive: Vec3::new(2.0, 1.0, 0.0),
             alpha: AlphaMode::Mask(0.25),
             double_sided: true,
+            ..GltfMaterial::default()
         }
     }
 
@@ -775,16 +978,170 @@ mod tests {
         };
         let material = resolve_material(&gltf, Some(&threshold), &mut by_length).material;
         assert_eq!(material.cutout, Some(0.75));
-        // A blended glTF is drawn opaque until glass comes.
+    }
+
+    #[test]
+    fn a_blended_or_transmissive_gltf_is_glass_and_a_diffuse_one_foliage() {
         let blended = GltfMaterial {
             alpha: AlphaMode::Blend,
+            double_sided: false,
             ..exported()
         };
+        let material = resolve_material(&blended, None, &mut by_length).material;
+        assert_eq!(material.cutout, None);
+        assert!(material.is_transparent());
+        // Blend covers the glass by the alpha, untinted.
+        assert!((material.opacity - 0.75).abs() < f32::EPSILON);
         assert_eq!(
-            resolve_material(&blended, None, &mut by_length)
-                .material
-                .cutout,
-            None
+            material.transmission,
+            DrawnTransmission::Glass {
+                tint: Vec3::ONE,
+                opacity: DEFAULT_GLASS_OPACITY,
+                tinted_by_base_colour: false,
+            }
+        );
+        // A transmission of 0.9 over a cut-out pane: holes, and glass
+        // tinted by its base colour, a tenth covered.
+        let window = GltfMaterial {
+            transmission: 0.9,
+            ..exported()
+        };
+        let material = resolve_material(&window, None, &mut by_length).material;
+        assert_eq!(material.cutout, Some(0.25));
+        assert!((material.opacity - 0.1).abs() < 1e-6);
+        assert!(matches!(
+            material.transmission,
+            DrawnTransmission::Glass {
+                tinted_by_base_colour: true,
+                ..
+            }
+        ));
+        // A diffuse transmission makes foliage, drawn from both sides, cut
+        // out, its colour dimmed by the factor.
+        let leaves = GltfMaterial {
+            alpha: AlphaMode::Opaque,
+            double_sided: false,
+            diffuse_transmission: 0.5,
+            diffuse_transmission_colour: Vec3::new(1.0, 0.5, 0.0),
+            diffuse_transmission_texture: Some(SourceTexture::Image {
+                image: image(6),
+                uv: 1,
+            }),
+            ..exported()
+        };
+        let material = resolve_material(&leaves, None, &mut by_length).material;
+        assert!(material.two_sided);
+        assert_eq!(material.cutout, Some(DEFAULT_CUTOUT_THRESHOLD));
+        assert!(!material.is_transparent());
+        assert_eq!(
+            material.transmission,
+            DrawnTransmission::Foliage {
+                colour: Vec3::new(0.5, 0.25, 0.0),
+                map: Some(DrawnMap {
+                    texture: key(6, TextureRole::Subsurface, None),
+                    second_uv: true,
+                }),
+                tinted_by_base_colour: false,
+            }
+        );
+    }
+
+    #[test]
+    fn glass_the_file_sets_up_is_clear_but_where_its_map_is_dirty() {
+        let file = MaterialSettings {
+            mode: Some(MaterialMode::Glass),
+            glass: Some(GlassSettings {
+                tint: [0.5, 1.0, 0.5],
+                opacity: 0.25,
+            }),
+            ..MaterialSettings::of_surface("glass")
+        };
+        let gltf = GltfMaterial {
+            alpha: AlphaMode::Opaque,
+            ..exported()
+        };
+        let material = resolve_material(&gltf, Some(&file), &mut by_length).material;
+        assert_eq!(material.cutout, None);
+        // The alpha of the base colour map is where dirt is, times the
+        // glTF's alpha.
+        assert!((material.opacity - 0.75).abs() < f32::EPSILON);
+        assert_eq!(
+            material.transmission,
+            DrawnTransmission::Glass {
+                tint: Vec3::new(0.5, 1.0, 0.5),
+                opacity: 0.25,
+                tinted_by_base_colour: false,
+            }
+        );
+        // Without a base colour map, nothing covers it.
+        let bare = GltfMaterial {
+            base_colour_texture: None,
+            ..gltf
+        };
+        let material = resolve_material(&bare, Some(&file), &mut by_length).material;
+        assert!(material.opacity.abs() < f32::EPSILON);
+        // A subsurface colour on glass is not used, which is said.
+        let mixed = MaterialSettings {
+            subsurface: Some(ColourMap::default()),
+            ..file
+        };
+        let resolved = resolve_material(&gltf, Some(&mixed), &mut by_length);
+        assert_eq!(resolved.problems.len(), 1, "{:?}", resolved.problems);
+        assert!(resolved.problems[0].contains("subsurface"));
+    }
+
+    #[test]
+    fn foliage_the_file_sets_up_takes_its_subsurface_map_and_colour() {
+        let file = MaterialSettings {
+            mode: Some(MaterialMode::Foliage),
+            subsurface: Some(ColourMap {
+                texture: Some("textures/leaf_sss.png".to_owned()),
+                colour: Some([0.5, 1.0, 0.25]),
+                ..ColourMap::default()
+            }),
+            ..MaterialSettings::of_surface("foliage")
+        };
+        let gltf = GltfMaterial {
+            alpha: AlphaMode::Opaque,
+            double_sided: false,
+            ..exported()
+        };
+        let material = resolve_material(&gltf, Some(&file), &mut by_length).material;
+        assert!(material.two_sided);
+        assert_eq!(material.cutout, Some(DEFAULT_CUTOUT_THRESHOLD));
+        assert_eq!(
+            material.transmission,
+            DrawnTransmission::Foliage {
+                colour: Vec3::new(0.5, 1.0, 0.25),
+                map: Some(DrawnMap {
+                    texture: key(121, TextureRole::Subsurface, None),
+                    second_uv: false,
+                }),
+                tinted_by_base_colour: false,
+            }
+        );
+        // The subsurface map is among those the cache makes.
+        assert!(
+            material
+                .maps()
+                .iter()
+                .flatten()
+                .any(|map| map.texture == key(121, TextureRole::Subsurface, None))
+        );
+        // Foliage that says nothing of its subsurface colour takes the
+        // colour of its face.
+        let plain = MaterialSettings {
+            subsurface: None,
+            ..file
+        };
+        let material = resolve_material(&gltf, Some(&plain), &mut by_length).material;
+        assert_eq!(
+            material.transmission,
+            DrawnTransmission::Foliage {
+                colour: PLAIN_SUBSURFACE,
+                map: None,
+                tinted_by_base_colour: true,
+            }
         );
     }
 

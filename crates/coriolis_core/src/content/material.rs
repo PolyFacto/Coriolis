@@ -26,6 +26,14 @@ pub const SECOND_UV_SET: u32 = 1;
 /// sets no threshold: Unreal's default Opacity Mask Clip Value.
 pub const DEFAULT_CUTOUT_THRESHOLD: f32 = 0.5;
 
+/// The tint of clear glass whose file sets none: white, which lets every
+/// colour through.
+pub const DEFAULT_GLASS_TINT: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// How much clear glass hides what is behind it when its file says
+/// nothing: not at all, as a clean window.
+pub const DEFAULT_GLASS_OPACITY: f32 = 0.0;
+
 /// Number of materials a layered material mixes: the first shows where the
 /// vertex colour is black, the second comes with red, the third with green.
 pub const LAYER_COUNT: usize = 3;
@@ -57,8 +65,9 @@ pub struct MaterialSettings {
     #[serde(default, deserialize_with = "written_bare")]
     pub sheet_thickness_cm: Option<f32>,
     /// How the material lets what is behind it show, Unreal's Blend Mode.
-    /// Left out, the glTF's alpha mode is used: `MASK` is cutout, any
-    /// other is opaque for now.
+    /// Left out, the glTF decides: its alpha mode `MASK` is cutout,
+    /// `BLEND` or a transmission (Blender's Transmission Weight) is glass,
+    /// a diffuse transmission is foliage, anything else is opaque.
     #[serde(default, deserialize_with = "written_bare")]
     pub mode: Option<MaterialMode>,
     /// The colour of the surface, Unreal's Base Color. Left out, the
@@ -96,6 +105,18 @@ pub struct MaterialSettings {
     /// Sided. Left out, the glTF's double-sided flag is used.
     #[serde(default, deserialize_with = "written_bare")]
     pub two_sided: Option<bool>,
+    /// In the foliage mode, the colour a leaf lights up in when the sun is
+    /// behind it, Unreal's Subsurface Color: its texture (a transmission or
+    /// thickness map exported from Substance Painter) times its colour.
+    /// Left out, the glTF's diffuse transmission is used, or white.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub subsurface: Option<ColourMap>,
+    /// In the glass mode, the clear glass: its tint and how much it hides.
+    /// Where the base colour map's alpha is high, the glass is covered by
+    /// what the base colour, normal and ORM maps say, dirt or mist, lit as
+    /// an opaque surface. Left out, clear and untinted.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub glass: Option<GlassSettings>,
     /// The relief of the surface, Unreal's Height (or Displacement): white
     /// is high, black is low. It draws no relief by itself; a layered
     /// material reads it to lay its layers in the hollows first.
@@ -126,6 +147,8 @@ impl MaterialSettings {
             tiling: None,
             cutout_threshold: None,
             two_sided: None,
+            subsurface: None,
+            glass: None,
             height: None,
             layers: None,
         }
@@ -142,6 +165,8 @@ impl MaterialSettings {
             || self.tiling.is_some()
             || self.cutout_threshold.is_some()
             || self.two_sided.is_some()
+            || self.subsurface.is_some()
+            || self.glass.is_some()
             || self.height.is_some()
     }
 }
@@ -175,8 +200,38 @@ pub enum MaterialMode {
     /// Nothing shows through: Unreal's Opaque.
     Opaque,
     /// Each pixel is either drawn whole or not at all, after the alpha of
-    /// the base colour: Unreal's Masked. Leaves, fences, torn cloth.
+    /// the base colour: Unreal's Masked. Fences, torn cloth.
     Cutout,
+    /// Cut out as `Cutout`, drawn from both sides, and lit through in its
+    /// subsurface colour where the sun is behind it: Unreal's Masked with
+    /// the Two Sided Foliage shading model. Leaves, grass, thin cloth.
+    Foliage,
+    /// What is behind shows through, tinted, under a reflection that grows
+    /// at grazing angles: Unreal's Translucent. Glass, a visor, a bottle,
+    /// tinted plastic.
+    Glass,
+}
+
+/// The clear part of a material in the glass mode.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GlassSettings {
+    /// Red, green and blue, each from 0 to 1, in linear light: the share
+    /// of each colour of what is behind that comes through. Left out,
+    /// white.
+    pub tint: [f32; 3],
+    /// From 0, a clean pane that hides nothing, to 1, a milky one that
+    /// hides everything behind its tint, lit. Left out, 0.
+    pub opacity: f32,
+}
+
+impl Default for GlassSettings {
+    fn default() -> Self {
+        Self {
+            tint: DEFAULT_GLASS_TINT,
+            opacity: DEFAULT_GLASS_OPACITY,
+        }
+    }
 }
 
 /// Whether a texture of a material file is compressed for the graphics
@@ -235,13 +290,15 @@ pub trait TextureMap {
     }
 }
 
-/// A map of colour: the base colour of a material.
+/// A map of colour: the base colour of a material, or the subsurface colour
+/// of foliage.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColourMap {
     /// The texture, a PNG file named from the content folder:
-    /// `"textures/T_Crate_BaseColor.png"`. Its alpha is what a cutout
-    /// material cuts by. Left out, the glTF's texture is used, if any.
+    /// `"textures/T_Crate_BaseColor.png"`. The alpha of a base colour is
+    /// what a cutout material cuts by, and where glass is dirty. Left out,
+    /// the glTF's texture is used, if any.
     #[serde(deserialize_with = "written_bare")]
     pub texture: Option<String>,
     /// The UV set the texture reads: 0, the first, unless it says 1, the
@@ -412,6 +469,19 @@ fn validate_fraction(value: Option<f32>, field: &'static str) -> Result<(), Inva
     })
 }
 
+/// Checks that a field that only applies to the mode `needed` is not set
+/// on a material whose file sets another mode. When the file sets no
+/// mode, the glTF decides, and resolving the material says whether the
+/// field was used.
+fn validate_mode(
+    mode: Option<MaterialMode>,
+    needed: MaterialMode,
+    field: &'static str,
+    reason: &'static str,
+) -> Result<(), InvalidValue> {
+    require(mode.is_none_or(|mode| mode == needed), field, reason)
+}
+
 /// Checks that each channel of a colour, when the file sets it, is a
 /// number that is zero or more.
 fn validate_colour(colour: Option<[f32; 3]>, field: &'static str) -> Result<(), InvalidValue> {
@@ -455,6 +525,29 @@ impl Record for MaterialSettings {
             .flatten()
             .try_for_each(|repeats| require_positive(repeats, "tiling"))?;
         validate_fraction(self.cutout_threshold, "cutout_threshold")?;
+        if let Some(map) = &self.subsurface {
+            validate_mode(
+                self.mode,
+                MaterialMode::Foliage,
+                "subsurface",
+                "be set only on a material in the Foliage mode",
+            )?;
+            validate_map(map, "subsurface.texture", "subsurface.uv")?;
+            validate_colour(map.colour, "subsurface.colour")?;
+        }
+        if let Some(glass) = &self.glass {
+            validate_mode(
+                self.mode,
+                MaterialMode::Glass,
+                "glass",
+                "be set only on a material in the Glass mode",
+            )?;
+            glass
+                .tint
+                .iter()
+                .try_for_each(|channel| validate_fraction(Some(*channel), "glass.tint"))?;
+            validate_fraction(Some(glass.opacity), "glass.opacity")?;
+        }
         if let Some(map) = &self.height {
             validate_map(map, "height.texture", "height.uv")?;
         }
@@ -566,6 +659,23 @@ mod tests {
         height: (texture: "textures/T_Crate_Height.png", uv: 1, compression: Uncompressed),
     )"#;
 
+    /// Leaves lit through from behind.
+    const FOLIAGE: &str = r#"(
+        surface: "foliage",
+        mode: Foliage,
+        base_colour: (texture: "textures/T_Leaf_BaseColor.png"),
+        subsurface: (texture: "textures/T_Leaf_Transmission.png", colour: (0.6, 0.9, 0.2)),
+    )"#;
+
+    /// A dirty pane of green glass.
+    const GLASS: &str = r#"(
+        surface: "glass",
+        sheet_thickness_cm: 0.6,
+        mode: Glass,
+        base_colour: (texture: "textures/T_Window_Dirt.png"),
+        glass: (tint: (0.8, 0.95, 0.85), opacity: 0.05),
+    )"#;
+
     /// A layered material: three materials mixed by vertex colour.
     const LAYERED: &str = r#"(
         surface: "brick",
@@ -640,6 +750,42 @@ mod tests {
     }
 
     #[test]
+    fn foliage_names_its_subsurface_colour_and_glass_its_tint() {
+        let foliage: MaterialSettings = parse_record(FOLIAGE).unwrap();
+        assert_eq!(foliage.mode, Some(MaterialMode::Foliage));
+        assert_eq!(
+            foliage.subsurface,
+            Some(ColourMap {
+                texture: Some("textures/T_Leaf_Transmission.png".to_owned()),
+                colour: Some([0.6, 0.9, 0.2]),
+                ..ColourMap::default()
+            })
+        );
+        let glass: MaterialSettings = parse_record(GLASS).unwrap();
+        assert_eq!(glass.mode, Some(MaterialMode::Glass));
+        assert_eq!(
+            glass.glass,
+            Some(GlassSettings {
+                tint: [0.8, 0.95, 0.85],
+                opacity: 0.05,
+            })
+        );
+        // Clear glass says nothing but its mode, or an empty glass.
+        let clear: MaterialSettings =
+            parse_record(r#"(surface: "glass", mode: Glass, glass: ())"#).unwrap();
+        assert_eq!(clear.glass, Some(GlassSettings::default()));
+        assert_eq!(
+            GlassSettings::default(),
+            GlassSettings {
+                tint: DEFAULT_GLASS_TINT,
+                opacity: DEFAULT_GLASS_OPACITY,
+            }
+        );
+        // Without a mode, the glTF decides whether they are used.
+        assert!(parse_record::<MaterialSettings>(r#"(surface: "glass", glass: ())"#).is_ok());
+    }
+
+    #[test]
     fn a_file_with_only_a_surface_type_leaves_the_drawing_to_the_gltf() {
         let material: MaterialSettings = parse_record(r#"(surface: "wood")"#).unwrap();
         assert_eq!(material, MaterialSettings::of_surface("wood"));
@@ -699,6 +845,17 @@ mod tests {
             ),
             ("emissive: (colour: (1.0, 1.0, -0.5))", "emissive.colour"),
             (
+                "mode: Foliage, subsurface: (colour: (0.5, -0.1, 0.5))",
+                "subsurface.colour",
+            ),
+            ("mode: Foliage, subsurface: (uv: 2)", "subsurface.uv"),
+            ("mode: Glass, subsurface: ()", "subsurface"),
+            ("mode: Glass, glass: (tint: (1.0, 1.5, 1.0))", "glass.tint"),
+            ("mode: Glass, glass: (tint: (1.0, NaN, 1.0))", "glass.tint"),
+            ("mode: Glass, glass: (opacity: -0.1)", "glass.opacity"),
+            ("mode: Cutout, glass: ()", "glass"),
+            ("mode: Opaque, subsurface: ()", "subsurface"),
+            (
                 r#"base_colour: (texture: "../outside.png")"#,
                 "base_colour.texture",
             ),
@@ -721,8 +878,10 @@ mod tests {
     #[test]
     fn an_unknown_mode_or_an_unknown_field_of_a_map_is_refused() {
         for written in [
-            "mode: Glass",
+            "mode: Translucent",
             r#"mode: "Opaque""#,
+            "glass: (tint: (1.0, 1.0, 1.0), roughness: 0.1)",
+            "glass: (tint: 1.0)",
             "normal: (strength: 2.0)",
             r#"orm: (texture: "textures/T_Crate_ORM.png", specular: 0.5)"#,
             "base_colour: Some((uv: 1))",
@@ -774,6 +933,8 @@ mod tests {
             (format!("layers: ({NAMES}), mode: Cutout"), "layers"),
             (format!("layers: ({NAMES}), height: ()"), "layers"),
             (format!("layers: ({NAMES}), two_sided: true"), "layers"),
+            (format!("layers: ({NAMES}), glass: ()"), "layers"),
+            (format!("layers: ({NAMES}), subsurface: ()"), "layers"),
             (
                 format!("layers: ({NAMES}, sharpness: 1.5)"),
                 "layers.sharpness",

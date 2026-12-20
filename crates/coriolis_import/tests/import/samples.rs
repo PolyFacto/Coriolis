@@ -8,7 +8,7 @@ use std::process::Command;
 use coriolis_core::content::{ContentFolders, list_model_sources};
 use coriolis_core::math::Vec3;
 use coriolis_import::{ImportedModel, Importer, decode_png};
-use coriolis_samples::layered_wall_textures;
+use coriolis_samples::sample_textures;
 
 use crate::common::{Project, path};
 
@@ -104,11 +104,11 @@ fn the_layered_wall_is_painted_for_its_layers() {
 }
 
 #[test]
-fn the_textures_of_the_layered_wall_are_those_the_samples_generate() {
+fn the_textures_the_samples_generate_are_those_the_content_holds() {
     // They are written by `cargo run -p coriolis_import --example
-    // layer_textures`: a change of the generated materials must write
+    // sample_textures`: a change of the generated textures must write
     // them again.
-    for (name, image) in layered_wall_textures() {
+    for (name, image) in sample_textures() {
         let committed = decode_png(&fs::read(sample_content().join(&name)).unwrap()).unwrap();
         assert!(committed == image, "{name} differs from what is generated");
     }

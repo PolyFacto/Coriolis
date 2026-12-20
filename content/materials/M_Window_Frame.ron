@@ -1,0 +1,6 @@
+// The frame of the dirty window of the material gallery: painted wood, its
+// colour from Blender.
+(
+    // What a round meets: a frame of wood, solid.
+    surface: "wood",
+)

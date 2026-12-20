@@ -199,6 +199,29 @@ impl DistrictKind {
     ];
 }
 
+/// A pane of glass in a window of a facade: drawn, never collided with, so
+/// that characters and rounds go through it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pane {
+    /// Its corners, one after the other around it.
+    pub corners: [Vec3; 4],
+    /// The direction it faces: out of its building.
+    pub outwards: Vec3,
+}
+
+impl Pane {
+    /// Its area, in square metres.
+    #[must_use]
+    pub fn area(&self) -> f32 {
+        let [first, second, third, fourth] = self.corners;
+        // Half the parallelogram of each of its two triangles.
+        f32::midpoint(
+            (second - first).cross(third - first).length(),
+            (third - first).cross(fourth - first).length(),
+        )
+    }
+}
+
 /// One solid piece of the district.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DistrictBlock {
@@ -275,6 +298,8 @@ pub struct District {
     blocks: Vec<DistrictBlock>,
     objects: Vec<PlacedObject>,
     buildings: Vec<Building>,
+    /// The panes of each building, in the order of `buildings`.
+    panes: Vec<Vec<Pane>>,
 }
 
 impl District {
@@ -285,6 +310,7 @@ impl District {
             blocks: Vec::new(),
             objects: Vec::new(),
             buildings: Vec::new(),
+            panes: Vec::new(),
         };
         district.add_ground();
         for (index, block) in city_blocks().into_iter().enumerate() {
@@ -312,8 +338,37 @@ impl District {
         &self.buildings
     }
 
+    /// The panes of the windows of each building, in the order of
+    /// [`District::buildings`]. They are only drawn: nothing collides with
+    /// them.
+    #[must_use]
+    pub fn panes(&self) -> &[Vec<Pane>] {
+        &self.panes
+    }
+
+    /// One mesh per building out of the panes of its windows, each pane a
+    /// single quad facing out of the building, so that sorting what is
+    /// seen through goes building by building.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the panes of a building need more vertices than a mesh
+    /// can index.
+    pub fn glass_meshes(&self) -> Result<Vec<Mesh>, MeshTooLarge> {
+        self.panes
+            .iter()
+            .map(|panes| {
+                let mut mesh = Mesh::default();
+                for pane in panes {
+                    mesh.push_quad(pane.corners, pane.outwards)?;
+                }
+                Ok(mesh)
+            })
+            .collect()
+    }
+
     /// Every volume to collide against: the scenery, then each repeated
-    /// object as one box.
+    /// object as one box. The panes of the windows are not among them.
     pub fn solids(&self) -> impl Iterator<Item = Solid> {
         let scenery = self.blocks.iter().map(|block| block.solid);
         scenery.chain(
@@ -409,11 +464,14 @@ impl District {
             );
             let storeys = STOREY_CYCLE[self.buildings.len() % STOREY_CYCLE.len()];
             let building = Building::new(origin, plot.along, plot.bays, storeys);
+            let mut panes = Vec::new();
             building.build(&mut Site {
                 blocks: &mut self.blocks,
                 objects: &mut self.objects,
+                panes: &mut panes,
             });
             self.buildings.push(building);
+            self.panes.push(panes);
         }
 
         let away = block.away_from_avenue();
@@ -502,6 +560,12 @@ mod tests {
         pairs
     }
 
+    /// Whether a point is inside a box, further than a rounding error from
+    /// its faces.
+    fn holds(solid: Aabb, point: Vec3) -> bool {
+        (solid.min() + TOLERANCE).cmplt(point).all() && (solid.max() - TOLERANCE).cmpgt(point).all()
+    }
+
     /// Whether a point is above or below a box, whatever its height.
     fn carries(floor: Aabb, point: Vec3) -> bool {
         let point = point.truncate();
@@ -538,6 +602,37 @@ mod tests {
             "{} pairs, first {:?}",
             pairs.len(),
             pairs[0]
+        );
+    }
+
+    #[test]
+    fn every_window_of_a_facade_has_a_pane_that_nothing_collides_with() {
+        let district = District::generate();
+        assert_eq!(district.panes().len(), BUILDING_COUNT);
+        let meshes = district.glass_meshes().unwrap();
+        assert_eq!(meshes.len(), BUILDING_COUNT);
+        let boxes: Vec<Aabb> = district.solids().map(Solid::bounds).collect();
+        for ((building, panes), mesh) in district
+            .buildings()
+            .iter()
+            .zip(district.panes())
+            .zip(&meshes)
+        {
+            assert!(!panes.is_empty());
+            // Two triangles a pane.
+            assert_eq!(mesh.triangle_count(), 2 * panes.len());
+            let bounds = building.bounds();
+            for pane in panes {
+                // In its building, in an opening: no solid holds its centre.
+                let centre = pane.corners.iter().sum::<Vec3>() / 4.0;
+                assert!(holds(bounds, centre), "{pane:?}");
+                assert!(!boxes.iter().any(|solid| holds(*solid, centre)), "{pane:?}");
+            }
+        }
+        // The panes add nothing to collide with.
+        assert_eq!(
+            district.solids().count(),
+            district.blocks().len() + district.objects().len()
         );
     }
 

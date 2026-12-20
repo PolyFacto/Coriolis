@@ -78,7 +78,7 @@ Decided by the owner on 2026-12-19 while planning step 7 (`docs/plans/step-7-aut
 - Built: `reduction` is between 0.1 and 0.9 (0.5 by default), `detail` positive (1 by default), `lod_count` from 1 to 8 (all by default). The cache records which way it read the settings file: by the fields import uses (collision, `reduction`, `keep_seams`) only, so changing `detail` or `lod_count`, adding a comment, or writing a file of the defaults where there was none imports nothing again; the next reading of the map applies them. A settings file that cannot be read keeps the last good draw settings. The drawing file of the cache moved to version 3 (each part stores its levels, the model their errors and its ball), the collision file to version 2; older caches are rebuilt by themselves.
 - The four materials of `SM_Ice_Axe` have their file: `M_Ice_Axe_Red`, `M_Ice_Axe_Grey` and `M_Ice_Axe_Handle` are metal, `M_Ice_Axe_Plastic` is wood, the list having no plastic.
 
-Decided by the owner on 2026-12-20 while planning step 8 (`docs/plans/step-8-standard-material.md`). Built by its first three branches, below.
+Decided by the owner on 2026-12-20 while planning step 8 (`docs/plans/step-8-standard-material.md`). Built by its four branches, below.
 
 - A material file is the material, as a Material Instance in Unreal: besides `surface` and `sheet_thickness_cm`, it names its textures (a path relative to the content folder, the UV set, the green channel flipped or not, the compression format taken over or not), constant values that stand in for or multiply its maps, its tiling, its mode (opaque, cutout, foliage, glass), its cutout threshold, two-sided, and its emissive colour and intensity in nits. A layered material names three materials instead of maps.
 - A material without a file, or whose file names no texture, takes what the glTF carries: base colour, metallic-roughness, occlusion, normal and emissive textures and factors, the emissive strength, the alpha mode (`MASK` cutout, `BLEND` glass) and double-sided. When two models disagree on such a material, the first read wins and the panel lists the conflict.
@@ -94,7 +94,7 @@ Built in step 8's first branch (`step-8-opaque-material`): every field below is 
 (
     surface: "wood",
     sheet_thickness_cm: 2.0,
-    mode: Cutout,                     // Opaque or Cutout; foliage and glass come with branch 4
+    mode: Cutout,                     // Opaque, Cutout, Foliage or Glass (fourth branch, below)
     base_colour: (texture: "textures/T_Crate_BaseColor.png", uv: 1, colour: (1.0, 1.0, 1.0)),
     normal: (texture: "textures/T_Crate_Normal.png", flip_green: true),
     orm: (texture: "textures/T_Crate_OcclusionRoughnessMetallic.png", occlusion: 1.0, roughness: 0.8, metal: 0.0),
@@ -108,7 +108,7 @@ Built in step 8's first branch (`step-8-opaque-material`): every field below is 
 - A texture is a PNG file named by its path in the content folder. `uv: 1` reads the second UV map; a model without one reads its first and the panel says so. `flip_green` reads a normal map in the DirectX convention (Unreal's own); glTF, Blender and Substance Painter's glTF template use OpenGL's.
 - A value stands in for a missing map and multiplies a present one, as glTF factors do. `orm` names one packed map for occlusion (red), roughness (green) and metal (blue); without it, the glTF's separate occlusion and metallic-roughness maps are used. Occlusion only darkens the light of the sky, never the sun's.
 - `nits` is the intensity of an emissive colour of 1, in cd/m²; without it a glTF emissive of 1 is 1000 cd/m² (provisional, see `docs/decisions.md`). `tiling` repeats the maps read through the first UV map.
-- `mode: Cutout` discards what is under `cutout_threshold` (0.5 by default, Unreal's Opacity Mask Clip Value) and keeps the outline in the smaller versions of the texture, so that a cut-out surface does not thin out in the distance. A glTF exported with Blend shows opaque, with a warning, until glass comes.
+- `mode: Cutout` discards what is under `cutout_threshold` (0.5 by default, Unreal's Opacity Mask Clip Value) and keeps the outline in the smaller versions of the texture, so that a cut-out surface does not thin out in the distance. A glTF exported with Blend is drawn as glass since the fourth branch.
 - The drawing file of the cache moved to version 5: it keeps each part's glTF material, tangents, second UV map and vertex colour; older caches are rebuilt by themselves. Version 6, with the third branch, also keeps whether a part was painted. The material is laid together when the map is read, so editing a material file or one of its textures imports no model again.
 - The panel lists, besides the problems of steps 6a and 6b: a texture a material file names that cannot be read, a model that wears a material with a normal map but was exported without tangents, a second UV map asked for and missing, two models exporting the same material differently (the first in the order of their paths wins), and a glTF material that cannot be drawn yet. It names the material at the centre of the screen.
 - Khronos test models in `content/samples/calibration/` (see `CREDITS.md` there and `docs/decisions.md`) are placed in a gallery on the test ground, north-east of the sample models, seen from (24, 10) above the front row, looking north and a little east.
@@ -137,7 +137,39 @@ Built in step 8's third branch (`step-8-vertex-layers`):
 - A material that can be a layer may name a height map: `height: (texture: "textures/T_Brick_Height.png")`, white high, black low, compressed in BC4. A layer comes first in the low places of the one under it (paint in the joints of a brick); a layer without height map mixes as painted.
 - A layer that is missing, unreadable or layered itself makes the whole material show the missing-texture pattern; a layer that is cut out or two-sided is drawn opaque and from one side. The panel says both, and names a model that wears a layered material without vertex colour, which then shows its third layer everywhere.
 - Editing a layer's file, or one of its textures, shows at once on every layered material that names it, without importing a model again.
-- The wall of the gallery, `content/samples/SM_Wall_Layers.glb` (4 m by 3 m, a window, a grid of 10 cm so the paint has vertices to sit on), was made by the assistant in Blender 4.5 at the owner's request. Its three layers, brick, plaster and dirt, wear textures generated by code (`coriolis_samples`) and written once as PNG files in `content/samples/layers/` by `cargo run -p coriolis_import --example layer_textures`; they are imported like any exported texture, and a test fails if they no longer match what the code generates. Their material files are `content/materials/M_Layer_*.ron` and `M_Wall_Layers.ron`.
+- The wall of the gallery, `content/samples/SM_Wall_Layers.glb` (4 m by 3 m, a window, a grid of 10 cm so the paint has vertices to sit on), was made by the assistant in Blender 4.5 at the owner's request. Its three layers, brick, plaster and dirt, wear textures generated by code (`coriolis_samples`) and written once as PNG files in `content/samples/layers/` by `cargo run -p coriolis_import --example sample_textures`; they are imported like any exported texture, and a test fails if they no longer match what the code generates. Their material files are `content/materials/M_Layer_*.ron` and `M_Wall_Layers.ron`.
+
+Built in step 8's fourth branch (`step-8-foliage-and-glass`):
+
+```ron
+(
+    surface: "glass",
+    sheet_thickness_cm: 0.6,
+    mode: Glass,
+    // Its alpha is the dirt that covers the glass, its colour the dirt's.
+    base_colour: (texture: "samples/window/T_Window_Glass_BaseColor.png"),
+    // Its roughness: smooth where the glass is clean, rough under the dirt.
+    orm: (texture: "samples/window/T_Window_Glass_OcclusionRoughnessMetallic.png", occlusion: 1.0, roughness: 1.0, metal: 1.0),
+    // The colour clean glass gives what is seen through it, and how much of
+    // it it hides, from 0 to 1.
+    glass: (tint: (0.92, 0.97, 0.95), opacity: 0.05),
+)
+```
+
+```ron
+(
+    surface: "grass",
+    mode: Foliage,
+    // The colour the leaf lets through when the sun is behind it, times its
+    // map if it names one.
+    subsurface: (texture: "textures/T_Leaf_Subsurface.png", colour: (0.6, 0.8, 0.2)),
+)
+```
+
+- `mode: Glass` is Unreal's translucent material: drawn after the opaque scene, it reflects the sky and the sun, lets through what lies behind it tinted, and lights its dirt as an opaque surface. A cut-out threshold cuts holes in it by the alpha of its map, which is then no longer dirt. `mode: Foliage` is Unreal's Two Sided Foliage: always two-sided, cut out when the glTF or the file says so, lit from behind in its subsurface colour. `subsurface` without `mode: Foliage`, or `glass` without `mode: Glass`, is a problem in the panel.
+- Without a file, a glTF material becomes glass when it is exported with Blend or with a transmission (Blender's Principled BSDF Transmission, which the exporter writes as `KHR_materials_transmission`), and foliage when it carries `KHR_materials_diffuse_transmission`, whose colour and map become the subsurface colour. Its transmission map, its diffuse transmission map and a volume (`KHR_materials_volume`) are not read and the panel says so: the glass is a thin pane.
+- The drawing file moved to version 7: it keeps the transmission and the diffuse transmission of each part's glTF material.
+- The north row of the gallery, seen against the sun by the reference view `foliage_and_glass`, holds four more Khronos models (`DiffuseTransmissionPlant`, `CompareAlphaCoverage`, `GlassBrokenWindow`, `TransmissionOrderTest`, see `content/samples/calibration/CREDITS.md`) and `content/samples/SM_Window_Panes.glb`, made by the assistant in Blender 4.5: a frame of 1.2 m by 1.5 m and two dirty panes 12 cm apart in one object, the second one's texture mirrored. Its dirt is generated by `coriolis_samples` and written once in `content/samples/window/` by `cargo run -p coriolis_import --example sample_textures` (the example that writes the layers too, renamed from `layer_textures`); its material files are `M_Window_Glass.ron` and `M_Window_Frame.ron`.
 
 ## Open questions
 
@@ -156,6 +188,8 @@ Built in step 8's third branch (`step-8-vertex-layers`):
 Not started. Requirements and decisions above were gathered on 2026-12-17 and completed on 2026-12-18; a detailed plan is validated with the owner before any code. Import, step 6a, was planned with the owner on 2026-12-18. The sheet line of a material file and the list of open meshes were built with step 6b on 2026-12-19 (tests in `core.md` and `world.md`); checked and approved by the owner in game the same day.
 
 First branch of step 6a built on 2026-12-19: the content folder and its cache, glTF import with several materials and their base texture, `coriolis_import`, maps of placed objects drawn on top of the generated scene, automatic reimport and its switch, the panel lines. Three sample models exported by the owner (`content/samples/`) are placed on the test ground (`content/maps/test_ground/`); none of them has a texture, so textures were only exercised with generated files. Tests without a window: paths and exact case; fingerprints; the cache envelope; reading `.glb` and `.gltf`, axes, transforms, mirrored objects, materials, missing normals; files cut at every length and with flipped bits; the cache reused, invalidated by each kind of change and kept on failure; textures shared, missing, damaged, too large; the three sample models; the command-line program run twice; a map read again and again (a bad file keeps the placement, an unknown model, a model exported again, half an export, a retouched texture, an object removed). Checked on the owner's PC by the assistant, on a GeForce RTX 4070 Ti: the three models read in 3 ms at launch; forty simulated exports in a row of a model, a 1024 texture and a placed object, with graphics memory flat (14.72 to 14.79 MB throughout, back to 9.13 MB once the textured model is removed); a broken model and a broken placed object keeping what was shown; validation layers on and silent in a debug build; both flights of the district identical to step 5b apart from timing noise. Benchmark: a model of a hundred thousand triangles imports in 0.12 s, a 4096 texture decodes in 0.05 s. Not checked: the look of the models on screen (the owner's check), real textured exports from Blender, Linux outside CI. Models were drawn but nothing collided with them until the second branch.
+
+Fourth branch of step 8 built on 2026-12-20 in the branch `step-8-foliage-and-glass`: the modes `Foliage` and `Glass` of material files, the glTF extensions of transmission, the drawing file in version 7, the north row of the gallery. Headless tests in `coriolis_import`: a blended or transmissive glTF material drawn as glass and a diffuse transmissive one as foliage; glass a file sets up clear but where its map is dirty; foliage taking the subsurface map and colour of its file; the extensions read from a glTF file, with the warnings for what is not read; the panel's problems of the test ground with the new models; the window's textures matching what the samples generate.
 
 Third branch of step 8 built on 2026-12-20 in the branch `step-8-vertex-layers`: layered material files, height maps, the drawing file in version 6, the layered wall of the gallery. Headless tests in `coriolis_import`: three layers resolved with their height maps, a layer missing, unreadable or layered showing the missing pattern with the problem said, a cut-out or two-sided layer drawn opaque from one side; a map read again with a layered material, a model without paint named, a layer file removed; the wall imported painted and the size it was made; the committed layer textures equal to the generated ones; vertex colour present or not on import; a BC4 height map at an eighth of the memory, decoded close to its source. Checked and validated by the owner in game on 2026-12-20. Not checked: an export with a height map from Substance Painter, a wall painted by hand by the owner.
 

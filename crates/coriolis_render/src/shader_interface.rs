@@ -60,6 +60,10 @@ shader_interface! {
         /// first in red, the second in green, the third in blue, height
         /// included; every other surface grey; lit.
         VIEW_LAYERS = 13;
+        /// View mode: how many times each pixel was drawn, as Unreal's
+        /// Quad Overdraw: what draws a pixel over and over, as leaves or
+        /// panes one behind the other, shows hot.
+        VIEW_OVERDRAW = 14;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -95,7 +99,19 @@ shader_interface! {
         /// follow it in the table are its layers, mixed by the colour painted
         /// on the vertices.
         MATERIAL_LAYERED = 512;
-        /// Number of layers of a layered material.
+        /// Flag of a material lit through from behind, Unreal's Two Sided
+        /// Foliage: its subsurface colour shows where the light is behind
+        /// it.
+        MATERIAL_FOLIAGE = 1024;
+        /// Flag of a material seen through: glass, drawn after the lighting
+        /// pass over what is behind it.
+        MATERIAL_GLASS = 2048;
+        /// Flag of a material whose subsurface colour, or whose glass tint,
+        /// is multiplied with its base colour.
+        MATERIAL_TINT_BY_BASE_COLOUR = 4096;
+        /// Flag of a material that reads its subsurface map through the
+        /// second texture coordinates.
+        MATERIAL_SUBSURFACE_UV1 = 8192;        /// Number of layers of a layered material.
         LAYER_COUNT = 3;
 
         /// Number of bits of each of the three components of a packed
@@ -107,6 +123,9 @@ shader_interface! {
         /// Number of coefficients of the spherical harmonics of the light
         /// of the sky.
         SKY_IRRADIANCE_COEFFICIENTS = 9;
+        /// Number of colours of the overdraw view: the last stands for as
+        /// many draws of a pixel as its place, or more.
+        OVERDRAW_COLOURS = 6;
         /// Number of bits of each channel of a packed vertex colour, an
         /// unsigned normalised value, red in the lowest bits.
         COLOUR_CHANNEL_BITS = 8;
@@ -154,6 +173,11 @@ shader_interface! {
         /// Flag of a draw call whose batch remembers, run by run, which
         /// clusters were visible in the previous frame.
         DRAW_REMEMBERS = 2;
+        /// Flag of a draw call that keeps the level of detail each of its
+        /// instances shows for the next frame: the late pass of a batch
+        /// that remembers, and the draw calls of what is seen through in
+        /// it, which no other pass draws.
+        DRAW_KEEPS_LEVELS = 4;
 
         /// Number of pixels along each side of the square of the pattern
         /// of a fade.
@@ -213,6 +237,11 @@ shader_interface! {
         SKY_BINDING = 10;
         /// Binding of the table of the environment BRDF.
         ENVIRONMENT_BRDF_BINDING = 11;
+        /// Binding of the subsurface colour the geometry passes wrote.
+        GBUFFER_SUBSURFACE_BINDING = 12;
+        /// Binding of the count of how many times each pixel was drawn,
+        /// one word per pixel, row by row: what the overdraw view shows.
+        OVERDRAW_BINDING = 13;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -303,7 +332,9 @@ shader_interface! {
         shading_rules: float4,
         /// The level of the prefiltered sky a roughness of 1 reads (its
         /// number of levels minus one), then the texels per metre the
-        /// texel-density view calls ideal. The last two are unused.
+        /// texel-density view calls ideal, then the rules of foliage of
+        /// `shading.rs`: how far around a leaf the light behind it wraps,
+        /// and the alpha of the GGX lobe it scatters through.
         environment: float4,
         /// What the error of a level, in metres, is multiplied by to be
         /// compared with the distance it is seen from, for the viewpoint
@@ -345,6 +376,10 @@ shader_interface! {
         padding_1: uint,
         /// Unused.
         padding_2: uint,
+        /// The colour of the overdraw view for a pixel drawn as many times
+        /// as its place, the last for that many times or more, in the
+        /// colours of the screen: the ramp of `shading.rs`.
+        overdraw_ramp: [float4; 6],
     }
 
     /// One vertex of a mesh.
@@ -389,6 +424,10 @@ shader_interface! {
         /// through them; for a layered material, the contrast of the
         /// transitions between its layers; an unused value.
         tiling: float4,
+        /// For foliage, the linear subsurface colour, multiplying its map;
+        /// for glass, the linear tint of its clear part, then how much that
+        /// part hides what is behind it.
+        transmission: float4,
         /// Place of the base colour map among the textures, or
         /// `NO_TEXTURE`.
         base_colour_map: uint,
@@ -407,8 +446,8 @@ shader_interface! {
         /// Place of the height map, read in its red channel, or
         /// `NO_TEXTURE`.
         height_map: uint,
-        /// Unused.
-        padding: uint,
+        /// Place of the subsurface map of foliage, or `NO_TEXTURE`.
+        subsurface_map: uint,
     }
 
     /// One cluster of a mesh.

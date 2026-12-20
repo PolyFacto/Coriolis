@@ -466,22 +466,35 @@ fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     let folders = sample_folders(project);
     let update = MapReader::new(folders.clone(), "test_ground", TexturePace::FastThenHigh).read();
     // What the panel says of the content is only of how it is drawn: two
-    // sample models export `M_Cube` in two colours, a test model of the
-    // gallery has a blended material and another no tangents, as they are
-    // made to.
+    // sample models export `M_Cube` in two colours, five test models of the
+    // gallery have normal maps without tangents and one has glass with a
+    // volume, as they are made to.
     let mut said: Vec<(&str, &str)> = update
         .problems
         .iter()
         .map(|problem| (problem.file.as_str(), problem.reason.as_str()))
         .collect();
     said.sort_unstable();
+    let compare_alpha_coverage = "samples/calibration/CompareAlphaCoverage/CompareAlphaCoverage";
+    let plant = "samples/calibration/DiffuseTransmissionPlant/DiffuseTransmissionPlant";
     let expected = [
         ("samples/SM_Cube", "M_Cube"),
+        (compare_alpha_coverage, "fur floor"),
+        (compare_alpha_coverage, "fur_blend"),
+        (compare_alpha_coverage, "fur_mask"),
+        (compare_alpha_coverage, "fur_opaque"),
+        (plant, "base"),
+        (plant, "leaves"),
+        (plant, "wings"),
         (
-            "samples/calibration/AlphaBlendModeTest/AlphaBlendModeTest",
-            "Blend",
+            "samples/calibration/GlassBrokenWindow/GlassBrokenWindow",
+            "tangents",
         ),
         ("samples/calibration/NormalTangentTest", "tangents"),
+        (
+            "samples/calibration/TransmissionOrderTest/TransmissionOrderTest",
+            "volume",
+        ),
     ];
     assert_eq!(said.len(), expected.len(), "{said:?}");
     for ((file, reason), (expected_file, word)) in said.iter().zip(expected) {
@@ -489,9 +502,9 @@ fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
         assert!(reason.contains(word), "{reason}");
     }
     // The three sample models, the seven ice axes of the LOD alley and its
-    // copy at a tenth of the size, and the seven models of the material
-    // gallery with its layered wall.
-    assert_eq!(update.collisions.len(), 19);
+    // copy at a tenth of the size, and the twelve models of the material
+    // gallery with its layered wall and its window.
+    assert_eq!(update.collisions.len(), 24);
     // The test models of the gallery are only there to be looked at: their
     // materials have no file, and they stand away from what is touched.
     let mut collisions = update.collisions;

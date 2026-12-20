@@ -1,0 +1,13 @@
+// The material gallery, north row: a broken pane, glass with holes cut out
+// of it, in its frame.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/GlassBrokenWindow/GlassBrokenWindow",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (22.6, 51.5, 0.8),
+    // Turned to face north, towards the view of foliage and glass, which
+    // looks into the sun.
+    rotation: (0.0, 0.0, 180.0),
+    // How many times larger it is: the window is half a metre wide.
+    scale: (2.0, 2.0, 2.0),
+)

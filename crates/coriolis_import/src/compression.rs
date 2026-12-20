@@ -67,7 +67,10 @@ pub fn encoding_for(role: TextureRole, compression: Compression) -> TextureEncod
         (Compression::Automatic, TextureRole::Height) => TextureEncoding::Bc4,
         (
             Compression::Automatic,
-            TextureRole::BaseColour | TextureRole::Data | TextureRole::Emissive,
+            TextureRole::BaseColour
+            | TextureRole::Data
+            | TextureRole::Emissive
+            | TextureRole::Subsurface,
         ) => TextureEncoding::Bc7,
     }
 }

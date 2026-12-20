@@ -1,6 +1,7 @@
 // Draws the scene into the G-buffer: meshes cut into clusters of triangles,
 // each with its material, as `gbuffer.slang` lays it out. The lighting pass
-// of `deferred.slang` lights them afterwards.
+// of `deferred.slang` lights them afterwards. What is seen through, glass,
+// is drawn after it by `transparent_main`, lit there, over the scene colour.
 //
 // One task shader judges a run of clusters of one level of detail of one
 // instance. It works out the level the instance shows, and the level it
@@ -42,6 +43,9 @@
 [[vk::binding(PYRAMID_BINDING, FRAME_SET)]] Texture2D<float> pyramid;
 [[vk::binding(AIMED_BINDING, FRAME_SET)]] RWStructuredBuffer<uint64_t> aimed;
 [[vk::binding(MATERIALS_BINDING, FRAME_SET)]] StructuredBuffer<MaterialRecord> materials;
+[[vk::binding(SKY_BINDING, FRAME_SET)]] SamplerCube<float4> sky;
+[[vk::binding(ENVIRONMENT_BRDF_BINDING, FRAME_SET)]] Sampler2D<float4> environment_brdf;
+[[vk::binding(OVERDRAW_BINDING, FRAME_SET)]] RWStructuredBuffer<uint> overdraw;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(CLUSTER_VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<uint> cluster_vertices;
@@ -55,6 +59,8 @@
 [[vk::binding(LEVELS_BINDING, BATCH_SET)]] RWStructuredBuffer<uint> levels;
 
 [[vk::push_constant]] ConstantBuffer<DrawConstants> draw;
+
+#include "lighting.slang"
 
 // Number of bits a corner of a triangle takes in the word that packs three.
 static const uint CORNER_BITS = 8;
@@ -368,6 +374,7 @@ void task_main(uint3 group : SV_GroupID)
     float scale = instance.translation_scale.w;
     bool is_early = (draw.flags & DRAW_IS_EARLY) != 0;
     bool remembers = (draw.flags & DRAW_REMEMBERS) != 0;
+    bool keeps_levels = (draw.flags & DRAW_KEEPS_LEVELS) != 0;
     // One bit per cluster of the run: set when it was visible last frame.
     uint remembered = remembers ? visibility[run_place] : 0;
 
@@ -380,12 +387,12 @@ void task_main(uint3 group : SV_GroupID)
     uint coverage = run_coverage(state, run_level, instance.mesh_level_count, share);
     bool is_vanished = vanishes(instance, distance);
     bool is_shown = coverage != COVERAGE_NONE && !is_vanished;
-    // The late pass keeps what the instance showed for the next frame, once
-    // per instance: from the first run of its full level, which every
-    // instance has.
+    // The pass that draws the instance last keeps what it showed for the
+    // next frame, once per instance: from the first run of its full level,
+    // which every instance has.
     bool starts_instance = (run.flags & RUN_STARTS_INSTANCE) != 0;
     bool speaks_for_instance = run_level == 0 && starts_instance;
-    if (!is_early && remembers && instance.level_count > 1 && speaks_for_instance)
+    if (keeps_levels && instance.level_count > 1 && speaks_for_instance)
     {
         write_state(run.instance, state);
     }
@@ -813,6 +820,11 @@ struct SurfaceSample
     float3 base_colour;
     // Alpha of the base colour times the opacity.
     float alpha;
+    // Alpha of the base colour map alone.
+    float map_alpha;
+    // For foliage, the linear subsurface colour times its map; for glass,
+    // the tint of its clear part.
+    float3 transmission;
     // Unit normal in the frame of the surface.
     float3 normal;
     float occlusion;
@@ -851,9 +863,13 @@ SurfaceSample sample_material(MaterialRecord material, float4 uvs)
         material.emissive_map, map_uv(material, MATERIAL_EMISSIVE_UV1, uvs), float4(1.0));
     float4 height = read_map(
         material.height_map, map_uv(material, MATERIAL_HEIGHT_UV1, uvs), float4(LAYER_NEUTRAL_HEIGHT));
+    float4 subsurface = read_map(
+        material.subsurface_map, map_uv(material, MATERIAL_SUBSURFACE_UV1, uvs), float4(1.0));
     SurfaceSample sample;
     sample.base_colour = material.base_colour_opacity.rgb * base_colour.rgb;
     sample.alpha = base_colour.a * material.base_colour_opacity.a;
+    sample.map_alpha = base_colour.a;
+    sample.transmission = material.transmission.rgb * subsurface.rgb;
     sample.normal = tangent_normal(material, stored_normal);
     sample.occlusion = lerp(1.0, occlusion.r, material.factors.z);
     sample.roughness = material.factors.x * roughness_metal.g;
@@ -895,6 +911,8 @@ SurfaceSample mixed_layers(SurfaceSample layers[LAYER_COUNT], float3 shares)
     SurfaceSample mixed;
     mixed.base_colour = float3(0.0);
     mixed.alpha = 1.0;
+    mixed.map_alpha = 1.0;
+    mixed.transmission = float3(0.0);
     mixed.normal = float3(0.0);
     mixed.occlusion = 0.0;
     mixed.roughness = 0.0;
@@ -930,8 +948,65 @@ struct GBufferOutput
     float4 base_colour_occlusion : SV_Target0;
     float4 normal : SV_Target1;
     float4 surface : SV_Target2;
-    float4 emitted : SV_Target3;
+    float4 subsurface : SV_Target3;
+    float4 emitted : SV_Target4;
 };
+
+// What the pass of what is seen through writes: the light it adds, and
+// what the light from behind is multiplied by, colour by colour.
+struct TransparentOutput
+{
+    [[vk::location(0)]] [[vk::index(0)]] float4 light : SV_Target0;
+    [[vk::location(0)]] [[vk::index(1)]] float4 filter : SV_Target1;
+};
+
+// In the overdraw view, counts one more drawing of the pixel at `position`.
+void count_overdraw(float2 position)
+{
+    if (frame.view_mode == VIEW_OVERDRAW)
+    {
+        uint2 pixel = uint2(position);
+        InterlockedAdd(overdraw[pixel.y * frame.target_width + pixel.x], 1);
+    }
+}
+
+// The alpha a material is cut out by: that of its base colour times its
+// opacity; for glass, whose opacity is how much of it its maps cover, that
+// of its base colour map alone.
+float cutout_alpha(MaterialRecord material, SurfaceSample surface)
+{
+    return (material.flags & MATERIAL_GLASS) != 0 ? surface.map_alpha : surface.alpha;
+}
+
+// Whether a pixel is left out: it belongs to the other level of a fading
+// instance, or its material cuts it out.
+bool is_left_out(VertexOutput input, MaterialRecord material, SurfaceSample surface)
+{
+    bool is_other_level = input.coverage != COVERAGE_WHOLE
+        && is_arriving_pixel(input.clip_position.xy, input.share) != (input.coverage == COVERAGE_ARRIVING);
+    bool is_cut_out = (material.flags & MATERIAL_CUTOUT) != 0
+        && cutout_alpha(material, surface) < material.factors.w;
+    return is_other_level || is_cut_out;
+}
+
+// The nearest surface at the centre of the screen tells which instance it
+// belongs to: reversed depth grows towards the camera.
+void note_aimed(VertexOutput input)
+{
+    uint2 centre = uint2(frame.target_width, frame.target_height) / 2;
+    if (all(uint2(input.clip_position.xy) == centre))
+    {
+        uint64_t depth = asuint(input.clip_position.z);
+        InterlockedMax(aimed[0], (depth << WORD_BITS) | uint64_t(draw.instance_offset + input.instance));
+    }
+}
+
+// What turns the frame of a pixel around: -1 on the back of a material
+// drawn from both sides, 1 otherwise.
+float facing_of(MaterialRecord material, bool is_front)
+{
+    return (!is_front && (material.flags & MATERIAL_TWO_SIDED) != 0) ? -1.0 : 1.0;
+}
 
 // Roughness and metal of the surfaces of the views that colour them for
 // debugging: fully rough, not metal, so that their colours read plainly.
@@ -941,6 +1016,7 @@ static const float DEBUG_METAL = 0.0;
 [shader("fragment")]
 GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
 {
+    count_overdraw(input.clip_position.xy);
     InstanceRecord instance = instances[input.instance];
     MaterialRecord material = materials[instance.material];
     // Every map is read before any pixel is discarded, so that each pixel
@@ -988,30 +1064,19 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
     }
 
     // While an instance fades, each of its two levels keeps its own pixels.
-    if (input.coverage != COVERAGE_WHOLE
-        && is_arriving_pixel(input.clip_position.xy, input.share) != (input.coverage == COVERAGE_ARRIVING))
+    if (is_left_out(input, material, surface))
     {
         discard;
     }
-    if ((material.flags & MATERIAL_CUTOUT) != 0 && surface.alpha < material.factors.w)
-    {
-        discard;
-    }
-
-    // The nearest surface at the centre of the screen tells which instance
-    // it belongs to: reversed depth grows towards the camera.
-    uint2 centre = uint2(frame.target_width, frame.target_height) / 2;
-    if (all(uint2(input.clip_position.xy) == centre))
-    {
-        uint64_t depth = asuint(input.clip_position.z);
-        InterlockedMax(aimed[0], (depth << WORD_BITS) | uint64_t(draw.instance_offset + input.instance));
-    }
+    note_aimed(input);
 
     // A material drawn from both sides turns its frame around on the back.
-    float facing = (!is_front && (material.flags & MATERIAL_TWO_SIDED) != 0) ? -1.0 : 1.0;
+    float facing = facing_of(material, is_front);
     float3 vertex_normal = normalize(input.world_normal);
     GBufferOutput output;
     output.emitted = float4(0.0);
+    output.subsurface = float4(0.0);
+    uint shading_model = SHADING_MODEL_DEFAULT_LIT;
     float3 colour;
     float3 normal = vertex_normal;
     float ambient_occlusion = 1.0;
@@ -1048,9 +1113,85 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
         {
             output.emitted = float4(surface.emitted, 0.0);
         }
+        // Foliage lights up from behind in its subsurface colour, which
+        // may take the colour of its face.
+        if ((material.flags & MATERIAL_FOLIAGE) != 0)
+        {
+            bool is_tinted = (material.flags & MATERIAL_TINT_BY_BASE_COLOUR) != 0;
+            output.subsurface = float4(surface.transmission * (is_tinted ? colour : float3(1.0)), 0.0);
+            shading_model = SHADING_MODEL_TWO_SIDED_FOLIAGE;
+        }
     }
     output.base_colour_occlusion = float4(colour, ambient_occlusion);
     output.normal = float4(encode_normal(normal * facing), 0.0);
-    output.surface = float4(roughness, metal, 0.0, encode_shading_model(SHADING_MODEL_DEFAULT_LIT));
+    output.surface = float4(roughness, metal, 0.0, encode_shading_model(shading_model));
+    return output;
+}
+
+// Draws glass over the lit scene colour, as Unreal's Translucent: where its
+// maps cover it, dirt or mist lit as Default Lit; elsewhere its clear part,
+// which reflects the sun and the sky by Fresnel, is lit in its tint as much
+// as it hides what is behind, and lets the rest of the light from behind
+// through, filtered by its tint. Only the lit and unlit views show it; it
+// still tells the centre of the screen what is aimed at, and counts in the
+// overdraw view.
+// Depth is tested before the shader runs: glass writes no depth, so a
+// pane hidden behind a wall costs nothing. The overdraw view counts only
+// the layers of glass in front of what is opaque.
+[shader("fragment")]
+[earlydepthstencil]
+TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFrontFace)
+{
+    count_overdraw(input.clip_position.xy);
+    InstanceRecord instance = instances[input.instance];
+    MaterialRecord material = materials[instance.material];
+    SurfaceSample surface = sample_material(material, input.uvs);
+    if (is_left_out(input, material, surface))
+    {
+        discard;
+    }
+    note_aimed(input);
+
+    TransparentOutput output;
+    output.light = float4(0.0);
+    output.filter = float4(1.0);
+    bool is_lit = frame.view_mode == VIEW_LIT;
+    if (!is_lit && frame.view_mode != VIEW_UNLIT)
+    {
+        return output;
+    }
+    float facing = facing_of(material, is_front);
+    float3 normal = mapped_normal(surface.normal, normalize(input.world_normal), input.world_tangent) * facing;
+    float3 to_viewer = -normalize(input.relative_position);
+    // A cut-out pane is cut by the alpha of its map: its opacity alone
+    // says how much of what is left its maps cover.
+    float coverage = (material.flags & MATERIAL_CUTOUT) != 0 ? material.base_colour_opacity.a : surface.alpha;
+    float3 base_colour = surface.base_colour * instance.tint.rgb;
+    bool is_tinted = (material.flags & MATERIAL_TINT_BY_BASE_COLOUR) != 0;
+    float3 tint = surface.transmission * (is_tinted ? base_colour : float3(1.0));
+    float clear_opacity = material.transmission.w;
+    float3 dirt;
+    float3 clear;
+    if (is_lit)
+    {
+        Surface covered;
+        covered.base_colour = base_colour;
+        covered.metal = surface.metal;
+        covered.roughness = surface.roughness;
+        covered.normal = normal;
+        // Clean glass, as most of a pane is, skips the light of its dirt.
+        dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer) : float3(0.0);
+        Surface pane = covered;
+        pane.base_colour = tint * clear_opacity;
+        pane.metal = 0.0;
+        clear = reflected_light(pane, surface.occlusion, to_viewer);
+    }
+    else
+    {
+        dirt = base_colour;
+        clear = tint * clear_opacity;
+    }
+    output.light = float4(lerp(clear, dirt, saturate(coverage)) + surface.emitted, 0.0);
+    output.filter = float4(glass_transmittance(coverage, clear_opacity, tint, dot(normal, to_viewer)), 1.0);
     return output;
 }

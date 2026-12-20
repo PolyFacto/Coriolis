@@ -346,6 +346,34 @@ impl Mesh {
         Ok(())
     }
 
+    /// Adds a flat quad of four corners that face `normal`: whatever order
+    /// they come in around the quad, its triangles wind counter-clockwise
+    /// seen from the side the normal points to. Texture coordinates are in
+    /// metres, the first along the edge from the first corner to the second.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mesh would hold more vertices than an index can address.
+    pub fn push_quad(
+        &mut self,
+        corners: [Vec3; QUAD_VERTEX_COUNT],
+        normal: Vec3,
+    ) -> Result<(), MeshTooLarge> {
+        let normal = normal.normalize_or_zero();
+        let [first, second, third, _] = corners;
+        let mut corners = corners;
+        if (second - first).cross(third - first).dot(normal) < 0.0 {
+            corners.reverse();
+        }
+        let u_axis = perpendicular_part(corners[1] - corners[0], normal);
+        let face = BoxFace {
+            normal,
+            u_axis,
+            v_axis: normal.cross(u_axis),
+        };
+        self.push_face(&corners, &face)
+    }
+
     /// Adds the five faces of a ramp, textured as [`Mesh::push_solid`]
     /// describes.
     ///
@@ -669,6 +697,42 @@ mod tests {
 
     fn corner(mesh: &Mesh, index: u32) -> &Vertex {
         &mesh.vertices()[usize::try_from(index).unwrap()]
+    }
+
+    #[test]
+    fn a_quad_winds_counter_clockwise_around_its_normal_whatever_the_order_of_its_corners() {
+        let corners = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(3.0, 0.0, 2.0),
+            Vec3::new(3.0, 0.0, 0.0),
+        ];
+        for normal in [Vec3::NEG_Y, Vec3::Y] {
+            let mut mesh = Mesh::default();
+            mesh.push_quad(corners, normal).unwrap();
+            assert_eq!(mesh.vertices().len(), QUAD_VERTEX_COUNT);
+            assert_eq!(mesh.triangle_count(), 2);
+            for triangle in mesh.indices().chunks_exact(TRIANGLE_CORNERS) {
+                let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
+                    .map(|index| Vec3::from_array(corner(&mesh, index).position));
+                assert!((b - a).cross(c - a).dot(normal) > 0.0);
+            }
+            for vertex in mesh.vertices() {
+                assert_eq!(Vec3::from_array(vertex.normal), normal);
+            }
+            // Texture coordinates in metres: the quad is 3 m by 2 m.
+            let span = |axis: usize| {
+                let values = mesh.vertices().iter().map(|vertex| vertex.uv[axis]);
+                values.clone().fold(f32::NEG_INFINITY, f32::max)
+                    - values.fold(f32::INFINITY, f32::min)
+            };
+            let spans = [span(0), span(1)];
+            assert!(
+                (spans[0] - 2.0).abs() < TOLERANCE && (spans[1] - 3.0).abs() < TOLERANCE
+                    || (spans[0] - 3.0).abs() < TOLERANCE && (spans[1] - 2.0).abs() < TOLERANCE,
+                "{spans:?}"
+            );
+        }
     }
 
     #[test]

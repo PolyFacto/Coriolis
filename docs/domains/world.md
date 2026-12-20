@@ -60,6 +60,7 @@ Decided by the owner on 2026-12-19 while planning step 6b (`docs/plans/step-6b-p
 - The default surface type is never crossed and never ricochets: generated scenery behaves as before unless it names a type.
 - Generated scenery can name a surface type. The firing lane gains rows of test panels per type in growing thicknesses, each with a silhouette behind, and inclined plates for ricochets.
 - **Provisional:** glass is crossed without breaking and plasterboard without a hole; both come with destruction. The decision above ("a bullet passes through intact glass, loses a little energy and breaks it") stands, its first half arriving with step 6b.
+- **Provisional:** the panes of the district's windows, added in step 8's fourth branch, are only drawn: characters and rounds go through them as through an open window, until breakable glass comes with destruction (see `docs/decisions.md`).
 
 Settled while building step 6b, where the plan was silent; told to the owner in the report of the step.
 

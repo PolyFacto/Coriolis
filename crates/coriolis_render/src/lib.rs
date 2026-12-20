@@ -34,11 +34,14 @@ mod scene;
 pub mod shading;
 mod swapchain;
 mod texture;
+mod transparency;
 pub mod vanishing;
 
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
-pub use material::{LayeredMaterial, Look, Material, MaterialMap, PROVISIONAL_SCREEN_NITS};
+pub use material::{
+    LayeredMaterial, Look, Material, MaterialMap, PROVISIONAL_SCREEN_NITS, Transmission,
+};
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
     FrameFigures, Lighting, Line, Pacing, Renderer, SurfaceSize,

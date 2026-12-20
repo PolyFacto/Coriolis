@@ -1,5 +1,5 @@
 // The material gallery, back row: cut-out materials at several thresholds,
-// and a blended one that shows opaque until glass comes.
+// and a blended one drawn as glass.
 (
     // The model, as its path in content/ without extension.
     model: "samples/calibration/AlphaBlendModeTest/AlphaBlendModeTest",

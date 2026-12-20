@@ -17,6 +17,7 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use coriolis_core::mesh::{InvalidMesh, Mesh, UNPAINTED, Vertex};
 use gltf::accessor::{Accessor, DataType, Dimensions};
+use gltf::json::Value;
 use gltf::mesh::{Mode, Primitive, Semantic};
 use gltf::{Document, Gltf, Material, Node, buffer, image};
 use thiserror::Error;
@@ -35,6 +36,28 @@ pub const COLLISION_PREFIX: &str = "UCX_";
 /// `KHR_materials_emissive_strength` past 1. PROVISIONAL: set with the
 /// owner once the exposure of step 9 makes nits mean something on screen.
 pub const GLTF_EMISSIVE_NITS: f32 = 1000.0;
+
+/// The glTF extension of a material that lets light straight through it,
+/// tinted by its base colour: glass.
+const TRANSMISSION_EXTENSION: &str = "KHR_materials_transmission";
+
+/// The glTF extension of a material that lets light through it diffusely,
+/// in a colour of its own: leaves.
+const DIFFUSE_TRANSMISSION_EXTENSION: &str = "KHR_materials_diffuse_transmission";
+
+/// The glTF extension of a material that gives the light that crosses a
+/// thickness of it, which is not read.
+const VOLUME_EXTENSION: &str = "KHR_materials_volume";
+
+/// The diffuse transmission of a material whose extension leaves it out.
+const DEFAULT_DIFFUSE_TRANSMISSION: f32 = 0.0;
+
+/// The colour of the diffuse transmission of a material whose extension
+/// leaves it out: white.
+const DEFAULT_DIFFUSE_TRANSMISSION_COLOUR: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// The transmission of a material whose extension leaves it out.
+const DEFAULT_TRANSMISSION: f32 = 0.0;
 
 /// Name given to the material of triangles that have none.
 pub const DEFAULT_MATERIAL: &str = "default";
@@ -220,13 +243,7 @@ pub(crate) fn read_source(
         let placement = Placement::new(world_from_node)
             .ok_or_else(|| SourceProblem::FlatNode(node_name.to_owned()))?;
         if node_name.starts_with(COLLISION_PREFIX) {
-            let mut corners = Vec::new();
-            for primitive in mesh.primitives() {
-                Triangles::read(&primitive, &buffers, mesh_name)?
-                    .placed_into(&placement, &mut corners);
-            }
-            let hull = Hull::of(&corners)
-                .ok_or_else(|| SourceProblem::FlatVolume(node_name.to_owned()))?;
+            let hull = collision_hull(&mesh, node_name, &buffers, &placement)?;
             if !hull.is_convex {
                 reading.warnings.push(format!(
                     "the collision volume \"{node_name}\" is not convex: its convex hull is \
@@ -262,7 +279,9 @@ pub(crate) fn read_source(
             return Err(SourceProblem::DuplicateMaterial(name));
         }
         let gltf = match &material {
-            Some(material) => reading.material_of(material, &buffers, &mut image_textures)?,
+            Some(material) => {
+                reading.material_of(material, &document, &buffers, &mut image_textures)?
+            }
             None => GltfMaterial::default(),
         };
         let mut mesh = Mesh::from_parts(builder.vertices, builder.indices).map_err(|reason| {
@@ -343,6 +362,54 @@ fn info(info: Option<gltf::texture::Info<'_>>) -> Option<(gltf::Texture<'_>, u32
     })
 }
 
+/// A JSON value as a number, when it is one.
+fn number(value: &Value) -> Option<f32> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "glTF numbers are single precision"
+    )]
+    value.as_f64().map(|number| number as f32)
+}
+
+/// A number of the object of a glTF extension, when it holds one.
+fn extension_number(extension: Option<&Value>, field: &str) -> Option<f32> {
+    extension
+        .and_then(|object| object.get(field))
+        .and_then(number)
+}
+
+/// A colour of the object of a glTF extension, when it holds three
+/// numbers.
+fn extension_colour(extension: Option<&Value>, field: &str) -> Option<Vec3> {
+    let channels: Vec<f32> = extension
+        .and_then(|object| object.get(field))
+        .and_then(Value::as_array)?
+        .iter()
+        .map(number)
+        .collect::<Option<_>>()?;
+    <[f32; 3]>::try_from(channels).ok().map(Vec3::from_array)
+}
+
+/// The texture the object of a glTF extension names in `field`, with its
+/// set of texture coordinates: what `info` gives for a texture of the
+/// format itself. None when it names none or a texture the file does not
+/// hold.
+fn extension_texture<'a>(
+    document: &'a Document,
+    extension: Option<&Value>,
+    field: &str,
+) -> Option<(gltf::Texture<'a>, u32, bool)> {
+    let reference = extension.and_then(|object| object.get(field))?;
+    let index = reference.get("index").and_then(Value::as_u64)?;
+    let texture = document.textures().nth(usize::try_from(index).ok()?)?;
+    let uv = reference
+        .get("texCoord")
+        .and_then(Value::as_u64)
+        .and_then(|uv| u32::try_from(uv).ok())
+        .unwrap_or_default();
+    Some((texture, uv, false))
+}
+
 /// A colour whose every channel is finite, its negative channels raised
 /// to zero; none when one is not finite.
 fn finite_colour(colour: Vec4) -> Option<Vec4> {
@@ -354,6 +421,22 @@ fn finite_in_unit(value: Option<f32>) -> Option<f32> {
     value
         .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.0, 1.0))
+}
+
+/// The convex volume of a collision object of the file, in the engine's
+/// space.
+fn collision_hull(
+    mesh: &gltf::Mesh<'_>,
+    node_name: &str,
+    buffers: &Buffers<'_>,
+    placement: &Placement,
+) -> Result<Hull, SourceProblem> {
+    let mut corners = Vec::new();
+    for primitive in mesh.primitives() {
+        Triangles::read(&primitive, buffers, mesh.name().unwrap_or_default())?
+            .placed_into(placement, &mut corners);
+    }
+    Hull::of(&corners).ok_or_else(|| SourceProblem::FlatVolume(node_name.to_owned()))
 }
 
 /// Every node of the scene of a file with what takes its own space to the
@@ -830,11 +913,24 @@ impl Reading<'_> {
     fn material_of(
         &mut self,
         material: &Material<'_>,
+        document: &Document,
         buffers: &Buffers<'_>,
         known: &mut BTreeMap<usize, Fingerprint>,
     ) -> Result<GltfMaterial, SourceProblem> {
         let name = material.name().unwrap_or(DEFAULT_MATERIAL);
         let pbr = material.pbr_metallic_roughness();
+        let extensions = material.extensions();
+        let extension = |extension: &str| extensions.and_then(|all| all.get(extension));
+        let transmission = extension(TRANSMISSION_EXTENSION);
+        let diffuse_transmission = extension(DIFFUSE_TRANSMISSION_EXTENSION);
+        self.note_unread_extensions(
+            name,
+            transmission,
+            diffuse_transmission,
+            extension(VOLUME_EXTENSION),
+        );
+        let diffuse_transmission_info =
+            self.diffuse_transmission_map(name, document, diffuse_transmission);
         let mut slot = |texture: Option<(gltf::Texture<'_>, u32, bool)>, map: &str| {
             texture
                 .map(|(texture, uv, is_moved)| {
@@ -869,19 +965,15 @@ impl Reading<'_> {
             "occlusion map",
         )?;
         let emissive_texture = slot(info(material.emissive_texture()), "emissive map")?;
+        let diffuse_transmission_texture =
+            slot(diffuse_transmission_info, "diffuse transmission map")?;
         let strength = material.emissive_strength().unwrap_or(1.0);
         let alpha = match material.alpha_mode() {
             gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
             gltf::material::AlphaMode::Mask => AlphaMode::Mask(
                 finite_in_unit(material.alpha_cutoff()).unwrap_or(DEFAULT_CUTOUT_THRESHOLD),
             ),
-            gltf::material::AlphaMode::Blend => {
-                self.warnings.push(format!(
-                    "the material \"{name}\" is exported with the Blend mode, which is not drawn \
-                     yet: it shows opaque"
-                ));
-                AlphaMode::Blend
-            }
+            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
         };
         let defaults = GltfMaterial::default();
         Ok(GltfMaterial {
@@ -906,7 +998,76 @@ impl Reading<'_> {
             .map_or(defaults.emissive, Vec4::truncate),
             alpha,
             double_sided: material.double_sided(),
+            transmission: finite_in_unit(extension_number(transmission, "transmissionFactor"))
+                .unwrap_or(DEFAULT_TRANSMISSION),
+            diffuse_transmission: finite_in_unit(extension_number(
+                diffuse_transmission,
+                "diffuseTransmissionFactor",
+            ))
+            .unwrap_or(DEFAULT_DIFFUSE_TRANSMISSION),
+            diffuse_transmission_colour: finite_colour(
+                extension_colour(diffuse_transmission, "diffuseTransmissionColorFactor")
+                    .unwrap_or(Vec3::from_array(DEFAULT_DIFFUSE_TRANSMISSION_COLOUR))
+                    .extend(1.0),
+            )
+            .map_or(defaults.diffuse_transmission_colour, Vec4::truncate),
+            diffuse_transmission_texture,
         })
+    }
+
+    /// Warns of what the light-through extensions of a material hold and
+    /// the engine does not read: maps of transmission and a volume.
+    fn note_unread_extensions(
+        &mut self,
+        name: &str,
+        transmission: Option<&Value>,
+        diffuse_transmission: Option<&Value>,
+        volume: Option<&Value>,
+    ) {
+        for (unread, what) in [
+            (
+                transmission.and_then(|object| object.get("transmissionTexture")),
+                "its transmission from a map, which is not read: its transmission factor \
+                 applies everywhere",
+            ),
+            (
+                diffuse_transmission.and_then(|object| object.get("diffuseTransmissionTexture")),
+                "its diffuse transmission from a map, which is not read: its factor applies \
+                 everywhere",
+            ),
+            (
+                volume,
+                "a volume, which is not read: the glass is drawn as a thin pane, without the \
+                 colour it takes through its thickness",
+            ),
+        ] {
+            if unread.is_some() {
+                self.warnings
+                    .push(format!("the material \"{name}\" is exported with {what}"));
+            }
+        }
+    }
+
+    /// The map of the colour of the light a material lets through its
+    /// leaves, with a warning when the file names one it does not hold.
+    fn diffuse_transmission_map<'a>(
+        &mut self,
+        name: &str,
+        document: &'a Document,
+        diffuse_transmission: Option<&Value>,
+    ) -> Option<(gltf::Texture<'a>, u32, bool)> {
+        const FIELD: &str = "diffuseTransmissionColorTexture";
+        let map = extension_texture(document, diffuse_transmission, FIELD);
+        let is_named = diffuse_transmission
+            .and_then(|object| object.get(FIELD))
+            .is_some();
+        if is_named && map.is_none() {
+            self.warnings.push(format!(
+                "the material \"{name}\" names a diffuse transmission map the file does not \
+                 hold: {UNUSABLE_CONSEQUENCE}"
+            ));
+        }
+        map
     }
 
     /// The image a texture of a material reads through the set of texture

@@ -1,0 +1,11 @@
+// The material gallery, north row: fur cut out, blended and opaque side by
+// side. The cut-out fur must keep its thickness from afar.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/CompareAlphaCoverage/CompareAlphaCoverage",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (17.5, 50.0, 0.32),
+    // Turned to face north, towards the view of foliage and glass, which
+    // looks into the sun.
+    rotation: (0.0, 0.0, 180.0),
+)

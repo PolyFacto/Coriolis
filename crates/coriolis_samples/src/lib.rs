@@ -11,10 +11,13 @@ mod scene;
 mod test_ground;
 
 pub use district::{
-    Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel,
+    Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel, Pane,
     PlacedObject,
 };
-pub use materials::{GeneratedMaterial, GeneratedTextures, TEXTURE_SIZE, layered_wall_textures};
+pub use materials::{
+    GeneratedMaterial, GeneratedTextures, TEXTURE_SIZE, layered_wall_textures, sample_textures,
+    window_glass_textures,
+};
 pub use prototype_texture::prototype_grid_texture;
 pub use scene::SampleScene;
 pub use test_ground::{

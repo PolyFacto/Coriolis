@@ -89,6 +89,18 @@ pub struct GltfMaterial {
     /// Whether both faces of each triangle are drawn: unticked Backface
     /// Culling in Blender, Two Sided in Unreal.
     pub double_sided: bool,
+    /// How much light goes through the surface, from 0 to 1, tinted by its
+    /// base colour: `KHR_materials_transmission`, Blender's Transmission
+    /// Weight. Above 0 the material is glass.
+    pub transmission: f32,
+    /// How much light the surface lets through diffusely, from 0 to 1:
+    /// `KHR_materials_diffuse_transmission`. Above 0 the material is
+    /// foliage, lit from behind.
+    pub diffuse_transmission: f32,
+    /// The linear colour of that light, multiplied with its map.
+    pub diffuse_transmission_colour: Vec3,
+    /// The map of that colour, sRGB.
+    pub diffuse_transmission_texture: Option<SourceTexture>,
 }
 
 impl Default for GltfMaterial {
@@ -109,6 +121,10 @@ impl Default for GltfMaterial {
             emissive: Vec3::ZERO,
             alpha: AlphaMode::Opaque,
             double_sided: false,
+            transmission: 0.0,
+            diffuse_transmission: 0.0,
+            diffuse_transmission_colour: Vec3::ONE,
+            diffuse_transmission_texture: None,
         }
     }
 }
@@ -116,13 +132,14 @@ impl Default for GltfMaterial {
 impl GltfMaterial {
     /// Each texture the material reads, whether or not it could be used.
     #[must_use]
-    pub fn textures(&self) -> [Option<SourceTexture>; 5] {
+    pub fn textures(&self) -> [Option<SourceTexture>; 6] {
         [
             self.base_colour_texture,
             self.normal_texture,
             self.occlusion_texture,
             self.metal_roughness_texture,
             self.emissive_texture,
+            self.diffuse_transmission_texture,
         ]
     }
 
@@ -150,6 +167,10 @@ impl GltfMaterial {
             AlphaMode::Blend => writer.u8(ALPHA_BLEND),
         }
         writer.bool(self.double_sided);
+        writer.f32(self.transmission);
+        writer.f32(self.diffuse_transmission);
+        writer.vec3(self.diffuse_transmission_colour);
+        write_slot(writer, self.diffuse_transmission_texture);
     }
 
     /// Reads a material back from a drawing file.
@@ -185,6 +206,10 @@ impl GltfMaterial {
             emissive,
             alpha,
             double_sided: reader.bool()?,
+            transmission: reader.f32()?,
+            diffuse_transmission: reader.f32()?,
+            diffuse_transmission_colour: reader.vec3()?,
+            diffuse_transmission_texture: read_slot(reader)?,
         })
     }
 }

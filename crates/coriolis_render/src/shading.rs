@@ -15,6 +15,8 @@ use std::f32::consts::{PI, TAU};
 
 use coriolis_core::math::{Vec2, Vec3};
 
+use crate::interface::OVERDRAW_COLOURS;
+
 /// Roughness below which highlights are clamped, so that a mirror still
 /// has a finite highlight from the sun.
 pub const MIN_ROUGHNESS: f32 = 0.03;
@@ -183,9 +185,15 @@ pub fn fresnel_schlick(f0: Vec3, cos_theta: f32) -> Vec3 {
 /// (roughness clamped to [`MIN_ROUGHNESS`]).
 #[must_use]
 pub fn ggx_distribution(n_dot_h: f32, roughness: f32) -> f32 {
-    let alpha_squared = alpha(roughness).powi(2);
-    let n_dot_h = n_dot_h.clamp(0.0, 1.0);
-    let denominator = n_dot_h * n_dot_h * (alpha_squared - 1.0) + 1.0;
+    ggx_lobe(n_dot_h, alpha(roughness))
+}
+
+/// The GGX lobe of `alpha` at a cosine from its axis, Unreal's `D_GGX`.
+#[must_use]
+pub fn ggx_lobe(cosine: f32, alpha: f32) -> f32 {
+    let alpha_squared = alpha * alpha;
+    let cosine = cosine.clamp(0.0, 1.0);
+    let denominator = cosine * cosine * (alpha_squared - 1.0) + 1.0;
     alpha_squared / (PI * denominator * denominator)
 }
 
@@ -661,6 +669,73 @@ pub fn texel_density_colour(texels_per_metre: f32, target: f32) -> Vec3 {
     }
 }
 
+/// How far around a leaf the light behind it wraps, Unreal's `Wrap` of the
+/// Two Sided Foliage model: a leaf lit edge on, or a little from the front,
+/// still lets some through.
+pub const FOLIAGE_WRAP: f32 = 0.5;
+
+/// The alpha of the GGX lobe through which a leaf scatters the light behind
+/// it towards the viewer, Unreal's: brightest looking straight at the light
+/// through the leaf.
+pub const FOLIAGE_SCATTER_ALPHA: f32 = 0.6;
+
+/// The light a leaf of unit `normal` lets through towards the viewer from a
+/// directional light of `radiance` behind it, Unreal's Two Sided Foliage:
+/// the light wrapped around the back of the leaf, scattered through it
+/// towards the viewer, in its `subsurface` colour. Nothing comes through
+/// when the light is in front of the leaf.
+#[must_use]
+pub fn foliage_transmission(
+    normal: Vec3,
+    to_viewer: Vec3,
+    to_light: Vec3,
+    radiance: Vec3,
+    subsurface: Vec3,
+) -> Vec3 {
+    let wrapped =
+        ((FOLIAGE_WRAP - normal.dot(to_light)) / (1.0 + FOLIAGE_WRAP).powi(2)).clamp(0.0, 1.0);
+    let scatter = ggx_lobe(-to_viewer.dot(to_light), FOLIAGE_SCATTER_ALPHA);
+    radiance * wrapped * scatter * subsurface
+}
+
+/// The share of each colour of the light from behind that comes through a
+/// pane of glass: what its dirt does not cover, what is not reflected at
+/// that angle (Schlick's Fresnel for a dielectric, `cos_view` the cosine
+/// between the normal and the viewer), what its clear part does not hide,
+/// tinted. Head on, clean, clear and untinted, 96 % comes through; at a
+/// grazing angle, nothing.
+#[must_use]
+pub fn glass_transmittance(coverage: f32, opacity: f32, tint: Vec3, cos_view: f32) -> Vec3 {
+    let reflected = fresnel_schlick(Vec3::splat(DIELECTRIC_REFLECTANCE), cos_view);
+    tint * (1.0 - coverage.clamp(0.0, 1.0))
+        * (Vec3::ONE - reflected)
+        * (1.0 - opacity.clamp(0.0, 1.0))
+}
+
+/// Number of colours of the overdraw view.
+pub const OVERDRAW_RAMP_STEPS: usize = OVERDRAW_COLOURS as usize;
+
+/// The colours of the overdraw view, on the screen, for a pixel drawn as
+/// many times as the place of the colour, the last for that many times or
+/// more: black where nothing is drawn, then dark blue for once, green,
+/// yellow, red, and white for five times or more, as Unreal's Quad
+/// Overdraw.
+pub const OVERDRAW_RAMP: [Vec3; OVERDRAW_RAMP_STEPS] = [
+    Vec3::ZERO,
+    Vec3::new(0.0, 0.1, 0.5),
+    Vec3::new(0.0, 0.8, 0.0),
+    Vec3::new(1.0, 1.0, 0.0),
+    Vec3::new(1.0, 0.0, 0.0),
+    Vec3::ONE,
+];
+
+/// The colour of the overdraw view for a pixel drawn `count` times.
+#[must_use]
+pub fn overdraw_colour(count: u32) -> Vec3 {
+    let last = OVERDRAW_RAMP_STEPS - 1;
+    OVERDRAW_RAMP[usize::try_from(count).map_or(last, |count| count.min(last))]
+}
+
 /// Point `index` of a Hammersley set of `count` points in the unit square.
 fn hammersley(index: u32, count: u32) -> Vec2 {
     let radical_inverse = as_f32(index.reverse_bits() >> (u32::BITS - RADICAL_INVERSE_BITS))
@@ -790,6 +865,73 @@ mod tests {
             f32::midpoint(sc / ma, 1.0),
             f32::midpoint(tc / ma, 1.0),
         )
+    }
+
+    #[test]
+    fn a_leaf_lets_the_sun_through_only_from_behind() {
+        let normal = Vec3::Z;
+        let radiance = Vec3::splat(3.0);
+        let subsurface = Vec3::new(0.5, 1.0, 0.25);
+        // The sun in front of the leaf, the viewer too: nothing through.
+        let front = foliage_transmission(normal, Vec3::Z, Vec3::Z, radiance, subsurface);
+        assert_eq!(front, Vec3::ZERO);
+        // The sun behind it, the viewer looking at the sun through it: the
+        // most, in the subsurface colour.
+        let through = foliage_transmission(normal, Vec3::Z, Vec3::NEG_Z, radiance, subsurface);
+        let peak = 1.0 / (PI * FOLIAGE_SCATTER_ALPHA * FOLIAGE_SCATTER_ALPHA);
+        let wrapped = (1.0 + FOLIAGE_WRAP) / (1.0 + FOLIAGE_WRAP).powi(2);
+        assert!(close(through, radiance * subsurface * wrapped * peak, 1e-5));
+        // Looking away from the sun, less comes through.
+        let aside = foliage_transmission(normal, Vec3::X, Vec3::NEG_Z, radiance, subsurface);
+        assert!(aside.y > 0.0 && aside.y < through.y);
+        // Edge on, the light wraps around a little.
+        let edge = foliage_transmission(normal, Vec3::Z, Vec3::X, radiance, subsurface);
+        assert!(edge.y > 0.0 && edge.y < through.y);
+        // The distribution of a roughness is the lobe of its alpha.
+        assert!((ggx_distribution(0.8, 0.5) - ggx_lobe(0.8, 0.25)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clean_glass_lets_through_all_it_does_not_reflect_and_nothing_at_grazing_angles() {
+        let white = Vec3::ONE;
+        let head_on = glass_transmittance(0.0, 0.0, white, 1.0);
+        assert!(close(
+            head_on,
+            Vec3::splat(1.0 - DIELECTRIC_REFLECTANCE),
+            1e-6
+        ));
+        assert!(close(
+            glass_transmittance(0.0, 0.0, white, 0.0),
+            Vec3::ZERO,
+            1e-6
+        ));
+        // The tint filters each colour.
+        let green = Vec3::new(0.2, 0.9, 0.3);
+        assert!(close(
+            glass_transmittance(0.0, 0.0, green, 1.0),
+            green * (1.0 - DIELECTRIC_REFLECTANCE),
+            1e-6
+        ));
+        // Dirt and opacity hide their share.
+        assert!(close(
+            glass_transmittance(0.25, 0.5, white, 1.0),
+            head_on * 0.75 * 0.5,
+            1e-6
+        ));
+        assert_eq!(glass_transmittance(1.0, 0.0, white, 1.0), Vec3::ZERO);
+        assert_eq!(glass_transmittance(0.0, 1.0, white, 1.0), Vec3::ZERO);
+    }
+
+    #[test]
+    fn the_overdraw_view_goes_from_black_to_white() {
+        assert_eq!(overdraw_colour(0), Vec3::ZERO);
+        assert_eq!(overdraw_colour(1), OVERDRAW_RAMP[1]);
+        assert_eq!(overdraw_colour(5), Vec3::ONE);
+        assert_eq!(overdraw_colour(u32::MAX), Vec3::ONE);
+        // Each step is brighter than the one before, but red after yellow.
+        let brightness = |colour: Vec3| colour.element_sum();
+        assert!(brightness(OVERDRAW_RAMP[1]) < brightness(OVERDRAW_RAMP[3]));
+        assert!(brightness(OVERDRAW_RAMP[4]) < brightness(OVERDRAW_RAMP[5]));
     }
 
     #[test]

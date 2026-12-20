@@ -1,0 +1,12 @@
+// The material gallery, north row, glass and foliage of step 8: blended,
+// cut-out and opaque objects behind and in front of blue glass. Each must
+// show through the glass, and the glass through the blended ones.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/TransmissionOrderTest/TransmissionOrderTest",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (12.5, 45.0, 0.9),
+    // Turned to face north, towards the view of foliage and glass, which
+    // looks into the sun.
+    rotation: (0.0, 0.0, 180.0),
+)

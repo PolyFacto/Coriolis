@@ -6,6 +6,8 @@
 // - Normal: the unit normal in the axes of the world, each component taken
 //   from -1..1 to 0..1.
 // - Surface: roughness, metal, an unused channel, then the shading model.
+// - Subsurface: for foliage, the linear colour it lights up in from behind,
+//   stored as sRGB by the image.
 // - Scene colour: the light emitted, in high dynamic range, to which the
 //   lighting pass adds the light reflected.
 
@@ -15,6 +17,10 @@ static const uint SHADING_MODEL_NONE = 0;
 // Shading model of the standard material, Unreal's Default Lit: Lambert
 // diffuse and GGX specular.
 static const uint SHADING_MODEL_DEFAULT_LIT = 1;
+
+// Shading model of foliage, Unreal's Two Sided Foliage: Default Lit, with
+// the light it lets through from behind in its subsurface colour.
+static const uint SHADING_MODEL_TWO_SIDED_FOLIAGE = 2;
 
 // What the shading model is divided by to be stored in a channel of 8
 // unsigned normalised bits: the largest value of such a channel.

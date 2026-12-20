@@ -865,3 +865,28 @@ Reason: asked by the owner on 2026-12-20, so that the engine generates no textur
 
 Any change to what import writes or to how it makes it (levels of detail included) raises the version of the drawing file, so that every cache is rebuilt.
 Reason: found while building step 8's third branch. The first branch changed how levels of detail weigh vertex values without raising the version; the owner's cache kept the old levels, and four reference views of the test ground were drawn from them. Raising the version for the layers rebuilt the cache and moved those views, by the same pixels `main` draws from an empty cache.
+
+## 2026-12-20 — Glass is a mode of the engine's material; the material file is its instance
+
+`mode: Glass` is the master material, as a translucent material in Unreal, and a material file that sets it is its Material Instance: the alpha of the base colour map is the dirt that covers the glass, lit as an opaque surface, the ORM map gives its roughness, and the file adds only the tint and the opacity of the clean glass (`glass: (tint, opacity)`). A glTF material exported with `BLEND` becomes glass that its alpha covers, untinted; one exported with `KHR_materials_transmission` becomes glass tinted by its base colour; `KHR_materials_diffuse_transmission` makes foliage, its colour becoming the subsurface colour.
+Reason: decided by the owner on 2026-12-20 while preparing step 8's fourth branch: a technical artist builds that logic once in the shader, and an artist only paints the dirt and sets two values.
+
+## 2026-12-20 — Glass is drawn one object at a time, from the farthest to the nearest
+
+What is seen through is drawn after the lighting, in one draw call per transparent object, sorted each frame by the distance from the eye to the centre of its bounds, farthest first, ties keeping their order. The surfaces of one object are drawn in the order the graphics card takes them: two panes of one object, one behind the other, are not sorted between them.
+Reason: decided while building step 8's fourth branch. Mesh shaders keep no order between the clusters of one draw call, so sorting has to come from the calls themselves; the district's 20 buildings of windows cost 20 calls and a few hundredths of a millisecond a frame. Sorting the panes of one object would need its triangles sorted on the card each frame, for a case an artist avoids by splitting the object.
+
+## 2026-12-20 — Glass adds its light and filters what is behind it, colour by colour
+
+Each pixel of glass writes two colours: the light it gives (the reflection of the sky and the sun, its lit dirt) is added, and what lies behind is multiplied by a filter per colour (the tint, less what the dirt covers, less what Fresnel reflects, less the opacity). The graphics card does both in one blend, with dual-source blending, which desktop cards offer and the renderer now requires.
+Reason: decided while building step 8's fourth branch. A single alpha would tint the light reflected and the light let through the same way: green glass would turn its reflection of the sky green, and dirt would darken instead of lighting up.
+
+## 2026-12-20 — Glass tests depth before its shader runs
+
+The shader of glass declares that depth is tested before it runs. Glass writes no depth, so this changes nothing on screen, but a pane hidden behind a wall no longer runs its shader; the `overdraw` view counts only the layers of glass in front of what is opaque.
+Reason: found while building step 8's fourth branch. A shader that writes to memory (the count of the `overdraw` view, the material aimed at) otherwise has its depth tested after it runs: the district's panes, mostly behind walls, took the mean frame from 0.78 to 1.23 ms and its worst frames beyond 6 ms.
+
+## 2026-12-20 — The district's panes are only drawn
+
+Every window of a facade of the district holds a pane, one quad in the middle of the wall's thickness, and the panes of a building are one mesh. Nothing collides with them: characters walk and rounds fly through them as through an open window.
+Reason: decided while preparing step 8's fourth branch: the panes are there for the flights to measure what glass costs. Breakable glass comes with destruction (see `world.md`).
