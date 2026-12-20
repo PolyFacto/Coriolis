@@ -1,7 +1,7 @@
-// How bright the picture is made and how much the brightest light spreads.
-// What a player can see in the dark and through glare depends on them, so
-// they are the server's values, sent to its clients: nobody sees better than
-// the others. Saving this file applies it to the running server and its
+// How bright the picture is made, how much the brightest light spreads and
+// how dark the sky leaves an interior. What a player can see in the dark,
+// through glare and in a room depends on them, so they are the server's
+// values, sent to its clients: nobody sees better than the others. Saving this file applies it to the running server and its
 // clients.
 (
     // Exposure, as Unreal's Auto Exposure Histogram, in two stages: a base
@@ -57,5 +57,39 @@
             (size: 30.0, weight: 0.066),
             (size: 64.0, weight: 0.061),
         ],
+    ),
+    // Sky occlusion, in the role of Unreal's Distance Field Ambient
+    // Occlusion: how much of the sky each pixel sees, which darkens the
+    // light of the sky (its ambient light and its reflection) but never the
+    // sun's nor the moon's. A room gets the sky through its windows and
+    // darkens towards its back; a covered passage is dark. Each pixel casts
+    // rays by hardware ray tracing over the half of the sky its surface
+    // faces, then a blur smooths the grain without crossing the edges of
+    // objects. Glass hides no sky. The "sky_occlusion" view mode shows it in
+    // grey, white where the whole sky is seen.
+    sky_occlusion: (
+        // Rays each pixel casts, from 1 to 16, traced at half the resolution
+        // of the screen: more rays, less grain before the blur, at a cost.
+        // With 4, the rays and the blur take about a third of a millisecond
+        // at 1920x1080 on a GeForce RTX 4070 Ti.
+        rays_per_pixel: 4,
+        // How far a ray looks, in metres, as Unreal's Occlusion Max
+        // Distance (10 by default there): what is farther hides no sky. A
+        // longer distance darkens wide courtyards and streets; a shorter one
+        // leaves the back of a deep room lit. At most 100.
+        max_distance: 10.0,
+        // How far the blur reaches, in pixels of the half resolution image
+        // on each side, at most 16: wider is smoother but softer. 0 shows
+        // the rays as traced, grain and all. 6 is 12 pixels of the screen.
+        blur_radius: 6,
+        // How far two pixels may stand apart in depth for the blur to mix
+        // them, as a share of their distance from the camera: 0.03 is 3 cm
+        // at 1 m, 30 cm at 10 m. Smaller keeps edges sharper but leaves
+        // grain on slanted surfaces. Above 0, at most 1.
+        depth_threshold: 0.03,
+        // The widest angle between two surfaces, in degrees, that the blur
+        // mixes: a wall and the floor it meets stay apart. Above 0, at most
+        // 180.
+        normal_threshold: 30.0,
     ),
 )

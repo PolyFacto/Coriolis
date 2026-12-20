@@ -6,7 +6,9 @@
 // pixel reflects, as Unreal's Default Lit: from the sun and the moon,
 // Lambert diffuse and GGX specular, and from the sky, its irradiance as
 // ambient light and its prefiltered reflection, both darkened by ambient
-// occlusion, which never darkens the sun nor the moon. Foliage adds the
+// occlusion and by how much of the sky the pixel sees, which
+// `sky_occlusion.slang` traced, neither of which darkens the sun nor the
+// moon. Foliage adds the
 // light it lets through from behind, as Unreal's Two Sided Foliage. The haze
 // between the camera and the surface then dims all of it, the light the
 // surface emits included, and adds its own. Where nothing is drawn the sky
@@ -34,6 +36,7 @@
 [[vk::binding(AERIAL_PERSPECTIVE_BINDING, FRAME_SET)]] Sampler3D<float4> aerial_perspective;
 [[vk::binding(SKY_IRRADIANCE_BINDING, FRAME_SET)]] StructuredBuffer<float4> sky_harmonics;
 [[vk::binding(MOON_BINDING, FRAME_SET)]] Sampler2D<float4> moon_map;
+[[vk::binding(SKY_VISIBILITY_BINDING, FRAME_SET)]] Texture2D<float> sky_visibility;
 
 #include "lighting.slang"
 #include "atmosphere.slang"
@@ -121,6 +124,9 @@ LightingOutput lighting_main(float4 position : SV_Position)
     case VIEW_EMISSIVE:
         shown = float3(0.0);
         break;
+    case VIEW_SKY_OCCLUSION:
+        shown = shown_as_is(float3(sky_visibility.Load(texel)));
+        break;
     default:
     {
         Surface surface;
@@ -135,11 +141,14 @@ LightingOutput lighting_main(float4 position : SV_Position)
         }
         float3 relative = camera_relative(ndc, scene_depth.Load(texel));
         float3 to_viewer = -normalize(relative);
-        shown = reflected_light(surface, base_colour_occlusion.a, to_viewer);
+        // What darkens the light of the sky: the material's ambient
+        // occlusion, and what hides the sky from the pixel.
+        float sky_occlusion = base_colour_occlusion.a * sky_visibility.Load(texel);
+        shown = reflected_light(surface, sky_occlusion, to_viewer);
         if (shading_model == SHADING_MODEL_TWO_SIDED_FOLIAGE)
         {
             float3 subsurface = gbuffer_subsurface.Load(texel).rgb;
-            shown += foliage_light(surface.normal, to_viewer, subsurface, base_colour_occlusion.a);
+            shown += foliage_light(surface.normal, to_viewer, subsurface, sky_occlusion);
         }
         float4 haze = aerial_perspective_at(aerial_perspective, screen_share, length(relative));
         shown = shown * haze.a + haze.rgb;

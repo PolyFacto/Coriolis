@@ -15,6 +15,7 @@
 // colour.
 
 #include "shader_interface.slang"
+#include "sampling.slang"
 
 [[vk::binding(SKY_PASS_FRAME_BINDING, 0)]] ConstantBuffer<FrameUniforms> frame;
 [[vk::binding(SKY_PASS_TRANSMITTANCE_BINDING, 0)]] Sampler2D<float4> transmittance_table;
@@ -55,13 +56,6 @@ static const float3 CUBE_FACE_AXES[CUBE_FACES][3] = {
     { float3(0.0, 0.0, 1.0), float3(1.0, 0.0, 0.0), float3(0.0, -1.0, 0.0) },
     { float3(0.0, 0.0, -1.0), float3(-1.0, 0.0, 0.0), float3(0.0, -1.0, 0.0) },
 };
-
-// Bits of the radical inverse kept for the second coordinate of a
-// Hammersley point, as `shading.rs`: as many as a float holds exactly.
-static const uint RADICAL_INVERSE_BITS = 24;
-
-// Bits of a word.
-static const uint WORD_BITS = 32;
 
 // Directions sampled per texel to prefilter the sky.
 static const uint SKY_SAMPLES = 128;
@@ -312,14 +306,6 @@ void sky_cube_main(uint3 thread : SV_DispatchThreadID)
     }
     float3 direction = cube_direction(thread.z, (float2(thread.xy) + STEP_MIDDLE) / SKY_FACE_SIZE);
     cube_targets[0][thread] = float4(sky_view_radiance(sky_view_table, direction), OPAQUE);
-}
-
-// A point of the unit square, the `index`th of `count` of a Hammersley
-// set, as `shading::hammersley`.
-float2 hammersley(uint index, uint count)
-{
-    uint kept = reversebits(index) >> (WORD_BITS - RADICAL_INVERSE_BITS);
-    return float2(float(index) / float(count), float(kept) / float(1u << RADICAL_INVERSE_BITS));
 }
 
 // A half vector drawn from the GGX distribution of `alpha` around +Z, as

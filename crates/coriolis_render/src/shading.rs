@@ -777,7 +777,7 @@ pub fn overdraw_colour(count: u32) -> Vec3 {
 }
 
 /// Point `index` of a Hammersley set of `count` points in the unit square.
-fn hammersley(index: u32, count: u32) -> Vec2 {
+pub(crate) fn hammersley(index: u32, count: u32) -> Vec2 {
     let radical_inverse = as_f32(index.reverse_bits() >> (u32::BITS - RADICAL_INVERSE_BITS))
         / as_f32(1 << RADICAL_INVERSE_BITS);
     Vec2::new(as_f32(index) / as_f32(count), radical_inverse)

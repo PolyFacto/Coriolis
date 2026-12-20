@@ -15,6 +15,7 @@ use egui_ash_renderer::{DynamicRendering, Options, RenderMode};
 use gpu_allocator::MemoryLocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use crate::acceleration::Acceleration;
 use crate::atmosphere::SkyLights;
 use crate::buffer::Buffer;
 use crate::celestial::{CelestialSphere, CelestialUniforms, Star, StarVertex};
@@ -38,7 +39,7 @@ use crate::interface::{
     InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
     VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHTING_ONLY, VIEW_LIT,
     VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
-    VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
@@ -56,6 +57,7 @@ use crate::shading::{
     PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
 };
 use crate::sky::{Sky, SkyUniforms};
+use crate::sky_occlusion::{SkyOcclusion, SkyOcclusionSettings};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
@@ -65,7 +67,7 @@ use crate::transparency::{TransparentRuns, farthest_first};
 use crate::vanishing::Vanishing;
 
 /// Number of frames the CPU may prepare while the GPU is still drawing.
-const FRAMES_IN_FLIGHT: usize = 2;
+pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 
 /// Smallest and largest depth values the viewport writes: the whole range
 /// of the depth buffer.
@@ -76,7 +78,7 @@ const NEAR_PLANE: f32 = 0.05;
 
 /// Most instances that may move in one frame: the characters of a raid,
 /// each made of a few meshes.
-const MAX_MOVING_INSTANCES: usize = 1024;
+pub(crate) const MAX_MOVING_INSTANCES: usize = 1024;
 
 /// Most runs of clusters that draw the moving instances of one frame.
 const MAX_MOVING_RUNS: usize = 8192;
@@ -99,8 +101,10 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
                            lit once per pixel by the sun, the moon and the computed sky, \
-                           leaves lit from behind too, seen through the haze of the \
-                           atmosphere; then glass, one draw per object from the farthest \
+                           the sky darkened by how much of it each pixel sees, traced by \
+                           hardware ray tracing at half resolution and smoothed by a blur \
+                           that depth and normals stop, leaves lit from behind too, seen \
+                           through the haze of the atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it; then exposed around a \
                            base that follows the light, the eye adapting within its range, \
                            with Unreal's Standard bloom and filmic tone mapping (step 9)";
@@ -214,8 +218,15 @@ const GEOMETRY_TO_READABLE: LayoutChange = LayoutChange {
     source_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
     destination_access: vk::AccessFlags::SHADER_READ,
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-    destination_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+    destination_stage: LIGHTING_READERS,
 };
+
+/// Stages that read what the geometry passes leave: the passes of sky
+/// occlusion and the lighting pass.
+const LIGHTING_READERS: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw(),
+);
 
 /// Scene colour holding the light emitted, about to have the light
 /// reflected added to it.
@@ -239,7 +250,7 @@ const DEPTH_TO_LIGHTING: LayoutChange = LayoutChange {
     source_access: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
     destination_access: vk::AccessFlags::SHADER_READ,
     source_stage: DEPTH_STAGES,
-    destination_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+    destination_stage: LIGHTING_READERS,
 };
 
 /// Depth buffer the lighting pass read, about to test the debug lines.
@@ -347,6 +358,10 @@ pub enum DebugView {
     /// white for five times or more. Leaves and panes one behind the other
     /// show hot.
     Overdraw,
+    /// How much of the sky each surface sees, in grey: white where it sees
+    /// the whole sky, black where it sees none, as Unreal's Ambient
+    /// Occlusion visualisation. What darkens the light of the sky.
+    SkyOcclusion,
 }
 
 impl DebugView {
@@ -371,12 +386,13 @@ impl DebugView {
             | Self::Occlusion
             | Self::Unlit
             | Self::TexelDensity
-            | Self::Overdraw => false,
+            | Self::Overdraw
+            | Self::SkyOcclusion => false,
         }
     }
 
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -393,6 +409,7 @@ impl DebugView {
         Self::TexelDensity,
         Self::Layers,
         Self::Overdraw,
+        Self::SkyOcclusion,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -415,6 +432,7 @@ impl DebugView {
             Self::TexelDensity => "texel_density",
             Self::Layers => "layers",
             Self::Overdraw => "overdraw",
+            Self::SkyOcclusion => "sky_occlusion",
         }
     }
 
@@ -442,6 +460,7 @@ impl DebugView {
             Self::TexelDensity => VIEW_TEXEL_DENSITY,
             Self::Layers => VIEW_LAYERS,
             Self::Overdraw => VIEW_OVERDRAW,
+            Self::SkyOcclusion => VIEW_SKY_OCCLUSION,
         }
     }
 }
@@ -560,6 +579,8 @@ pub struct Frame<'a> {
     pub celestial: CelestialSphere,
     /// How the light becomes the picture.
     pub picture: Picture,
+    /// How much of the sky each pixel sees is traced and smoothed.
+    pub sky_occlusion: SkyOcclusionSettings,
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
     /// The debug lines to draw.
@@ -973,6 +994,8 @@ struct FrameResources {
     /// Whether the frame shows how many times each pixel was drawn: the
     /// counts are cleared before it and read at the end.
     shows_overdraw: bool,
+    /// How much of the sky each pixel sees is traced and smoothed.
+    sky_occlusion: SkyOcclusionSettings,
     /// Which frame in flight it is.
     slot: usize,
 }
@@ -1184,6 +1207,10 @@ pub struct Renderer {
     overlay_textures_to_free: Vec<egui::TextureId>,
     /// The passes that bring the picture to the screen.
     post: Post,
+    /// The acceleration structures of the scene and of what moves.
+    acceleration: Acceleration,
+    /// The passes that work out how much of the sky each pixel sees.
+    sky_occlusion: SkyOcclusion,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
@@ -1281,6 +1308,8 @@ impl Renderer {
             pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
             pipeline.write_moon(slot.frame_set, moon_map.view());
         }
+        let acceleration = Acceleration::new(&gpu, upload_pool.handle)?;
+        let sky_occlusion = SkyOcclusion::new(&gpu, &pipeline, &acceleration)?;
         let overlay = egui_ash_renderer::Renderer::with_gpu_allocator(
             gpu.shared_allocator(),
             gpu.device.clone(),
@@ -1322,6 +1351,8 @@ impl Renderer {
             texel_density_target: DEFAULT_TEXEL_DENSITY_TARGET,
             overlay_textures_to_free: Vec::new(),
             post,
+            acceleration,
+            sky_occlusion,
             pipeline,
             line_pipeline,
             pyramid: None,
@@ -1660,10 +1691,18 @@ impl Renderer {
             &mut materials,
             |place| self.holds_texture(place),
         )?;
-        self.scene_materials = materials;
         // SAFETY: the device is alive. Waiting makes it safe to replace the
         // tables the frames in flight draw with.
         unsafe { self.gpu.device.device_wait_idle()? };
+        self.acceleration.set_scene(
+            &self.geometry,
+            self.upload_pool.handle,
+            &self.scene_instances,
+            &batch.instances,
+            materials.records(),
+        )?;
+        self.sky_occlusion.trace_through(&self.acceleration);
+        self.scene_materials = materials;
         self.scene = None;
         if batch.runs.is_empty() {
             return Ok(());
@@ -1735,6 +1774,8 @@ impl Renderer {
         let Some(surface) = self.surface() else {
             return Ok(FrameFigures::default());
         };
+        self.acceleration
+            .prepare(&self.geometry, self.upload_pool.handle, frame.moving)?;
 
         // Whatever may be refused is worked out before the frame is begun.
         let mut moving_materials = MaterialTable::starting_at(self.scene_materials.end()?);
@@ -1781,6 +1822,8 @@ impl Renderer {
 
         let slot_index = self.next_frame;
         self.reclaim_slot(slot_index)?;
+        self.acceleration
+            .write_instances(slot_index, frame.camera.position, frame.moving)?;
         let Some(destination) = self.destination(slot_index)? else {
             return Ok(FrameFigures::default());
         };
@@ -2033,6 +2076,7 @@ impl Renderer {
             clip_from_camera_relative: content.clip_from_camera_relative,
             is_frozen: content.is_frozen,
             shows_overdraw: frame.view == DebugView::Overdraw,
+            sky_occlusion: frame.sky_occlusion,
             slot: index,
         };
         let figures = FrameFigures {
@@ -2078,6 +2122,7 @@ impl Renderer {
             device.begin_command_buffer(commands, &begin_info)?;
         }
         self.sky.record(commands, slot_index)?;
+        self.acceleration.record_build(commands, slot_index)?;
         self.record_frame(
             commands,
             destination,
@@ -2255,8 +2300,11 @@ impl Renderer {
             depth,
             overdraw: gbuffer.overdraw(),
         };
+        let sky_visibility = self.sky_occlusion.resize(self.upload_pool.handle, extent)?;
         for slot in &self.frames {
             self.pipeline.write_frame_images(slot.frame_set, &images);
+            self.pipeline
+                .write_sky_visibility(slot.frame_set, sky_visibility);
         }
         self.gbuffer = Some(gbuffer);
         Ok(())
@@ -2350,7 +2398,7 @@ impl Renderer {
         // SAFETY: rendering was begun above on this command buffer.
         unsafe { device.cmd_end_rendering(commands) };
 
-        self.record_lighting(commands, &surface, resources.frame_set);
+        self.record_lighting(commands, &surface, resources)?;
         self.record_transparent(commands, &surface, resources.frame_set, transparent);
         if resources.shows_overdraw {
             self.record_overdraw_barrier(commands);
@@ -2394,17 +2442,20 @@ impl Renderer {
         overlay
     }
 
-    /// Records the lighting pass, which adds the light every surface of the
-    /// G-buffer reflects, and the sky where nothing was drawn, to the light
-    /// emitted the geometry passes left in the scene colour. The command
-    /// buffer must be outside a rendering scope, the images of the G-buffer
-    /// and the depth buffer where the geometry passes left them.
+    /// Records the passes of sky occlusion, then the lighting pass, which
+    /// adds the light every surface of the G-buffer reflects, and the sky
+    /// where nothing was drawn, to the light emitted the geometry passes left
+    /// in the scene colour. The command buffer must be outside a rendering
+    /// scope, the images of the G-buffer and the depth buffer where the
+    /// geometry passes left them, the top-level structure of the frame
+    /// built.
     fn record_lighting(
         &self,
         commands: vk::CommandBuffer,
         surface: &Surface,
-        frame_set: vk::DescriptorSet,
-    ) {
+        resources: FrameResources,
+    ) -> Result<(), RenderError> {
+        let frame_set = resources.frame_set;
         let device = &self.gpu.device;
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let (scene_colour_image, scene_colour_view) = surface.scene_colour();
@@ -2425,6 +2476,13 @@ impl Renderer {
             subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1),
             DEPTH_TO_LIGHTING,
         );
+        self.sky_occlusion.record(
+            commands,
+            resources.slot,
+            frame_set,
+            self.geometry_buffers.as_ref().map(|_| self.geometry_set),
+            &resources.sky_occlusion,
+        )?;
         self.record_fullscreen(
             commands,
             surface.extent,
@@ -2435,6 +2493,7 @@ impl Renderer {
         );
         // SAFETY: rendering was begun by `record_fullscreen` just above.
         unsafe { device.cmd_end_rendering(commands) };
+        Ok(())
     }
 
     /// Records the drawing of the stars, then of what is seen through, over
@@ -3307,6 +3366,13 @@ mod tests {
             },
             counts_culling: true,
             freezes_culling: false,
+            sky_occlusion: SkyOcclusionSettings {
+                rays_per_pixel: 2,
+                max_distance: 10.0,
+                blur_radius: 4,
+                depth_threshold: 0.03,
+                normal_threshold_degrees: 30.0,
+            },
         }
     }
 
@@ -3464,7 +3530,8 @@ mod tests {
                 VIEW_UNLIT,
                 VIEW_TEXEL_DENSITY,
                 VIEW_LAYERS,
-                VIEW_OVERDRAW
+                VIEW_OVERDRAW,
+                VIEW_SKY_OCCLUSION
             ]
         );
     }
@@ -3478,6 +3545,12 @@ mod tests {
         }
         assert_eq!(DebugView::default().name(), "lit");
         assert_eq!(DebugView::from_name("overdraw"), Some(DebugView::Overdraw));
+        assert_eq!(
+            DebugView::from_name("sky_occlusion"),
+            Some(DebugView::SkyOcclusion)
+        );
+        assert_eq!(DebugView::ALL.last(), Some(&DebugView::SkyOcclusion));
+        assert!(!DebugView::SkyOcclusion.shows_light());
         // The view of the normals is named after the axes it is drawn in.
         assert_eq!(DebugView::from_name("normal"), None);
         assert_eq!(

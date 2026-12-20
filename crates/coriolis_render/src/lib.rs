@@ -4,7 +4,9 @@
 //! into clusters of triangles, and lets the graphics card decide which
 //! clusters are worth drawing. It draws them deferred: each surface with
 //! its material into a G-buffer, then lit once per pixel by the sun, the
-//! moon and the sky of a computed atmosphere, seen through its haze, then
+//! moon and the sky of a computed atmosphere, the sky darkened by how much
+//! of it each pixel sees through rays traced by the graphics card, seen
+//! through its haze, then
 //! brought to the screen through exposure, bloom and Unreal's filmic tone
 //! mapping, with debug lines and an optional debug overlay, into a window.
 //! It knows nothing about windowing libraries beyond the raw
@@ -15,6 +17,7 @@
     reason = "this crate wraps the Vulkan API, whose every call is unsafe"
 )]
 
+mod acceleration;
 pub mod atmosphere;
 mod buffer;
 pub mod celestial;
@@ -39,6 +42,7 @@ mod renderer;
 mod scene;
 pub mod shading;
 mod sky;
+pub mod sky_occlusion;
 mod swapchain;
 mod texture;
 mod transparency;
@@ -57,4 +61,5 @@ pub use renderer::{
     FrameFigures, Line, Pacing, Renderer, SurfaceSize,
 };
 pub use scene::{Instance, LevelSettings, MeshHandle, TextureHandle};
+pub use sky_occlusion::SkyOcclusionSettings;
 pub use vanishing::Vanishing;

@@ -1,9 +1,10 @@
-//! The values of exposure and bloom.
+//! The values of exposure, bloom and sky occlusion.
 //!
-//! How bright the picture is made and how much the brightest light spreads
-//! decide what a player can see in the dark and through glare, so these are
-//! the server's values, sent to its clients as the other tuning values are:
-//! nobody sees better than the others. The renderer applies them.
+//! How bright the picture is made, how much the brightest light spreads and
+//! how dark the sky leaves an interior decide what a player can see in the
+//! dark, through glare and in a room, so these are the server's values, sent
+//! to its clients as the other tuning values are: nobody sees better than
+//! the others. The renderer applies them.
 
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,17 @@ const MAX_DUSK_EV100: f32 = 20.0;
 const MAX_ADAPTATION_STOPS: f32 = 10.0;
 /// Whole of the histogram, in percent.
 const WHOLE_PERCENT: f32 = 100.0;
+/// Most rays a pixel of sky occlusion may cast: past it the cost grows and
+/// the blur no longer needs them.
+pub const MAX_SKY_RAYS_PER_PIXEL: u32 = 16;
+/// Farthest a ray of sky occlusion may look, in metres: farther, the sky of
+/// a whole street is hidden by its far end.
+pub const MAX_SKY_OCCLUSION_DISTANCE: f32 = 100.0;
+/// Widest radius of the blur of sky occlusion, in traced pixels.
+pub const MAX_SKY_BLUR_RADIUS: u32 = 16;
+/// Widest angle between the normals of two pixels the blur may mix, in
+/// degrees: a surface and the one facing it.
+const MAX_NORMAL_THRESHOLD_DEGREES: f32 = 180.0;
 
 /// How the exposure of the picture follows the light, as Unreal's
 /// Auto Exposure Histogram in two stages: a base that follows the light of
@@ -77,7 +89,30 @@ pub struct BloomTuning {
     pub blurs: Vec<BloomBlur>,
 }
 
-/// The values of exposure and bloom.
+/// How much of the sky each pixel sees is worked out, in the role of
+/// Unreal's Distance Field Ambient Occlusion: rays traced from each pixel,
+/// then a blur that depth and normals stop.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkyOcclusionTuning {
+    /// Rays each traced pixel casts, from 1 to [`MAX_SKY_RAYS_PER_PIXEL`].
+    pub rays_per_pixel: u32,
+    /// How far a ray looks, in metres, as Unreal's Occlusion Max Distance:
+    /// what is farther hides no sky.
+    pub max_distance: f32,
+    /// Traced pixels the blur reads on each side of each pixel, at most
+    /// [`MAX_SKY_BLUR_RADIUS`]; 0 leaves the rays as traced.
+    pub blur_radius: u32,
+    /// The farthest a pixel may stand from the plane of another for the
+    /// blur to mix them, as a share of its distance from the camera, above
+    /// 0 and at most 1.
+    pub depth_threshold: f32,
+    /// The widest angle between the normals of two pixels the blur mixes,
+    /// in degrees, above 0 and at most 180.
+    pub normal_threshold: f32,
+}
+
+/// The values of exposure, bloom and sky occlusion.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightingTuning {
@@ -85,6 +120,8 @@ pub struct LightingTuning {
     pub exposure: ExposureTuning,
     /// How light spreads around what is bright.
     pub bloom: BloomTuning,
+    /// How much of the sky each pixel sees is worked out.
+    pub sky_occlusion: SkyOcclusionTuning,
 }
 
 impl Record for LightingTuning {
@@ -129,6 +166,32 @@ impl Record for LightingTuning {
             require_not_negative(blur.size, "bloom.blurs.size")?;
             require_not_negative(blur.weight, "bloom.blurs.weight")?;
         }
+        let sky = &self.sky_occlusion;
+        require(
+            (1..=MAX_SKY_RAYS_PER_PIXEL).contains(&sky.rays_per_pixel),
+            "sky_occlusion.rays_per_pixel",
+            &format!("be from 1 to {MAX_SKY_RAYS_PER_PIXEL}"),
+        )?;
+        require(
+            sky.max_distance > 0.0 && sky.max_distance <= MAX_SKY_OCCLUSION_DISTANCE,
+            "sky_occlusion.max_distance",
+            &format!("be above 0 and at most {MAX_SKY_OCCLUSION_DISTANCE} metres"),
+        )?;
+        require(
+            sky.blur_radius <= MAX_SKY_BLUR_RADIUS,
+            "sky_occlusion.blur_radius",
+            &format!("be at most {MAX_SKY_BLUR_RADIUS} pixels"),
+        )?;
+        require(
+            sky.depth_threshold > 0.0 && sky.depth_threshold <= 1.0,
+            "sky_occlusion.depth_threshold",
+            "be above 0 and at most 1",
+        )?;
+        require(
+            sky.normal_threshold > 0.0 && sky.normal_threshold <= MAX_NORMAL_THRESHOLD_DEGREES,
+            "sky_occlusion.normal_threshold",
+            &format!("be above 0 and at most {MAX_NORMAL_THRESHOLD_DEGREES} degrees"),
+        )?;
         Ok(())
     }
 }
@@ -146,6 +209,8 @@ mod tests {
             (size: 0.3, weight: 0.3465), (size: 1.0, weight: 0.138), (size: 2.0, weight: 0.1176),
             (size: 10.0, weight: 0.066), (size: 30.0, weight: 0.066), (size: 64.0, weight: 0.061),
         ]),
+        sky_occlusion: (rays_per_pixel: 2, max_distance: 10.0, blur_radius: 4,
+            depth_threshold: 0.03, normal_threshold: 30.0),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -158,6 +223,16 @@ mod tests {
     #[test]
     fn values_are_read() {
         let values: LightingTuning = parse_record(VALUES).unwrap();
+        assert_eq!(
+            values.sky_occlusion,
+            SkyOcclusionTuning {
+                rays_per_pixel: 2,
+                max_distance: 10.0,
+                blur_radius: 4,
+                depth_threshold: 0.03,
+                normal_threshold: 30.0,
+            }
+        );
         assert!((values.exposure.night_darkness - 0.7).abs() < f32::EPSILON);
         assert_eq!(values.bloom.blurs.len(), MAX_BLOOM_BLURS);
         assert_eq!(
@@ -215,6 +290,56 @@ mod tests {
                 "blurs: [(size: 1.0, weight: 1.0),",
                 "bloom.blurs",
             ),
+            (
+                "rays_per_pixel: 2",
+                "rays_per_pixel: 0",
+                "sky_occlusion.rays_per_pixel",
+            ),
+            (
+                "rays_per_pixel: 2",
+                "rays_per_pixel: 17",
+                "sky_occlusion.rays_per_pixel",
+            ),
+            (
+                "max_distance: 10.0",
+                "max_distance: 0.0",
+                "sky_occlusion.max_distance",
+            ),
+            (
+                "max_distance: 10.0",
+                "max_distance: 101.0",
+                "sky_occlusion.max_distance",
+            ),
+            (
+                "max_distance: 10.0",
+                "max_distance: NaN",
+                "sky_occlusion.max_distance",
+            ),
+            (
+                "blur_radius: 4",
+                "blur_radius: 17",
+                "sky_occlusion.blur_radius",
+            ),
+            (
+                "depth_threshold: 0.03",
+                "depth_threshold: 0.0",
+                "sky_occlusion.depth_threshold",
+            ),
+            (
+                "depth_threshold: 0.03",
+                "depth_threshold: 1.5",
+                "sky_occlusion.depth_threshold",
+            ),
+            (
+                "normal_threshold: 30.0",
+                "normal_threshold: 0.0",
+                "sky_occlusion.normal_threshold",
+            ),
+            (
+                "normal_threshold: 30.0",
+                "normal_threshold: 181.0",
+                "sky_occlusion.normal_threshold",
+            ),
         ] {
             let text = VALUES.replace(from, to);
             assert_ne!(text, VALUES, "{from}");
@@ -223,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn night_may_be_as_bright_as_dusk_and_bloom_may_be_switched_off() {
+    fn night_may_be_as_bright_as_dusk_bloom_switched_off_and_sky_occlusion_left_unblurred() {
         let text = VALUES
             .replace("night_darkness: 0.7", "night_darkness: 0.0")
             .replace("intensity: 0.675", "intensity: 0.0");
@@ -232,6 +357,8 @@ mod tests {
             exposure: (dusk_ev100: 8.0, night_darkness: 1.0, adaptation_stops: 0.0,
                 speed_up: 3.0, speed_down: 1.0, low_percent: 0.0, high_percent: 100.0),
             bloom: (intensity: 1.0, size_scale: 0.0, blurs: []),
+            sky_occlusion: (rays_per_pixel: 1, max_distance: 100.0, blur_radius: 0,
+                depth_threshold: 1.0, normal_threshold: 180.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
     }
