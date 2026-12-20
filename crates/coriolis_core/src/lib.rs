@@ -17,6 +17,7 @@ pub mod math;
 pub mod mesh;
 pub mod random;
 pub mod solid;
+pub mod stars;
 pub mod texture;
 pub mod watch;
 
