@@ -64,6 +64,10 @@ shader_interface! {
         /// Quad Overdraw: what draws a pixel over and over, as leaves or
         /// panes one behind the other, shows hot.
         VIEW_OVERDRAW = 14;
+        /// View mode: the scene lit, each pixel tinted by the cascade of
+        /// the shadows of the sun and the moon it reads, as Unreal's Shadow
+        /// Cascades visualisation.
+        VIEW_SHADOW_CASCADES = 15;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -183,6 +187,29 @@ shader_interface! {
         /// that remembers, and the draw calls of what is seen through in
         /// it, which no other pass draws.
         DRAW_KEEPS_LEVELS = 4;
+        /// Flag of a draw call into a cascade of the shadows of the sun and
+        /// the moon: it culls against the cascade, never on facing nor on
+        /// what hides it, and draws each instance at the level of detail
+        /// the camera's passes of the frame chose.
+        DRAW_CASTS_SHADOW = 8;
+        /// Number of bits the cascade a shadow draw call draws into is
+        /// shifted by in its flags.
+        DRAW_CASCADE_SHIFT = 8;
+
+        /// Number of fine cascades of the shadows of the sun and the moon.
+        FINE_CASCADE_COUNT = 4;
+        /// Number of cascades: the fine ones, then the far one.
+        CASCADE_COUNT = 5;
+        /// Place of the far cascade among the cascades: the last.
+        FAR_CASCADE = 4;
+        /// Number of comparisons of the shadow filter along each side of
+        /// its square, one texel apart, each filtered bilinearly by the
+        /// sampler: a fixed kernel.
+        SHADOW_FILTER_TAPS = 3;
+        /// Which light casts the shadows: the sun.
+        SHADOWED_LIGHT_SUN = 0;
+        /// Which light casts the shadows: the moon.
+        SHADOWED_LIGHT_MOON = 1;
 
         /// Number of pixels along each side of the square of the pattern
         /// of a fade.
@@ -264,6 +291,13 @@ shader_interface! {
         TRANSMITTANCE_BINDING = 17;
         /// Binding of the colour map of the moon, sampled.
         MOON_BINDING = 18;
+        /// Binding of the values of the shadows of the sun and the moon.
+        SHADOW_UNIFORMS_BINDING = 19;
+        /// Binding of the shadow maps of the fine cascades, an array of
+        /// depths sampled with a comparison.
+        CASCADES_BINDING = 20;
+        /// Binding of the shadow map of the far cascade, the same.
+        FAR_CASCADE_BINDING = 21;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -527,6 +561,51 @@ shader_interface! {
         /// Takes a direction of the equatorial frame to the axes of the
         /// world: the turn of the sky.
         world_from_equatorial: float4x4,
+    }
+
+    /// What the passes that draw the shadows of the sun and the moon and
+    /// those that read them share in a frame: the rules of `cascades.rs`.
+    struct ShadowUniforms {
+        /// For each cascade, the fine ones nearest first then the far one,
+        /// three rows of the matrix that takes a position relative to the
+        /// camera, in the axes of the world, to its clip space: across, up,
+        /// then depth, 1 on the side of the light and 0 on the other. Its
+        /// fourth row is 0, 0, 0, 1.
+        cascade_rows: [float4; 15],
+        /// For each cascade, the size of one of its texels in metres; how
+        /// much its depth changes over a metre; then, for the far cascade
+        /// alone, how far from its centre, in clip coordinates, its shadows
+        /// start to fade out, and where they are gone.
+        cascade_texels: [float4; 5],
+        /// Unit vector from any surface towards the light that casts the
+        /// shadows. The last is unused.
+        to_light: float4,
+        /// The depth bias and the normal bias, in texels of a cascade; the
+        /// share of the length of the slice of each fine cascade in which it
+        /// blends into the next; unused.
+        biases: float4,
+        /// Where each fine cascade ends, in metres ahead of the camera.
+        cascade_ends: float4,
+        /// Unit vector the camera looks along, then the distance of its
+        /// near plane, in metres.
+        camera_forward: float4,
+        /// The length of contact shadows, in metres, 0 when they are off;
+        /// how thick what the depth buffer holds is taken to be when a
+        /// contact shadow passes behind it, in metres; how much farther
+        /// than the depth buffer, as a share of the distance, a step must
+        /// be to be behind it; unused.
+        contact: float4,
+        /// Which light casts the shadows: `SHADOWED_LIGHT_SUN` or
+        /// `SHADOWED_LIGHT_MOON`.
+        shadowed_light: uint,
+        /// Which word of each instance the shadow passes read the level of
+        /// detail it shows from: the one the camera's passes of the frame
+        /// left.
+        level_parity: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
     }
 
     /// One vertex of a mesh.

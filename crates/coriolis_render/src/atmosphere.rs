@@ -145,7 +145,7 @@ const ILLUMINANCE_RINGS: u32 = 8;
 const ILLUMINANCE_AZIMUTHS: u32 = 16;
 
 /// Luminance of linear red, green and blue (Rec. 709).
-const LUMINANCE: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+pub(crate) const LUMINANCE: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
 
 /// A light that shines through the atmosphere from far beyond it: the sun
 /// or the moon.

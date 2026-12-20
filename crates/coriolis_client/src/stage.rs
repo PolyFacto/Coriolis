@@ -264,7 +264,7 @@ impl Stage {
         &mut self,
         drawn_view: DebugView,
     ) -> Result<Option<Vec3>, ClientError> {
-        self.follow_rendering_settings();
+        self.follow_rendering_settings()?;
         let first_start = self.load_scene_once_named()?;
         let Some(surfaces) = self.game.surfaces() else {
             return Ok(first_start);
@@ -324,11 +324,15 @@ impl Stage {
         Ok(first_start)
     }
 
-    /// Gives the renderer the texel density of the settings.
-    fn follow_rendering_settings(&mut self) {
+    /// Gives the renderer the texel density and the resolutions of the
+    /// shadow maps of the settings.
+    fn follow_rendering_settings(&mut self) -> Result<(), ClientError> {
         let rendering = self.settings.value().rendering;
         self.renderer
             .set_texel_density_target(rendering.texel_density_target);
+        self.renderer
+            .set_shadow_resolutions(rendering.shadow_resolutions())?;
+        Ok(())
     }
 
     /// Loads the scene the server simulates, once the server named it

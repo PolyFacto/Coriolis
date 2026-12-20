@@ -1200,6 +1200,7 @@ pub(crate) fn frame_of<'a>(
         sky: light.sky,
         celestial: light.celestial,
         picture: light.picture,
+        shadows: light.shadows,
         moving,
         lines,
         overlay,

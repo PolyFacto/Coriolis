@@ -65,6 +65,9 @@ pub(crate) enum ImageKind {
     /// A volume of this many pictures one behind the other, sampled in
     /// three dimensions.
     Volume(u32),
+    /// This many pictures of the same size, seen as an array whose
+    /// shaders pick one by its place.
+    Layers(u32),
 }
 
 /// Number of faces of a cube image.
@@ -110,6 +113,11 @@ impl GpuImage {
                 (1, vk::ImageType::TYPE_3D, depth),
                 vk::ImageCreateFlags::empty(),
                 vk::ImageViewType::TYPE_3D,
+            ),
+            ImageKind::Layers(layers) => (
+                (layers, vk::ImageType::TYPE_2D, 1),
+                vk::ImageCreateFlags::empty(),
+                vk::ImageViewType::TYPE_2D_ARRAY,
             ),
         };
         let create_info = vk::ImageCreateInfo::default()
