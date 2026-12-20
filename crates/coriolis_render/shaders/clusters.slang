@@ -457,11 +457,6 @@ void task_main(uint3 group : SV_GroupID)
     payload.level = run_level;
     payload.coverage = coverage;
     payload.share = share;
-    if (casts_shadow)
-    {
-        DispatchMesh(is_shown ? shadow_clusters(run, instance, payload) : 0, 1, 1, payload);
-        return;
-    }
     // Number of clusters this pass hands to the mesh shaders.
     uint handed = 0;
     // The bits of the clusters found visible by this pass.
@@ -478,7 +473,12 @@ void task_main(uint3 group : SV_GroupID)
     float3 instance_center = to_viewpoint_relative(instance, instance.bounds.xyz);
     float instance_radius = instance.bounds.w * scale;
     bool instance_is_out_of_view = sphere_is_out_of_view(instance_center, instance_radius);
-    if (!is_shown)
+    if (casts_shadow)
+    {
+        // A shadow judges against its cascade alone, and counts nothing.
+        handed = is_shown ? shadow_clusters(run, instance, payload) : 0;
+    }
+    else if (!is_shown)
     {
         // A level the instance does not show draws nothing and counts for
         // nothing; what it remembered is forgotten, since it may come back
@@ -555,7 +555,7 @@ void task_main(uint3 group : SV_GroupID)
     }
 
     // The late pass speaks for the whole frame: it remembers and it counts.
-    if (!is_early)
+    if (!is_early && !casts_shadow)
     {
         if (remembers)
         {
