@@ -51,8 +51,9 @@ use crate::scene::{
     table_place,
 };
 use crate::shading::{
-    DIELECTRIC_REFLECTANCE, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP, FRESNEL_EXPONENT, MIN_COSINE,
-    MIN_ROUGHNESS, OVERDRAW_RAMP, environment_brdf_table, f16_bits,
+    DIELECTRIC_REFLECTANCE, DISC_WIDENING, DISC_WIDENING_BIAS, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP,
+    FRESNEL_EXPONENT, MAX_FILTER_ALPHA_SQUARED, MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP,
+    PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
 };
 use crate::sky::{Sky, SkyUniforms};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
@@ -3199,6 +3200,12 @@ fn frame_uniforms(
             FOLIAGE_WRAP,
             FOLIAGE_SCATTER_ALPHA,
         ],
+        specular_filter: [
+            PIXEL_FILTER_VARIANCE,
+            MAX_FILTER_ALPHA_SQUARED,
+            DISC_WIDENING,
+            DISC_WIDENING_BIAS,
+        ],
         level_choice: [
             culling.detail.error_scale(),
             1.0 + HYSTERESIS,
@@ -3514,6 +3521,15 @@ mod tests {
             [MIN_ROUGHNESS, DIELECTRIC_REFLECTANCE, MIN_COSINE, 5.0]
         );
         assert_eq!(uniforms.environment[..2], [5.0, 512.0]);
+        assert_eq!(
+            uniforms.specular_filter,
+            [
+                PIXEL_FILTER_VARIANCE,
+                MAX_FILTER_ALPHA_SQUARED,
+                DISC_WIDENING,
+                DISC_WIDENING_BIAS
+            ]
+        );
         assert_eq!((uniforms.target_width, uniforms.target_height), (800, 800));
     }
 

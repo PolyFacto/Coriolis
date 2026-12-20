@@ -1113,7 +1113,7 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
         colour = surface.base_colour * instance.tint.rgb;
         normal = mapped_normal(surface.normal, vertex_normal, input.world_tangent);
         ambient_occlusion = surface.occlusion;
-        roughness = surface.roughness;
+        roughness = filtered_roughness(surface.roughness, normal);
         metal = surface.metal;
         if (shows_emissive(frame.view_mode))
         {
@@ -1183,7 +1183,7 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         Surface covered;
         covered.base_colour = base_colour;
         covered.metal = surface.metal;
-        covered.roughness = surface.roughness;
+        covered.roughness = filtered_roughness(surface.roughness, normal);
         covered.normal = normal;
         // Clean glass, as most of a pane is, skips the light of its dirt.
         dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer) : float3(0.0);

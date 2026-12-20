@@ -61,12 +61,6 @@ float ggx_lobe(float cosine, float alpha)
     return alpha_squared / (PI * denominator * denominator);
 }
 
-// GGX / Trowbridge-Reitz normal distribution.
-float ggx_distribution(float n_dot_h, float roughness)
-{
-    return ggx_lobe(n_dot_h, ggx_alpha(roughness));
-}
-
 // Height-correlated Smith visibility, Unreal's Vis_SmithJointApprox.
 float smith_visibility(float n_dot_v, float n_dot_l, float roughness)
 {
@@ -95,9 +89,39 @@ float3 specular_colour(Surface surface)
     return lerp(float3(frame.shading_rules.y), surface.base_colour, surface.metal);
 }
 
-// The light a surface reflects towards the viewer from one light, as
-// `shading::direct_light`.
-float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 radiance)
+// The square of the alpha of the GGX lobe that reflects a light seen as a
+// disc of angular radius of sine `sin_radius`, as
+// `shading::disc_alpha_squared`.
+float disc_alpha_squared(float alpha, float sin_radius, float v_dot_h)
+{
+    return alpha * alpha
+        + frame.specular_filter.z * sin_radius * (3.0 * alpha + sin_radius)
+            / (max(v_dot_h, 0.0) + frame.specular_filter.w);
+}
+
+// The roughness a pixel shades with, its own widened by how much its unit
+// `normal` turns to the next pixel across and down, as
+// `shading::filtered_roughness`. Only in a fragment shader.
+float filtered_roughness(float roughness, float3 normal)
+{
+    float3 across = ddx(normal);
+    float3 down = ddy(normal);
+    float change = dot(across, across) + dot(down, down);
+    float kernel = min(2.0 * frame.specular_filter.x * change, frame.specular_filter.y);
+    float alpha = saturate(roughness) * saturate(roughness);
+    return sqrt(sqrt(min(alpha * alpha + kernel, 1.0)));
+}
+
+// The sine of the angular radius of the sun's disc.
+float sun_sin_radius()
+{
+    float cos_radius = frame.atmosphere_layers.y;
+    return sqrt(saturate(1.0 - cos_radius * cos_radius));
+}
+
+// The light a surface reflects towards the viewer from one light, a disc of
+// angular radius of sine `sin_radius`, as `shading::direct_light`.
+float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 radiance, float sin_radius)
 {
     float n_dot_l = dot(surface.normal, to_light);
     if (n_dot_l <= 0.0)
@@ -108,8 +132,10 @@ float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 r
     float3 sum = to_viewer + to_light;
     float sum_length = length(sum);
     float3 half_vector = sum_length > 0.0 ? sum / sum_length : surface.normal;
-    float3 specular = fresnel_schlick(specular_colour(surface), dot(to_viewer, half_vector))
-        * ggx_distribution(dot(surface.normal, half_vector), surface.roughness)
+    float v_dot_h = dot(to_viewer, half_vector);
+    float widened = sqrt(disc_alpha_squared(ggx_alpha(surface.roughness), sin_radius, v_dot_h));
+    float3 specular = fresnel_schlick(specular_colour(surface), v_dot_h)
+        * ggx_lobe(dot(surface.normal, half_vector), widened)
         * smith_visibility(n_dot_v, n_dot_l, surface.roughness);
     float3 diffuse = surface.base_colour * (1.0 - surface.metal) / PI;
     return radiance * (diffuse + specular) * n_dot_l;
@@ -119,8 +145,8 @@ float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 r
 // and the sky, the sky's darkened by ambient occlusion.
 float3 reflected_light(Surface surface, float occlusion, float3 to_viewer)
 {
-    float3 lights = direct_light(surface, to_viewer, frame.direction_to_sun.xyz, sun_light())
-        + direct_light(surface, to_viewer, frame.direction_to_moon.xyz, moon_light());
+    float3 lights = direct_light(surface, to_viewer, frame.direction_to_sun.xyz, sun_light(), sun_sin_radius())
+        + direct_light(surface, to_viewer, frame.direction_to_moon.xyz, moon_light(), frame.celestial.y);
     float3 ambient = sky_irradiance(surface.normal) * surface.base_colour * (1.0 - surface.metal);
     float n_dot_v = clamp(dot(surface.normal, to_viewer), frame.shading_rules.z, 1.0);
     float level = saturate(surface.roughness) * frame.environment.x;

@@ -41,6 +41,26 @@ pub(crate) const MIN_COSINE: f32 = 1e-5;
 /// Exponent of Schlick's approximation of Fresnel's equations.
 pub(crate) const FRESNEL_EXPONENT: i32 = 5;
 
+/// Variance of the filter of a pixel in the space of the slopes of its
+/// normals, Tokuyoshi and Kaplanyan's (2019) sigma squared: how much a
+/// change of the normal from one pixel to the next roughens the surface the
+/// pixel shades.
+pub const PIXEL_FILTER_VARIANCE: f32 = 0.25;
+
+/// Most that change may add to the square of a surface's alpha, their
+/// threshold, so that the sharp edge between two faces does not turn a whole
+/// pixel matte.
+pub const MAX_FILTER_ALPHA_SQUARED: f32 = 0.18;
+
+/// How much a light of some size widens a GGX lobe, from the sine of its
+/// angular radius, as Unreal widens it for a source of that size (Karis
+/// 2013, Unreal's `New_a2`).
+pub const DISC_WIDENING: f32 = 0.25;
+
+/// What is added to the cosine between the viewer and the half vector
+/// before dividing by it in that widening, as Unreal's.
+pub const DISC_WIDENING_BIAS: f32 = 0.001;
+
 /// Position of the centre of a texel or of a cell of a grid within it.
 const CELL_CENTRE: f32 = 0.5;
 
@@ -206,15 +226,49 @@ pub fn smith_visibility(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
     0.5 / (view + light)
 }
 
+/// The roughness a pixel shades with: its own, widened by `normal_change`,
+/// the sum of the squared changes of its unit normal to the next pixel
+/// across and to the next pixel down (Tokuyoshi and Kaplanyan 2019, Unreal's
+/// Normal Curvature to Roughness). A highlight smaller than a pixel, such as
+/// the sun on a smooth sphere, then spreads over a pixel or two instead of
+/// flickering as the view moves; a flat surface keeps its roughness.
+#[must_use]
+pub fn filtered_roughness(roughness: f32, normal_change: f32) -> f32 {
+    let kernel =
+        (2.0 * PIXEL_FILTER_VARIANCE * normal_change.max(0.0)).min(MAX_FILTER_ALPHA_SQUARED);
+    let alpha = roughness.clamp(0.0, 1.0).powi(2);
+    (alpha * alpha + kernel).min(1.0).sqrt().sqrt()
+}
+
+/// The square of the alpha of the GGX lobe that reflects a light seen as a
+/// disc of angular radius of sine `sin_radius`, the sun or the moon, rather
+/// than as a point: `alpha` widened as Unreal widens it for a source of that
+/// size, at the cosine `v_dot_h` between the viewer and the half vector. A
+/// mirror then shows the sun as a small disc of finite brightness. Zero
+/// leaves the lobe as it is.
+#[must_use]
+pub fn disc_alpha_squared(alpha: f32, sin_radius: f32, v_dot_h: f32) -> f32 {
+    alpha * alpha
+        + DISC_WIDENING * sin_radius * (3.0 * alpha + sin_radius)
+            / (v_dot_h.max(0.0) + DISC_WIDENING_BIAS)
+}
+
 /// Light a surface reflects towards the viewer from a directional light of
 /// `radiance` (Lambert + GGX), given the unit direction to the viewer and
-/// the unit direction to the light. Diffuse is
+/// the unit direction to the light, a disc of angular radius of sine
+/// `sin_radius` (see [`disc_alpha_squared`]). Diffuse is
 /// `(1 - metal) * base_colour / PI`; the specular reflectance at normal
 /// incidence is `mix(DIELECTRIC_REFLECTANCE, base_colour, metal)`. Returns
 /// `radiance * (diffuse + specular) * n.l`, zero when the light is behind
 /// the surface.
 #[must_use]
-pub fn direct_light(surface: &Surface, to_viewer: Vec3, to_light: Vec3, radiance: Vec3) -> Vec3 {
+pub fn direct_light(
+    surface: &Surface,
+    to_viewer: Vec3,
+    to_light: Vec3,
+    radiance: Vec3,
+    sin_radius: f32,
+) -> Vec3 {
     let n_dot_l = surface.normal.dot(to_light);
     if n_dot_l <= 0.0 {
         return Vec3::ZERO;
@@ -223,8 +277,9 @@ pub fn direct_light(surface: &Surface, to_viewer: Vec3, to_light: Vec3, radiance
     let half = (to_viewer + to_light).normalize_or(surface.normal);
     let n_dot_h = surface.normal.dot(half);
     let v_dot_h = to_viewer.dot(half);
+    let widened = disc_alpha_squared(alpha(surface.roughness), sin_radius, v_dot_h).sqrt();
     let specular = fresnel_schlick(surface.specular_colour(), v_dot_h)
-        * ggx_distribution(n_dot_h, surface.roughness)
+        * ggx_lobe(n_dot_h, widened)
         * smith_visibility(n_dot_v, n_dot_l, surface.roughness);
     radiance * (surface.diffuse_colour() / PI + specular) * n_dot_l
 }
@@ -1027,11 +1082,11 @@ mod tests {
         };
         let below = Vec3::new(0.3, 0.0, -1.0).normalize();
         assert_eq!(
-            direct_light(&surface, Vec3::Z, below, Vec3::ONE),
+            direct_light(&surface, Vec3::Z, below, Vec3::ONE, 0.0),
             Vec3::ZERO
         );
         assert_eq!(
-            direct_light(&surface, Vec3::Z, Vec3::X, Vec3::ONE),
+            direct_light(&surface, Vec3::Z, Vec3::X, Vec3::ONE, 0.0),
             Vec3::ZERO
         );
     }
@@ -1045,7 +1100,7 @@ mod tests {
             normal: Vec3::Z,
         };
         let radiance = Vec3::new(3.0, 2.0, 1.0);
-        let reflected = direct_light(&surface, Vec3::Z, Vec3::Z, radiance);
+        let reflected = direct_light(&surface, Vec3::Z, Vec3::Z, radiance, 0.0);
         // D = 1 / PI and V = 1 / 4 at roughness 1, head on: the highlight
         // adds 4 % of a quarter, 1 %, to the diffuse.
         let expected = radiance / PI * (1.0 + DIELECTRIC_REFLECTANCE / 4.0);
@@ -1059,11 +1114,76 @@ mod tests {
             metal: 1.0,
             ..surface
         };
-        let reflected = direct_light(&gold, Vec3::Z, Vec3::Z, Vec3::ONE);
+        let reflected = direct_light(&gold, Vec3::Z, Vec3::Z, Vec3::ONE, 0.0);
         assert!(
             close(reflected, gold.base_colour / (4.0 * PI), 1e-5),
             "{reflected}"
         );
+    }
+
+    #[test]
+    fn a_surface_that_turns_within_a_pixel_shades_rougher() {
+        // Flat, it keeps its roughness, smooth or not.
+        for roughness in [0.0, 0.03, 0.5, 1.0] {
+            assert!((filtered_roughness(roughness, 0.0) - roughness).abs() < 1e-6);
+        }
+        // The more its normal turns from one pixel to the next, the rougher,
+        // never less rough than it is, and never by more than the threshold.
+        let mut previous = filtered_roughness(0.03, 0.0);
+        for change in [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0] {
+            let filtered = filtered_roughness(0.03, change);
+            assert!(
+                filtered >= previous,
+                "{change}: {filtered} after {previous}"
+            );
+            previous = filtered;
+        }
+        let ceiling = (0.03_f32.powi(4) + MAX_FILTER_ALPHA_SQUARED).sqrt().sqrt();
+        assert!(
+            (previous - ceiling).abs() < 1e-6,
+            "{previous} against {ceiling}"
+        );
+        assert!(filtered_roughness(0.9, 1.0) <= 1.0);
+        // A sphere 300 pixels across turns by about 1/150 radian a pixel:
+        // the sun's highlight on its mirror grows past a pixel.
+        let sphere = filtered_roughness(0.0, 2.0 * (1.0_f32 / 150.0).powi(2));
+        assert!(sphere > 0.05 && sphere < 0.15, "{sphere}");
+    }
+
+    #[test]
+    fn the_sun_seen_as_a_disc_dims_the_peak_of_a_mirror_and_widens_it() {
+        let mirror = Surface {
+            base_colour: Vec3::ONE,
+            metal: 1.0,
+            roughness: 0.0,
+            normal: Vec3::Z,
+        };
+        let sun = 0.267_85_f32.to_radians().sin();
+        // A point and a disc of no size are the same.
+        assert!((disc_alpha_squared(0.1, 0.0, 0.7) - 0.1 * 0.1).abs() < 1e-9);
+        let point = direct_light(&mirror, Vec3::Z, Vec3::Z, Vec3::ONE, 0.0);
+        let disc = direct_light(&mirror, Vec3::Z, Vec3::Z, Vec3::ONE, sun);
+        assert!(disc.x < point.x / 4.0, "{} against {}", disc.x, point.x);
+        // Off the peak, by twice the sun's radius in the half vector, the
+        // disc still lights the mirror where the point no longer does much.
+        let aside = Vec3::new((2.0 * sun).sin(), 0.0, (2.0 * sun).cos());
+        let to_light = (2.0 * aside.z * aside - Vec3::Z).normalize();
+        let point_aside = direct_light(&mirror, Vec3::Z, to_light, Vec3::ONE, 0.0);
+        let disc_aside = direct_light(&mirror, Vec3::Z, to_light, Vec3::ONE, sun);
+        assert!(
+            disc_aside.x > point_aside.x,
+            "{} against {}",
+            disc_aside.x,
+            point_aside.x
+        );
+        // A rough surface hardly notices.
+        let rough = Surface {
+            roughness: 0.6,
+            ..mirror
+        };
+        let ratio = direct_light(&rough, Vec3::Z, Vec3::Z, Vec3::ONE, sun).x
+            / direct_light(&rough, Vec3::Z, Vec3::Z, Vec3::ONE, 0.0).x;
+        assert!((ratio - 1.0).abs() < 0.01, "{ratio}");
     }
 
     #[test]

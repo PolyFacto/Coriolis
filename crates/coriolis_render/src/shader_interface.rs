@@ -111,7 +111,8 @@ shader_interface! {
         MATERIAL_TINT_BY_BASE_COLOUR = 4096;
         /// Flag of a material that reads its subsurface map through the
         /// second texture coordinates.
-        MATERIAL_SUBSURFACE_UV1 = 8192;        /// Number of layers of a layered material.
+        MATERIAL_SUBSURFACE_UV1 = 8192;
+        /// Number of layers of a layered material.
         LAYER_COUNT = 3;
 
         /// Number of bits of each of the three components of a packed
@@ -465,6 +466,11 @@ shader_interface! {
         /// `shading.rs`: how far around a leaf the light behind it wraps,
         /// and the alpha of the GGX lobe it scatters through.
         environment: float4,
+        /// The rules that keep highlights from flickering, of `shading.rs`:
+        /// the variance of a pixel's filter and the most it adds to the square
+        /// of alpha, then how much a light the size of the sun or the moon
+        /// widens a lobe and the bias of that widening.
+        specular_filter: float4,
         /// What the error of a level, in metres, is multiplied by to be
         /// compared with the distance it is seen from, for the viewpoint
         /// culling judges from: a level fits when the product is no larger.
