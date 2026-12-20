@@ -84,6 +84,7 @@ Planned with the owner on 2026-12-19 for step 6b (`docs/plans/step-6b-penetratio
 - A client loads its scene once it holds the surface list of its server: its generated scenery and its material files are resolved against that list, and again when the list changes.
 - A step in which a round bounces is flown again by the server among every character the round can reach in that step, since the characters were first gathered along the path it would have flown freely. Each is still looked up where it was when the round would have passed it on that free path, which after a bounce is an approximation of less than one step.
 - A third counter in the debug panel compares the crossings and bounces of the client's own rounds with the server's.
+- Planned for step 9 (`docs/plans/step-9-direct-light.md`), not built: the server keeps a world clock (date, hour, speed, frozen), set by the game through code and with test values in `data/server.ron` for the sample scenes, and sends it to every client on connection and on change; no client sets it. Scrolling the hour is a development request. The lighting values (exposure, bloom, shadow distances and budget) are a fifth set of tuning values, so that every player sees the same light. Protocol version 9.
 
 ## Open questions
 
