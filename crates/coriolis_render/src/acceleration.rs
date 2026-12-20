@@ -1,8 +1,11 @@
 //! The scene as hardware ray tracing sees it: one bottom-level acceleration
 //! structure per mesh, built once from the full level of detail of the
 //! mesh and compacted, and one top-level structure per frame in flight that
-//! places them, built again in every frame around the camera so that
-//! moving instances follow.
+//! places them around an anchor near the camera. A frame keeps the
+//! structure of its slot when nothing it places changed, refits it when
+//! only instances moved, and builds it anew otherwise: when the camera
+//! crosses into the square of another anchor, when instances come or go,
+//! or after a number of refits in a row.
 //!
 //! What a ray meets is what the geometry passes draw, but for glass, which
 //! is left out: it hides no sky. Surfaces cut out by their alpha are tested
@@ -58,6 +61,19 @@ const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
 /// Milliseconds in a second, for the log.
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
+
+/// Side of the squares of the grid the anchors of the top-level structures
+/// lie on, in metres: the structure places its instances relative to the
+/// node of the grid nearest the camera, and is built anew when the camera
+/// comes nearer another. Far enough that walking or driving seldom crosses
+/// a line, near enough that positions relative to the anchor keep the
+/// precision of a millimetre.
+const ANCHOR_STEP: f32 = 512.0;
+
+/// Most refits of a top-level structure in a row before it is built anew:
+/// a refit keeps the tree of the build it refits, which grows slower to
+/// trace as instances move away from where it was built.
+const MAX_TOP_LEVEL_REFITS: u32 = 32;
 
 /// The triangles of one level of detail of a mesh, as a bottom-level
 /// structure is built from them.
@@ -235,12 +251,12 @@ const LOW_BITS_MASK: u32 = (1 << HIGH_BYTE_SHIFT) - 1;
 
 impl TopLevelInstance {
     /// The instance of `traced`, whose bottom-level structure is at
-    /// `structure`, placed relative to the camera at `camera`, as the
-    /// shaders place what they trace from: an instance cut out by its alpha
-    /// is tested hit by hit, the others are opaque.
-    pub(crate) fn new(traced: &TracedInstance, structure: u64, camera: Vec3) -> Self {
+    /// `structure`, placed relative to `anchor`, from which the shaders
+    /// trace: an instance cut out by its alpha is tested hit by hit, the
+    /// others are opaque.
+    pub(crate) fn new(traced: &TracedInstance, structure: u64, anchor: Vec3) -> Self {
         let matrix = traced.world_from_local;
-        let translation = matrix.w_axis.truncate() - camera;
+        let translation = matrix.w_axis.truncate() - anchor;
         let mut transform = [0.0; 12];
         for (row, values) in transform.chunks_exact_mut(4).enumerate() {
             values[0] = matrix.x_axis[row];
@@ -671,17 +687,78 @@ fn round_bytes(mesh: &(MeshHandle, TracedMesh)) -> vk::DeviceSize {
     })
 }
 
+/// The anchor a camera at `camera` traces from: the node of the grid of
+/// [`ANCHOR_STEP`] nearest it.
+fn anchor_of(camera: Vec3) -> Vec3 {
+    (camera / ANCHOR_STEP).round() * ANCHOR_STEP
+}
+
+/// What a top-level structure was last built or refitted from.
+#[derive(Debug, Clone, PartialEq)]
+struct BuiltTopLevel {
+    /// What its instances are placed relative to.
+    anchor: Vec3,
+    /// Its instances.
+    records: Vec<TopLevelInstance>,
+    /// Number of refits since it was last built.
+    refits: u32,
+}
+
+/// What a frame does with the top-level structure of its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopLevelWork {
+    /// It keeps it: nothing it places changed.
+    Keep,
+    /// It refits it: the same instances, some of them moved.
+    Refit,
+    /// It builds it anew.
+    Build,
+}
+
+/// What a frame whose instances are `records`, placed relative to
+/// `anchor`, does with a top-level structure last made from `built`.
+fn top_level_work(
+    built: Option<&BuiltTopLevel>,
+    anchor: Vec3,
+    records: &[TopLevelInstance],
+) -> TopLevelWork {
+    let Some(built) = built else {
+        return TopLevelWork::Build;
+    };
+    if built.anchor != anchor || built.records.len() != records.len() {
+        return TopLevelWork::Build;
+    }
+    if built.records == records {
+        return TopLevelWork::Keep;
+    }
+    let same_instances = built.records.iter().zip(records).all(|(before, now)| {
+        before.structure == now.structure
+            && before.custom_index_and_mask == now.custom_index_and_mask
+            && before.offset_and_flags == now.offset_and_flags
+    });
+    if same_instances && built.refits < MAX_TOP_LEVEL_REFITS {
+        TopLevelWork::Refit
+    } else {
+        TopLevelWork::Build
+    }
+}
+
 /// The top-level structure of one frame in flight and what it is built
 /// from.
 struct TopLevel {
-    /// The instances, written by the CPU each frame.
+    /// The instances, written by the CPU when they change.
     instances: Buffer,
     structure: Structure,
     scratch: Buffer,
     /// Most instances it holds.
     capacity: u32,
-    /// Number of instances written for the frame.
-    count: u32,
+    /// What it was last built or refitted from; none before its first
+    /// build, or once a bottom-level structure it may name changed.
+    built: Option<BuiltTopLevel>,
+    /// What the frame of the slot does with it.
+    work: TopLevelWork,
+    /// Where the camera of the frame is from its anchor.
+    camera_offset: Vec3,
 }
 
 impl TopLevel {
@@ -696,7 +773,8 @@ impl TopLevel {
         let geometry = instances_geometry(instances.device_address());
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         // SAFETY: the geometry describes a buffer of this device that holds
-        // `capacity` instances.
+        // `capacity` instances. A refit needs no more scratch memory than a
+        // build on the cards seen so far, but takes the larger all the same.
         unsafe {
             gpu.acceleration_loader
                 .get_acceleration_structure_build_sizes(
@@ -712,10 +790,11 @@ impl TopLevel {
             vk::AccelerationStructureTypeKHR::TOP_LEVEL,
             sizes.acceleration_structure_size,
         )?;
+        let scratch_size = sizes.build_scratch_size.max(sizes.update_scratch_size);
         let scratch = Buffer::new(
             gpu,
             "top-level scratch",
-            usize::try_from(sizes.build_scratch_size + gpu.scratch_alignment)
+            usize::try_from(scratch_size + gpu.scratch_alignment)
                 .map_err(|_| RenderError::ResourceTooLarge)?,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             gpu_allocator::MemoryLocation::GpuOnly,
@@ -725,7 +804,9 @@ impl TopLevel {
             structure,
             scratch,
             capacity,
-            count: 0,
+            built: None,
+            work: TopLevelWork::Build,
+            camera_offset: Vec3::ZERO,
         })
     }
 }
@@ -743,13 +824,17 @@ fn instances_geometry(address: vk::DeviceAddress) -> vk::AccelerationStructureGe
         .geometry(vk::AccelerationStructureGeometryDataKHR { instances })
 }
 
-/// How a top-level structure is built: anew each frame, fast to trace.
+/// How a top-level structure is built: fast to trace, and so that it may
+/// be refitted.
 fn top_level_info<'a>(
     geometry: &'a vk::AccelerationStructureGeometryKHR<'static>,
 ) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .flags(
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE,
+        )
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
         .geometries(std::slice::from_ref(geometry))
 }
@@ -822,7 +907,17 @@ impl Acceleration {
                 *top = TopLevel::new(&self.gpu, capacity)?;
             }
         }
+        self.forget_top_levels();
         Ok(())
+    }
+
+    /// Has every top-level structure built anew by the next frame of its
+    /// slot: a bottom-level structure it names may have been freed, and
+    /// another made at its address.
+    fn forget_top_levels(&mut self) {
+        for top in &mut self.top_levels {
+            top.built = None;
+        }
     }
 
     /// Builds the bottom-level structures the scene and `moving` need and
@@ -863,6 +958,7 @@ impl Acceleration {
                 self.bottom_levels.insert(mesh.place(), (mesh, structure));
             }
         }
+        self.forget_top_levels();
         #[expect(
             clippy::cast_precision_loss,
             reason = "sizes in bytes shown to a tenth of a mebibyte"
@@ -880,17 +976,18 @@ impl Acceleration {
         Ok(())
     }
 
-    /// Writes the instances of the frame of `slot` for its top-level
-    /// structure: those of the scene, then those of `moving`, all placed
-    /// relative to the camera at `camera`. The GPU must be done with the
-    /// slot's last frame, and [`Acceleration::prepare`] must have seen
-    /// `moving`.
+    /// Works out what the frame of `slot` does with its top-level structure,
+    /// and writes its instances when it changes them: those of the scene,
+    /// then those of `moving`, all placed relative to the anchor of the
+    /// camera at `camera`. The GPU must be done with the slot's last frame,
+    /// and [`Acceleration::prepare`] must have seen `moving`.
     pub(crate) fn write_instances(
         &mut self,
         slot: usize,
         camera: Vec3,
         moving: &[Instance],
     ) -> Result<(), RenderError> {
+        let anchor = anchor_of(camera);
         let mut records = Vec::with_capacity(self.scene.instances.len() + moving.len());
         for traced in self
             .scene
@@ -903,26 +1000,45 @@ impl Acceleration {
                 .bottom_levels
                 .get(&traced.mesh.place())
                 .ok_or(RenderError::UnknownHandle)?;
-            records.push(TopLevelInstance::new(&traced, structure.address, camera));
+            records.push(TopLevelInstance::new(&traced, structure.address, anchor));
         }
         let top = self
             .top_levels
             .get_mut(slot)
             .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
-        let count = place_of(records.len())?;
-        if count > top.capacity {
+        if place_of(records.len())? > top.capacity {
             return Err(RenderError::TooManyMovingInstances);
         }
+        top.camera_offset = camera - anchor;
+        top.work = top_level_work(top.built.as_ref(), anchor, &records);
+        let refits = match (top.work, &top.built) {
+            (TopLevelWork::Keep, _) => return Ok(()),
+            (TopLevelWork::Refit, Some(built)) => built.refits + 1,
+            _ => 0,
+        };
         if !records.is_empty() {
             top.instances.write(bytemuck::cast_slice(&records))?;
         }
-        top.count = count;
+        top.built = Some(BuiltTopLevel {
+            anchor,
+            records,
+            refits,
+        });
         Ok(())
     }
 
-    /// Records the build of the top-level structure of the frame of
-    /// `slot`, outside a rendering scope, and makes it ready for the
-    /// compute shaders that trace rays.
+    /// Where the camera of the frame of `slot` is from the anchor its
+    /// top-level structure places the instances around: what the shaders
+    /// add to a position relative to the camera to trace from it.
+    pub(crate) fn camera_offset(&self, slot: usize) -> Vec3 {
+        self.top_levels
+            .get(slot)
+            .map_or(Vec3::ZERO, |top| top.camera_offset)
+    }
+
+    /// Records the build or the refit of the top-level structure of the
+    /// frame of `slot`, when it has one, outside a rendering scope, and
+    /// makes it ready for the compute shaders that trace rays.
     pub(crate) fn record_build(
         &self,
         commands: vk::CommandBuffer,
@@ -932,20 +1048,35 @@ impl Acceleration {
             .top_levels
             .get(slot)
             .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
+        let count = top.built.as_ref().map_or(0, |built| built.records.len());
+        let mode = match top.work {
+            TopLevelWork::Keep => return Ok(()),
+            TopLevelWork::Refit => vk::BuildAccelerationStructureModeKHR::UPDATE,
+            TopLevelWork::Build => vk::BuildAccelerationStructureModeKHR::BUILD,
+        };
+        let source = if mode == vk::BuildAccelerationStructureModeKHR::UPDATE {
+            top.structure.handle
+        } else {
+            vk::AccelerationStructureKHR::null()
+        };
         let geometry = instances_geometry(top.instances.device_address());
         let info = top_level_info(&geometry)
+            .mode(mode)
+            .src_acceleration_structure(source)
             .dst_acceleration_structure(top.structure.handle)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: aligned(top.scratch.device_address(), self.gpu.scratch_alignment),
             });
         let range =
-            [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(top.count)];
+            [vk::AccelerationStructureBuildRangeInfoKHR::default()
+                .primitive_count(place_of(count)?)];
         // SAFETY: the command buffer is being recorded outside a rendering
         // scope; the structure, its instances and its scratch memory belong
         // to this device and to this slot alone, whose previous frame is
         // done; the instances were written before the commands are
-        // submitted, and the barrier makes the build visible to the shaders
-        // that trace rays through it.
+        // submitted; a refit updates in place a structure built to allow it
+        // from as many instances, and the barrier makes the build visible to
+        // the shaders that trace rays through it.
         unsafe {
             self.gpu
                 .acceleration_loader
@@ -1192,26 +1323,26 @@ mod tests {
     }
 
     #[test]
-    fn an_instance_of_the_top_level_structure_is_placed_around_the_camera() {
+    fn an_instance_of_the_top_level_structure_is_placed_around_its_anchor() {
         let world_from_local = Mat4::from_scale_rotation_translation(
             Vec3::new(2.0, 1.0, 3.0),
             Quat::from_rotation_z(0.5),
             Vec3::new(100.0, -50.0, 2.0),
         );
-        let camera = Vec3::new(98.0, -45.0, 1.5);
+        let anchor = Vec3::new(98.0, -45.0, 1.5);
         let traced = TracedInstance {
             mesh: scene().1[0].mesh,
             world_from_local,
             cutout: None,
         };
-        let record = TopLevelInstance::new(&traced, 0xABCD_0000, camera);
+        let record = TopLevelInstance::new(&traced, 0xABCD_0000, anchor);
         let point = Vec3::new(0.3, -0.7, 1.1);
         let rows: Vec<&[f32]> = record.transform.chunks_exact(4).collect();
         let moved: Vec<f32> = rows
             .iter()
             .map(|row| row[0] * point.x + row[1] * point.y + row[2] * point.z + row[3])
             .collect();
-        let expected = world_from_local.transform_point3(point) - camera;
+        let expected = world_from_local.transform_point3(point) - anchor;
         assert!((Vec3::from_slice(&moved) - expected).length() < 1e-4);
         assert_eq!(record.structure, 0xABCD_0000);
         assert_eq!(
@@ -1230,13 +1361,99 @@ mod tests {
                 ..traced
             },
             0,
-            camera,
+            anchor,
         );
         assert_eq!(leaf.custom_index_and_mask & LOW_BITS_MASK, 7);
         let no_opaque = vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE.as_raw();
         let flags = leaf.offset_and_flags >> HIGH_BYTE_SHIFT;
         assert_eq!(flags & no_opaque, no_opaque);
         assert_eq!(flags & opaque, 0);
+    }
+
+    #[test]
+    fn the_anchor_is_the_node_of_the_grid_nearest_the_camera() {
+        assert_eq!(anchor_of(Vec3::new(10.0, -200.0, 1.8)), Vec3::ZERO);
+        let anchor = anchor_of(Vec3::new(300.0, -800.0, 1.8));
+        assert_eq!(anchor, Vec3::new(ANCHOR_STEP, -2.0 * ANCHOR_STEP, 0.0));
+        // Walking about it keeps it.
+        assert_eq!(anchor_of(Vec3::new(700.0, -1200.0, 30.0)), anchor);
+        // What is traced from the camera is where it was.
+        let camera = Vec3::new(-1234.5, 678.25, 12.0);
+        let offset = camera - anchor_of(camera);
+        assert!(offset.abs().max_element() <= ANCHOR_STEP * 0.5);
+    }
+
+    /// The instances of a frame: `count` of them, the first moved by
+    /// `shift` metres along x.
+    fn frame_records(count: usize, shift: f32) -> Vec<TopLevelInstance> {
+        let mesh = scene().1[0].mesh;
+        (0..count)
+            .map(|place| {
+                let along = if place == 0 { shift } else { 0.0 };
+                let traced = TracedInstance {
+                    mesh,
+                    world_from_local: Mat4::from_translation(Vec3::new(
+                        along,
+                        f32::from(u16::try_from(place).unwrap()),
+                        0.0,
+                    )),
+                    cutout: None,
+                };
+                TopLevelInstance::new(&traced, 0x1000, Vec3::ZERO)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_top_level_structure_is_kept_refitted_or_built_as_needed() {
+        let still = frame_records(5, 0.0);
+        assert_eq!(
+            top_level_work(None, Vec3::ZERO, &still),
+            TopLevelWork::Build
+        );
+        let built = BuiltTopLevel {
+            anchor: Vec3::ZERO,
+            records: still.clone(),
+            refits: 0,
+        };
+        // Nothing changed: kept.
+        assert_eq!(
+            top_level_work(Some(&built), Vec3::ZERO, &still),
+            TopLevelWork::Keep
+        );
+        // An instance moved: refitted.
+        let moved = frame_records(5, 2.0);
+        assert_eq!(
+            top_level_work(Some(&built), Vec3::ZERO, &moved),
+            TopLevelWork::Refit
+        );
+        // Too many refits in a row: built anew.
+        let worn = BuiltTopLevel {
+            refits: MAX_TOP_LEVEL_REFITS,
+            ..built.clone()
+        };
+        assert_eq!(
+            top_level_work(Some(&worn), Vec3::ZERO, &moved),
+            TopLevelWork::Build
+        );
+        // An instance came, or the camera came nearer another anchor:
+        // built anew.
+        assert_eq!(
+            top_level_work(Some(&built), Vec3::ZERO, &frame_records(6, 0.0)),
+            TopLevelWork::Build
+        );
+        let elsewhere = Vec3::new(ANCHOR_STEP, 0.0, 0.0);
+        assert_eq!(
+            top_level_work(Some(&built), elsewhere, &still),
+            TopLevelWork::Build
+        );
+        // Another bottom-level structure in the same place: built anew.
+        let mut swapped = still.clone();
+        swapped[2].structure = 0x2000;
+        assert_eq!(
+            top_level_work(Some(&built), Vec3::ZERO, &swapped),
+            TopLevelWork::Build
+        );
     }
 
     #[test]

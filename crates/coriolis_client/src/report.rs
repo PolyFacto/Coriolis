@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
-use coriolis_render::{CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, SurfaceSize};
+use coriolis_render::{CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, PassTimes, SurfaceSize};
 use coriolis_samples::SampleScene;
 
 use crate::flight::MeasuredFrame;
@@ -89,6 +89,9 @@ pub(crate) struct Figures {
     pub(crate) culling: Option<CullingCounts>,
     /// Draw calls per frame.
     pub(crate) draw_calls: Count,
+    /// The mean time the graphics card took over the passes it timed;
+    /// nothing when it timed none.
+    pub(crate) pass_times: Option<PassTimes>,
 }
 
 /// What the graphics card left out and drew, over the frames of a flight.
@@ -158,6 +161,7 @@ impl Figures {
             triangles: frames.iter().map(|frame| frame.figures.triangles).max()?,
             culling: CullingCounts::of(frames),
             draw_calls: Count::of(frames.iter().map(|frame| frame.figures.draw_calls)),
+            pass_times: PassTimes::mean(frames.iter().filter_map(|frame| frame.figures.pass_times)),
         })
     }
 }
@@ -220,7 +224,8 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Clusters in the scene: {clusters}\n\
          Triangles in the scene: {triangles}\n\
          {culling}\
-         Draw calls: {draw_calls}\n",
+         Draw calls: {draw_calls}\n\
+         {passes}",
         flight = setting.flight.display(),
         renderer = setting.renderer,
         objects = figures.objects,
@@ -228,6 +233,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
         triangles = figures.triangles,
         culling = culling_text(figures.culling.as_ref()),
         draw_calls = figures.draw_calls.text(),
+        passes = passes_text(figures.pass_times.as_ref()),
         frames = figures.frame_count,
         scene = setting.scene,
         card = setting.device.name,
@@ -283,6 +289,21 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
     )
 }
 
+/// The lines of a report that say what the graphics card took over the
+/// passes it timed.
+fn passes_text(times: Option<&PassTimes>) -> String {
+    let Some(times) = times else {
+        return "Time of the passes on the graphics card: not measured\n".to_owned();
+    };
+    format!(
+        "Shadows of the sun and the moon on the graphics card, mean: {:.3} ms \
+         (of which the far cascade {:.3} ms)\n\
+         Sky occlusion on the graphics card, mean: {:.3} ms\n\
+         Top-level acceleration structure on the graphics card, mean: {:.3} ms\n",
+        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level,
+    )
+}
+
 /// Where the report of a flight is written: under the directory of the
 /// reports, named after the file of the flight.
 pub(crate) fn report_path(flight: &Path) -> PathBuf {
@@ -335,6 +356,12 @@ mod tests {
                     }),
                     aimed_instance: None,
                     exposure: None,
+                    pass_times: Some(PassTimes {
+                        shadows: f64::from(number) * 0.01,
+                        far_cascade: f64::from(number) * 0.002,
+                        sky_occlusion: 0.3,
+                        top_level: if number % 2 == 0 { 0.2 } else { 0.0 },
+                    }),
                 },
                 memory: u64::from(number) * 1_048_576,
             })
@@ -400,10 +427,14 @@ mod tests {
 
         for frame in &mut frames {
             frame.figures.culling = None;
+            frame.figures.pass_times = None;
         }
         let figures = Figures::of(&frames).unwrap();
         assert_eq!(figures.culling, None);
-        assert!(report_text(&setting(), &figures).contains("Culling: not counted"));
+        assert_eq!(figures.pass_times, None);
+        let text = report_text(&setting(), &figures);
+        assert!(text.contains("Culling: not counted"));
+        assert!(text.contains("Time of the passes on the graphics card: not measured"));
     }
 
     fn setting() -> Setting {
@@ -451,6 +482,10 @@ mod tests {
             "Objects fading between two levels: mean 1, peak 2",
             "Objects left out as too small: mean 7, peak 7",
             "Draw calls: mean 100, peak 200",
+            "Shadows of the sun and the moon on the graphics card, mean: 1.005 ms \
+             (of which the far cascade 0.201 ms)",
+            "Sky occlusion on the graphics card, mean: 0.300 ms",
+            "Top-level acceleration structure on the graphics card, mean: 0.100 ms",
         ] {
             assert!(
                 text.lines().any(|found| found.starts_with(line)),

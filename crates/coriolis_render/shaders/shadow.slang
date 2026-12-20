@@ -18,7 +18,7 @@
 
 [[vk::binding(SHADOW_UNIFORMS_BINDING, FRAME_SET)]] ConstantBuffer<ShadowUniforms> shadows;
 [[vk::binding(CASCADES_BINDING, FRAME_SET)]] Sampler2DArrayShadow cascade_maps;
-[[vk::binding(FAR_CASCADE_BINDING, FRAME_SET)]] Sampler2DShadow far_cascade_map;
+[[vk::binding(FAR_CASCADE_BINDING, FRAME_SET)]] Sampler2DArrayShadow far_cascade_maps;
 
 // What takes clip coordinates, from -1 to 1, to texture coordinates, from 0
 // to 1: a scale, then an offset.
@@ -102,7 +102,7 @@ float cascade_visibility(uint cascade, float3 relative, float3 normal)
     float texel_uv;
     if (cascade == FAR_CASCADE)
     {
-        far_cascade_map.GetDimensions(size.x, size.y);
+        far_cascade_maps.GetDimensions(size.x, size.y, layers);
     }
     else
     {
@@ -117,7 +117,7 @@ float cascade_visibility(uint cascade, float3 relative, float3 normal)
         {
             float2 tap = uv + float2(x, y) * texel_uv;
             lit += cascade == FAR_CASCADE
-                ? far_cascade_map.SampleCmpLevelZero(tap, reference)
+                ? far_cascade_maps.SampleCmpLevelZero(float3(tap, float(shadows.far_layer)), reference)
                 : cascade_maps.SampleCmpLevelZero(float3(tap, float(cascade)), reference);
         }
     }

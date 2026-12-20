@@ -7,8 +7,13 @@
 //! its slice, so that its size does not change as the camera turns, and
 //! overlaps the next by a band in which the two blend. Beyond the last
 //! slice, the far cascade, a coarse square around the camera, keeps the
-//! shadows of what is large out to its distance; it is drawn again only now
-//! and then, as Unreal's Far Shadow Cascades.
+//! shadows of what is large out to its distance, as Unreal's Far Shadow
+//! Cascades; it is drawn over several frames, a share of its casters each
+//! frame, into a map read only once it is whole.
+//!
+//! A caster is drawn into a fine cascade only when its shadow may fall into
+//! the slice of the view the cascade holds shadows for, and into any
+//! cascade only when it covers a texel of it or may hide a character.
 //!
 //! Every square moves across the world by whole texels of its own and its
 //! depth by whole texels too, so that what it shows does not shimmer as the
@@ -26,6 +31,7 @@ use coriolis_core::math::{Vec3, Vec4, WORLD_FORWARD, WORLD_UP};
 use crate::atmosphere::{LUMINANCE, METRES_PER_KM, SkyLights, transmitted_illuminance};
 use crate::interface::{
     FINE_CASCADE_COUNT, SHADOW_FILTER_TAPS, SHADOWED_LIGHT_MOON, SHADOWED_LIGHT_SUN,
+    SLICE_PLANE_COUNT,
 };
 
 /// Number of fine cascades, as a length of arrays.
@@ -353,6 +359,85 @@ pub fn fine_cascades(
     })
 }
 
+/// The smallest a caster may be, in texels of a cascade, before it is left
+/// out of it: what covers less than a texel makes no shadow the map can
+/// hold. Only what may be left out at all for looking small is: never
+/// what may hide a character, as the rule of `vanishing.rs` says.
+pub const SMALL_CASTER_TEXELS: f32 = 1.0;
+
+/// Number of planes that bound a slice of the view.
+pub const SLICE_PLANES: usize = SLICE_PLANE_COUNT as usize;
+
+/// The planes that bound the slice of the view from `near` to `far` metres
+/// ahead of the camera, each pushed out by `margin` metres: near, far, left,
+/// right, bottom and top. Each is a unit vector that points inside, then
+/// the distance of the camera from it, positions relative to the camera.
+/// When the camera looks straight up or down, the sides bound nothing.
+#[must_use]
+pub fn slice_planes(view: &CascadeView, near: f32, far: f32, margin: f32) -> [Vec4; SLICE_PLANES] {
+    let forward = view.forward;
+    let near_plane = forward.extend(margin - near);
+    let far_plane = (-forward).extend(far + margin);
+    let right = forward.cross(WORLD_UP);
+    if right.length_squared() <= f32::EPSILON {
+        return [
+            near_plane,
+            far_plane,
+            Vec4::ZERO,
+            Vec4::ZERO,
+            Vec4::ZERO,
+            Vec4::ZERO,
+        ];
+    }
+    let right = right.normalize();
+    let up = right.cross(forward);
+    let vertical = (view.vertical_fov * 0.5).tan();
+    let horizontal = vertical * view.aspect_ratio;
+    let side = |inside: Vec3| inside.normalize().extend(margin);
+    [
+        near_plane,
+        far_plane,
+        side(forward * horizontal + right),
+        side(forward * horizontal - right),
+        side(forward * vertical + up),
+        side(forward * vertical - up),
+    ]
+}
+
+/// The planes of the slice each fine cascade of `cascades` holds shadows
+/// for, seen as `view`, widened by what is read around a point: the texel
+/// it may snap by, the filter and the normal bias, in its own texels.
+#[must_use]
+pub fn fine_slice_planes(
+    view: &CascadeView,
+    settings: &ShadowSettings,
+    cascades: &[Cascade; FINE_CASCADES],
+) -> [[Vec4; SLICE_PLANES]; FINE_CASCADES] {
+    let starts = slice_starts(settings);
+    std::array::from_fn(|cascade| {
+        let margin =
+            (SNAP_TEXELS + FILTER_REACH_TEXELS + settings.normal_bias) * cascades[cascade].texel();
+        slice_planes(
+            view,
+            starts[cascade],
+            settings.cascade_ends[cascade],
+            margin,
+        )
+    })
+}
+
+/// Whether a ball placed relative to the camera, of `center` and `radius`,
+/// may cast a shadow into the slice bound by `planes` from a light towards
+/// `to_light`: false when it lies wholly outside one of the planes and its
+/// shadow, which goes away from the light, only goes farther out.
+#[must_use]
+pub fn may_cast_into(planes: &[Vec4], to_light: Vec3, center: Vec3, radius: f32) -> bool {
+    !planes.iter().any(|plane| {
+        let inside = plane.truncate();
+        inside.dot(center) + plane.w < -radius && inside.dot(to_light) >= 0.0
+    })
+}
+
 /// Half the side of the square of the far cascade before its margins, in
 /// metres: room for its distance, for the camera to move before it is
 /// drawn again, and for its fade.
@@ -390,76 +475,175 @@ pub fn far_fade(cascade: &Cascade, settings: &ShadowSettings) -> (f32, f32) {
     (start, readable_extent(cascade, settings))
 }
 
-/// What the far cascade was last drawn with.
+/// What a map of the far cascade holds or will hold.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DrawnFar {
+struct FarMap {
     cascade: Cascade,
-    /// Where the camera was.
+    /// Where the camera was when it was placed.
     camera: Vec3,
     settings: ShadowSettings,
+    /// The layer of the map of the far cascade it is drawn into.
+    layer: u32,
 }
 
-/// The far cascade of the frames: drawn again every few frames, or at once
-/// when the camera or the light moved too far for it, or when its values
-/// changed.
+impl FarMap {
+    /// Whether the map may still be read from `camera` with the light along
+    /// `basis`, `settings` and `resolution`: drawn with the same values,
+    /// the camera not farther than it may move, the light not turned more
+    /// than it may.
+    fn holds(
+        &self,
+        camera: Vec3,
+        basis: LightBasis,
+        settings: &ShadowSettings,
+        resolution: u32,
+    ) -> bool {
+        self.settings == *settings
+            && self.cascade.resolution == resolution
+            && camera.distance(self.camera) <= settings.far_distance * FAR_MOVE_SHARE
+            && self.cascade.basis.to_light.angle_between(basis.to_light) <= FAR_TURN_LIMIT
+    }
+}
+
+/// Number of layers of the map of the far cascade: one read while the other
+/// is drawn.
+pub const FAR_LAYERS: u32 = 2;
+
+/// What a frame draws into the far cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FarDrawing {
+    /// The layer of the map it is drawn into.
+    pub layer: u32,
+    /// The share of its casters the frame draws, from 0.
+    pub part: u32,
+    /// Number of shares its casters are drawn in, one a frame.
+    pub part_count: u32,
+}
+
+impl FarDrawing {
+    /// Whether the frame starts the map, which it clears first.
+    #[must_use]
+    pub fn starts(&self) -> bool {
+        self.part == 0
+    }
+
+    /// Whether the frame ends the map, which it reads from then on.
+    #[must_use]
+    pub fn ends(&self) -> bool {
+        self.part + 1 >= self.part_count
+    }
+}
+
+/// The far cascade of a frame: the one it reads, and what it draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FarFrame {
+    /// The cascade read.
+    pub read: Cascade,
+    /// The layer of the map that holds it.
+    pub read_layer: u32,
+    /// The cascade drawn.
+    pub drawn: Cascade,
+    /// What the frame draws of it.
+    pub drawing: FarDrawing,
+}
+
+/// The far cascade of the frames, drawn as Unreal's Far Shadow Cascades are
+/// but spread over frames: while one map is read, the next is drawn into
+/// the other layer, a share of its casters each frame over
+/// `far_interval` frames, then read in its turn from the frame that draws
+/// its last share. A map is drawn whole in one frame only when no map may
+/// be read: at first, when the camera or the light moved too far for the
+/// one read, or when its values changed.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FarCascade {
-    drawn: Option<DrawnFar>,
-    /// Frames since it was drawn.
-    age: u32,
+    /// The map read.
+    read: Option<FarMap>,
+    /// The map being drawn and the share its next frame draws.
+    drawing: Option<(FarMap, u32)>,
 }
 
 impl FarCascade {
     /// A far cascade never drawn.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            drawn: None,
-            age: 0,
-        }
+        Self::default()
     }
 
-    /// Forgets what was drawn: the next frame draws it again.
+    /// Forgets what was drawn: the next frame draws a map whole.
     pub fn forget(&mut self) {
-        self.drawn = None;
+        *self = Self::default();
     }
 
     /// The far cascade of a frame seen from `camera` with the light along
-    /// `basis`, and whether that frame draws it.
+    /// `basis`: what it reads, and what it draws.
     pub fn next(
         &mut self,
         camera: Vec3,
         basis: LightBasis,
         settings: &ShadowSettings,
         resolution: u32,
-    ) -> (Cascade, bool) {
-        let current = self.drawn.filter(|drawn| {
-            self.age + 1 < settings.far_interval
-                && drawn.settings == *settings
-                && drawn.cascade.resolution == resolution
-                && camera.distance(drawn.camera) <= settings.far_distance * FAR_MOVE_SHARE
-                && drawn.cascade.basis.to_light.angle_between(basis.to_light) <= FAR_TURN_LIMIT
-        });
-        if let Some(drawn) = current {
-            self.age += 1;
-            (drawn.cascade, false)
+    ) -> FarFrame {
+        let place = |layer| FarMap {
+            cascade: far_cascade(camera, basis, settings, resolution),
+            camera,
+            settings: *settings,
+            layer,
+        };
+        let Some(read) = self
+            .read
+            .filter(|read| read.holds(camera, basis, settings, resolution))
+        else {
+            // Nothing may be read: a map is drawn whole and read at once.
+            let layer = self.read.map_or(0, |read| (read.layer + 1) % FAR_LAYERS);
+            let map = place(layer);
+            *self = Self {
+                read: Some(map),
+                drawing: None,
+            };
+            return FarFrame {
+                read: map.cascade,
+                read_layer: layer,
+                drawn: map.cascade,
+                drawing: FarDrawing {
+                    layer,
+                    part: 0,
+                    part_count: 1,
+                },
+            };
+        };
+        let part_count = settings.far_interval.max(1);
+        let (map, part) = self
+            .drawing
+            .filter(|(map, _)| map.holds(camera, basis, settings, resolution))
+            .unwrap_or_else(|| (place((read.layer + 1) % FAR_LAYERS), 0));
+        let drawing = FarDrawing {
+            layer: map.layer,
+            part,
+            part_count,
+        };
+        if drawing.ends() {
+            self.read = Some(map);
+            self.drawing = None;
         } else {
-            let cascade = far_cascade(camera, basis, settings, resolution);
-            self.drawn = Some(DrawnFar {
-                cascade,
-                camera,
-                settings: *settings,
-            });
-            self.age = 0;
-            (cascade, true)
+            self.drawing = Some((map, part + 1));
+        }
+        let read = self.read.unwrap_or(read);
+        FarFrame {
+            read: read.cascade,
+            read_layer: read.layer,
+            drawn: map.cascade,
+            drawing,
         }
     }
 }
 
-impl Default for FarCascade {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The share of the casters of the far cascade that instance `instance` of
+/// a batch belongs to, when the cascade is drawn in `part_count` shares:
+/// every run of an instance in the same share, so that the level of detail
+/// it shows when its share is drawn is drawn whole.
+#[must_use]
+pub fn far_part_of(instance: u32, part_count: u32) -> u32 {
+    instance % part_count.max(1)
 }
 
 /// How far from the centre of a cascade, in clip coordinates, a point may
@@ -749,53 +933,183 @@ mod tests {
     }
 
     #[test]
-    fn the_far_cascade_is_drawn_again_every_few_frames_or_when_it_must() {
+    fn each_share_of_the_far_casters_is_drawn_once_in_an_interval_then_read() {
         let basis = LightBasis::towards(lights()[0]);
         let camera = Vec3::new(1.0, 2.0, 3.0);
         let mut far = FarCascade::new();
-        let drawn = |far: &mut FarCascade, camera, basis, settings: &ShadowSettings| {
-            far.next(camera, basis, settings, RESOLUTIONS.far).1
-        };
-        assert!(drawn(&mut far, camera, basis, &SETTINGS));
-        for _ in 1..SETTINGS.far_interval {
-            assert!(!drawn(&mut far, camera, basis, &SETTINGS));
+        let resolution = RESOLUTIONS.far;
+        // Nothing to read yet: the first map is drawn whole and read at once.
+        let first = far.next(camera, basis, &SETTINGS, resolution);
+        assert_eq!(first.drawing.part_count, 1);
+        assert!(first.drawing.starts() && first.drawing.ends());
+        assert_eq!(first.read_layer, first.drawing.layer);
+        for interval in 0..3 {
+            let mut parts = Vec::new();
+            let mut drawn_layer = None;
+            for frame in 0..SETTINGS.far_interval {
+                let walked = camera + Vec3::X * (0.1 * f32::from(u16::try_from(frame).unwrap()));
+                let next = far.next(walked, basis, &SETTINGS, resolution);
+                assert_eq!(next.drawing.part_count, SETTINGS.far_interval);
+                assert_eq!(next.drawing.starts(), frame == 0);
+                parts.push(next.drawing.part);
+                // The map drawn goes into the layer that is not read, and
+                // is read from the frame that draws its last share.
+                drawn_layer.get_or_insert(next.drawing.layer);
+                assert_eq!(Some(next.drawing.layer), drawn_layer);
+                if next.drawing.ends() {
+                    assert_eq!(frame + 1, SETTINGS.far_interval, "interval {interval}");
+                    assert_eq!(next.read_layer, next.drawing.layer);
+                    assert_eq!(next.read, next.drawn);
+                } else {
+                    assert_ne!(next.read_layer, next.drawing.layer);
+                }
+            }
+            assert_eq!(parts, (0..SETTINGS.far_interval).collect::<Vec<_>>());
         }
-        assert!(drawn(&mut far, camera, basis, &SETTINGS));
+    }
+
+    #[test]
+    fn the_far_cascade_is_drawn_whole_when_the_map_read_no_longer_holds() {
+        let basis = LightBasis::towards(lights()[0]);
+        let camera = Vec3::new(1.0, 2.0, 3.0);
+        let resolution = RESOLUTIONS.far;
+        let whole = |frame: FarFrame| frame.drawing.part_count == 1 && frame.drawing.ends();
+        let mut far = FarCascade::new();
+        assert!(whole(far.next(camera, basis, &SETTINGS, resolution)));
+        assert!(!whole(far.next(camera, basis, &SETTINGS, resolution)));
+        // The camera moved farther than the map read allows.
         let away = camera + Vec3::X * (SETTINGS.far_distance * FAR_MOVE_SHARE * 1.5);
-        assert!(drawn(&mut far, away, basis, &SETTINGS));
-        assert!(drawn(
-            &mut far,
-            away,
-            LightBasis::towards(lights()[1]),
-            &SETTINGS
-        ));
+        let moved = far.next(away, basis, &SETTINGS, resolution);
+        assert!(whole(moved));
+        // The far cascade covers its whole distance around the camera.
+        let (fade_start, _) = far_fade(&moved.read, &SETTINGS);
+        let clip = moved.read.clip_of(away + Vec3::Y * SETTINGS.far_distance);
+        assert!(clip.x.abs().max(clip.y.abs()) <= fade_start);
+        // The light turned.
+        let turned = LightBasis::towards(lights()[1]);
+        assert!(whole(far.next(away, turned, &SETTINGS, resolution)));
+        assert!(!whole(far.next(away, turned, &SETTINGS, resolution)));
+        // Its values or its resolution changed.
         let longer = ShadowSettings {
             far_distance: 2000.0,
             ..SETTINGS
         };
-        assert!(drawn(
-            &mut far,
-            away,
-            LightBasis::towards(lights()[1]),
-            &longer
-        ));
-        assert!(
-            far.next(away, LightBasis::towards(lights()[1]), &longer, 1024)
-                .1
-        );
+        assert!(whole(far.next(away, turned, &longer, resolution)));
+        assert!(whole(far.next(away, turned, &longer, 1024)));
         far.forget();
-        assert!(drawn(
-            &mut far,
-            away,
-            LightBasis::towards(lights()[1]),
-            &longer
-        ));
+        assert!(whole(far.next(away, turned, &longer, 1024)));
+        // Drawn every frame, each map is drawn whole into the other layer
+        // and read at once.
         let every_frame = ShadowSettings {
             far_interval: 1,
             ..SETTINGS
         };
-        assert!(drawn(&mut far, away, basis, &every_frame));
-        assert!(drawn(&mut far, away, basis, &every_frame));
+        let one = far.next(away, basis, &every_frame, resolution);
+        let other = far.next(away, basis, &every_frame, resolution);
+        assert!(one.drawing.ends() && other.drawing.ends());
+        assert_ne!(one.read_layer, other.read_layer);
+        assert_eq!(other.read_layer, other.drawing.layer);
+    }
+
+    #[test]
+    fn the_shares_of_the_far_casters_take_each_instance_once() {
+        for part_count in [1, 2, 4, 7] {
+            let mut drawn = vec![0; 100];
+            for part in 0..part_count {
+                for (instance, times) in (0..).zip(&mut drawn) {
+                    if far_part_of(instance, part_count) == part {
+                        *times += 1;
+                    }
+                }
+            }
+            assert!(drawn.iter().all(|times| *times == 1), "{part_count} shares");
+        }
+        assert_eq!(far_part_of(5, 0), 0);
+    }
+
+    #[test]
+    fn what_casts_into_a_slice_from_up_to_the_far_distance_is_kept() {
+        for view in views() {
+            for to_light in lights() {
+                let basis = LightBasis::towards(to_light);
+                let cascades = fine_cascades(&view, basis, &SETTINGS, RESOLUTIONS.cascades);
+                let planes = fine_slice_planes(&view, &SETTINGS, &cascades);
+                let starts = slice_starts(&SETTINGS);
+                for cascade in 0..FINE_CASCADES {
+                    let (start, end) = (starts[cascade], SETTINGS.cascade_ends[cascade]);
+                    for step in 0..=STEPS {
+                        let distance = start + (end - start) * step_share(step, STEPS);
+                        for point in points_at(&view, distance) {
+                            let receiver = point - view.position;
+                            for reach in [0.0, 1.0, 30.0, SETTINGS.far_distance] {
+                                let caster = receiver + to_light * reach;
+                                assert!(
+                                    may_cast_into(&planes[cascade], to_light, caster, 0.01),
+                                    "cascade {cascade} at {distance} m, {reach} m from it"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_casts_away_from_a_slice_is_left_out() {
+        let ahead = view(Vec3::new(0.0, 0.0, 1.8), Vec3::X);
+        let to_light = Vec3::new(0.0, 0.3, 1.0).normalize();
+        let planes = slice_planes(&ahead, 4.0, 15.0, 0.1);
+        // Under the view, the shadow goes further down.
+        assert!(!may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(10.0, 0.0, -20.0),
+            1.0
+        ));
+        // Behind the camera, nothing it casts comes ahead.
+        assert!(!may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(-5.0, 0.0, 0.0),
+            1.0
+        ));
+        // Far to the side away from the light, its shadow goes further out;
+        // on the side of the light, it falls across the view.
+        assert!(!may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(10.0, -40.0, 0.0),
+            1.0
+        ));
+        assert!(may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(10.0, 40.0, 0.0),
+            1.0
+        ));
+        // Above the view, towards the light, its shadow falls into it.
+        assert!(may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(10.0, 3.0, 30.0),
+            1.0
+        ));
+        // Looking straight down, the sides bound nothing.
+        let down = view(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+        let planes = slice_planes(&down, 4.0, 15.0, 0.1);
+        assert!(may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(500.0, 0.0, -10.0),
+            1.0
+        ));
+        assert!(!may_cast_into(
+            &planes,
+            to_light,
+            Vec3::new(0.0, 0.0, -30.0),
+            1.0
+        ));
     }
 
     #[test]

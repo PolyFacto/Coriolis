@@ -11,6 +11,7 @@
 use coriolis_core::content::Disappearance;
 use coriolis_core::math::Vec3;
 
+use crate::cascades::SMALL_CASTER_TEXELS;
 use crate::culling::Placement;
 
 /// The values of the rule, as the server sent them.
@@ -51,6 +52,17 @@ impl Vanishing {
         self.smallest_angle > 0.0
             && self.may_leave_out(disappears, size)
             && size < distance * self.smallest_slope()
+    }
+
+    /// Whether an object of largest dimension `size` that says
+    /// `disappears` is left out of a shadow map whose texels measure
+    /// `texel` metres, the same in the shaders of the shadows: it covers
+    /// less than `cascades::SMALL_CASTER_TEXELS` of them, so that its shadow
+    /// would not show, and it may be left out at all, as for the camera.
+    /// What may hide a character always casts.
+    #[must_use]
+    pub fn leaves_out_of_shadow(&self, disappears: Disappearance, size: f32, texel: f32) -> bool {
+        self.may_leave_out(disappears, size) && size < texel * SMALL_CASTER_TEXELS
     }
 }
 
@@ -104,6 +116,29 @@ mod tests {
             ..SHIPPED
         };
         assert!(!none.leaves_out(Disappearance::Allowed, 0.01, 10_000.0));
+    }
+
+    #[test]
+    fn only_what_may_go_and_covers_less_than_a_texel_casts_no_shadow() {
+        // A texel of 10 cm, as in the last fine cascade, of half a metre,
+        // as in the far one.
+        for texel in [0.1, 0.5] {
+            let left_out = |disappears, size| SHIPPED.leaves_out_of_shadow(disappears, size, texel);
+            // A pebble covers less than a texel.
+            assert!(left_out(Disappearance::Auto, 0.09));
+            // What may hide a character, or must stay, always casts.
+            assert!(!left_out(Disappearance::Auto, SHIPPED.cover_size));
+            assert!(!left_out(Disappearance::Auto, 3.0));
+            assert!(!left_out(Disappearance::Never, 0.01));
+            // What covers a texel casts.
+            assert!(!left_out(Disappearance::Allowed, texel * 1.01));
+            assert!(left_out(Disappearance::Allowed, texel * 0.99));
+        }
+        // A building, a wall, a hedge, a car: kept in the far cascade, even
+        // when allowed to go for the camera when it looks small.
+        for size in [2.0, 4.0, 20.0] {
+            assert!(!SHIPPED.leaves_out_of_shadow(Disappearance::Allowed, size, 0.5));
+        }
     }
 
     #[test]

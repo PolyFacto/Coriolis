@@ -57,7 +57,7 @@ use crate::shading::{
     FRESNEL_EXPONENT, MAX_FILTER_ALPHA_SQUARED, MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP,
     PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
 };
-use crate::shadow::{ShadowFrame, ShadowMaps, ShadowPass};
+use crate::shadow::{ShadowBatch, ShadowFrame, ShadowMaps, ShadowPass};
 use crate::sky::{Sky, SkyUniforms};
 use crate::sky_occlusion::{SkyOcclusion, SkyOcclusionSettings};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
@@ -65,6 +65,7 @@ use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
     subresource_range, upload_image, upload_texture,
 };
+use crate::timing::{Mark, PassTimer, PassTimes};
 use crate::transparency::{TransparentRuns, farthest_first};
 use crate::vanishing::Vanishing;
 
@@ -529,6 +530,10 @@ pub struct FrameFigures {
     /// The exposure of a recent frame, read back like the counts; none
     /// until the first frame comes back.
     pub exposure: Option<ExposureFigures>,
+    /// What the graphics card took over the passes whose cost is followed,
+    /// timed and read back with the counts; none when it was not asked to
+    /// count or has no timestamps.
+    pub pass_times: Option<PassTimes>,
 }
 
 /// Where the scene is seen from.
@@ -796,6 +801,8 @@ struct FrameSlot {
     /// What this slot's last frame took, when its counters are still to be
     /// read back.
     awaited: Option<FrameFigures>,
+    /// The timestamps of the passes of this slot's frames.
+    timer: PassTimer,
     /// Overlay textures to release once this slot's last frame is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
 }
@@ -882,6 +889,7 @@ impl FrameSlot {
             moving_set,
             line_vertices,
             awaited: None,
+            timer: PassTimer::new(gpu)?,
             overlay_textures_to_free: Vec::new(),
         };
 
@@ -948,6 +956,7 @@ impl FrameSlot {
             clusters_drawn: read(COUNTER_CLUSTERS_DRAWN),
             triangles_drawn: read(COUNTER_TRIANGLES_DRAWN),
         });
+        figures.pass_times = self.timer.read()?;
         Ok(Some(figures))
     }
 }
@@ -2126,9 +2135,7 @@ impl Renderer {
             objects: scene_totals.objects + moving.totals.objects,
             clusters: scene_totals.clusters + moving.totals.clusters,
             triangles: scene_totals.triangles + moving.totals.triangles,
-            culling: None,
-            aimed_instance: None,
-            exposure: None,
+            ..FrameFigures::default()
         };
         slot.awaited = frame.counts_culling.then_some(figures);
         Ok((resources, figures, transparent))
@@ -2157,6 +2164,10 @@ impl Renderer {
                 } else {
                     1 - content.level_parity
                 },
+                run_counts: &[
+                    self.scene.as_ref().map_or(0, |scene| scene.run_count),
+                    content.moving.opaque_run_count,
+                ],
             },
         )
     }
@@ -2185,8 +2196,13 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
+        if resources.counters.is_some() {
+            self.slot(slot_index)?.timer.record_reset(commands);
+        }
         self.sky.record(commands, slot_index)?;
+        self.mark(commands, resources, Mark::TopLevelStart);
         self.acceleration.record_build(commands, slot_index)?;
+        self.mark(commands, resources, Mark::TopLevelEnd);
         self.record_frame(
             commands,
             destination,
@@ -2543,13 +2559,18 @@ impl Renderer {
             subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1),
             DEPTH_TO_LIGHTING,
         );
+        self.mark(commands, resources, Mark::SkyOcclusionStart);
         self.sky_occlusion.record(
             commands,
             resources.slot,
-            frame_set,
-            self.geometry_buffers.as_ref().map(|_| self.geometry_set),
+            (
+                frame_set,
+                self.geometry_buffers.as_ref().map(|_| self.geometry_set),
+            ),
             &resources.sky_occlusion,
+            self.acceleration.camera_offset(resources.slot),
         )?;
+        self.mark(commands, resources, Mark::SkyOcclusionEnd);
         self.record_fullscreen(
             commands,
             surface.extent,
@@ -3083,26 +3104,33 @@ impl Renderer {
     }
 
     /// Records the drawing of the shadow maps of the frame: the opaque runs
-    /// of every batch into each cascade drawn. Glass, whose runs come after,
-    /// casts nothing. The command buffer must be outside a rendering scope.
+    /// of every batch, the scene first, into each cascade drawn. Glass,
+    /// whose runs come after, casts nothing. The command buffer must be outside a rendering scope.
     fn record_shadows(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+        let batches = resources.batches.map(|batch| {
+            batch.map(|batch| ShadowBatch {
+                set: batch.set,
+                run_count: batch.run_count,
+                instance_offset: batch.instance_offset,
+            })
+        });
         self.shadows.record(
             commands,
             resources.shadows,
-            &self.pipeline,
             (resources.frame_set, self.geometry_set),
-            &|flags| {
-                for batch in resources.batches.into_iter().flatten() {
-                    self.record_runs(
-                        commands,
-                        batch.set,
-                        batch.instance_offset,
-                        0..batch.run_count,
-                        flags,
-                    );
-                }
-            },
+            &batches,
+            &|mark| self.mark(commands, resources, mark),
         );
+    }
+
+    /// Records the timestamp of `mark` in a frame that times its passes,
+    /// as every frame that counts does.
+    fn mark(&self, commands: vk::CommandBuffer, resources: FrameResources, mark: Mark) {
+        if resources.counters.is_some()
+            && let Some(slot) = self.frames.get(resources.slot)
+        {
+            slot.timer.record_mark(commands, mark);
+        }
     }
 
     /// Records the drawing of the runs `runs` of the batch of `set`, whose

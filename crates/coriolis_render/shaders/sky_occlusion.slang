@@ -9,8 +9,10 @@
 //   surface, spread as the cosine, in directions that are its share of a
 //   pattern spread over a square of pixels and the same in every frame, and
 //   counts those that meet nothing within the distance: the share of the sky
-//   it sees. Glass is not in the structure; a surface cut out by its alpha
-//   hides the sky where the geometry passes draw it.
+//   it sees. The structure places the instances around an anchor near the
+//   camera, which the rays are moved to. Glass is not in the structure; a
+//   surface cut out by its alpha hides the sky where the geometry passes
+//   draw it.
 // - blur_main, across then down: a Gaussian blur that the depth and the
 //   normal stop, so that a wall is not mixed with the floor.
 // - upsample_main: each pixel of the picture takes the traced pixels around
@@ -282,7 +284,8 @@ void trace_main(uint3 thread : SV_DispatchThreadID)
     float3 position = camera_relative(pixel, depth);
     float3 normal = surface_normal(pixel, position);
     float distance = length(position);
-    float3 origin = position + normal * (constants.tracing.y + constants.tracing.z * distance);
+    float3 origin = constants.camera_offset.xyz + position
+        + normal * (constants.tracing.y + constants.tracing.z * distance);
     uint open = 0;
     for (uint ray = 0; ray < constants.rays_per_pixel; ray++)
     {

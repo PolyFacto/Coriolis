@@ -14,7 +14,7 @@ use coriolis_core::math::Vec3;
 use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
-use coriolis_render::{DebugView, ExposureFigures, FrameFigures};
+use coriolis_render::{DebugView, ExposureFigures, FrameFigures, PassTimes};
 use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 use coriolis_sim::clock::WorldTime;
@@ -53,10 +53,11 @@ const BYTES_PER_KILOBYTE: f32 = 1000.0;
 /// What multiplies a share to display it as a percentage.
 const PERCENT: f32 = 100.0;
 
-/// Durations of the frames of the last second.
+/// Durations of the frames of the last second, with what the graphics card
+/// took over the passes it timed in them.
 #[derive(Debug, Default)]
 pub(crate) struct FrameStats {
-    recent: VecDeque<Duration>,
+    recent: VecDeque<(Duration, Option<PassTimes>)>,
     /// What the durations in `recent` add up to.
     span: Duration,
 }
@@ -65,13 +66,27 @@ impl FrameStats {
     /// Adds the duration of the frame that just ended, and forgets the
     /// frames that ended more than a second before it did.
     pub(crate) fn record(&mut self, frame_time: Duration) {
-        self.recent.push_back(frame_time);
+        self.recent.push_back((frame_time, None));
         self.span += frame_time;
         while self.span > STATISTICS_SPAN && self.recent.len() > 1 {
-            if let Some(oldest) = self.recent.pop_front() {
+            if let Some((oldest, _)) = self.recent.pop_front() {
                 self.span -= oldest;
             }
         }
+    }
+
+    /// Notes what the graphics card took over the passes of the latest
+    /// frame recorded, when it timed them.
+    pub(crate) fn note_passes(&mut self, times: Option<PassTimes>) {
+        if let Some((_, latest)) = self.recent.back_mut() {
+            *latest = times;
+        }
+    }
+
+    /// The mean time of the passes over the recent frames that were timed;
+    /// `None` when none was.
+    pub(crate) fn pass_times(&self) -> Option<PassTimes> {
+        PassTimes::mean(self.recent.iter().filter_map(|(_, times)| *times))
     }
 
     /// Mean duration of the recent frames; `None` before the first frame.
@@ -84,7 +99,7 @@ impl FrameStats {
 
     /// Longest of the recent frames; `None` before the first frame.
     pub(crate) fn worst(&self) -> Option<Duration> {
-        self.recent.iter().max().copied()
+        self.recent.iter().map(|(time, _)| *time).max()
     }
 
     /// Frames drawn per second over the recent frames.
@@ -757,6 +772,16 @@ fn exposure_text(exposure: &ExposureFigures) -> String {
     )
 }
 
+/// What the panel says of the time the graphics card took over the passes
+/// it timed, the mean over the last second.
+fn passes_text(times: &PassTimes) -> String {
+    format!(
+        "Graphics card over the last second: shadows {:.2} ms (far cascade {:.2} ms), \
+         sky occlusion {:.2} ms, top-level structure {:.2} ms",
+        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level
+    )
+}
+
 /// What the panel says of the levels of detail objects were drawn at: the
 /// number at each level, the full one first, up to the lightest any was
 /// drawn at.
@@ -775,7 +800,12 @@ fn levels_text(objects_at_level: &[u64]) -> String {
 
 /// Shows what drawing takes and lets the user choose what the scene is
 /// drawn as.
-fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut DebugView) {
+fn show_rendering(
+    ui: &mut egui::Ui,
+    figures: Option<&DrawnFigures>,
+    pass_times: Option<PassTimes>,
+    view: &mut DebugView,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Scene drawn as:");
         for candidate in DebugView::ALL {
@@ -788,6 +818,9 @@ fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut 
     ui.label(memory_text(figures));
     for line in figures_text(&figures.frame) {
         ui.label(line);
+    }
+    if let Some(times) = &pass_times {
+        ui.label(passes_text(times));
     }
     if let Some(exposure) = &figures.frame.exposure {
         ui.label(exposure_text(exposure));
@@ -817,7 +850,7 @@ pub(crate) fn show(
                     milliseconds(worst)
                 ));
             }
-            show_rendering(ui, info.figures.as_ref(), view);
+            show_rendering(ui, info.figures.as_ref(), stats.pass_times(), view);
             ui.label(format!(
                 "Simulation: {} steps per second",
                 info.steps_per_second
@@ -904,6 +937,40 @@ mod tests {
     }
 
     #[test]
+    fn the_times_of_the_passes_are_the_mean_of_the_timed_frames_of_the_last_second() {
+        let mut stats = FrameStats::default();
+        assert_eq!(stats.pass_times(), None);
+        let times = |shadows| PassTimes {
+            shadows,
+            far_cascade: shadows / 4.0,
+            sky_occlusion: 0.3,
+            top_level: 0.0,
+        };
+        stats.record(Duration::from_millis(900));
+        stats.note_passes(Some(times(4.0)));
+        stats.record(Duration::from_millis(10));
+        stats.note_passes(Some(times(1.0)));
+        // A frame that was not timed does not count.
+        stats.record(Duration::from_millis(10));
+        stats.note_passes(None);
+        stats.record(Duration::from_millis(10));
+        stats.note_passes(Some(times(2.0)));
+        let mean = stats.pass_times().unwrap();
+        assert!((mean.shadows - 7.0 / 3.0).abs() < 1e-9);
+        // The slow frame ended more than a second before the latest did.
+        stats.record(Duration::from_millis(100));
+        stats.note_passes(Some(times(3.0)));
+        let mean = stats.pass_times().unwrap();
+        assert!((mean.shadows - 2.0).abs() < 1e-9);
+        assert!((mean.far_cascade - 0.5).abs() < 1e-9);
+        assert_eq!(
+            passes_text(&mean),
+            "Graphics card over the last second: shadows 2.00 ms (far cascade 0.50 ms), \
+             sky occlusion 0.30 ms, top-level structure 0.00 ms"
+        );
+    }
+
+    #[test]
     fn frames_older_than_a_second_are_forgotten() {
         let mut stats = FrameStats::default();
         stats.record(Duration::from_millis(500));
@@ -945,6 +1012,7 @@ mod tests {
             culling: None,
             aimed_instance: None,
             exposure: None,
+            pass_times: None,
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");

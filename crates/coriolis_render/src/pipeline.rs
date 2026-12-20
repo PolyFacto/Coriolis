@@ -79,8 +79,9 @@ pub(crate) enum Blend {
 pub(crate) struct PipelineDescription<'a> {
     /// Where what it draws comes from.
     pub(crate) shape: Shape<'a>,
-    /// Compiled fragment stage.
-    pub(crate) fragment_shader: &'a [u8],
+    /// Compiled fragment stage; none for a pipeline that only writes depth,
+    /// which the graphics card then draws at its fastest.
+    pub(crate) fragment_shader: Option<&'a [u8]>,
     /// Which side of a triangle is not drawn.
     pub(crate) cull_mode: vk::CullModeFlags,
     /// Layout the pipeline's descriptor sets and push constants follow.
@@ -202,10 +203,9 @@ pub(crate) fn create_graphics_pipeline(
 fn shader_stages<'a>(
     description: &PipelineDescription<'a>,
 ) -> Vec<(vk::ShaderStageFlags, &'a [u8])> {
-    let fragment = (vk::ShaderStageFlags::FRAGMENT, description.fragment_shader);
-    match description.shape {
+    let mut stages = match description.shape {
         Shape::Vertices { vertex_shader, .. } | Shape::Fullscreen { vertex_shader } => {
-            vec![(vk::ShaderStageFlags::VERTEX, vertex_shader), fragment]
+            vec![(vk::ShaderStageFlags::VERTEX, vertex_shader)]
         }
         Shape::Clusters {
             task_shader,
@@ -213,9 +213,14 @@ fn shader_stages<'a>(
         } => vec![
             (vk::ShaderStageFlags::TASK_EXT, task_shader),
             (vk::ShaderStageFlags::MESH_EXT, mesh_shader),
-            fragment,
         ],
-    }
+    };
+    stages.extend(
+        description
+            .fragment_shader
+            .map(|fragment| (vk::ShaderStageFlags::FRAGMENT, fragment)),
+    );
+    stages
 }
 
 /// How one colour image of a pipeline meets what it already holds.

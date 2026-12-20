@@ -300,11 +300,13 @@ pub fn blur_weights(row: &[GuidePoint], settings: &SkyOcclusionSettings) -> Vec<
 }
 
 /// The values the passes are given, for traced images of `traced` and
-/// the pass of `flags`.
+/// the pass of `flags`, the camera at `camera_offset` from the anchor of
+/// the top-level structure.
 pub(crate) fn constants(
     settings: &SkyOcclusionSettings,
     traced: vk::Extent2D,
     flags: u32,
+    camera_offset: Vec3,
 ) -> SkyOcclusionConstants {
     SkyOcclusionConstants {
         tracing: [
@@ -319,6 +321,7 @@ pub(crate) fn constants(
             UPSAMPLE_MIN_WEIGHT,
             0.0,
         ],
+        camera_offset: camera_offset.extend(0.0).to_array(),
         rays_per_pixel: settings.rays_per_pixel,
         blur_radius: settings.blur_radius,
         flags,
@@ -631,16 +634,17 @@ impl SkyOcclusion {
     /// Records the passes for the frame of `slot`, outside a rendering
     /// scope, once the geometry passes are done and the normals and the
     /// depth buffer are readable by compute shaders, and the top-level
-    /// structure of the frame is built: they leave how much of the sky each
-    /// pixel sees for the lighting pass. Without `geometry_set`, before any
-    /// mesh exists, every pixel sees the whole sky.
+    /// structure of the frame is built, the camera at `camera_offset` from
+    /// its anchor: they leave how much of the sky each pixel sees for the
+    /// lighting pass. Without `geometry_set`, before any mesh exists, every
+    /// pixel sees the whole sky.
     pub(crate) fn record(
         &self,
         commands: vk::CommandBuffer,
         slot: usize,
-        frame_set: vk::DescriptorSet,
-        geometry_set: Option<vk::DescriptorSet>,
+        (frame_set, geometry_set): (vk::DescriptorSet, Option<vk::DescriptorSet>),
         settings: &SkyOcclusionSettings,
+        camera_offset: Vec3,
     ) -> Result<(), RenderError> {
         let Some(images) = &self.images else {
             return Ok(());
@@ -699,7 +703,7 @@ impl SkyOcclusion {
         self.dispatch(
             commands,
             self.pipelines.trace,
-            &constants(settings, images.traced_extent, 0),
+            &constants(settings, images.traced_extent, 0, camera_offset),
             traced_groups,
         );
         self.after_writing(commands, vk::PipelineStageFlags::COMPUTE_SHADER);
@@ -707,7 +711,7 @@ impl SkyOcclusion {
             self.dispatch(
                 commands,
                 self.pipelines.blur,
-                &constants(settings, images.traced_extent, flags),
+                &constants(settings, images.traced_extent, flags, camera_offset),
                 traced_groups,
             );
             self.after_writing(commands, vk::PipelineStageFlags::COMPUTE_SHADER);
@@ -715,7 +719,7 @@ impl SkyOcclusion {
         self.dispatch(
             commands,
             self.pipelines.upsample,
-            &constants(settings, images.traced_extent, 0),
+            &constants(settings, images.traced_extent, 0, camera_offset),
             groups(images.extent),
         );
         self.after_writing(commands, vk::PipelineStageFlags::FRAGMENT_SHADER);
@@ -1069,8 +1073,10 @@ mod tests {
                 height: 540,
             },
             SKY_BLUR_DOWN,
+            Vec3::new(1.0, -2.0, 3.0),
         );
         assert_eq!(values.tracing[0], 10.0);
+        assert_eq!(values.camera_offset, [1.0, -2.0, 3.0, 0.0]);
         assert!((values.tracing[3] - 30.0_f32.to_radians().cos()).abs() < TOLERANCE);
         assert_eq!(values.blur[0], 0.03);
         assert_eq!(values.blur[1], 2.0);

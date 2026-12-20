@@ -47,6 +47,7 @@ mod sky;
 pub mod sky_occlusion;
 mod swapchain;
 mod texture;
+pub mod timing;
 mod transparency;
 pub mod vanishing;
 
@@ -65,4 +66,5 @@ pub use renderer::{
 };
 pub use scene::{Instance, LevelSettings, MeshHandle, TextureHandle};
 pub use sky_occlusion::SkyOcclusionSettings;
+pub use timing::PassTimes;
 pub use vanishing::Vanishing;
