@@ -87,6 +87,31 @@ Decided by the owner on 2026-12-20 while planning step 8 (`docs/plans/step-8-sta
 - Export from Substance Painter: the predefined template "glTF PBR Metal Roughness" (base colour, occlusion-roughness-metallic, normal in the OpenGL convention, emissive), PNG. Export from Blender adds to the procedure of step 6a: Mesh > Tangents on; Mesh > Vertex Colors "Active" (or the version's equivalent) when the model is painted for layers; both UV maps exported when the second is used.
 - Sample assets committed to the repository have textures of 2K at most; 4K is tested from a `local` folder.
 
+Built in step 8's first branch (`step-8-opaque-material`): every field below is optional, and whatever a file leaves out comes from the glTF.
+
+```ron
+(
+    surface: "wood",
+    sheet_thickness_cm: 2.0,
+    mode: Cutout,                     // Opaque or Cutout; foliage and glass come with branch 4
+    base_colour: (texture: "textures/T_Crate_BaseColor.png", uv: 1, colour: (1.0, 1.0, 1.0)),
+    normal: (texture: "textures/T_Crate_Normal.png", flip_green: true),
+    orm: (texture: "textures/T_Crate_OcclusionRoughnessMetallic.png", occlusion: 1.0, roughness: 0.8, metal: 0.0),
+    emissive: (texture: "textures/T_Crate_Emissive.png", colour: (1.0, 0.2, 0.1), nits: 800.0),
+    tiling: (2.0, 2.0),
+    cutout_threshold: 0.5,
+    two_sided: true,
+)
+```
+
+- A texture is a PNG file named by its path in the content folder. `uv: 1` reads the second UV map; a model without one reads its first and the panel says so. `flip_green` reads a normal map in the DirectX convention (Unreal's own); glTF, Blender and Substance Painter's glTF template use OpenGL's.
+- A value stands in for a missing map and multiplies a present one, as glTF factors do. `orm` names one packed map for occlusion (red), roughness (green) and metal (blue); without it, the glTF's separate occlusion and metallic-roughness maps are used. Occlusion only darkens the light of the sky, never the sun's.
+- `nits` is the intensity of an emissive colour of 1, in cd/m²; without it a glTF emissive of 1 is 1000 cd/m² (provisional, see `docs/decisions.md`). `tiling` repeats the maps read through the first UV map.
+- `mode: Cutout` discards what is under `cutout_threshold` (0.5 by default, Unreal's Opacity Mask Clip Value) and keeps the outline in the smaller versions of the texture, so that a cut-out surface does not thin out in the distance. A glTF exported with Blend shows opaque, with a warning, until glass comes.
+- The drawing file of the cache moved to version 5: it keeps each part's glTF material, tangents, second UV map and vertex colour; older caches are rebuilt by themselves. The material is laid together when the map is read, so editing a material file or one of its textures imports no model again.
+- The panel lists, besides the problems of steps 6a and 6b: a texture a material file names that cannot be read, a model that wears a material with a normal map but was exported without tangents, a second UV map asked for and missing, two models exporting the same material differently (the first in the order of their paths wins), and a glTF material that cannot be drawn yet. It names the material at the centre of the screen.
+- Khronos test models in `content/samples/calibration/` (see `CREDITS.md` there and `docs/decisions.md`) are placed in a gallery on the test ground, north-east of the sample models, seen from (24, 13.5) above the front row, looking north.
+
 ## Open questions
 
 - A dense model without a UCX_ volume makes characters collide with every drawn triangle, which can freeze a server: walking into the ice axe of the LOD alley (229,012 triangles) took up to 0.25 s per step of simulation, and into its copy at a tenth of the size up to 1.4 s. Until it is planned (for instance a convex hull made at import above a number of triangles, with a mention in the panel), `content/samples/SM_Ice_Axe.ron` sets the axe's movement channel to `Ignore`, at the owner's choice on 2026-12-19.
@@ -95,7 +120,7 @@ Decided by the owner on 2026-12-20 while planning step 8 (`docs/plans/step-8-sta
 - Generating simple collision when a model has no `UCX_` volume.
 - Making levels of detail faster at import: the ice axe takes about 2 s, mostly to measure the real error of each level (see `docs/decisions.md`).
 - Integration of `egui` with the Vulkan renderer.
-- Storage tool for game assets (Perforce or self-hosted Git with large files), to decide when the first artist joins.
+- Storage tool for game assets (Perforce or self-hosted Git with large files), to decide when the first artist joins. Asked again by the owner on 2026-12-20, as asset files grow: the assistant's recommendation is Git with LFS for the game's repository (Unreal-style file locking exists in LFS), Perforce later if the team or the binary volume outgrows it; the engine's repository holds only small sample assets.
 - Terrain, shader graph, animation graph and effects editors.
 
 ## Status

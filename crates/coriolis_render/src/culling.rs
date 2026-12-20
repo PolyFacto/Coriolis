@@ -157,9 +157,11 @@ impl Viewpoint {
         )
     }
 
-    /// What becomes of one cluster of a mesh placed in the world.
+    /// What becomes of one cluster of a mesh placed in the world, whose
+    /// material is drawn from both sides when `two_sided`: such a cluster
+    /// is never left out for facing away.
     #[must_use]
-    pub fn judge(&self, placement: &Placement, cluster: &Cluster) -> Verdict {
+    pub fn judge(&self, placement: &Placement, cluster: &Cluster, two_sided: bool) -> Verdict {
         let center = placement.relative_to_camera(self.position, cluster.bounds.center);
         if self
             .frustum
@@ -174,11 +176,20 @@ impl Viewpoint {
                 .normalize_or_zero(),
             cutoff: cluster.cone.cutoff,
         };
-        if !placement.is_stretched && cone.faces_away_from(Vec3::ZERO) {
+        if !placement.is_stretched && !two_sided && cone.faces_away_from(Vec3::ZERO) {
             return Verdict::FacingAway;
         }
         Verdict::Drawn
     }
+}
+
+/// Whether the camera, at the origin, sees a triangle placed relative to it
+/// from behind: its corners turn clockwise seen from the camera, or it is
+/// seen edge on. The mesh shader leaves such a triangle out unless its
+/// material is drawn from both sides.
+#[must_use]
+pub fn triangle_faces_away([a, b, c]: [Vec3; 3]) -> bool {
+    (b - a).cross(c - a).dot(a) >= 0.0
 }
 
 #[cfg(test)]
@@ -318,12 +329,19 @@ mod tests {
                 let is_left_out_whole = view.viewpoint.leaves_out(&placement, mesh.bounds());
                 left_out_whole += usize::from(is_left_out_whole);
                 for cluster in mesh.clusters() {
-                    let verdict = view.viewpoint.judge(&placement, cluster);
+                    let verdict = view.viewpoint.judge(&placement, cluster, false);
                     verdicts[verdict as usize] += 1;
-                    let is_seen =
-                        triangles(&mesh, cluster, world_from_local, view.viewpoint.position)
-                            .into_iter()
-                            .any(|triangle| is_seen(&view, triangle));
+                    let triangles =
+                        triangles(&mesh, cluster, world_from_local, view.viewpoint.position);
+                    // A triangle seen from the front is never left out by
+                    // the mesh shader.
+                    assert!(
+                        triangles.iter().all(|triangle| !is_seen(&view, *triangle)
+                            || !triangle_faces_away(*triangle))
+                    );
+                    let is_seen = triangles
+                        .into_iter()
+                        .any(|triangle| is_seen(&view, triangle));
                     assert!(
                         !is_seen || (verdict == Verdict::Drawn && !is_left_out_whole),
                         "{model:?}: a cluster the camera sees is {verdict:?}"
@@ -355,11 +373,38 @@ mod tests {
         let count = |placement: &Placement, verdict: Verdict| {
             mesh.clusters()
                 .iter()
-                .filter(|cluster| viewpoint.judge(placement, cluster) == verdict)
+                .filter(|cluster| viewpoint.judge(placement, cluster, false) == verdict)
                 .count()
         };
         assert!(count(&even, Verdict::FacingAway) > 0);
         assert_eq!(count(&stretched, Verdict::FacingAway), 0);
         assert_eq!(count(&stretched, Verdict::Drawn), mesh.clusters().len());
+        // A material drawn from both sides is never judged on it either.
+        let two_sided = mesh
+            .clusters()
+            .iter()
+            .filter(|cluster| viewpoint.judge(&even, cluster, true) == Verdict::FacingAway)
+            .count();
+        assert_eq!(two_sided, 0);
+    }
+
+    #[test]
+    fn a_triangle_faces_away_when_its_corners_turn_clockwise_seen_from_the_camera() {
+        // Ahead of the camera along +Y, a triangle turning anticlockwise
+        // seen from the camera, its normal towards the camera.
+        let front = [
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(1.0, 5.0, 0.0),
+            Vec3::new(0.0, 5.0, 1.0),
+        ];
+        assert!((front[1] - front[0]).cross(front[2] - front[0]).y < 0.0);
+        assert!(!triangle_faces_away(front));
+        assert!(triangle_faces_away([front[0], front[2], front[1]]));
+        // Seen edge on, it shows nothing.
+        assert!(triangle_faces_away([
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(0.0, 6.0, 0.0),
+            Vec3::new(0.0, 5.0, 1.0),
+        ]));
     }
 }

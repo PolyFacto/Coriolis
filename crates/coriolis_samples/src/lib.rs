@@ -5,6 +5,7 @@
 //! the client draws them and the dedicated server will collide against them.
 
 mod district;
+mod materials;
 mod prototype_texture;
 mod scene;
 mod test_ground;
@@ -13,6 +14,7 @@ pub use district::{
     Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel,
     PlacedObject,
 };
+pub use materials::{GeneratedMaterial, GeneratedTextures, TEXTURE_SIZE};
 pub use prototype_texture::prototype_grid_texture;
 pub use scene::SampleScene;
 pub use test_ground::{

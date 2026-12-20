@@ -27,15 +27,77 @@ shader_interface! {
         /// covers on screen, against rounding.
         RECTANGLE_MARGIN = 1;
 
-        /// View mode: the scene as it is.
-        VIEW_NORMAL = 0;
-        /// View mode: each cluster in a colour of its own.
+        /// View mode: the scene as it is, lit.
+        VIEW_LIT = 0;
+        /// View mode: each cluster in a colour of its own, lit.
         VIEW_CLUSTERS = 1;
-        /// View mode: each instance in a colour of its own.
+        /// View mode: each instance in a colour of its own, lit.
         VIEW_OBJECTS = 2;
         /// View mode: each instance in the colour of the level of detail
-        /// it is drawn at.
+        /// it is drawn at, lit.
         VIEW_LODS = 3;
+        /// View mode: the base colour of each surface, without light.
+        VIEW_BASE_COLOUR = 4;
+        /// View mode: the normal of each surface in the axes of the world,
+        /// as the G-buffer stores it.
+        VIEW_WORLD_NORMAL = 5;
+        /// View mode: the roughness of each surface, in grey.
+        VIEW_ROUGHNESS = 6;
+        /// View mode: the metal of each surface, in grey.
+        VIEW_METAL = 7;
+        /// View mode: the ambient occlusion of each surface, in grey.
+        VIEW_OCCLUSION = 8;
+        /// View mode: the light each surface emits, alone.
+        VIEW_EMISSIVE = 9;
+        /// View mode: the light alone, every surface a neutral grey.
+        VIEW_LIGHTING_ONLY = 10;
+        /// View mode: base colour and emissive light, without light.
+        VIEW_UNLIT = 11;
+        /// View mode: how many texels of its base colour map each surface
+        /// shows per metre, against a target.
+        VIEW_TEXEL_DENSITY = 12;
+
+        /// Most textures that can exist at once, the missing-texture
+        /// pattern included.
+        MAX_TEXTURES = 1024;
+        /// Place of a map a material does not have: the first place beyond
+        /// the table of textures.
+        NO_TEXTURE = 1024;
+        /// Most materials one frame draws with: those of the scene and
+        /// those of what moves together.
+        MAX_MATERIALS = 4096;
+        /// Flag of a material drawn from both sides.
+        MATERIAL_TWO_SIDED = 1;
+        /// Flag of a material whose pixels are discarded where the alpha of
+        /// its base colour is below its threshold.
+        MATERIAL_CUTOUT = 2;
+        /// Flag of a material whose normal map follows the DirectX
+        /// convention: its green channel is turned around.
+        MATERIAL_FLIP_GREEN = 4;
+        /// Flag of a material that reads its base colour map through the
+        /// second texture coordinates.
+        MATERIAL_BASE_COLOUR_UV1 = 8;
+        /// The same for its normal map.
+        MATERIAL_NORMAL_UV1 = 16;
+        /// The same for its occlusion map.
+        MATERIAL_OCCLUSION_UV1 = 32;
+        /// The same for its roughness and metal map.
+        MATERIAL_ROUGHNESS_METAL_UV1 = 64;
+        /// The same for its emissive map.
+        MATERIAL_EMISSIVE_UV1 = 128;
+
+        /// Number of bits of each of the three components of a packed
+        /// tangent, a signed normalised value.
+        TANGENT_COMPONENT_BITS = 10;
+        /// Number of bits the sign of a packed tangent is shifted by: two
+        /// bits holding -1 or 1 as a signed value.
+        TANGENT_SIGN_SHIFT = 30;
+        /// Number of coefficients of the spherical harmonics of the light
+        /// of the sky.
+        SKY_IRRADIANCE_COEFFICIENTS = 9;
+        /// Number of bits of each channel of a packed vertex colour, an
+        /// unsigned normalised value, red in the lowest bits.
+        COLOUR_CHANNEL_BITS = 8;
 
         /// Most levels of detail a mesh has, the full mesh included.
         MAX_DETAIL_LEVELS = 8;
@@ -67,6 +129,10 @@ shader_interface! {
         /// Flag of an instance that may be left out for looking small even
         /// when it is large enough to hide a character.
         INSTANCE_MAY_VANISH = 8;
+        /// Flag of an instance whose material is drawn from both sides:
+        /// neither its clusters nor its triangles are left out for facing
+        /// away.
+        INSTANCE_TWO_SIDED = 16;
         /// Flag of the first run of a level of detail of an instance.
         RUN_STARTS_INSTANCE = 1;
 
@@ -112,6 +178,29 @@ shader_interface! {
         COUNTERS_BINDING = 1;
         /// Binding of the pyramid of depths.
         PYRAMID_BINDING = 2;
+        /// Binding of what the centre of the screen shows: one 64-bit word,
+        /// the depth of the nearest surface there in its high half and the
+        /// place of its instance among the instances of every batch in its
+        /// low half; zero when nothing is drawn there.
+        AIMED_BINDING = 3;
+        /// Binding of the materials of the frame.
+        MATERIALS_BINDING = 4;
+        /// Binding of the base colour and occlusion the geometry passes
+        /// wrote, read by the lighting pass.
+        GBUFFER_BASE_COLOUR_BINDING = 5;
+        /// Binding of the normals they wrote.
+        GBUFFER_NORMAL_BINDING = 6;
+        /// Binding of the roughness, metal and shading model they wrote.
+        GBUFFER_SURFACE_BINDING = 7;
+        /// Binding of the depth buffer they left.
+        SCENE_DEPTH_BINDING = 8;
+        /// Binding of the picture in high dynamic range the lighting pass
+        /// leaves, read by the pass that brings it to the screen.
+        SCENE_COLOUR_BINDING = 9;
+        /// Binding of the sky prefiltered by roughness, a cube image.
+        SKY_BINDING = 10;
+        /// Binding of the table of the environment BRDF.
+        ENVIRONMENT_BRDF_BINDING = 11;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -156,6 +245,9 @@ shader_interface! {
     struct FrameUniforms {
         /// Takes a position relative to the camera to clip space.
         clip_from_camera_relative: float4x4,
+        /// The inverse: takes a point of clip space back to a position
+        /// relative to the camera.
+        camera_relative_from_clip: float4x4,
         /// Where the camera is in the world.
         camera_position: float4,
         /// Where the viewpoint that culling judges from is in the world:
@@ -178,8 +270,29 @@ shader_interface! {
         direction_to_sun: float4,
         /// Light received by a surface that faces the sun.
         sun_radiance: float4,
-        /// Light received by every surface, whatever its orientation.
-        ambient_radiance: float4,
+        /// PROVISIONAL (step 9 replaces the sky): the radiance of the sky
+        /// straight up.
+        sky_zenith: float4,
+        /// The radiance of the sky at the horizon.
+        sky_horizon: float4,
+        /// The radiance of the ground below the horizon, then the angle,
+        /// in radians, of the band below the horizon over which the sky
+        /// goes from the horizon's to the ground's.
+        sky_ground_band: float4,
+        /// The light a white Lambert surface reflects from the sky, as
+        /// second-order spherical harmonics, each coefficient already
+        /// multiplied by the factor of its harmonic: what multiplies 1, y,
+        /// z, x, xy, yz, 3z^2 - 1, xz and x^2 - y^2 of the unit normal.
+        sky_irradiance: [float4; 9],
+        /// The roughness below which highlights are clamped, the
+        /// reflectance of a dielectric at normal incidence, the smallest
+        /// cosine the specular terms take, and the exponent of Schlick's
+        /// Fresnel: the rules of `shading.rs`.
+        shading_rules: float4,
+        /// The level of the prefiltered sky a roughness of 1 reads (its
+        /// number of levels minus one), then the texels per metre the
+        /// texel-density view calls ideal. The last two are unused.
+        environment: float4,
         /// What the error of a level, in metres, is multiplied by to be
         /// compared with the distance it is seen from, for the viewpoint
         /// culling judges from: a level fits when the product is no larger.
@@ -210,18 +323,78 @@ shader_interface! {
         /// Whether the levels of detail are chosen anew; zero while the
         /// culling is frozen, when each instance keeps the level it showed.
         chooses_levels: uint,
+        /// Width of the images the frame is drawn into.
+        target_width: uint,
+        /// Height of those images.
+        target_height: uint,
         /// Unused.
         padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+        /// Unused.
+        padding_2: uint,
     }
 
     /// One vertex of a mesh.
     struct VertexRecord {
-        /// Position in the mesh's own space, then the first texture
-        /// coordinate.
+        /// Position in the mesh's own space, then the first of the first
+        /// texture coordinates.
         position_u: float4,
-        /// Unit vector out of the surface, then the second texture
-        /// coordinate.
+        /// Unit vector out of the surface, then the second of the first
+        /// texture coordinates.
         normal_v: float4,
+        /// Unit vector along the surface towards growing u, three signed
+        /// normalised values of `TANGENT_COMPONENT_BITS` bits, x lowest,
+        /// then the sign that orients the third axis of the surface, at
+        /// `TANGENT_SIGN_SHIFT`.
+        tangent: uint,
+        /// Linear colour painted on the vertex: red, green, blue and alpha
+        /// as unsigned normalised values of `COLOUR_CHANNEL_BITS` bits, red
+        /// lowest.
+        colour: uint,
+        /// The first of the second texture coordinates, as the bits of a
+        /// float.
+        uv1_u: uint,
+        /// The second of the second texture coordinates, as the bits of a
+        /// float.
+        uv1_v: uint,
+    }
+
+    /// One material: how a surface is drawn.
+    struct MaterialRecord {
+        /// Linear base colour, then opacity: both multiply the base colour
+        /// map.
+        base_colour_opacity: float4,
+        /// Light emitted, in units of the screen (nits divided by the
+        /// provisional brightness of the screen), multiplying the emissive
+        /// map; then what multiplies the x and y of the normal map.
+        emissive_normal_scale: float4,
+        /// Roughness and metal, multiplying the green and blue of their
+        /// map; the strength of the occlusion map; the alpha threshold of
+        /// a cutout.
+        factors: float4,
+        /// What multiplies the first texture coordinates of the maps read
+        /// through them, then two unused values.
+        tiling: float4,
+        /// Place of the base colour map among the textures, or
+        /// `NO_TEXTURE`.
+        base_colour_map: uint,
+        /// Place of the normal map, or `NO_TEXTURE`.
+        normal_map: uint,
+        /// Place of the occlusion map, read in its red channel, or
+        /// `NO_TEXTURE`.
+        occlusion_map: uint,
+        /// Place of the roughness and metal map, read in its green and
+        /// blue channels, or `NO_TEXTURE`.
+        roughness_metal_map: uint,
+        /// Place of the emissive map, or `NO_TEXTURE`.
+        emissive_map: uint,
+        /// Flags of the material.
+        flags: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
     }
 
     /// One cluster of a mesh.
@@ -255,7 +428,7 @@ shader_interface! {
         /// Where the mesh's origin is in the world, then the largest of
         /// the scales along the three axes.
         translation_scale: float4,
-        /// Linear colour multiplied with the texture.
+        /// Linear colour multiplied with the base colour of its material.
         tint: float4,
         /// Centre, then radius, of a ball that contains the mesh, in the
         /// mesh's own space.
@@ -271,8 +444,8 @@ shader_interface! {
         /// The largest dimension of the whole model the mesh is a part of,
         /// in metres, scaled as the instance is. The last three are unused.
         model_size: float4,
-        /// Place of its texture among the textures.
-        texture: uint,
+        /// Place of its material among the materials of the frame.
+        material: uint,
         /// Flags of the instance.
         flags: uint,
         /// Number of levels of detail of the model the instance may show.
@@ -300,9 +473,11 @@ shader_interface! {
     struct DrawConstants {
         /// Place in its batch of the first run the call draws.
         first_run: uint,
-        /// What tells the instances of this batch from those of the others
-        /// when each is given a colour of its own.
-        color_offset: uint,
+        /// Place of the first instance of the batch among the instances of
+        /// every batch: what tells its instances from those of the others
+        /// when each is given a colour of its own, and what the centre of
+        /// the screen reports.
+        instance_offset: uint,
         /// Flags of the call.
         flags: uint,
     }

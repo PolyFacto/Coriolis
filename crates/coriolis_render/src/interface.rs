@@ -63,3 +63,10 @@ const _: () = assert!(LEVEL_UNKNOWN <= LEVEL_MASK && LEVEL_MASK < 1 << LEVEL_LEA
 const _: () = assert!(COUNTER_OBJECTS_AT_LEVEL + MAX_DETAIL_LEVELS == COUNTER_OBJECTS_FADING);
 const _: () = assert!(COUNTER_OBJECTS_FADING + 1 == COUNTER_OBJECTS_VANISHED);
 const _: () = assert!(COUNTER_OBJECTS_VANISHED + 1 == COUNTER_COUNT);
+
+// The frame holds every coefficient of the light of the sky.
+const _: () =
+    assert!(SKY_IRRADIANCE_COEFFICIENTS as usize == crate::shading::IRRADIANCE_COEFFICIENT_COUNT);
+
+// A material without a map never names a place of the table of textures.
+const _: () = assert!(NO_TEXTURE >= MAX_TEXTURES);

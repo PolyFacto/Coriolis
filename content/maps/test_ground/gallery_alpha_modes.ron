@@ -1,0 +1,8 @@
+// The material gallery, back row: cut-out materials at several thresholds,
+// and a blended one that shows opaque until glass comes.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/AlphaBlendModeTest/AlphaBlendModeTest",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (14.0, 36.0, 0.5),
+)

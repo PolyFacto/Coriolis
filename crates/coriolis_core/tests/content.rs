@@ -11,8 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use coriolis_core::content::{
-    ContentPath, Dependency, DependencyReading, FileFingerprints, LocateError, find_model_source,
-    list_files, list_model_sources, read_map,
+    ContentPath, Dependency, DependencyReading, FileFingerprints, LocateError, MaterialFiles,
+    find_model_source, list_files, list_model_sources, read_map, scenery_fingerprint,
 };
 use coriolis_core::data::DataError;
 use coriolis_core::fingerprint::Fingerprint;
@@ -231,4 +231,45 @@ fn a_fingerprint_follows_the_content_of_its_file() {
     fs::remove_file(settings.under(&content)).unwrap();
     fs::remove_file(file.under(&content)).unwrap();
     assert!(!fingerprints.are_current(&content, &dependencies));
+}
+
+/// A material file that sets every field, with `{surface}` and
+/// `{drawing}` to fill in.
+const MATERIAL: &str = r#"(
+    surface: "{surface}",
+    sheet_thickness_cm: 2.0,
+    mode: Cutout,
+    base_colour: (texture: "textures/T_Crate_BaseColor.png", uv: 1, colour: (1.0, 1.0, 1.0)),
+    normal: (texture: "textures/T_Crate_Normal.png", flip_green: true),
+    orm: (texture: "textures/T_Crate_ORM.png", occlusion: 1.0, roughness: 0.8, metal: 0.0),
+    {drawing}
+    cutout_threshold: 0.5,
+    two_sided: true,
+)"#;
+
+#[test]
+fn what_a_material_draws_leaves_the_scenery_shared_with_the_server_unchanged() {
+    // The server reads material files as every program does, for their
+    // surface type and thickness alone.
+    let scenery = |test: &str, surface: &str, drawing: &str| {
+        let text = MATERIAL
+            .replace("{surface}", surface)
+            .replace("{drawing}", drawing);
+        let content = content_for(test, &[("materials/M_Crate.ron", &text)]);
+        let files = MaterialFiles::read(&content, ["M_Crate"]);
+        let (_, read) = &files.materials[0];
+        assert!(matches!(read, Ok(Some(_))), "{read:?}");
+        scenery_fingerprint(&[], &files)
+    };
+    let wood = scenery(
+        "material_drawn",
+        "wood",
+        r#"emissive: (texture: "textures/T_Crate_Emissive.png", colour: (1.0, 0.2, 0.1), nits: 800.0), tiling: (2.0, 2.0),"#,
+    );
+    let drawn_otherwise = scenery("material_drawn_otherwise", "wood", "tiling: (4.0, 1.0),");
+    assert_eq!(wood, drawn_otherwise);
+    assert_ne!(
+        wood,
+        scenery("material_of_metal", "metal", "tiling: (2.0, 2.0),")
+    );
 }

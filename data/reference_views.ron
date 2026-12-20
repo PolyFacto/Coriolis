@@ -17,29 +17,35 @@
     // back. In game they keep moving.
     target_points: [0.0, 0.3, 0.7],
     // Each view: its name, which names its image; the scene; what the scene
-    // is drawn as (normal, clusters, objects, lods or surfaces); where the eye
+    // is drawn as (lit, as in game, or one of the views of the debug panel:
+    // clusters, objects, lods, surfaces, base_colour, world_normal,
+    // roughness, metal, occlusion, emissive, lighting_only, unlit,
+    // texel_density); where the eye
     // is, in metres (X east, Y north, Z up); where it looks, yaw and pitch
     // in radians (yaw 0 looks north, pitch below 0 looks down).
     views: [
         // The sight line of 300 m.
-        (name: "avenue", scene: "district", mode: "normal", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "avenue", scene: "district", mode: "lit", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0),
         // The whole district, thousands of objects.
-        (name: "overview", scene: "district", mode: "normal", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
+        (name: "overview", scene: "district", mode: "lit", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
         // Fronts seen close, rooms through the windows.
-        (name: "street", scene: "district", mode: "normal", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0),
+        (name: "street", scene: "district", mode: "lit", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0),
         // Where occlusion leaves almost everything out.
-        (name: "room", scene: "district", mode: "normal", position: (24.3, 53.3, 8.26), yaw: 2.7, pitch: -0.1),
+        (name: "room", scene: "district", mode: "lit", position: (24.3, 53.3, 8.26), yaw: 2.7, pitch: -0.1),
         // Any change in how models are cut into clusters.
         (name: "overview_clusters", scene: "district", mode: "clusters", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
         // The other scene, its targets and the panels of step 6b.
-        (name: "firing_lane", scene: "test_ground", mode: "normal", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "firing_lane", scene: "test_ground", mode: "lit", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: 0.0),
         // The models exported from Blender that the map of the test ground
         // places: the cube, the object with two materials and the stairs.
-        (name: "sample_models", scene: "test_ground", mode: "normal", position: (26.0, 0.0, 1.7), yaw: 0.45, pitch: -0.05),
+        (name: "sample_models", scene: "test_ground", mode: "lit", position: (26.0, 0.0, 1.7), yaw: 0.45, pitch: -0.05),
         // The LOD alley: the ice axe from 5 to 300 m, as it looks, then in
         // the colour of the level of detail each copy is drawn at. A level
         // that changes too early or too late changes these.
-        (name: "lod_alley", scene: "test_ground", mode: "normal", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "lod_alley", scene: "test_ground", mode: "lit", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
         (name: "lod_alley_lods", scene: "test_ground", mode: "lods", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
+        // The material gallery: the Khronos test models of step 8, whose
+        // correct look is known (content/samples/calibration/CREDITS.md).
+        (name: "material_gallery", scene: "test_ground", mode: "lit", position: (24.0, 13.5, 4.0), yaw: 0.0, pitch: -0.14),
     ],
 )

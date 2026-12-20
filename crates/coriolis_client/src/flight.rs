@@ -237,7 +237,7 @@ impl FlightRecorder {
     pub(crate) fn finish(self) -> Option<Flight> {
         (!self.samples.is_empty()).then_some(Flight {
             scene: self.scene,
-            view: DebugView::Normal,
+            view: DebugView::Lit,
             samples: self.samples,
         })
     }
@@ -368,7 +368,7 @@ mod tests {
         let text = recorded.text();
         assert_eq!(read(&text).unwrap(), recorded);
         assert_eq!(recorded.scene(), SampleScene::District);
-        assert_eq!(recorded.view(), DebugView::Normal);
+        assert_eq!(recorded.view(), DebugView::Lit);
         assert_eq!(recorded.samples[7], sample(7));
         // One view per line.
         let view_lines = text.lines().filter(|line| line.ends_with("),"));

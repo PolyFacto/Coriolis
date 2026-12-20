@@ -26,6 +26,9 @@ use crate::common::{
     GltfBuilder, Project, VOLUME_HIGH, VOLUME_LOW, box_volume, path, square, two_material_model,
 };
 
+/// Where the test models of the material gallery are, in the content.
+const CALIBRATION_FOLDER: &str = "samples/calibration/";
+
 /// Duration of one simulation step, in seconds.
 const STEP: f32 = 1.0 / 60.0;
 
@@ -51,10 +54,8 @@ fn repository() -> PathBuf {
 
 /// The content of the repository, imported into the cache of a test.
 fn sample_folders(project: &Project) -> ContentFolders {
-    ContentFolders {
-        content: repository().join("content"),
-        imported: project.folders().imported,
-    }
+    project.copy_shipped_content();
+    project.folders()
 }
 
 fn shipped_movement() -> MovementTuning {
@@ -326,12 +327,7 @@ fn shots_meet_what_is_drawn_and_movement_meets_the_volume() {
     project.write("crate.glb", &two_material_model().glb());
     let collision = imported_collision(&project.folders(), "crate.glb");
     let types = shipped_types();
-    let named = |surface: &str| {
-        Ok(Some(MaterialSettings {
-            surface: surface.to_owned(),
-            sheet_thickness_cm: None,
-        }))
-    };
+    let named = |surface: &str| Ok(Some(MaterialSettings::of_surface(surface)));
     let surfaces = MaterialSurfaces::resolve(
         &MaterialFiles {
             materials: vec![
@@ -469,12 +465,39 @@ fn a_placed_model_is_turned_and_scaled_for_both_collisions() {
 fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
     let folders = sample_folders(project);
     let update = MapReader::new(folders.clone(), "test_ground").read();
-    assert!(update.problems.is_empty(), "{:?}", update.problems);
+    // What the panel says of the content is only of how it is drawn: two
+    // sample models export `M_Cube` in two colours, a test model of the
+    // gallery has a blended material and another no tangents, as they are
+    // made to.
+    let mut said: Vec<(&str, &str)> = update
+        .problems
+        .iter()
+        .map(|problem| (problem.file.as_str(), problem.reason.as_str()))
+        .collect();
+    said.sort_unstable();
+    let expected = [
+        ("samples/SM_Cube", "M_Cube"),
+        (
+            "samples/calibration/AlphaBlendModeTest/AlphaBlendModeTest",
+            "Blend",
+        ),
+        ("samples/calibration/NormalTangentTest", "tangents"),
+    ];
+    assert_eq!(said.len(), expected.len(), "{said:?}");
+    for ((file, reason), (expected_file, word)) in said.iter().zip(expected) {
+        assert_eq!(*file, expected_file);
+        assert!(reason.contains(word), "{reason}");
+    }
     // The three sample models, the seven ice axes of the LOD alley and its
-    // copy at a tenth of the size.
-    assert_eq!(update.collisions.len(), 11);
-    let files = MaterialFiles::of_placed(&folders.content, &update.collisions);
-    (update.collisions, files)
+    // copy at a tenth of the size, and the seven models of the material
+    // gallery.
+    assert_eq!(update.collisions.len(), 18);
+    // The test models of the gallery are only there to be looked at: their
+    // materials have no file, and they stand away from what is touched.
+    let mut collisions = update.collisions;
+    collisions.retain(|placed| !placed.model.as_str().starts_with(CALIBRATION_FOLDER));
+    let files = MaterialFiles::of_placed(&folders.content, &collisions);
+    (collisions, files)
 }
 
 /// The test ground with `placed` on it, their materials as `files` set

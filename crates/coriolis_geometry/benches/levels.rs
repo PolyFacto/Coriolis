@@ -5,6 +5,7 @@
 
 use std::hint::black_box;
 
+use coriolis_core::math::{Vec2, Vec3, Vec4};
 use coriolis_core::mesh::{Mesh, Vertex};
 use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_samples::{District, DistrictKind, ObjectModel};
@@ -37,11 +38,12 @@ fn wavy_grid() -> Mesh {
             let slope_x = WAVE_HEIGHT / WAVE_SPAN * along_x.cos() * along_y.cos();
             let slope_y = -WAVE_HEIGHT / WAVE_SPAN * along_x.sin() * along_y.sin();
             let length = (slope_x * slope_x + slope_y * slope_y + 1.0).sqrt();
-            vertices.push(Vertex {
-                position: [x, y, WAVE_HEIGHT * along_x.sin() * along_y.cos()],
-                normal: [-slope_x / length, -slope_y / length, 1.0 / length],
-                uv: [x, y],
-            });
+            vertices.push(Vertex::new(
+                Vec3::new(x, y, WAVE_HEIGHT * along_x.sin() * along_y.cos()),
+                Vec3::new(-slope_x / length, -slope_y / length, 1.0 / length),
+                Vec2::new(x, y),
+                Vec4::X,
+            ));
         }
     }
     let (side, quads) = (u32::from(side), u32::from(GRID_QUADS));

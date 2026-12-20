@@ -8,15 +8,19 @@
 //! only reads the cache, through `coriolis_core::content`.
 
 mod collision;
+mod drawn;
 mod hull;
 mod import;
 mod map;
+mod material;
 mod model;
 mod source;
 mod texture;
 
+pub use drawn::{DrawnMap, DrawnMaterial, ImageSource, Resolved, TextureKey, resolve_material};
 pub use import::{ImportError, ImportOutcome, ImportProblem, ImportReport, Imported, Importer};
 pub use map::{MapReader, MapUpdate, PlacedModel};
+pub use material::{AlphaMode, GltfMaterial, SourceTexture};
 pub use model::{DRAWING_KIND, DrawingError, ImportedModel, ModelPart};
-pub use source::{COLLISION_PREFIX, DEFAULT_MATERIAL, PartTexture, SourceProblem};
+pub use source::{COLLISION_PREFIX, DEFAULT_MATERIAL, GLTF_EMISSIVE_NITS, SourceProblem};
 pub use texture::{MAX_TEXTURE_SIDE, PngEncodingError, TextureError, decode_png, encode_png};

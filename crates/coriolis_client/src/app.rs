@@ -98,6 +98,10 @@ const TRAJECTORY_COLOR: Vec3 = Vec3::new(1.0, 0.45, 0.1);
 /// and the characters they hit where it judged them.
 const SERVER_VIEW_COLOR: Vec3 = Vec3::new(0.2, 0.8, 1.0);
 
+/// What the panel names the material of what draws the other characters,
+/// which the renderer is given apart from the scene.
+const CHARACTER_MATERIAL: &str = "generated/character";
+
 /// How far from the eye the surface aimed at is looked for, in metres:
 /// beyond the far end of the firing lane.
 const SURFACE_PROBE_REACH: f32 = 1000.0;
@@ -863,6 +867,10 @@ impl Session {
                     )
                     .zip(surfaces)
                     .map(|(surface, surfaces)| surfaces.values.get(surface).name.as_str()),
+                material: self
+                    .figures
+                    .and_then(|figures| figures.frame.aimed_instance)
+                    .map(|place| self.stage.material_at(place).unwrap_or(CHARACTER_MATERIAL)),
                 reach: SURFACE_PROBE_REACH,
                 matches_server: self
                     .stage
@@ -1146,7 +1154,7 @@ pub(crate) fn frame_of<'a>(
         moving,
         lines,
         overlay,
-        view: DebugView::Normal,
+        view: DebugView::Lit,
         detail,
         counts_culling: false,
         freezes_culling: false,

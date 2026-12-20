@@ -40,6 +40,33 @@ pub(crate) enum Shape<'a> {
         /// Compiled mesh stage.
         mesh_shader: &'a [u8],
     },
+    /// One triangle that covers the screen, from a vertex shader that
+    /// reads no vertex buffer: three vertices are drawn.
+    Fullscreen {
+        /// Compiled vertex stage.
+        vertex_shader: &'a [u8],
+    },
+}
+
+/// What a pipeline does with the depth buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DepthUse {
+    /// It draws without one.
+    Absent,
+    /// It draws with one attached, which it neither tests nor writes.
+    Ignored,
+    /// It keeps what is nearest, with the reversed depth test every
+    /// pipeline of the renderer that tests shares, and writes it.
+    TestedAndWritten,
+}
+
+/// How a pipeline's colours meet what the images already hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Blend {
+    /// They replace it.
+    Replace,
+    /// They are added to it.
+    Add,
 }
 
 /// What distinguishes one graphics pipeline of the renderer from another.
@@ -52,30 +79,22 @@ pub(crate) struct PipelineDescription<'a> {
     pub(crate) cull_mode: vk::CullModeFlags,
     /// Layout the pipeline's descriptor sets and push constants follow.
     pub(crate) layout: vk::PipelineLayout,
-    /// Format of the colour target.
-    pub(crate) color_format: vk::Format,
+    /// Formats of the colour images, in the order of the fragment
+    /// shader's outputs.
+    pub(crate) color_formats: &'a [vk::Format],
+    /// How its colours meet what the images hold.
+    pub(crate) blend: Blend,
+    /// What it does with the depth buffer.
+    pub(crate) depth: DepthUse,
 }
 
-/// Builds a pipeline that draws into the renderer's colour and depth targets,
-/// with the reversed depth test every pipeline of the renderer shares.
+/// Builds a pipeline that draws into colour images and perhaps the depth
+/// buffer of the renderer.
 pub(crate) fn create_graphics_pipeline(
     gpu: &Arc<Gpu>,
     description: &PipelineDescription<'_>,
 ) -> Result<vk::Pipeline, RenderError> {
-    let fragment = (vk::ShaderStageFlags::FRAGMENT, description.fragment_shader);
-    let shaders = match description.shape {
-        Shape::Vertices { vertex_shader, .. } => {
-            vec![(vk::ShaderStageFlags::VERTEX, vertex_shader), fragment]
-        }
-        Shape::Clusters {
-            task_shader,
-            mesh_shader,
-        } => vec![
-            (vk::ShaderStageFlags::TASK_EXT, task_shader),
-            (vk::ShaderStageFlags::MESH_EXT, mesh_shader),
-            fragment,
-        ],
-    };
+    let shaders = shader_stages(description);
     let mut modules = Vec::with_capacity(shaders.len());
     for (stage, spirv) in shaders {
         modules.push((stage, ShaderModule::new(gpu, spirv)?));
@@ -91,18 +110,25 @@ pub(crate) fn create_graphics_pipeline(
         .collect();
 
     // Only a pipeline that reads a vertex buffer says how.
-    let (vertex_stride, vertex_attributes, topology) = match description.shape {
+    let (vertex_bindings, vertex_attributes, topology) = match description.shape {
         Shape::Vertices {
             vertex_stride,
             vertex_attributes,
             topology,
             ..
-        } => (vertex_stride, vertex_attributes, topology),
-        Shape::Clusters { .. } => (0, &[][..], vk::PrimitiveTopology::TRIANGLE_LIST),
+        } => (
+            vec![
+                vk::VertexInputBindingDescription::default()
+                    .stride(vertex_stride)
+                    .input_rate(vk::VertexInputRate::VERTEX),
+            ],
+            vertex_attributes,
+            topology,
+        ),
+        Shape::Clusters { .. } | Shape::Fullscreen { .. } => {
+            (Vec::new(), &[][..], vk::PrimitiveTopology::TRIANGLE_LIST)
+        }
     };
-    let vertex_bindings = [vk::VertexInputBindingDescription::default()
-        .stride(vertex_stride)
-        .input_rate(vk::VertexInputRate::VERTEX)];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&vertex_bindings)
         .vertex_attribute_descriptions(vertex_attributes);
@@ -117,20 +143,24 @@ pub(crate) fn create_graphics_pipeline(
         .line_width(LINE_WIDTH);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let tests_depth = description.depth == DepthUse::TestedAndWritten;
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
+        .depth_test_enable(tests_depth)
+        .depth_write_enable(tests_depth)
         .depth_compare_op(vk::CompareOp::GREATER);
-    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend_attachments =
+        vec![blend_attachment(description.blend); description.color_formats.len()];
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let color_formats = [description.color_format];
+    let depth_format = match description.depth {
+        DepthUse::Absent => vk::Format::UNDEFINED,
+        DepthUse::Ignored | DepthUse::TestedAndWritten => DEPTH_FORMAT,
+    };
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&color_formats)
-        .depth_attachment_format(DEPTH_FORMAT);
+        .color_attachment_formats(description.color_formats)
+        .depth_attachment_format(depth_format);
 
     let mut create_info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
@@ -142,7 +172,7 @@ pub(crate) fn create_graphics_pipeline(
         .dynamic_state(&dynamic)
         .layout(description.layout)
         .push_next(&mut rendering);
-    if matches!(description.shape, Shape::Vertices { .. }) {
+    if !matches!(description.shape, Shape::Clusters { .. }) {
         create_info = create_info
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly);
@@ -158,6 +188,42 @@ pub(crate) fn create_graphics_pipeline(
         .first()
         .copied()
         .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))
+}
+
+/// The shaders of a pipeline, each with its stage, in the order they run.
+fn shader_stages<'a>(
+    description: &PipelineDescription<'a>,
+) -> Vec<(vk::ShaderStageFlags, &'a [u8])> {
+    let fragment = (vk::ShaderStageFlags::FRAGMENT, description.fragment_shader);
+    match description.shape {
+        Shape::Vertices { vertex_shader, .. } | Shape::Fullscreen { vertex_shader } => {
+            vec![(vk::ShaderStageFlags::VERTEX, vertex_shader), fragment]
+        }
+        Shape::Clusters {
+            task_shader,
+            mesh_shader,
+        } => vec![
+            (vk::ShaderStageFlags::TASK_EXT, task_shader),
+            (vk::ShaderStageFlags::MESH_EXT, mesh_shader),
+            fragment,
+        ],
+    }
+}
+
+/// How one colour image of a pipeline meets what it already holds.
+fn blend_attachment(blend: Blend) -> vk::PipelineColorBlendAttachmentState {
+    match blend {
+        Blend::Replace => vk::PipelineColorBlendAttachmentState::default(),
+        Blend::Add => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD),
+    }
+    .color_write_mask(vk::ColorComponentFlags::RGBA)
 }
 
 /// A compiled shader stage, needed only while a pipeline is being built.

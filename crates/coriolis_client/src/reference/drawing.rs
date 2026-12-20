@@ -77,7 +77,7 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
     let started = Instant::now();
     let mut loaded_at = None;
     loop {
-        clock.step(stage, DebugView::Normal)?;
+        clock.step(stage, DebugView::Lit)?;
         match loaded_at {
             None if is_loaded(stage) => loaded_at = Some(Instant::now()),
             None if started.elapsed() > LOADING_PATIENCE => {

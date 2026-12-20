@@ -1,0 +1,12 @@
+// The material gallery, north-east of the sample models: Khronos test
+// models that check how the engine draws materials (see
+// content/samples/calibration/CREDITS.md). The gallery is seen from
+// (24, 13.5), above the front row, looking north. This one checks normal
+// maps and tangents: every hemisphere must look lit from the same side as
+// its neighbours.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/NormalTangentTest",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (17.0, 22.0, 1.4),
+)

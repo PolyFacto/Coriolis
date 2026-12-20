@@ -61,6 +61,7 @@ fn an_index_out_of_range_is_refused() {
         indices: Some(gltf.indices(&[0, 1, 4])),
         material: None,
         mode: TRIANGLES,
+        ..Primitive::default()
     };
     let mesh = gltf.mesh("Roof", &[primitive]);
     gltf.node("Object", mesh, "");
@@ -100,6 +101,7 @@ fn a_number_that_is_not_finite_is_refused() {
         indices: None,
         material: None,
         mode: TRIANGLES,
+        ..Primitive::default()
     };
     let mesh = gltf.mesh("Mesh", &[primitive]);
     gltf.node("Object", mesh, "");

@@ -1,16 +1,21 @@
-//! The sample scenes as the renderer sees them: meshes, textures and light.
+//! The sample scenes as the renderer sees them: meshes, materials and
+//! light.
 
 use std::f32::consts::PI;
 use std::time::Instant;
 
-use coriolis_core::image::{Image, Rgba8};
-use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec3, ViewAngles, WORLD_UP};
+use coriolis_core::image::Image;
+use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec2, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
+use coriolis_core::texture::{MipChain, TextureRole};
 use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_render::{Instance, LevelSettings, Lighting, MeshHandle, Renderer, TextureHandle};
+use coriolis_render::{
+    Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer,
+};
 use coriolis_samples::{
-    BlockKind, District, DistrictKind, ObjectModel, SampleScene, TestGround, prototype_grid_texture,
+    BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
+    prototype_grid_texture,
 };
 use coriolis_sim::HitZonesTuning;
 use coriolis_sim::collision::{Capsule, PlacedCapsule};
@@ -22,29 +27,24 @@ use crate::app::ClientError;
 /// the sky, to the south-west, so that each face of a box gets its own shade.
 const DIRECTION_TO_SUN: Vec3 = Vec3::new(-0.45, -0.6, 0.8);
 
-/// Light received by a surface that faces the sun, in linear colour.
-const SUN_RADIANCE: Vec3 = Vec3::new(0.72, 0.68, 0.6);
+/// Light of the sun, linear: a white surface facing it shows this divided
+/// by pi, as in Unreal's Default Lit, on top of the light of the sky
+/// (`rendering.sky` in `data/client.ron`). PROVISIONAL until the sun and
+/// the exposure of step 9.
+const SUN_RADIANCE: Vec3 = Vec3::new(2.3, 2.15, 1.9);
 
-/// Light received by every surface, in linear colour.
-const AMBIENT_RADIANCE: Vec3 = Vec3::new(0.24, 0.27, 0.32);
-
-/// Colour of the sky, in linear colour.
-const SKY_COLOR: Vec3 = Vec3::new(0.35, 0.55, 0.85);
-
-/// The light of the sample scenes: a fixed sun and ambient light, no
-/// shadows.
+/// The light of the sample scenes: a fixed sun, no shadows. The sky lights
+/// the rest.
 pub(crate) const LIGHTING: Lighting = Lighting {
     direction_to_sun: DIRECTION_TO_SUN,
     sun_radiance: SUN_RADIANCE,
-    ambient_radiance: AMBIENT_RADIANCE,
-    sky_color: SKY_COLOR,
 };
+
+/// The tint that leaves a material as it is.
+const PLAIN: Vec3 = Vec3::ONE;
 
 /// Tint of the ground, a dull green.
 const GROUND_TINT: Vec3 = Vec3::new(0.55, 0.62, 0.5);
-
-/// Tint of walls and slabs: the prototype grid as it is.
-const STRUCTURE_TINT: Vec3 = Vec3::ONE;
 
 /// Tint of the staircase, a pale sand.
 const STAIR_TINT: Vec3 = Vec3::new(0.95, 0.85, 0.7);
@@ -54,9 +54,6 @@ const RAMP_TINT: Vec3 = Vec3::new(0.7, 0.82, 0.95);
 
 /// Tint of the crates, a light wood.
 const CRATE_TINT: Vec3 = Vec3::new(0.9, 0.68, 0.42);
-
-/// Tint of the untextured crate: the missing-texture pattern as it is.
-const UNTEXTURED_TINT: Vec3 = Vec3::ONE;
 
 /// Tint of distance posts and the firing line, a signal yellow.
 const MARKER_TINT: Vec3 = Vec3::new(1.0, 0.75, 0.15);
@@ -89,20 +86,14 @@ const VIEW_MARK_TINT: Vec3 = Vec3::new(0.3, 0.85, 1.0);
 /// metres: across, along the view and upwards.
 const VIEW_MARK_HALF_SIZE: Vec3 = Vec3::new(0.09, 0.14, 0.05);
 
-/// Tint of the roadway of the district, an asphalt grey.
-const ROAD_TINT: Vec3 = Vec3::new(0.34, 0.35, 0.38);
+/// Tint of the roadway of the district: concrete darkened to asphalt.
+const ROAD_TINT: Vec3 = Vec3::new(0.5, 0.5, 0.54);
 
-/// Tint of the pavements and the yards, a pale concrete.
-const PAVEMENT_TINT: Vec3 = Vec3::new(0.66, 0.66, 0.62);
+/// Tint of the floors and the roofs: a cooler concrete.
+const SLAB_TINT: Vec3 = Vec3::new(0.85, 0.9, 1.0);
 
-/// Tint of the outer walls of the buildings, a warm plaster.
-const FACADE_TINT: Vec3 = Vec3::new(0.86, 0.74, 0.58);
-
-/// Tint of the walls inside the buildings: the prototype grid as it is.
-const PARTITION_TINT: Vec3 = Vec3::ONE;
-
-/// Tint of the floors and the roofs, a cool grey.
-const SLAB_TINT: Vec3 = Vec3::new(0.6, 0.64, 0.7);
+/// Tint of the stairs of the district: a warmer concrete.
+const DISTRICT_STAIR_TINT: Vec3 = Vec3::new(1.0, 0.92, 0.8);
 
 /// Tint of the street lamps, the bollards and the skips: painted metal,
 /// dark, green-grey and green.
@@ -113,10 +104,8 @@ const SKIP_TINT: Vec3 = Vec3::new(0.2, 0.45, 0.3);
 /// Tint of the barrels, a signal blue.
 const BARREL_TINT: Vec3 = Vec3::new(0.2, 0.4, 0.75);
 
-/// Tint of the wooden furniture: benches, tables and chairs, then the
-/// darker cabinets and shelves.
-const WOOD_TINT: Vec3 = CRATE_TINT;
-const DARK_WOOD_TINT: Vec3 = Vec3::new(0.6, 0.42, 0.26);
+/// Tint of the darker wooden furniture: cabinets and shelves.
+const DARK_WOOD_TINT: Vec3 = Vec3::new(0.62, 0.55, 0.5);
 
 /// Tint of the beds, a faded red.
 const BED_TINT: Vec3 = Vec3::new(0.75, 0.4, 0.38);
@@ -125,11 +114,11 @@ const BED_TINT: Vec3 = Vec3::new(0.75, 0.4, 0.38);
 /// to the size of each character.
 const UNIT: f32 = 1.0;
 
-/// Width and height of the plain white texture, in texels.
-const WHITE_TEXTURE_SIZE: u32 = 1;
+/// Name of the material of the prototype grid, as the debug panel shows it.
+const GRID_MATERIAL: &str = "generated/prototype_grid";
 
-/// Opaque white.
-const WHITE: Rgba8 = [u8::MAX; 4];
+/// Name of the material that shows the missing-texture pattern.
+const MISSING_MATERIAL: &str = "generated/missing_texture";
 
 /// Milliseconds in a second, to log durations.
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
@@ -143,39 +132,41 @@ struct Appearance {
     tint: Vec3,
 }
 
-/// How a kind of block of the district is tinted.
-fn district_tint(kind: DistrictKind) -> Vec3 {
+/// What a kind of block of the district is made of, and how it is tinted.
+fn district_look(kind: DistrictKind) -> (GeneratedMaterial, Vec3) {
     match kind {
-        DistrictKind::Road => ROAD_TINT,
-        DistrictKind::Pavement => PAVEMENT_TINT,
-        DistrictKind::Facade => FACADE_TINT,
-        DistrictKind::Partition => PARTITION_TINT,
-        DistrictKind::Slab => SLAB_TINT,
-        DistrictKind::Stair => STAIR_TINT,
+        DistrictKind::Road => (GeneratedMaterial::Concrete, ROAD_TINT),
+        DistrictKind::Pavement => (GeneratedMaterial::Concrete, PLAIN),
+        DistrictKind::Facade => (GeneratedMaterial::Brick, PLAIN),
+        DistrictKind::Partition => (GeneratedMaterial::Plaster, PLAIN),
+        DistrictKind::Slab => (GeneratedMaterial::Concrete, SLAB_TINT),
+        DistrictKind::Stair => (GeneratedMaterial::Concrete, DISTRICT_STAIR_TINT),
     }
 }
 
-/// How a model of repeated object is tinted.
-fn model_tint(model: ObjectModel) -> Vec3 {
+/// What a model of repeated object is made of, and how it is tinted.
+fn model_look(model: ObjectModel) -> (GeneratedMaterial, Vec3) {
     match model {
-        ObjectModel::StreetLamp => LAMP_TINT,
-        ObjectModel::Barrel => BARREL_TINT,
-        ObjectModel::Bollard => BOLLARD_TINT,
-        ObjectModel::Skip => SKIP_TINT,
-        ObjectModel::Bench | ObjectModel::Table | ObjectModel::Chair => WOOD_TINT,
-        ObjectModel::Bed => BED_TINT,
-        ObjectModel::Cabinet | ObjectModel::Shelf => DARK_WOOD_TINT,
+        ObjectModel::StreetLamp => (GeneratedMaterial::PaintedMetal, LAMP_TINT),
+        ObjectModel::Barrel => (GeneratedMaterial::PaintedMetal, BARREL_TINT),
+        ObjectModel::Bollard => (GeneratedMaterial::PaintedMetal, BOLLARD_TINT),
+        ObjectModel::Skip => (GeneratedMaterial::PaintedMetal, SKIP_TINT),
+        ObjectModel::Bench | ObjectModel::Table | ObjectModel::Chair => {
+            (GeneratedMaterial::Wood, PLAIN)
+        }
+        ObjectModel::Bed => (GeneratedMaterial::Plaster, BED_TINT),
+        ObjectModel::Cabinet | ObjectModel::Shelf => (GeneratedMaterial::Wood, DARK_WOOD_TINT),
     }
 }
 
 fn appearance_of(kind: BlockKind) -> Appearance {
     let (has_texture, tint) = match kind {
         BlockKind::Ground => (true, GROUND_TINT),
-        BlockKind::Structure => (true, STRUCTURE_TINT),
+        BlockKind::Structure => (true, PLAIN),
         BlockKind::Stair => (true, STAIR_TINT),
         BlockKind::Ramp => (true, RAMP_TINT),
         BlockKind::Crate => (true, CRATE_TINT),
-        BlockKind::UntexturedCrate => (false, UNTEXTURED_TINT),
+        BlockKind::UntexturedCrate => (false, PLAIN),
         BlockKind::Marker => (true, MARKER_TINT),
         BlockKind::Silhouette => (true, SILHOUETTE_TINT),
         BlockKind::Panel => (true, PANEL_TINT),
@@ -193,7 +184,7 @@ pub(crate) struct PlayerMeshes {
     /// The mark that shows where a player looks, centred on the origin and
     /// pointing along +Y.
     view_mark: MeshHandle,
-    texture: TextureHandle,
+    material: Material,
 }
 
 /// How a hit zone is tinted.
@@ -248,7 +239,7 @@ impl PlayerMeshes {
     fn instance(&self, mesh: MeshHandle, tint: Vec3, world_from_local: Mat4) -> Instance {
         Instance {
             mesh,
-            texture: Some(self.texture),
+            material: self.material,
             tint,
             world_from_local,
             levels: LevelSettings::default(),
@@ -307,18 +298,106 @@ impl PlayerMeshes {
 pub(crate) struct Generated {
     /// What draws it.
     pub(crate) instance: Instance,
+    /// The name of its material, as the debug panel shows it.
+    pub(crate) material: &'static str,
     /// The name of the surface type it is made of, when it names one.
     pub(crate) surface: Option<&'static str>,
 }
 
-impl Generated {
-    /// Something that names no surface type.
-    fn plain(instance: Instance) -> Self {
-        Self {
-            instance,
-            surface: None,
-        }
+/// The materials of what code generates, in the renderer.
+#[derive(Debug, Clone)]
+pub(crate) struct SceneMaterials {
+    /// The prototype grid, which the test ground and the players wear.
+    grid: Material,
+    /// The missing-texture pattern, which the untextured crate wears.
+    missing: Material,
+    /// Plain white, which the view of surface types tints.
+    pub(crate) white: Material,
+    /// The materials of the district, in the order of
+    /// [`GeneratedMaterial::ALL`].
+    generated: Vec<Material>,
+}
+
+impl SceneMaterials {
+    /// The material of the district made of `kind`.
+    fn generated(&self, kind: GeneratedMaterial) -> Material {
+        GeneratedMaterial::ALL
+            .iter()
+            .position(|known| *known == kind)
+            .and_then(|place| self.generated.get(place))
+            .copied()
+            .unwrap_or(self.missing)
     }
+}
+
+/// The material that shows the missing-texture pattern: what wears a base
+/// colour texture that cannot be used.
+pub(crate) fn missing_material() -> Material {
+    Material {
+        base_colour_map: Some(MaterialMap {
+            texture: None,
+            second_uv: false,
+        }),
+        ..Material::plain(PLAIN)
+    }
+}
+
+/// Gives the renderer a texture made by code, with its smaller versions.
+fn upload_texture(
+    renderer: &mut Renderer,
+    image: Image,
+    role: TextureRole,
+) -> Result<MaterialMap, ClientError> {
+    Ok(MaterialMap {
+        texture: Some(renderer.add_texture(&MipChain::build(image, role, None), role)?),
+        second_uv: false,
+    })
+}
+
+/// Gives the renderer the materials of what code generates: the prototype
+/// grid, which every sample scene and the players wear, and the materials
+/// of the district.
+pub(crate) fn upload_materials(renderer: &mut Renderer) -> Result<SceneMaterials, ClientError> {
+    let grid = Material {
+        base_colour_map: Some(upload_texture(
+            renderer,
+            prototype_grid_texture(),
+            TextureRole::BaseColour,
+        )?),
+        ..Material::plain(PLAIN)
+    };
+    let missing = missing_material();
+    let mut generated = Vec::with_capacity(GeneratedMaterial::ALL.len());
+    for kind in GeneratedMaterial::ALL {
+        let textures = kind.textures();
+        let orm = upload_texture(renderer, textures.orm, TextureRole::Data)?;
+        generated.push(Material {
+            base_colour_map: Some(upload_texture(
+                renderer,
+                textures.base_colour,
+                TextureRole::BaseColour,
+            )?),
+            normal_map: Some(upload_texture(
+                renderer,
+                textures.normal,
+                TextureRole::Normal,
+            )?),
+            occlusion: 1.0,
+            occlusion_map: Some(orm),
+            // The map holds the roughness and the metal: these multiply it.
+            roughness: 1.0,
+            metal: 1.0,
+            roughness_metal_map: Some(orm),
+            tiling: Vec2::splat(kind.tiling()),
+            ..Material::plain(PLAIN)
+        });
+    }
+    Ok(SceneMaterials {
+        grid,
+        missing,
+        white: Material::plain(PLAIN),
+        generated,
+    })
 }
 
 /// A scene loaded for drawing and for prediction. What draws it is in the
@@ -331,18 +410,6 @@ pub(crate) struct LoadedScene {
     /// Its first start point, where the scene is seen from while there is
     /// no character to follow.
     pub(crate) first_start: Vec3,
-}
-
-/// Gives the renderer the prototype grid, which every sample scene and the
-/// players wear.
-pub(crate) fn upload_grid(renderer: &mut Renderer) -> Result<TextureHandle, ClientError> {
-    Ok(renderer.add_texture(&prototype_grid_texture())?)
-}
-
-/// Gives the renderer a plain white texture, which the parts of imported
-/// models that have no texture wear: they show the colour of their tint.
-pub(crate) fn upload_white(renderer: &mut Renderer) -> Result<TextureHandle, ClientError> {
-    Ok(renderer.add_texture(&Image::plain(WHITE_TEXTURE_SIZE, WHITE_TEXTURE_SIZE, WHITE))?)
 }
 
 /// Cuts a mesh into clusters and gives it to the renderer whole, without
@@ -362,23 +429,24 @@ fn add_scenery_mesh(renderer: &mut Renderer, mesh: &Mesh) -> Result<MeshHandle, 
 /// settings.
 fn scenery_instance(
     mesh: MeshHandle,
-    texture: Option<TextureHandle>,
+    material: Material,
     tint: Vec3,
     world_from_local: Mat4,
 ) -> Instance {
     Instance {
         mesh,
-        texture,
+        material,
         tint,
         world_from_local,
         levels: LevelSettings::default(),
     }
 }
 
-/// Gives the renderer the shapes of the players, textured with `grid`.
+/// Gives the renderer the shapes of the players, which wear the prototype
+/// grid.
 pub(crate) fn upload_players(
     renderer: &mut Renderer,
-    grid: TextureHandle,
+    materials: &SceneMaterials,
 ) -> Result<PlayerMeshes, ClientError> {
     let (mut dome, mut tube, mut view_mark) = (Mesh::default(), Mesh::default(), Mesh::default());
     dome.push_dome(UNIT)?;
@@ -391,23 +459,22 @@ pub(crate) fn upload_players(
         dome: add_mesh(renderer, &dome)?,
         tube: add_mesh(renderer, &tube)?,
         view_mark: add_mesh(renderer, &view_mark)?,
-        texture: grid,
+        material: materials.grid,
     })
 }
 
-/// Builds a sample scene and gives it to the renderer, textured with
-/// `grid`. Its meshes are generated by code, given their levels of detail
+/// Builds a sample scene and gives it to the renderer, in `materials`. Its meshes are generated by code, given their levels of detail
 /// and cut into clusters here, when the scene loads; the models its map
 /// places are imported once and come from the cache (see `content.rs`).
 pub(crate) fn load(
     renderer: &mut Renderer,
     scene: SampleScene,
-    grid: TextureHandle,
+    materials: &SceneMaterials,
 ) -> Result<LoadedScene, ClientError> {
     let started = Instant::now();
     let (instances, scenery, start_points) = match scene {
-        SampleScene::TestGround => test_ground(renderer, grid)?,
-        SampleScene::District => district(renderer, grid)?,
+        SampleScene::TestGround => test_ground(renderer, materials)?,
+        SampleScene::District => district(renderer, materials)?,
     };
     tracing::info!(
         "the meshes of {scene} were built, given their levels of detail and cut into clusters \
@@ -432,19 +499,31 @@ type SceneParts = (Vec<Generated>, StaticCollisionWorld, Vec<StartPoint>);
 
 /// The test ground: one mesh per kind of block, and one per surface type
 /// for the panels and plates, which name theirs.
-fn test_ground(renderer: &mut Renderer, grid: TextureHandle) -> Result<SceneParts, ClientError> {
+fn test_ground(
+    renderer: &mut Renderer,
+    materials: &SceneMaterials,
+) -> Result<SceneParts, ClientError> {
     let ground = TestGround::generate();
     let mut instances = Vec::new();
     for kind in BlockKind::ALL {
         let appearance = appearance_of(kind);
+        let (material, name) = if appearance.has_texture {
+            (materials.grid, GRID_MATERIAL)
+        } else {
+            (materials.missing, MISSING_MATERIAL)
+        };
         let mut add = |mesh: &Mesh, surface: Option<&'static str>| {
             let instance = scenery_instance(
                 add_scenery_mesh(renderer, mesh)?,
-                appearance.has_texture.then_some(grid),
+                material,
                 appearance.tint,
                 Mat4::IDENTITY,
             );
-            instances.push(Generated { instance, surface });
+            instances.push(Generated {
+                instance,
+                material: name,
+                surface,
+            });
             Ok::<(), ClientError>(())
         };
         if kind == BlockKind::Panel {
@@ -464,16 +543,20 @@ fn test_ground(renderer: &mut Renderer, grid: TextureHandle) -> Result<ScenePart
 
 /// The district: one mesh per kind of block, then each repeated object as
 /// an instance of the mesh of its model.
-fn district(renderer: &mut Renderer, grid: TextureHandle) -> Result<SceneParts, ClientError> {
+fn district(
+    renderer: &mut Renderer,
+    materials: &SceneMaterials,
+) -> Result<SceneParts, ClientError> {
     let district = District::generate();
     let mut instances = Vec::new();
+    let generated = |(kind, tint): (GeneratedMaterial, Vec3), mesh, world_from_local| Generated {
+        instance: scenery_instance(mesh, materials.generated(kind), tint, world_from_local),
+        material: kind.name(),
+        surface: None,
+    };
     for kind in DistrictKind::ALL {
-        instances.push(Generated::plain(scenery_instance(
-            add_scenery_mesh(renderer, &district.mesh_of(kind)?)?,
-            Some(grid),
-            district_tint(kind),
-            Mat4::IDENTITY,
-        )));
+        let mesh = add_scenery_mesh(renderer, &district.mesh_of(kind)?)?;
+        instances.push(generated(district_look(kind), mesh, Mat4::IDENTITY));
     }
     let mut models = Vec::new();
     for model in ObjectModel::ALL {
@@ -481,12 +564,11 @@ fn district(renderer: &mut Renderer, grid: TextureHandle) -> Result<SceneParts, 
     }
     for object in district.objects() {
         if let Some(mesh) = models.get(object.model.index()) {
-            instances.push(Generated::plain(scenery_instance(
+            instances.push(generated(
+                model_look(object.model),
                 *mesh,
-                Some(grid),
-                model_tint(object.model),
                 object.world_from_local(),
-            )));
+            ));
         }
     }
     Ok((
@@ -547,24 +629,23 @@ mod tests {
     }
 
     #[test]
-    fn kinds_of_blocks_of_the_district_are_told_apart_by_their_tint() {
+    fn kinds_of_blocks_of_the_district_are_told_apart_by_their_look() {
         for (index, kind) in DistrictKind::ALL.into_iter().enumerate() {
             for other in &DistrictKind::ALL[index + 1..] {
                 assert_ne!(
-                    district_tint(kind),
-                    district_tint(*other),
+                    district_look(kind),
+                    district_look(*other),
                     "{kind:?} {other:?}"
                 );
             }
         }
         // Objects stand out against the pavement they stand on.
         for model in ObjectModel::ALL {
-            assert_ne!(model_tint(model), PAVEMENT_TINT, "{model:?}");
+            assert_ne!(
+                model_look(model),
+                district_look(DistrictKind::Pavement),
+                "{model:?}"
+            );
         }
-    }
-
-    #[test]
-    fn light_never_exceeds_what_the_screen_can_show() {
-        assert!((SUN_RADIANCE + AMBIENT_RADIANCE).max_element() <= 1.0);
     }
 }

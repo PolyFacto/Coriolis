@@ -798,8 +798,8 @@ mod tests {
                 (
                     "M_Crate".to_owned(),
                     Ok(Some(MaterialSettings {
-                        surface: surface.to_owned(),
                         sheet_thickness_cm,
+                        ..MaterialSettings::of_surface(surface)
                     })),
                 ),
                 ("M_Unset".to_owned(), Ok(None)),

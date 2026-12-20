@@ -19,13 +19,16 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
 use coriolis_core::watch::ChangeWatcher;
 use coriolis_import::{
-    DEFAULT_MATERIAL, ImportedModel, MapReader, MapUpdate, PartTexture, PlacedModel,
+    DrawnMap, DrawnMaterial, ImportedModel, MapReader, MapUpdate, PlacedModel, TextureKey,
 };
 use coriolis_physics::StaticCollisionWorld;
-use coriolis_render::{Instance, LevelSettings, MeshHandle, RenderError, Renderer, TextureHandle};
+use coriolis_render::{
+    Instance, LevelSettings, Material, MaterialMap, MeshHandle, RenderError, Renderer,
+    TextureHandle,
+};
 use coriolis_sim::surface::{MaterialSurfaces, Matter, SurfaceId, SurfaceTypes};
 
-use crate::scene::Generated;
+use crate::scene::{Generated, missing_material};
 
 /// How long the content must stay untouched before it is read again.
 /// Blender writes a file in several steps: reading between two of them
@@ -149,11 +152,28 @@ pub(crate) struct ContentStatus {
 }
 
 /// One part of an imported model in the renderer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct DrawnPart {
     mesh: MeshHandle,
-    tint: Vec3,
-    texture: PartTexture,
+    /// The name of its material.
+    material: String,
+}
+
+/// What draws the scene, with the name of the material of each instance,
+/// in the same order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DrawnScene {
+    /// What the renderer draws.
+    pub(crate) instances: Vec<Instance>,
+    /// The name of the material of each instance.
+    pub(crate) materials: Vec<String>,
+}
+
+impl DrawnScene {
+    fn push(&mut self, instance: Instance, material: &str) {
+        self.instances.push(instance);
+        self.materials.push(material.to_owned());
+    }
 }
 
 /// What a new reading of the content changes outside the renderer.
@@ -227,13 +247,15 @@ pub(crate) struct SceneContent {
     stops: Arc<AtomicBool>,
     /// Tells the thread the list of surface types to work with.
     lists: Sender<SurfaceTypes>,
-    /// A plain white texture, for the parts that have none: they show the
-    /// colour of their tint.
-    white: TextureHandle,
+    /// Plain white, which the view of surface types tints.
+    white: Material,
     models: HashMap<ContentPath, Vec<DrawnPart>>,
-    /// The name of the material of each part of `models`.
-    materials: HashMap<ContentPath, Vec<String>>,
-    textures: HashMap<Fingerprint, TextureHandle>,
+    /// Every material the placed models wear, by name.
+    materials: HashMap<String, Material>,
+    textures: HashMap<TextureKey, TextureHandle>,
+    /// The name of the material of each instance last given to the
+    /// renderer.
+    drawn_materials: Vec<String>,
     /// What the map places now.
     placed: Vec<PlacedModel>,
     /// The surface type of the materials of the placed models.
@@ -260,7 +282,7 @@ impl SceneContent {
     pub(crate) fn start(
         folders: ContentFolders,
         map: &str,
-        white: TextureHandle,
+        white: Material,
         reimports: bool,
         generated: StaticCollisionWorld,
         types: SurfaceTypes,
@@ -294,6 +316,7 @@ impl SceneContent {
             models: HashMap::new(),
             materials: HashMap::new(),
             textures: HashMap::new(),
+            drawn_materials: Vec::new(),
             placed: Vec::new(),
             surfaces: MaterialSurfaces::default(),
             open_materials: Vec::new(),
@@ -378,53 +401,66 @@ impl SceneContent {
         &self,
         generated: &[Generated],
         surface_view: Option<&SurfaceTypes>,
-    ) -> Vec<Instance> {
-        let mut instances = surface_instances(generated, self.white, surface_view);
+    ) -> DrawnScene {
+        let mut scene = surface_instances(generated, self.white, surface_view);
         for object in &self.placed {
             let Some(parts) = self.models.get(&object.model) else {
                 continue;
             };
-            let materials = self.materials.get(&object.model);
-            instances.extend(parts.iter().enumerate().map(|(place, part)| {
-                let (texture, tint) = match surface_view {
-                    Some(types) => {
-                        let material = materials
-                            .and_then(|materials| materials.get(place))
-                            .map_or(DEFAULT_MATERIAL, String::as_str);
-                        (
-                            Some(self.white),
-                            surface_tint(types, self.surfaces.of(material).surface),
-                        )
-                    }
+            for part in parts {
+                let (material, tint) = match surface_view {
+                    Some(types) => (
+                        self.white,
+                        surface_tint(types, self.surfaces.of(&part.material).surface),
+                    ),
+                    // A material always arrives with the models that wear
+                    // it; the missing pattern would show a slip.
                     None => (
-                        match part.texture {
-                            PartTexture::Plain => Some(self.white),
-                            // A texture the renderer could not take, like
-                            // one that could not be read, shows the missing
-                            // pattern.
-                            PartTexture::Image(fingerprint) => {
-                                self.textures.get(&fingerprint).copied()
-                            }
-                            PartTexture::Unusable => None,
-                        },
-                        part.tint,
+                        self.materials
+                            .get(&part.material)
+                            .copied()
+                            .unwrap_or_else(missing_material),
+                        Vec3::ONE,
                     ),
                 };
-                Instance {
-                    mesh: part.mesh,
-                    texture,
-                    tint,
-                    world_from_local: object.world_from_local,
-                    levels: LevelSettings {
-                        detail: object.detail,
-                        lod_count: object.lod_count,
-                        fade: object.fade,
-                        disappears: object.disappears,
+                scene.push(
+                    Instance {
+                        mesh: part.mesh,
+                        material,
+                        tint,
+                        world_from_local: object.world_from_local,
+                        levels: LevelSettings {
+                            detail: object.detail,
+                            lod_count: object.lod_count,
+                            fade: object.fade,
+                            disappears: object.disappears,
+                        },
                     },
-                }
-            }));
+                    &part.material,
+                );
+            }
         }
-        instances
+        scene
+    }
+
+    /// Gives the renderer the scene as [`SceneContent::instances`] makes
+    /// it.
+    pub(crate) fn show(
+        &mut self,
+        renderer: &mut Renderer,
+        generated: &[Generated],
+        surface_view: Option<&SurfaceTypes>,
+    ) -> Result<(), RenderError> {
+        let scene = self.instances(generated, surface_view);
+        renderer.set_scene(&scene.instances)?;
+        self.drawn_materials = scene.materials;
+        Ok(())
+    }
+
+    /// The name of the material of the instance at `place` in what the
+    /// renderer was last given.
+    pub(crate) fn material_at(&self, place: usize) -> Option<&str> {
+        self.drawn_materials.get(place).map(String::as_str)
     }
 
     fn apply(
@@ -436,10 +472,10 @@ impl SceneContent {
         surface_view: Option<&SurfaceTypes>,
     ) -> Result<(), RenderError> {
         problems.extend(update.problems);
-        for (fingerprint, image) in &update.textures {
-            match renderer.add_texture(image) {
+        for (key, mips) in &update.textures {
+            match renderer.add_texture(mips, key.role) {
                 Ok(texture) => {
-                    self.textures.insert(*fingerprint, texture);
+                    self.textures.insert(*key, texture);
                 }
                 Err(error @ RenderError::TooManyTextures) => {
                     problems.push(ContentProblem::new(TEXTURE_TABLE, &error));
@@ -452,14 +488,6 @@ impl SceneContent {
         for (model, drawn) in update.models {
             match add_parts(renderer, &drawn) {
                 Ok(parts) => {
-                    self.materials.insert(
-                        model.clone(),
-                        drawn
-                            .parts
-                            .iter()
-                            .map(|part| part.material.clone())
-                            .collect(),
-                    );
                     if let Some(replaced) = self.models.insert(model, parts) {
                         retired.extend(replaced.iter().map(|part| part.mesh));
                     }
@@ -475,7 +503,17 @@ impl SceneContent {
             .filter(|object| self.models.contains_key(&object.model))
             .map(|object| object.model.clone())
             .collect();
-        renderer.set_scene(&self.instances(generated, surface_view))?;
+        let read: HashSet<TextureKey> = update
+            .materials
+            .iter()
+            .flat_map(|(_, material)| material_textures(material))
+            .collect();
+        self.materials = update
+            .materials
+            .iter()
+            .map(|(name, material)| (name.clone(), self.drawn(material)))
+            .collect();
+        self.show(renderer, generated, surface_view)?;
 
         // What nothing draws any more leaves graphics memory, or exporting
         // a model a hundred times would fill it.
@@ -486,25 +524,15 @@ impl SceneContent {
             }
             is_placed
         });
-        self.materials.retain(|model, _| placed.contains(model));
         renderer.remove_meshes(&retired)?;
-        let worn: HashSet<Fingerprint> = self
-            .models
-            .values()
-            .flatten()
-            .filter_map(|part| match part.texture {
-                PartTexture::Image(fingerprint) => Some(fingerprint),
-                PartTexture::Plain | PartTexture::Unusable => None,
-            })
-            .collect();
-        let unworn: Vec<Fingerprint> = self
+        let unread: Vec<TextureKey> = self
             .textures
             .keys()
-            .filter(|texture| !worn.contains(texture))
+            .filter(|texture| !read.contains(texture))
             .copied()
             .collect();
-        for fingerprint in unworn {
-            if let Some(texture) = self.textures.remove(&fingerprint) {
+        for key in unread {
+            if let Some(texture) = self.textures.remove(&key) {
                 renderer.remove_texture(texture)?;
             }
         }
@@ -537,6 +565,56 @@ impl SceneContent {
     }
 }
 
+/// Every texture a material reads.
+fn material_textures(material: &DrawnMaterial) -> impl Iterator<Item = TextureKey> + '_ {
+    [
+        material.base_colour_map,
+        material.normal_map,
+        material.occlusion_map,
+        material.roughness_metal_map,
+        material.emissive_map,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|map| map.texture)
+}
+
+impl SceneContent {
+    /// A material as the renderer draws it, with the textures it holds.
+    fn drawn(&self, material: &DrawnMaterial) -> Material {
+        let map = |map: Option<DrawnMap>| {
+            map.map(|map| MaterialMap {
+                texture: map.texture.and_then(|key| self.textures.get(&key).copied()),
+                second_uv: map.second_uv,
+            })
+        };
+        Material {
+            base_colour: material.base_colour,
+            opacity: material.opacity,
+            base_colour_map: map(material.base_colour_map),
+            normal_map: map(material.normal_map),
+            normal_scale: material.normal_scale,
+            flip_green: material.flip_green,
+            occlusion: material.occlusion,
+            occlusion_map: map(material.occlusion_map),
+            roughness: material.roughness,
+            metal: material.metal,
+            roughness_metal_map: map(material.roughness_metal_map),
+            // An emissive map the renderer could not take gives off
+            // nothing, rather than its colour over the whole surface.
+            emissive_nits: if map(material.emissive_map).is_some_and(|map| map.texture.is_none()) {
+                Vec3::ZERO
+            } else {
+                material.emissive_nits
+            },
+            emissive_map: map(material.emissive_map),
+            tiling: material.tiling,
+            cutout: material.cutout,
+            two_sided: material.two_sided,
+        }
+    }
+}
+
 /// Gives the renderer the parts of a model. When one is refused, none
 /// stays.
 fn add_parts(
@@ -548,8 +626,7 @@ fn add_parts(
         match renderer.add_mesh(&part.mesh) {
             Ok(mesh) => parts.push(DrawnPart {
                 mesh,
-                tint: part.tint,
-                texture: part.texture,
+                material: part.material.clone(),
             }),
             Err(error) => {
                 let added: Vec<MeshHandle> = parts.iter().map(|part| part.mesh).collect();
@@ -567,26 +644,28 @@ fn add_parts(
 /// has the default type.
 pub(crate) fn surface_instances(
     generated: &[Generated],
-    white: TextureHandle,
+    white: Material,
     surface_view: Option<&SurfaceTypes>,
-) -> Vec<Instance> {
-    generated
-        .iter()
-        .map(|generated| match surface_view {
+) -> DrawnScene {
+    let mut scene = DrawnScene::default();
+    for generated in generated {
+        let instance = match surface_view {
             Some(types) => {
                 let surface = generated
                     .surface
                     .and_then(|name| types.id_of(name))
                     .unwrap_or(SurfaceId::DEFAULT);
                 Instance {
-                    texture: Some(white),
+                    material: white,
                     tint: surface_tint(types, surface),
                     ..generated.instance
                 }
             }
             None => generated.instance,
-        })
-        .collect()
+        };
+        scene.push(instance, generated.material);
+    }
+    scene
 }
 
 /// What the content thread works with.

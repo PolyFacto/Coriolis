@@ -1,0 +1,545 @@
+//! The material a part is drawn with: its glTF material with the
+//! content's material file of the same name laid over it.
+
+use coriolis_core::content::{
+    ContentPath, DEFAULT_CUTOUT_THRESHOLD, EmissiveMap, MaterialMode, MaterialSettings,
+    SECOND_UV_SET, TextureMap,
+};
+use coriolis_core::fingerprint::Fingerprint;
+use coriolis_core::math::{Vec2, Vec3};
+use coriolis_core::texture::TextureRole;
+
+use crate::material::{AlphaMode, GltfMaterial, SourceTexture};
+use crate::source::GLTF_EMISSIVE_NITS;
+
+/// How many times textures repeat over their texture coordinates when the
+/// material file says nothing.
+const DEFAULT_TILING: Vec2 = Vec2::ONE;
+
+/// The colour of an emissive map the material file names without a
+/// colour: the map alone decides.
+const PLAIN_EMISSIVE: Vec3 = Vec3::ONE;
+
+/// One texture as the renderer holds it: an image, what it is used for and,
+/// for a base colour that is cut out, the threshold its smaller versions
+/// keep the outline for. The same image used two ways is two textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureKey {
+    /// The PNG file, by the fingerprint of its bytes.
+    pub image: Fingerprint,
+    /// What it holds.
+    pub role: TextureRole,
+    /// The cutout threshold, as the bits of the number.
+    cutout_bits: Option<u32>,
+}
+
+impl TextureKey {
+    /// The texture of `image` used as `role`, cut out at `cutout`.
+    #[must_use]
+    pub fn new(image: Fingerprint, role: TextureRole, cutout: Option<f32>) -> Self {
+        Self {
+            image,
+            role,
+            cutout_bits: cutout.map(f32::to_bits),
+        }
+    }
+
+    /// The alpha threshold whose outline the smaller versions keep.
+    #[must_use]
+    pub fn cutout(&self) -> Option<f32> {
+        self.cutout_bits.map(f32::from_bits)
+    }
+}
+
+/// Where a map of a material comes from: an image of the cache, or a file
+/// of the content the material file names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// An image a glTF file carries, kept in the cache.
+    Cache(Fingerprint),
+    /// A PNG file of the content.
+    Content(ContentPath),
+}
+
+/// One map of a drawn material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawnMap {
+    /// The texture, or none when its image cannot be used: a base colour
+    /// then shows the missing-texture pattern, any other map is left out.
+    pub texture: Option<TextureKey>,
+    /// Whether it is read through the second texture coordinates.
+    pub second_uv: bool,
+}
+
+/// A material as the engine draws it. Every value multiplies the map of the
+/// same name, as in glTF and Unreal's material instances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnMaterial {
+    /// Linear base colour.
+    pub base_colour: Vec3,
+    /// Opacity multiplied with the alpha of the base colour map, which a
+    /// cut-out material compares with its threshold.
+    pub opacity: f32,
+    /// The base colour map, sRGB with its alpha.
+    pub base_colour_map: Option<DrawnMap>,
+    /// The normal map, in the OpenGL convention.
+    pub normal_map: Option<DrawnMap>,
+    /// How much the normal map bends the surface.
+    pub normal_scale: f32,
+    /// Whether the green channel of the normal map is turned around: a map
+    /// in the DirectX convention, Unreal's own.
+    pub flip_green: bool,
+    /// How much of the occlusion map applies, from 0 to 1.
+    pub occlusion: f32,
+    /// The occlusion map, read from its red channel.
+    pub occlusion_map: Option<DrawnMap>,
+    /// Roughness, from 0 for a mirror to 1.
+    pub roughness: f32,
+    /// How metallic the surface is, from 0 to 1.
+    pub metal: f32,
+    /// The map of roughness, in its green channel, and metal, in its blue
+    /// channel.
+    pub roughness_metal_map: Option<DrawnMap>,
+    /// The light the surface gives off, linear, in nits (candelas per
+    /// square metre).
+    pub emissive_nits: Vec3,
+    /// The emissive map, sRGB.
+    pub emissive_map: Option<DrawnMap>,
+    /// How many times the maps read through the first texture coordinates
+    /// repeat over them.
+    pub tiling: Vec2,
+    /// The alpha threshold below which nothing is drawn, for a cut-out
+    /// material.
+    pub cutout: Option<f32>,
+    /// Whether both faces of each triangle are drawn.
+    pub two_sided: bool,
+}
+
+/// A material resolved, with the images its maps read and what is wrong
+/// with its file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    /// The material as it is drawn.
+    pub material: DrawnMaterial,
+    /// Where each texture of the material comes from.
+    pub images: Vec<(Fingerprint, ImageSource)>,
+    /// What cannot be drawn as the file asks, each said whole.
+    pub problems: Vec<String>,
+}
+
+/// Lays the material file `file`, if there is one, over the glTF material
+/// `gltf`: for each map, the file's texture when it names one, else the
+/// glTF's; for each value, the file's, else the glTF's. `fingerprint`
+/// gives the fingerprint of a PNG file of the content, or why it cannot be
+/// read.
+pub fn resolve_material(
+    gltf: &GltfMaterial,
+    file: Option<&MaterialSettings>,
+    fingerprint: &mut dyn FnMut(&ContentPath) -> Result<Fingerprint, String>,
+) -> Resolved {
+    let mut resolving = Resolving {
+        fingerprint,
+        images: Vec::new(),
+        problems: Vec::new(),
+    };
+    let cutout = match file.and_then(|file| file.mode) {
+        Some(MaterialMode::Opaque) => None,
+        Some(MaterialMode::Cutout) => Some(DEFAULT_CUTOUT_THRESHOLD),
+        None => match gltf.alpha {
+            AlphaMode::Mask(threshold) => Some(threshold),
+            // Blending comes with glass, in a later step: until then such a
+            // material is drawn opaque, which the import says.
+            AlphaMode::Opaque | AlphaMode::Blend => None,
+        },
+    }
+    .map(|threshold| {
+        file.and_then(|file| file.cutout_threshold)
+            .unwrap_or(threshold)
+    });
+
+    let base = file.and_then(|file| file.base_colour.as_ref());
+    let base_colour_map = resolving.map(
+        base.map(|map| map as &dyn TextureMap),
+        gltf.base_colour_texture,
+        TextureRole::BaseColour,
+        cutout,
+        "base_colour",
+    );
+    let normal = file.and_then(|file| file.normal.as_ref());
+    let normal_map = resolving.map(
+        normal.map(|map| map as &dyn TextureMap),
+        gltf.normal_texture,
+        TextureRole::Normal,
+        None,
+        "normal",
+    );
+    let orm = file.and_then(|file| file.orm.as_ref());
+    let file_orm = orm.filter(|orm| orm.texture.is_some());
+    let (occlusion_map, roughness_metal_map) = match file_orm {
+        // One packed map: occlusion in red, roughness in green, metal in
+        // blue, as Substance Painter's Unreal export writes it.
+        Some(orm) => {
+            let map = resolving.map(Some(orm), None, TextureRole::Data, None, "orm");
+            (map, map)
+        }
+        None => (
+            resolving.map(None, gltf.occlusion_texture, TextureRole::Data, None, "orm"),
+            resolving.map(
+                None,
+                gltf.metal_roughness_texture,
+                TextureRole::Data,
+                None,
+                "orm",
+            ),
+        ),
+    };
+    let emissive = file.and_then(|file| file.emissive.as_ref());
+    let emissive_map = resolving.map(
+        emissive.map(|map| map as &dyn TextureMap),
+        gltf.emissive_texture,
+        TextureRole::Emissive,
+        None,
+        "emissive",
+    );
+
+    let material = DrawnMaterial {
+        base_colour: base
+            .and_then(|map| map.colour)
+            .map_or_else(|| gltf.base_colour.truncate(), Vec3::from_array),
+        opacity: gltf.base_colour.w,
+        base_colour_map,
+        normal_map,
+        normal_scale: gltf.normal_scale,
+        flip_green: normal.is_some_and(|map| map.flip_green),
+        occlusion: orm
+            .and_then(|orm| orm.occlusion)
+            .unwrap_or(gltf.occlusion_strength),
+        occlusion_map,
+        roughness: orm.and_then(|orm| orm.roughness).unwrap_or(gltf.roughness),
+        metal: orm.and_then(|orm| orm.metal).unwrap_or(gltf.metal),
+        roughness_metal_map,
+        // An emissive map that cannot be read gives off nothing, rather
+        // than its colour over the whole surface.
+        emissive_nits: if emissive_map.is_some_and(|map| map.texture.is_none()) {
+            Vec3::ZERO
+        } else {
+            emissive_nits(gltf, emissive)
+        },
+        emissive_map,
+        tiling: file
+            .and_then(|file| file.tiling)
+            .map_or(DEFAULT_TILING, Vec2::from_array),
+        cutout,
+        two_sided: file
+            .and_then(|file| file.two_sided)
+            .unwrap_or(gltf.double_sided),
+    };
+    Resolved {
+        material,
+        images: resolving.images,
+        problems: resolving.problems,
+    }
+}
+
+/// The light a surface gives off, in nits: the file's colour times its
+/// intensity, each standing in for the glTF's when left out.
+fn emissive_nits(gltf: &GltfMaterial, file: Option<&EmissiveMap>) -> Vec3 {
+    let colour = match file {
+        Some(map) => map.colour.map_or(
+            if map.texture.is_some() {
+                PLAIN_EMISSIVE
+            } else {
+                gltf.emissive
+            },
+            Vec3::from_array,
+        ),
+        None => gltf.emissive,
+    };
+    colour * file.and_then(|map| map.nits).unwrap_or(GLTF_EMISSIVE_NITS)
+}
+
+/// What resolving a material gathers besides the material.
+struct Resolving<'a> {
+    fingerprint: &'a mut dyn FnMut(&ContentPath) -> Result<Fingerprint, String>,
+    images: Vec<(Fingerprint, ImageSource)>,
+    problems: Vec<String>,
+}
+
+impl Resolving<'_> {
+    /// One map: the texture the file names, else the glTF's.
+    fn map(
+        &mut self,
+        file: Option<&dyn TextureMap>,
+        gltf: Option<SourceTexture>,
+        role: TextureRole,
+        cutout: Option<f32>,
+        field: &str,
+    ) -> Option<DrawnMap> {
+        let named = file.and_then(|map| map.texture_path().ok().flatten());
+        if let (Some(path), Some(map)) = (named, file) {
+            let texture = match (self.fingerprint)(&path) {
+                Ok(image) => {
+                    self.note(image, ImageSource::Content(path));
+                    Some(TextureKey::new(image, role, cutout))
+                }
+                Err(reason) => {
+                    self.problems.push(format!(
+                        "its {field} texture {path} cannot be used ({reason}): {}",
+                        if role == TextureRole::BaseColour {
+                            "the missing-texture pattern shows in its place"
+                        } else {
+                            "the map is left out"
+                        }
+                    ));
+                    None
+                }
+            };
+            return Some(DrawnMap {
+                texture,
+                second_uv: map.uv() == SECOND_UV_SET,
+            });
+        }
+        gltf.map(|texture| match texture {
+            SourceTexture::Image { image, uv } => {
+                self.note(image, ImageSource::Cache(image));
+                DrawnMap {
+                    texture: Some(TextureKey::new(image, role, cutout)),
+                    second_uv: uv == SECOND_UV_SET,
+                }
+            }
+            SourceTexture::Unusable => DrawnMap {
+                texture: None,
+                second_uv: false,
+            },
+        })
+    }
+
+    fn note(&mut self, image: Fingerprint, source: ImageSource) {
+        if !self.images.iter().any(|(known, _)| *known == image) {
+            self.images.push((image, source));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::content::{ColourMap, EmissiveMap, NormalMap, OrmMap};
+    use coriolis_core::math::Vec4;
+
+    use super::*;
+
+    fn image(number: u64) -> Fingerprint {
+        Fingerprint::from_number(number)
+    }
+
+    /// A glTF material with every map, each read through the first UV map.
+    fn exported() -> GltfMaterial {
+        let texture = |number| {
+            Some(SourceTexture::Image {
+                image: image(number),
+                uv: 0,
+            })
+        };
+        GltfMaterial {
+            base_colour: Vec4::new(0.5, 0.5, 0.5, 0.75),
+            base_colour_texture: texture(1),
+            normal_texture: texture(2),
+            normal_scale: 0.5,
+            occlusion_texture: texture(3),
+            occlusion_strength: 0.5,
+            metal_roughness_texture: texture(4),
+            metal: 0.25,
+            roughness: 0.75,
+            emissive_texture: texture(5),
+            emissive: Vec3::new(2.0, 1.0, 0.0),
+            alpha: AlphaMode::Mask(0.25),
+            double_sided: true,
+        }
+    }
+
+    /// Fingerprints a file of the content by its length.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "resolve_material takes a fingerprinting that can fail"
+    )]
+    fn by_length(path: &ContentPath) -> Result<Fingerprint, String> {
+        Ok(image(100 + path.as_str().len() as u64))
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "compared with the optional texture of a map"
+    )]
+    fn key(number: u64, role: TextureRole, cutout: Option<f32>) -> Option<TextureKey> {
+        Some(TextureKey::new(image(number), role, cutout))
+    }
+
+    #[test]
+    fn without_a_file_the_material_is_the_gltf_one() {
+        let resolved = resolve_material(&exported(), None, &mut by_length);
+        let material = resolved.material;
+        assert!(resolved.problems.is_empty());
+        assert_eq!(material.base_colour, Vec3::splat(0.5));
+        assert!((material.opacity - 0.75).abs() < f32::EPSILON);
+        assert_eq!(material.cutout, Some(0.25));
+        assert!(material.two_sided);
+        let map = |map: Option<DrawnMap>| map.and_then(|map| map.texture);
+        assert_eq!(
+            map(material.base_colour_map),
+            key(1, TextureRole::BaseColour, Some(0.25))
+        );
+        assert_eq!(map(material.normal_map), key(2, TextureRole::Normal, None));
+        assert_eq!(map(material.occlusion_map), key(3, TextureRole::Data, None));
+        assert_eq!(
+            map(material.roughness_metal_map),
+            key(4, TextureRole::Data, None)
+        );
+        assert_eq!(
+            map(material.emissive_map),
+            key(5, TextureRole::Emissive, None)
+        );
+        assert_eq!(
+            material.emissive_nits,
+            Vec3::new(2.0, 1.0, 0.0) * GLTF_EMISSIVE_NITS
+        );
+        assert_eq!(material.tiling, DEFAULT_TILING);
+        assert_eq!(resolved.images.len(), 5);
+        assert!(
+            resolved
+                .images
+                .iter()
+                .all(|(image, source)| *source == ImageSource::Cache(*image))
+        );
+    }
+
+    #[test]
+    fn what_the_file_names_wins_and_the_rest_comes_from_the_gltf() {
+        let file = MaterialSettings {
+            mode: Some(MaterialMode::Opaque),
+            base_colour: Some(ColourMap {
+                texture: None,
+                uv: 0,
+                colour: Some([1.0, 0.0, 0.0]),
+            }),
+            normal: Some(NormalMap {
+                texture: Some("textures/normal.png".to_owned()),
+                uv: SECOND_UV_SET,
+                flip_green: true,
+            }),
+            orm: Some(OrmMap {
+                texture: Some("textures/orm.png".to_owned()),
+                uv: 0,
+                occlusion: None,
+                roughness: Some(0.5),
+                metal: None,
+            }),
+            emissive: Some(EmissiveMap {
+                texture: None,
+                uv: 0,
+                colour: None,
+                nits: Some(10.0),
+            }),
+            tiling: Some([2.0, 3.0]),
+            two_sided: Some(false),
+            ..MaterialSettings::of_surface("wood")
+        };
+        let resolved = resolve_material(&exported(), Some(&file), &mut by_length);
+        let material = resolved.material;
+        // The colour of the file, over the glTF's map, which stays.
+        assert_eq!(material.base_colour, Vec3::X);
+        assert_eq!(
+            material.base_colour_map.and_then(|map| map.texture),
+            key(1, TextureRole::BaseColour, None)
+        );
+        assert_eq!(material.cutout, None);
+        assert!(!material.two_sided);
+        // The file's normal map, through the second UV map.
+        let normal = material.normal_map.unwrap();
+        assert_eq!(normal.texture, key(119, TextureRole::Normal, None));
+        assert!(normal.second_uv);
+        assert!(material.flip_green);
+        // One packed map for occlusion, roughness and metal.
+        assert_eq!(material.occlusion_map, material.roughness_metal_map);
+        assert_eq!(
+            material.occlusion_map.and_then(|map| map.texture),
+            key(116, TextureRole::Data, None)
+        );
+        assert!((material.roughness - 0.5).abs() < f32::EPSILON);
+        assert!((material.metal - 0.25).abs() < f32::EPSILON);
+        assert!((material.occlusion - 0.5).abs() < f32::EPSILON);
+        // The glTF's emissive colour at the file's intensity.
+        assert_eq!(material.emissive_nits, Vec3::new(20.0, 10.0, 0.0));
+        assert_eq!(material.tiling, Vec2::new(2.0, 3.0));
+        assert!(resolved.images.contains(&(
+            image(119),
+            ImageSource::Content(ContentPath::new("textures/normal.png").unwrap())
+        )));
+    }
+
+    #[test]
+    fn a_cutout_file_over_an_opaque_gltf_takes_the_default_threshold() {
+        let gltf = GltfMaterial {
+            alpha: AlphaMode::Opaque,
+            ..exported()
+        };
+        let file = MaterialSettings {
+            mode: Some(MaterialMode::Cutout),
+            ..MaterialSettings::of_surface("grass")
+        };
+        let material = resolve_material(&gltf, Some(&file), &mut by_length).material;
+        assert_eq!(material.cutout, Some(DEFAULT_CUTOUT_THRESHOLD));
+        let threshold = MaterialSettings {
+            cutout_threshold: Some(0.75),
+            ..file
+        };
+        let material = resolve_material(&gltf, Some(&threshold), &mut by_length).material;
+        assert_eq!(material.cutout, Some(0.75));
+        // A blended glTF is drawn opaque until glass comes.
+        let blended = GltfMaterial {
+            alpha: AlphaMode::Blend,
+            ..exported()
+        };
+        assert_eq!(
+            resolve_material(&blended, None, &mut by_length)
+                .material
+                .cutout,
+            None
+        );
+    }
+
+    #[test]
+    fn a_texture_the_file_names_that_cannot_be_read_is_said_and_left_out() {
+        let file = MaterialSettings {
+            base_colour: Some(ColourMap {
+                texture: Some("textures/missing.png".to_owned()),
+                uv: 0,
+                colour: None,
+            }),
+            emissive: Some(EmissiveMap {
+                texture: Some("textures/missing_glow.png".to_owned()),
+                uv: 0,
+                colour: None,
+                nits: None,
+            }),
+            ..MaterialSettings::of_surface("wood")
+        };
+        let resolved = resolve_material(&exported(), Some(&file), &mut |_| {
+            Err("no such file".to_owned())
+        });
+        assert_eq!(resolved.problems.len(), 2, "{:?}", resolved.problems);
+        assert!(resolved.problems[0].contains("missing-texture pattern"));
+        assert!(resolved.problems[1].contains("left out"));
+        let material = resolved.material;
+        // A base colour that cannot be read shows the missing pattern, not
+        // the glTF's texture: the file asked for another.
+        assert_eq!(
+            material.base_colour_map,
+            Some(DrawnMap {
+                texture: None,
+                second_uv: false
+            })
+        );
+        // An emissive map that cannot be read gives off nothing.
+        assert_eq!(material.emissive_nits, Vec3::ZERO);
+    }
+}

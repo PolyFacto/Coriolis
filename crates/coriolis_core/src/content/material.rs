@@ -8,13 +8,29 @@ use serde::{Deserialize, Deserializer};
 use crate::content::{
     ContentPath, InvalidContentPath, LocateError, PATH_SEPARATOR, PlacedCollision,
 };
-use crate::data::{InvalidValue, Record, load_record, require, require_positive};
+use crate::data::{
+    InvalidValue, Record, load_record, require, require_not_negative, require_positive,
+};
 
 /// The folder of the content that holds one file per material.
 pub const MATERIALS_DIRECTORY: &str = "materials";
 
 /// The extension of the file of a material.
 pub const MATERIAL_EXTENSION: &str = "ron";
+
+/// The UV set a map reads when it says `uv: 1`: the second one exported
+/// from Blender. A map that says nothing reads the first, `uv: 0`.
+pub const SECOND_UV_SET: u32 = 1;
+
+/// The alpha below which a cutout material shows no pixel when its file
+/// sets no threshold: Unreal's default Opacity Mask Clip Value.
+pub const DEFAULT_CUTOUT_THRESHOLD: f32 = 0.5;
+
+/// The extension of the only texture format read: PNG.
+pub const TEXTURE_EXTENSION: &str = "png";
+
+/// Why a texture named by a material file that is not a PNG is refused.
+const NOT_A_PNG: &str = "a texture is a PNG file, whose name ends in .png";
 
 /// What is set once on a material and shared by every model that wears
 /// it: the content of the file named after the material. A material is
@@ -32,12 +48,269 @@ pub struct MaterialSettings {
     /// on the model.
     #[serde(default, deserialize_with = "written_bare")]
     pub sheet_thickness_cm: Option<f32>,
+    /// How the material lets what is behind it show, Unreal's Blend Mode.
+    /// Left out, the glTF's alpha mode is used: `MASK` is cutout, any
+    /// other is opaque for now.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub mode: Option<MaterialMode>,
+    /// The colour of the surface, Unreal's Base Color. Left out, the
+    /// glTF's base colour texture and factor are used.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub base_colour: Option<ColourMap>,
+    /// The small relief of the surface, Unreal's Normal. Left out, the
+    /// glTF's normal texture is used.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub normal: Option<NormalMap>,
+    /// Occlusion, roughness and metal packed in one texture, as Substance
+    /// Painter's "glTF PBR Metal Roughness" template exports them. Left
+    /// out, the glTF's occlusion and metallic-roughness textures and
+    /// factors are used.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub orm: Option<OrmMap>,
+    /// The light the surface gives off by itself, Unreal's Emissive Color.
+    /// Left out, the glTF's emissive texture, factor and strength are used.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub emissive: Option<EmissiveMap>,
+    /// How many times every map repeats across the UV square, along U
+    /// then along V, as Unreal's tiling parameters on a Texture
+    /// Coordinate node: `(2.0, 2.0)` repeats each map twice each way.
+    /// Left out, each map covers the UV square once.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub tiling: Option<[f32; 2]>,
+    /// In the cutout mode, the alpha of the base colour below which a
+    /// pixel is not drawn, between 0 and 1: Unreal's Opacity Mask Clip
+    /// Value. Left out, the glTF's alpha cutoff is used, or
+    /// [`DEFAULT_CUTOUT_THRESHOLD`] when it has none.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub cutout_threshold: Option<f32>,
+    /// Whether the back of each face is drawn too, its normal turned
+    /// around, as for a leaf or a sheet seen from both sides: Unreal's Two
+    /// Sided. Left out, the glTF's double-sided flag is used.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub two_sided: Option<bool>,
 }
+
+impl MaterialSettings {
+    /// A material of the surface type `surface` that is solid and drawn
+    /// as the glTF says: what a file that holds only its surface type
+    /// sets.
+    #[must_use]
+    pub fn of_surface(surface: impl Into<String>) -> Self {
+        Self {
+            surface: surface.into(),
+            sheet_thickness_cm: None,
+            mode: None,
+            base_colour: None,
+            normal: None,
+            orm: None,
+            emissive: None,
+            tiling: None,
+            cutout_threshold: None,
+            two_sided: None,
+        }
+    }
+}
+
+/// How a material lets what is behind it show, Unreal's Blend Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum MaterialMode {
+    /// Nothing shows through: Unreal's Opaque.
+    Opaque,
+    /// Each pixel is either drawn whole or not at all, after the alpha of
+    /// the base colour: Unreal's Masked. Leaves, fences, torn cloth.
+    Cutout,
+}
+
+/// What every map of a material file says of its texture.
+///
+/// A map names a texture, a PNG file relative to the content folder, and
+/// the UV set it reads. A constant value of the map stands in for the
+/// texture when it names none, and multiplies it when it names one, as
+/// glTF factors do.
+pub trait TextureMap {
+    /// The texture as written in the file, when the map names one.
+    fn texture(&self) -> Option<&str>;
+
+    /// The UV set the texture reads: 0 for the first, [`SECOND_UV_SET`]
+    /// for the second.
+    fn uv(&self) -> u32;
+
+    /// The texture as a path in the content, or none when the map names
+    /// no texture. It cannot fail on a map read from a file, which was
+    /// checked when it was read.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the texture is not a path in the content or not a PNG
+    /// file.
+    fn texture_path(&self) -> Result<Option<ContentPath>, InvalidContentPath> {
+        self.texture()
+            .map(|texture| {
+                let path = ContentPath::new(texture)?;
+                if path.extension() == Some(TEXTURE_EXTENSION) {
+                    Ok(path)
+                } else {
+                    Err(InvalidContentPath {
+                        path: texture.to_owned(),
+                        reason: NOT_A_PNG,
+                    })
+                }
+            })
+            .transpose()
+    }
+}
+
+/// A map of colour: the base colour of a material.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ColourMap {
+    /// The texture, a PNG file named from the content folder:
+    /// `"textures/T_Crate_BaseColor.png"`. Its alpha is what a cutout
+    /// material cuts by. Left out, the glTF's texture is used, if any.
+    #[serde(deserialize_with = "written_bare")]
+    pub texture: Option<String>,
+    /// The UV set the texture reads: 0, the first, unless it says 1, the
+    /// second.
+    pub uv: u32,
+    /// Red, green and blue, each 0 or more, in linear light: they stand in
+    /// for the texture when there is none and tint it when there is one.
+    /// Left out, the glTF's factor is used.
+    #[serde(deserialize_with = "written_bare")]
+    pub colour: Option<[f32; 3]>,
+}
+
+/// A normal map, in the OpenGL convention that Blender and glTF use.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NormalMap {
+    /// The texture, a PNG file named from the content folder:
+    /// `"textures/T_Crate_Normal.png"`. Left out, the glTF's texture is
+    /// used, if any.
+    #[serde(deserialize_with = "written_bare")]
+    pub texture: Option<String>,
+    /// The UV set the texture reads: 0, the first, unless it says 1, the
+    /// second.
+    pub uv: u32,
+    /// Whether the green channel is turned upside down, for a map baked in
+    /// the DirectX convention, Unreal's: Unreal's Flip Green Channel.
+    pub flip_green: bool,
+}
+
+/// Occlusion, roughness and metal packed in the red, green and blue of
+/// one texture.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrmMap {
+    /// The texture, a PNG file named from the content folder:
+    /// `"textures/T_Crate_OcclusionRoughnessMetallic.png"`. Left out, the
+    /// glTF's textures are used, if any.
+    #[serde(deserialize_with = "written_bare")]
+    pub texture: Option<String>,
+    /// The UV set the texture reads: 0, the first, unless it says 1, the
+    /// second.
+    pub uv: u32,
+    /// How much of the ambient light and of the reflection of the sky
+    /// reaches the surface, between 0 and 1, Unreal's Ambient Occlusion:
+    /// it never darkens the sun. Left out, the glTF's occlusion strength
+    /// is used.
+    #[serde(deserialize_with = "written_bare")]
+    pub occlusion: Option<f32>,
+    /// From 0, a mirror, to 1, fully matte: Unreal's Roughness. Left out,
+    /// the glTF's factor is used.
+    #[serde(deserialize_with = "written_bare")]
+    pub roughness: Option<f32>,
+    /// From 0, not a metal, to 1, a bare metal: Unreal's Metallic. Left
+    /// out, the glTF's factor is used.
+    #[serde(deserialize_with = "written_bare")]
+    pub metal: Option<f32>,
+}
+
+/// The light a surface gives off by itself. It glows but lights nothing
+/// around it, as Unreal's Emissive does without Lumen.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmissiveMap {
+    /// The texture, a PNG file named from the content folder:
+    /// `"textures/T_Sign_Emissive.png"`. Left out, the glTF's texture is
+    /// used, if any.
+    #[serde(deserialize_with = "written_bare")]
+    pub texture: Option<String>,
+    /// The UV set the texture reads: 0, the first, unless it says 1, the
+    /// second.
+    pub uv: u32,
+    /// Red, green and blue, each 0 or more, in linear light: they stand in
+    /// for the texture when there is none and tint it when there is one.
+    /// Left out, the glTF's factor is used.
+    #[serde(deserialize_with = "written_bare")]
+    pub colour: Option<[f32; 3]>,
+    /// How bright the surface is where texture and colour are white, in
+    /// nits (candelas per square metre), as with Unreal's physical units:
+    /// about 500 for a phone screen, a few thousand for a neon sign. Left
+    /// out, the glTF's emissive strength is used.
+    #[serde(deserialize_with = "written_bare")]
+    pub nits: Option<f32>,
+}
+
+/// Implements [`TextureMap`] for maps that hold their texture and UV set
+/// in fields of those names.
+macro_rules! texture_map {
+    ($($map:ty),+) => {
+        $(impl TextureMap for $map {
+            fn texture(&self) -> Option<&str> {
+                self.texture.as_deref()
+            }
+
+            fn uv(&self) -> u32 {
+                self.uv
+            }
+        })+
+    };
+}
+
+texture_map!(ColourMap, NormalMap, OrmMap, EmissiveMap);
 
 /// Reads a value that a file either leaves out or writes as it is, without
 /// the `Some(...)` the format otherwise asks for.
-fn written_bare<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
-    f32::deserialize(deserializer).map(Some)
+fn written_bare<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Checks the texture and the UV set of a map, reported as `texture` and
+/// `uv`, the names of those fields with the name of the map before them.
+fn validate_map(
+    map: &impl TextureMap,
+    texture: &'static str,
+    uv: &'static str,
+) -> Result<(), InvalidValue> {
+    map.texture_path().map_err(|error| {
+        InvalidValue::new(
+            texture,
+            format!("be a PNG file in the content: {}", error.reason),
+        )
+    })?;
+    require(
+        map.uv() <= SECOND_UV_SET,
+        uv,
+        "be 0, the first UV set, or 1, the second",
+    )
+}
+
+/// Checks that a value, when the file sets it, is between 0 and 1.
+fn validate_fraction(value: Option<f32>, field: &'static str) -> Result<(), InvalidValue> {
+    value.map_or(Ok(()), |value| {
+        require((0.0..=1.0).contains(&value), field, "be between 0 and 1")
+    })
+}
+
+/// Checks that each channel of a colour, when the file sets it, is a
+/// number that is zero or more.
+fn validate_colour(colour: Option<[f32; 3]>, field: &'static str) -> Result<(), InvalidValue> {
+    colour
+        .into_iter()
+        .flatten()
+        .try_for_each(|channel| require_not_negative(channel, field))
 }
 
 impl Record for MaterialSettings {
@@ -49,7 +322,31 @@ impl Record for MaterialSettings {
         )?;
         self.sheet_thickness_cm.map_or(Ok(()), |thickness| {
             require_positive(thickness, "sheet_thickness_cm")
-        })
+        })?;
+        if let Some(map) = &self.base_colour {
+            validate_map(map, "base_colour.texture", "base_colour.uv")?;
+            validate_colour(map.colour, "base_colour.colour")?;
+        }
+        if let Some(map) = &self.normal {
+            validate_map(map, "normal.texture", "normal.uv")?;
+        }
+        if let Some(map) = &self.orm {
+            validate_map(map, "orm.texture", "orm.uv")?;
+            validate_fraction(map.occlusion, "orm.occlusion")?;
+            validate_fraction(map.roughness, "orm.roughness")?;
+            validate_fraction(map.metal, "orm.metal")?;
+        }
+        if let Some(map) = &self.emissive {
+            validate_map(map, "emissive.texture", "emissive.uv")?;
+            validate_colour(map.colour, "emissive.colour")?;
+            map.nits
+                .map_or(Ok(()), |nits| require_not_negative(nits, "emissive.nits"))?;
+        }
+        self.tiling
+            .into_iter()
+            .flatten()
+            .try_for_each(|repeats| require_positive(repeats, "tiling"))?;
+        validate_fraction(self.cutout_threshold, "cutout_threshold")
     }
 }
 
@@ -120,6 +417,161 @@ pub fn read_material(content: &Path, name: &str) -> Result<Option<MaterialSettin
 mod tests {
     use super::*;
     use crate::data::{DataError, parse_record};
+
+    /// A file that sets every field of a material.
+    const FULL: &str = r#"(
+        surface: "wood",
+        sheet_thickness_cm: 2.0,
+        mode: Cutout,
+        base_colour: (texture: "textures/T_Crate_BaseColor.png", uv: 1, colour: (1.0, 0.5, 0.25)),
+        normal: (texture: "textures/T_Crate_Normal.png", flip_green: true),
+        orm: (texture: "textures/T_Crate_ORM.png", occlusion: 1.0, roughness: 0.8, metal: 0.0),
+        emissive: (texture: "textures/T_Crate_Emissive.png", colour: (1.0, 0.2, 0.1), nits: 800.0),
+        tiling: (2.0, 3.0),
+        cutout_threshold: 0.3,
+        two_sided: true,
+    )"#;
+
+    fn path(text: &str) -> ContentPath {
+        ContentPath::new(text).unwrap()
+    }
+
+    #[test]
+    fn every_field_of_a_full_material_file_is_read_back() {
+        let material: MaterialSettings = parse_record(FULL).unwrap();
+        assert_eq!(
+            material,
+            MaterialSettings {
+                sheet_thickness_cm: Some(2.0),
+                mode: Some(MaterialMode::Cutout),
+                base_colour: Some(ColourMap {
+                    texture: Some("textures/T_Crate_BaseColor.png".to_owned()),
+                    uv: SECOND_UV_SET,
+                    colour: Some([1.0, 0.5, 0.25]),
+                }),
+                normal: Some(NormalMap {
+                    texture: Some("textures/T_Crate_Normal.png".to_owned()),
+                    uv: 0,
+                    flip_green: true,
+                }),
+                orm: Some(OrmMap {
+                    texture: Some("textures/T_Crate_ORM.png".to_owned()),
+                    uv: 0,
+                    occlusion: Some(1.0),
+                    roughness: Some(0.8),
+                    metal: Some(0.0),
+                }),
+                emissive: Some(EmissiveMap {
+                    texture: Some("textures/T_Crate_Emissive.png".to_owned()),
+                    uv: 0,
+                    colour: Some([1.0, 0.2, 0.1]),
+                    nits: Some(800.0),
+                }),
+                tiling: Some([2.0, 3.0]),
+                cutout_threshold: Some(0.3),
+                two_sided: Some(true),
+                ..MaterialSettings::of_surface("wood")
+            }
+        );
+        let normal = material.normal.unwrap();
+        assert_eq!(
+            normal.texture_path(),
+            Ok(Some(path("textures/T_Crate_Normal.png")))
+        );
+        assert_eq!(normal.uv(), 0);
+    }
+
+    #[test]
+    fn a_file_with_only_a_surface_type_leaves_the_drawing_to_the_gltf() {
+        let material: MaterialSettings = parse_record(r#"(surface: "wood")"#).unwrap();
+        assert_eq!(material, MaterialSettings::of_surface("wood"));
+        assert_eq!(
+            (
+                material.mode,
+                &material.base_colour,
+                &material.normal,
+                &material.orm,
+                &material.emissive,
+            ),
+            (None, &None, &None, &None, &None)
+        );
+        assert_eq!(
+            (
+                material.tiling,
+                material.cutout_threshold,
+                material.two_sided
+            ),
+            (None, None, None)
+        );
+        // A map that says nothing reads the first UV set, names no
+        // texture and keeps the green channel.
+        let empty: MaterialSettings =
+            parse_record(r#"(surface: "wood", normal: (), emissive: (nits: 0.0))"#).unwrap();
+        assert_eq!(empty.normal, Some(NormalMap::default()));
+        assert_eq!(empty.normal.unwrap().texture_path(), Ok(None));
+        assert_eq!(
+            empty.emissive.map(|map| (map.uv, map.nits)),
+            Some((0, Some(0.0)))
+        );
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_drawn_is_refused_with_the_name_of_its_field() {
+        for (written, field) in [
+            ("emissive: (nits: -1.0)", "emissive.nits"),
+            ("emissive: (nits: inf)", "emissive.nits"),
+            ("cutout_threshold: 1.5", "cutout_threshold"),
+            ("cutout_threshold: -0.1", "cutout_threshold"),
+            ("tiling: (0.0, 1.0)", "tiling"),
+            ("tiling: (1.0, -2.0)", "tiling"),
+            ("tiling: (inf, 1.0)", "tiling"),
+            ("base_colour: (uv: 2)", "base_colour.uv"),
+            ("orm: (uv: 2)", "orm.uv"),
+            ("orm: (roughness: -0.1)", "orm.roughness"),
+            ("orm: (occlusion: 1.1)", "orm.occlusion"),
+            ("orm: (metal: NaN)", "orm.metal"),
+            (
+                "base_colour: (colour: (1.0, NaN, 1.0))",
+                "base_colour.colour",
+            ),
+            ("emissive: (colour: (1.0, 1.0, -0.5))", "emissive.colour"),
+            (
+                r#"base_colour: (texture: "../outside.png")"#,
+                "base_colour.texture",
+            ),
+            (r#"normal: (texture: "a.jpg")"#, "normal.texture"),
+            (r#"orm: (texture: "textures/T_Crate_ORM")"#, "orm.texture"),
+            (
+                r#"emissive: (texture: "textures\\T_Sign.png")"#,
+                "emissive.texture",
+            ),
+        ] {
+            let refused =
+                parse_record::<MaterialSettings>(&format!(r#"(surface: "wood", {written})"#));
+            assert!(
+                matches!(&refused, Err(DataError::OutOfRange { field: found, .. }) if *found == field),
+                "{written}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_mode_or_an_unknown_field_of_a_map_is_refused() {
+        for written in [
+            "mode: Glass",
+            r#"mode: "Opaque""#,
+            "normal: (strength: 2.0)",
+            r#"orm: (texture: "textures/T_Crate_ORM.png", specular: 0.5)"#,
+            "base_colour: Some((uv: 1))",
+        ] {
+            let refused =
+                parse_record::<MaterialSettings>(&format!(r#"(surface: "wood", {written})"#));
+            assert!(
+                matches!(refused, Err(DataError::Syntax { .. })),
+                "{written}: {refused:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_material_is_solid_unless_its_file_declares_a_sheet() {

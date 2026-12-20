@@ -16,6 +16,7 @@ pub mod math;
 pub mod mesh;
 pub mod random;
 pub mod solid;
+pub mod texture;
 pub mod watch;
 
 pub use build::{BuildInfo, ENGINE_BUILD, ProgramRole};

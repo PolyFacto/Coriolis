@@ -13,18 +13,20 @@ use coriolis_geometry::{
 };
 use thiserror::Error;
 
-use crate::source::{PartTexture, SourcePart};
+use crate::material::{GltfMaterial, SourceTexture};
+use crate::source::SourcePart;
 
 /// The drawing file of a model in the cache. The version changes whenever
 /// what import produces does, which makes every model import again.
 pub const DRAWING_KIND: CacheKind = CacheKind {
     magic: *b"CORIDRAW",
-    version: 4,
+    version: 5,
 };
 
-/// Bytes a vertex takes in a drawing file: position, normal and texture
-/// coordinates as 32-bit numbers.
-const VERTEX_BYTES: usize = 8 * size_of::<f32>();
+/// Bytes a vertex takes in a drawing file: position, normal, texture
+/// coordinates, tangent, second texture coordinates and colour as 32-bit
+/// numbers.
+const VERTEX_BYTES: usize = 18 * size_of::<f32>();
 
 /// Bytes a triangle of a cluster takes in a drawing file.
 const TRIANGLE_BYTES: usize = 3;
@@ -41,15 +43,6 @@ const LEVEL_MIN_BYTES: usize = size_of::<u64>();
 
 /// Fewest bytes a warning takes in a drawing file: its length.
 const WARNING_MIN_BYTES: usize = size_of::<u64>();
-
-/// How a drawing file says that a part has no texture.
-const TEXTURE_PLAIN: u8 = 0;
-
-/// How a drawing file says that a part has a texture.
-const TEXTURE_IMAGE: u8 = 1;
-
-/// How a drawing file says that the texture of a part could not be used.
-const TEXTURE_UNUSABLE: u8 = 2;
 
 /// Reason the body of a drawing file cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -70,10 +63,15 @@ pub struct ModelPart {
     pub material: String,
     /// The triangles, in the model's own space, and their lighter levels.
     pub mesh: DetailedMesh,
-    /// Linear colour multiplied with the texture.
-    pub tint: Vec3,
-    /// What the part is textured with.
-    pub texture: PartTexture,
+    /// The material as the glTF file describes it; the content's material
+    /// file of the same name is laid over it.
+    pub gltf: GltfMaterial,
+    /// Whether the tangents of the part were worked out by the engine
+    /// rather than exported: a normal map may then show seams.
+    pub tangents_computed: bool,
+    /// Whether the part has second texture coordinates of its own; without
+    /// them a map asking for them reads the first ones.
+    pub has_second_uvs: bool,
 }
 
 /// A model as the engine draws it: one part per material.
@@ -112,8 +110,9 @@ impl ImportedModel {
             .map(|(part, mesh)| ModelPart {
                 material: part.material,
                 mesh,
-                tint: part.tint,
-                texture: part.texture,
+                gltf: part.gltf,
+                tangents_computed: part.tangents_computed,
+                has_second_uvs: part.has_second_uvs,
             })
             .collect();
         Ok(Self { parts, warnings })
@@ -125,9 +124,10 @@ impl ImportedModel {
         let mut textures: Vec<Fingerprint> = self
             .parts
             .iter()
-            .filter_map(|part| match part.texture {
-                PartTexture::Image(fingerprint) => Some(fingerprint),
-                PartTexture::Plain | PartTexture::Unusable => None,
+            .flat_map(|part| part.gltf.textures())
+            .filter_map(|texture| match texture {
+                Some(SourceTexture::Image { image, .. }) => Some(image),
+                Some(SourceTexture::Unusable) | None => None,
             })
             .collect();
         textures.sort_unstable();
@@ -159,14 +159,9 @@ impl ImportedModel {
         writer.count(self.parts.len());
         for part in &self.parts {
             writer.text(&part.material);
-            writer.vec3(part.tint);
-            let (kind, fingerprint) = match part.texture {
-                PartTexture::Plain => (TEXTURE_PLAIN, 0),
-                PartTexture::Image(fingerprint) => (TEXTURE_IMAGE, fingerprint.number()),
-                PartTexture::Unusable => (TEXTURE_UNUSABLE, 0),
-            };
-            writer.u8(kind);
-            writer.u64(fingerprint);
+            part.gltf.write(&mut writer);
+            writer.bool(part.tangents_computed);
+            writer.bool(part.has_second_uvs);
             writer.count(part.mesh.levels().len());
             for level in part.mesh.levels() {
                 write_mesh(&mut writer, level);
@@ -205,14 +200,8 @@ impl ImportedModel {
         let mut read_parts = Vec::with_capacity(part_count);
         for _ in 0..part_count {
             let material = reader.text()?.to_owned();
-            let tint = reader.vec3()?;
-            let (kind, fingerprint) = (reader.u8()?, reader.u64()?);
-            let texture = match kind {
-                TEXTURE_PLAIN => PartTexture::Plain,
-                TEXTURE_IMAGE => PartTexture::Image(Fingerprint::from_number(fingerprint)),
-                TEXTURE_UNUSABLE => PartTexture::Unusable,
-                _ => return Err(ByteError::Invalid("kind of texture").into()),
-            };
+            let gltf = GltfMaterial::read(&mut reader)?;
+            let (tangents_computed, has_second_uvs) = (reader.bool()?, reader.bool()?);
             let level_count = reader.count(LEVEL_MIN_BYTES)?;
             if level_count > MAX_DETAIL_LEVELS {
                 return Err(ByteError::Invalid("number of levels").into());
@@ -221,7 +210,7 @@ impl ImportedModel {
             for _ in 0..level_count {
                 levels.push(read_mesh(&mut reader)?);
             }
-            read_parts.push((material, levels, tint, texture));
+            read_parts.push((material, levels, gltf, tangents_computed, has_second_uvs));
         }
         let error_count = reader.count(size_of::<f32>())?;
         let mut errors = Vec::with_capacity(error_count);
@@ -231,12 +220,13 @@ impl ImportedModel {
         let bounds = read_sphere(&mut reader)?;
         let size = reader.vec3()?;
         let mut parts = Vec::with_capacity(read_parts.len());
-        for (material, levels, tint, texture) in read_parts {
+        for (material, levels, gltf, tangents_computed, has_second_uvs) in read_parts {
             parts.push(ModelPart {
                 material,
                 mesh: DetailedMesh::from_parts(levels, errors.clone(), bounds, size)?,
-                tint,
-                texture,
+                gltf,
+                tangents_computed,
+                has_second_uvs,
             });
         }
         let warning_count = reader.count(WARNING_MIN_BYTES)?;
@@ -275,6 +265,9 @@ fn write_mesh(writer: &mut ByteWriter, mesh: &ClusteredMesh) {
             .iter()
             .chain(&vertex.normal)
             .chain(&vertex.uv)
+            .chain(&vertex.tangent)
+            .chain(&vertex.uv1)
+            .chain(&vertex.colour)
         {
             writer.f32(*value);
         }
@@ -309,6 +302,9 @@ fn read_mesh(reader: &mut ByteReader<'_>) -> Result<ClusteredMesh, DrawingError>
             position: reader.vec3()?.to_array(),
             normal: reader.vec3()?.to_array(),
             uv: [reader.f32()?, reader.f32()?],
+            tangent: [reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?],
+            uv1: [reader.f32()?, reader.f32()?],
+            colour: [reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?],
         });
     }
     let cluster_vertex_count = reader.count(size_of::<u32>())?;

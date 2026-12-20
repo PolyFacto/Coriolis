@@ -1,0 +1,8 @@
+// The material gallery: which way texture coordinates run. Each corner
+// must read its own label, the right way up.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/calibration/TextureCoordinateTest",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (23.6, 22.0, 1.4),
+)
