@@ -30,7 +30,10 @@ pub use collision::{
     MaterialRun, ModelCollision, MovementShape, PlacedCollision, load_map_collisions,
     scenery_fingerprint,
 };
-pub use map::{MAPS_DIRECTORY, MapFile, MapFiles, PLACED_OBJECT_EXTENSION, list_maps, read_map};
+pub use map::{
+    DEFAULT_LATITUDE, DEFAULT_NORTH, MAP_SETTINGS_EXTENSION, MAPS_DIRECTORY, MapFile, MapFiles,
+    MapSettings, PLACED_OBJECT_EXTENSION, list_maps, read_map, read_map_settings,
+};
 pub use material::{
     ColourMap, Compression, DEFAULT_CUTOUT_THRESHOLD, DEFAULT_GLASS_OPACITY, DEFAULT_GLASS_TINT,
     DEFAULT_LAYER_SHARPNESS, EmissiveMap, GlassSettings, HeightMap, LAYER_COUNT, LayerSettings,

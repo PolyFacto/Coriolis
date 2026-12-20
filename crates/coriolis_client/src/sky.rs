@@ -1,0 +1,250 @@
+//! The light of the scene at a moment of the world: the sun, the moon and
+//! the stars placed by astronomy for the place of its map, and how the
+//! picture is exposed under them with the lighting values the server
+//! imposes. Also what the sky is drawn with: the moon's map and the stars of
+//! the catalogue.
+
+use std::path::Path;
+
+use coriolis_core::content::MapSettings;
+use coriolis_core::stars::StarCatalogue;
+use coriolis_core::texture::{TextureRole, mean_luminance};
+use coriolis_import::decode_png;
+use coriolis_render::{
+    AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, MAX_BLOOM_BLURS,
+    Picture, Renderer, SkyLights, Star, horizontal_illuminance,
+};
+use coriolis_sim::astronomy::sky_bodies;
+use coriolis_sim::calendar::CalendarDate;
+use coriolis_sim::clock::WorldTime;
+use coriolis_sim::{BloomTuning, ExposureTuning, LightingTuning};
+
+use crate::app::ClientError;
+use crate::scene::encoded_at_high_quality;
+
+/// The moment the sample scenes show until the server tells its clock, and
+/// at which replayed flights are drawn so that their reports stay
+/// comparable: 21 August 2026 at 13:42, the sun 46 degrees high in the
+/// south-west of the district, where the fixed sun of the views before
+/// step 9 stood.
+pub(crate) const FIXED_AFTERNOON: WorldTime = WorldTime {
+    date: CalendarDate {
+        year: 2026,
+        month: 8,
+        day: 21,
+    },
+    hour: 13.7,
+};
+
+/// The colour map of the moon, under the content folder.
+const MOON_MAP: &str = "samples/sky/T_Moon_BaseColor.png";
+
+/// The catalogue of the stars, under the content folder.
+const STAR_CATALOGUE: &str = "samples/sky/stars.ron";
+
+/// What lights the scene at one moment and how its picture is exposed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SceneLight {
+    /// The sun and the moon.
+    pub(crate) sky: SkyLights,
+    /// The turn of the stars and the phase of the moon.
+    pub(crate) celestial: CelestialSphere,
+    /// How the light becomes the picture.
+    pub(crate) picture: Picture,
+}
+
+impl SceneLight {
+    /// The light of a map lying at `place` at `time`, exposed as
+    /// `lighting` says, the eye adapting.
+    pub(crate) fn at(time: WorldTime, place: &MapSettings, lighting: &LightingTuning) -> Self {
+        let bodies = sky_bodies(time.date, time.hour, place);
+        let sky = SkyLights {
+            sun: AtmosphereLight {
+                direction: bodies.direction_to_sun,
+                illuminance_lux: bodies.sun_illuminance,
+            },
+            moon: AtmosphereLight {
+                direction: bodies.direction_to_moon,
+                illuminance_lux: bodies.moon_illuminance,
+            },
+        };
+        Self {
+            sky,
+            celestial: CelestialSphere {
+                world_from_equatorial: bodies.world_from_equatorial,
+                moon_phase_angle: bodies.moon_phase_angle,
+            },
+            picture: Picture {
+                illuminance_lux: horizontal_illuminance(&sky),
+                exposure: exposure_settings(&lighting.exposure),
+                bloom: bloom_settings(&lighting.bloom),
+                eye_adapts: true,
+            },
+        }
+    }
+}
+
+/// The exposure values of the lighting file as the renderer takes them.
+fn exposure_settings(tuning: &ExposureTuning) -> ExposureSettings {
+    ExposureSettings {
+        dusk_ev100: tuning.dusk_ev100,
+        night_darkness: tuning.night_darkness,
+        adaptation_stops: tuning.adaptation_stops,
+        speed_up: tuning.speed_up,
+        speed_down: tuning.speed_down,
+        low_percent: tuning.low_percent,
+        high_percent: tuning.high_percent,
+    }
+}
+
+/// The bloom values of the lighting file as the renderer takes them: the
+/// blurs the file lists, the others weighing nothing.
+fn bloom_settings(tuning: &BloomTuning) -> BloomSettings {
+    let mut blurs = [BloomBlur {
+        size: 0.0,
+        weight: 0.0,
+    }; MAX_BLOOM_BLURS];
+    for (place, blur) in blurs.iter_mut().zip(&tuning.blurs) {
+        *place = BloomBlur {
+            size: blur.size,
+            weight: blur.weight,
+        };
+    }
+    BloomSettings {
+        intensity: tuning.intensity,
+        size_scale: tuning.size_scale,
+        blurs,
+    }
+}
+
+/// Gives the renderer the moon's map and the stars of the catalogue found
+/// under `content`. A missing or unusable file is reported to the console:
+/// the moon is then drawn plain and the sky without stars.
+///
+/// # Errors
+///
+/// Fails when the renderer cannot take the map or the stars.
+pub(crate) fn upload_sky(renderer: &mut Renderer, content: &Path) -> Result<(), ClientError> {
+    let moon_path = content.join(MOON_MAP);
+    match std::fs::read(&moon_path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| decode_png(&bytes).map_err(|error| error.to_string()))
+    {
+        Ok(image) => {
+            let mean = mean_luminance(&image);
+            let map = encoded_at_high_quality(image, TextureRole::BaseColour)?;
+            renderer.set_moon_map(&map, mean)?;
+        }
+        Err(error) => tracing::warn!(
+            "the moon is drawn plain: its map {} is not used: {error}",
+            moon_path.display()
+        ),
+    }
+    let catalogue_path = content.join(STAR_CATALOGUE);
+    if catalogue_path.exists() {
+        match StarCatalogue::load(&catalogue_path) {
+            Ok(catalogue) => {
+                let stars: Vec<Star> = catalogue
+                    .stars()
+                    .map(|star| Star {
+                        direction: star.direction,
+                        illuminance: star.colour * star.illuminance,
+                    })
+                    .collect();
+                tracing::info!(
+                    "{} stars drawn from {}",
+                    stars.len(),
+                    catalogue_path.display()
+                );
+                renderer.set_stars(&stars)?;
+            }
+            Err(error) => tracing::warn!(
+                "no star is drawn: the catalogue {} is not used: {error}",
+                catalogue_path.display()
+            ),
+        }
+    } else {
+        tracing::info!(
+            "no star is drawn: there is no catalogue at {}",
+            catalogue_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use coriolis_core::data::parse_record;
+    use coriolis_core::math::Vec3;
+    use coriolis_server::BUILT_IN_LIGHTING;
+
+    use super::*;
+
+    fn lighting() -> LightingTuning {
+        parse_record(BUILT_IN_LIGHTING).unwrap()
+    }
+
+    fn place() -> MapSettings {
+        MapSettings {
+            latitude: 50.45,
+            north: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_fixed_afternoon_is_the_sun_of_step_8() {
+        let light = SceneLight::at(FIXED_AFTERNOON, &place(), &lighting());
+        let step_8_sun = Vec3::new(-0.45, -0.6, 0.8).normalize();
+        let sun = light.sky.sun.direction.normalize();
+        assert!(sun.angle_between(step_8_sun).to_degrees() < 1.0, "{sun}");
+        assert!(light.picture.illuminance_lux > 50_000.0);
+        assert!(light.picture.eye_adapts);
+    }
+
+    #[test]
+    fn night_is_lit_by_the_moon_and_far_darker_than_day() {
+        let full_moon_night = WorldTime {
+            date: CalendarDate {
+                year: 2026,
+                month: 12,
+                day: 23,
+            },
+            hour: 23.5,
+        };
+        let night = SceneLight::at(full_moon_night, &place(), &lighting());
+        assert!(night.sky.sun.direction.z < 0.0);
+        assert!(
+            night.sky.moon.direction.z > 0.5,
+            "{}",
+            night.sky.moon.direction
+        );
+        assert!(night.celestial.moon_phase_angle < 0.4);
+        let lux = night.picture.illuminance_lux;
+        assert!(lux > 0.01 && lux < 1.0, "{lux}");
+    }
+
+    #[test]
+    #[expect(clippy::float_cmp, reason = "the values are copied unchanged")]
+    fn the_lighting_values_reach_the_picture() {
+        let mut values = lighting();
+        values.exposure.night_darkness = 0.25;
+        values.bloom.intensity = 2.0;
+        values.bloom.blurs.truncate(2);
+        let light = SceneLight::at(FIXED_AFTERNOON, &place(), &values);
+        assert_eq!(light.picture.exposure.night_darkness, 0.25);
+        assert_eq!(light.picture.bloom.intensity, 2.0);
+        assert_eq!(
+            light.picture.bloom.blurs[0].size,
+            values.bloom.blurs[0].size
+        );
+        assert_eq!(
+            light.picture.bloom.blurs[1].weight,
+            values.bloom.blurs[1].weight
+        );
+        assert!(
+            light.picture.bloom.blurs[2..]
+                .iter()
+                .all(|blur| blur.weight == 0.0)
+        );
+    }
+}

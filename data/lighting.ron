@@ -1,0 +1,61 @@
+// How bright the picture is made and how much the brightest light spreads.
+// What a player can see in the dark and through glare depends on them, so
+// they are the server's values, sent to its clients: nobody sees better than
+// the others. Saving this file applies it to the running server and its
+// clients.
+(
+    // Exposure, as Unreal's Auto Exposure Histogram, in two stages: a base
+    // that follows the light of the sky, then the adaptation of the eye
+    // around that base, measured on the picture. A dark interior seen from
+    // outside stays dark, and night stays night.
+    exposure: (
+        // Above this exposure, in EV100, the base follows the light of the
+        // sky fully, as a photographer's light meter would. 8 is about the
+        // light of dusk; a sunny day is about 15, a full moon about -3.
+        dusk_ev100: 8.0,
+        // Below dusk, the share of the fall of light the base does not make
+        // up, from 0 to 1: the darkness of night, as a "day for night" in
+        // film. 0 keeps night as bright as dusk; 1 makes up nothing and
+        // night is black. With 0.3, a night under a full moon is dark but
+        // readable, and a moonless night, lit by the glow of the sky and
+        // the stars, shows little more than shapes.
+        night_darkness: 0.3,
+        // How far the eye adapts around the base, in stops each way: 2 is up
+        // to four times brighter or darker. Entering a dark room, the eye
+        // gets used to it a little, but the room stays dark. As Unreal's Min
+        // and Max EV100, set around the base instead of fixed.
+        adaptation_stops: 2.0,
+        // How fast the eye adapts, in stops per second: towards brighter, as
+        // Unreal's Speed Up, and towards darker, as its Speed Down. Coming
+        // out into the sun dazzles briefly; going into the dark takes longer.
+        speed_up: 3.0,
+        speed_down: 1.0,
+        // The share of the picture left out of the measure, in percent: the
+        // darkest pixels up to low_percent, the brightest from high_percent,
+        // as Unreal's Low Percent and High Percent.
+        low_percent: 10.0,
+        high_percent: 90.0,
+    ),
+    // Bloom, as Unreal's Standard bloom without threshold (Threshold -1):
+    // everything bright spreads a little around itself, in proportion to its
+    // brightness, through several blurs of different sizes added together.
+    bloom: (
+        // How much of the blurs is added, as Unreal's Intensity. 0 switches
+        // bloom off.
+        intensity: 0.675,
+        // What multiplies the size of every blur, as Unreal's Size Scale.
+        size_scale: 4.0,
+        // The blurs, at most six, as Unreal's Bloom1 to Bloom6: the size of
+        // each, in percent of the width of the picture before size_scale,
+        // and how much of it is added (its Tint, in grey). These are
+        // Unreal's defaults.
+        blurs: [
+            (size: 0.3, weight: 0.3465),
+            (size: 1.0, weight: 0.138),
+            (size: 2.0, weight: 0.1176),
+            (size: 10.0, weight: 0.066),
+            (size: 30.0, weight: 0.066),
+            (size: 64.0, weight: 0.061),
+        ],
+    ),
+)

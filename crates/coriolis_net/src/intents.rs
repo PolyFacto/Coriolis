@@ -79,8 +79,9 @@ mod tests {
     fn each_message_carries_the_new_intent_after_the_previous_ones() {
         let mut sender = IntentSender::new();
         let report = ClientReport {
-            tuning_revisions: [5, 6, 7, 4],
+            tuning_revisions: [5, 6, 7, 4, 2],
             return_requests: 1,
+            clock_scroll: 0,
             events_received: 9,
         };
         let messages =

@@ -33,9 +33,11 @@ pub const COLLISION_PREFIX: &str = "UCX_";
 /// The intensity, in nits (candelas per square metre), an emissive colour
 /// of 1 stands for in a glTF file, whose emission has no unit. Blender's
 /// exporter writes its Emission Strength into the colour, then into
-/// `KHR_materials_emissive_strength` past 1. PROVISIONAL: set with the
-/// owner once the exposure of step 9 makes nits mean something on screen.
-pub const GLTF_EMISSIVE_NITS: f32 = 1000.0;
+/// `KHR_materials_emissive_strength` past 1. 100 nits, the reference white
+/// of an ordinary screen, as Khronos means 1 to be the white of the display:
+/// set with the owner on 2026-12-20 on the gallery, bright with a halo at
+/// night and dull in full sun, as a screen is.
+pub const GLTF_EMISSIVE_NITS: f32 = 100.0;
 
 /// The glTF extension of a material that lets light straight through it,
 /// tinted by its base colour: glass.

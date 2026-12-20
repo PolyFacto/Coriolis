@@ -7,6 +7,16 @@
             driver: "NVIDIA 616.92",
             validated: "2026-12-20",
         ),
+        "dawn": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-20",
+        ),
+        "dusk": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-20",
+        ),
         "firing_lane": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
@@ -37,6 +47,11 @@
             driver: "NVIDIA 616.92",
             validated: "2026-12-20",
         ),
+        "night": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-20",
+        ),
         "overview": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
@@ -48,6 +63,11 @@
             validated: "2026-12-20",
         ),
         "room": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-20",
+        ),
+        "room_by_day": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",
             validated: "2026-12-20",

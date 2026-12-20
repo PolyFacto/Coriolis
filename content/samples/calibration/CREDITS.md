@@ -31,3 +31,14 @@ repository: whoever wants to see it downloads its `glTF` folder into
 `content/local/FlightHelmet/`, which git ignores, and places it with a file
 in `content/maps/test_ground/local/`. A model placed from a `local` folder
 shows in the reference images of the machine that has it.
+
+Sponza, the courtyard by Crytek in the glTF Khronos publishes
+(`Models/Sponza/glTF` of glTF-Sample-Assets), is under Crytek's own
+licence, not a free one: it never enters the repository. Whoever wants to
+see it downloads its `glTF` folder into `content/local/Sponza/`, converts
+its JPEG textures to PNG and has its `.gltf` name the PNG files (the engine
+reads PNG only), names its 25 unnamed materials apart (for instance after
+their base colour texture, `M_Sponza_<number>`: import refuses two materials
+of one name), and places it with a file in `content/maps/test_ground/local/`,
+for instance at (86, 21, 0), east of the test ground and out of sight of
+every reference view.

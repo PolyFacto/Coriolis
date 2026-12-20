@@ -56,6 +56,7 @@ fn slang_field(structure: &str, field: &Field) -> Result<(String, usize, usize),
     let Field { name, kind } = field;
     match *kind {
         "uint" => Ok((format!("uint {name}"), WORD_BYTES, WORD_BYTES)),
+        "float" => Ok((format!("float {name}"), WORD_BYTES, WORD_BYTES)),
         "float4" => Ok((format!("float4 {name}"), VECTOR_BYTES, VECTOR_BYTES)),
         "float4x4" => Ok((format!("float4x4 {name}"), VECTOR_BYTES, MATRIX_BYTES)),
         array => array
@@ -151,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 10] = [
+const STAGES: [ShaderStage; 24] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -189,7 +190,49 @@ const STAGES: [ShaderStage; 10] = [
         output: "lighting.frag.spv",
     },
     ShaderStage {
-        source: "deferred.slang",
+        source: "stars.slang",
+        entry_point: "star_vertex_main",
+        kind: "vertex",
+        output: "stars.vert.spv",
+    },
+    ShaderStage {
+        source: "stars.slang",
+        entry_point: "star_fragment_main",
+        kind: "fragment",
+        output: "stars.frag.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "histogram_main",
+        kind: "compute",
+        output: "histogram.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "adapt_main",
+        kind: "compute",
+        output: "adapt.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "downsample_main",
+        kind: "compute",
+        output: "downsample.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "blur_main",
+        kind: "compute",
+        output: "blur.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
+        entry_point: "combine_main",
+        kind: "compute",
+        output: "combine.comp.spv",
+    },
+    ShaderStage {
+        source: "post.slang",
         entry_point: "present_main",
         kind: "fragment",
         output: "present.frag.spv",
@@ -199,6 +242,48 @@ const STAGES: [ShaderStage; 10] = [
         entry_point: "reduce_main",
         kind: "compute",
         output: "depth_pyramid.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "transmittance_main",
+        kind: "compute",
+        output: "sky_transmittance.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "multiple_scattering_main",
+        kind: "compute",
+        output: "sky_multiple_scattering.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "sky_view_main",
+        kind: "compute",
+        output: "sky_view.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "aerial_perspective_main",
+        kind: "compute",
+        output: "sky_aerial_perspective.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "sky_cube_main",
+        kind: "compute",
+        output: "sky_cube.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "prefilter_main",
+        kind: "compute",
+        output: "sky_prefilter.comp.spv",
+    },
+    ShaderStage {
+        source: "sky.slang",
+        entry_point: "irradiance_main",
+        kind: "compute",
+        output: "sky_irradiance.comp.spv",
     },
     ShaderStage {
         source: "lines.slang",

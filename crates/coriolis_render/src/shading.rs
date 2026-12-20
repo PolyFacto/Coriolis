@@ -41,24 +41,40 @@ pub(crate) const MIN_COSINE: f32 = 1e-5;
 /// Exponent of Schlick's approximation of Fresnel's equations.
 pub(crate) const FRESNEL_EXPONENT: i32 = 5;
 
+/// Variance of the filter of a pixel in the space of the slopes of its
+/// normals, Tokuyoshi and Kaplanyan's (2019) sigma squared: how much a
+/// change of the normal from one pixel to the next roughens the surface the
+/// pixel shades.
+pub const PIXEL_FILTER_VARIANCE: f32 = 0.25;
+
+/// Most that change may add to the square of a surface's alpha, their
+/// threshold, so that the sharp edge between two faces does not turn a whole
+/// pixel matte.
+pub const MAX_FILTER_ALPHA_SQUARED: f32 = 0.18;
+
+/// How much a light of some size widens a GGX lobe, from the sine of its
+/// angular radius, as Unreal widens it for a source of that size (Karis
+/// 2013, Unreal's `New_a2`).
+pub const DISC_WIDENING: f32 = 0.25;
+
+/// What is added to the cosine between the viewer and the half vector
+/// before dividing by it in that widening, as Unreal's.
+pub const DISC_WIDENING_BIAS: f32 = 0.001;
+
 /// Position of the centre of a texel or of a cell of a grid within it.
 const CELL_CENTRE: f32 = 0.5;
-
-/// Angle below the horizon over which the sky goes from the colour of the
-/// horizon to that of the ground, in radians: the haze of a distant ground.
-pub(crate) const GROUND_BAND_ANGLE: f32 = 5.0_f32.to_radians();
 
 /// Bits of the radical inverse kept for the second coordinate of a
 /// Hammersley point: as many as a 32-bit float holds exactly, so that the
 /// coordinate stays below 1.
 const RADICAL_INVERSE_BITS: u32 = f32::MANTISSA_DIGITS;
 
-/// Rings of equal area, from the nadir to the zenith, of the grid of
-/// directions over which the sky is integrated into spherical harmonics.
-const IRRADIANCE_RINGS: u32 = 64;
+/// The solid angle a texel of a cube covers goes as one over this power of
+/// one plus the squares of its coordinates across its face, from -1 to 1.
+const SOLID_ANGLE_EXPONENT: f32 = 1.5;
 
-/// Directions per ring of that grid, evenly spread in azimuth.
-const IRRADIANCE_AZIMUTHS: u32 = 128;
+/// The solid angle of the whole sphere, 4 pi.
+const SPHERE_SOLID_ANGLE: f32 = 2.0 * TAU;
 
 /// The spherical harmonic of the constant band: 1 / (2 sqrt(pi)).
 const HARMONIC_CONSTANT: f32 = 0.282_095;
@@ -210,15 +226,49 @@ pub fn smith_visibility(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
     0.5 / (view + light)
 }
 
+/// The roughness a pixel shades with: its own, widened by `normal_change`,
+/// the sum of the squared changes of its unit normal to the next pixel
+/// across and to the next pixel down (Tokuyoshi and Kaplanyan 2019, Unreal's
+/// Normal Curvature to Roughness). A highlight smaller than a pixel, such as
+/// the sun on a smooth sphere, then spreads over a pixel or two instead of
+/// flickering as the view moves; a flat surface keeps its roughness.
+#[must_use]
+pub fn filtered_roughness(roughness: f32, normal_change: f32) -> f32 {
+    let kernel =
+        (2.0 * PIXEL_FILTER_VARIANCE * normal_change.max(0.0)).min(MAX_FILTER_ALPHA_SQUARED);
+    let alpha = roughness.clamp(0.0, 1.0).powi(2);
+    (alpha * alpha + kernel).min(1.0).sqrt().sqrt()
+}
+
+/// The square of the alpha of the GGX lobe that reflects a light seen as a
+/// disc of angular radius of sine `sin_radius`, the sun or the moon, rather
+/// than as a point: `alpha` widened as Unreal widens it for a source of that
+/// size, at the cosine `v_dot_h` between the viewer and the half vector. A
+/// mirror then shows the sun as a small disc of finite brightness. Zero
+/// leaves the lobe as it is.
+#[must_use]
+pub fn disc_alpha_squared(alpha: f32, sin_radius: f32, v_dot_h: f32) -> f32 {
+    alpha * alpha
+        + DISC_WIDENING * sin_radius * (3.0 * alpha + sin_radius)
+            / (v_dot_h.max(0.0) + DISC_WIDENING_BIAS)
+}
+
 /// Light a surface reflects towards the viewer from a directional light of
 /// `radiance` (Lambert + GGX), given the unit direction to the viewer and
-/// the unit direction to the light. Diffuse is
+/// the unit direction to the light, a disc of angular radius of sine
+/// `sin_radius` (see [`disc_alpha_squared`]). Diffuse is
 /// `(1 - metal) * base_colour / PI`; the specular reflectance at normal
 /// incidence is `mix(DIELECTRIC_REFLECTANCE, base_colour, metal)`. Returns
 /// `radiance * (diffuse + specular) * n.l`, zero when the light is behind
 /// the surface.
 #[must_use]
-pub fn direct_light(surface: &Surface, to_viewer: Vec3, to_light: Vec3, radiance: Vec3) -> Vec3 {
+pub fn direct_light(
+    surface: &Surface,
+    to_viewer: Vec3,
+    to_light: Vec3,
+    radiance: Vec3,
+    sin_radius: f32,
+) -> Vec3 {
     let n_dot_l = surface.normal.dot(to_light);
     if n_dot_l <= 0.0 {
         return Vec3::ZERO;
@@ -227,8 +277,9 @@ pub fn direct_light(surface: &Surface, to_viewer: Vec3, to_light: Vec3, radiance
     let half = (to_viewer + to_light).normalize_or(surface.normal);
     let n_dot_h = surface.normal.dot(half);
     let v_dot_h = to_viewer.dot(half);
+    let widened = disc_alpha_squared(alpha(surface.roughness), sin_radius, v_dot_h).sqrt();
     let specular = fresnel_schlick(surface.specular_colour(), v_dot_h)
-        * ggx_distribution(n_dot_h, surface.roughness)
+        * ggx_lobe(n_dot_h, widened)
         * smith_visibility(n_dot_v, n_dot_l, surface.roughness);
     radiance * (surface.diffuse_colour() / PI + specular) * n_dot_l
 }
@@ -277,67 +328,56 @@ pub fn environment_brdf_table(size: u32, samples: u32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// PROVISIONAL (step 9 replaces it with the computed atmosphere): a fixed
-/// sky gradient, blue above, light at the horizon, dark grey below, as the
-/// Sky Light of an empty Unreal level.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SkyGradient {
-    /// Radiance straight up, linear.
-    pub zenith: Vec3,
-    /// Radiance at the horizon, linear.
-    pub horizon: Vec3,
-    /// Radiance of the ground, below the band of haze under the horizon,
-    /// linear.
-    pub ground: Vec3,
-}
-
-impl SkyGradient {
-    /// Radiance (linear) seen looking along unit `direction`. Above the
-    /// horizon it goes from the horizon's to the zenith's as the square
-    /// root of the sine of the elevation: the light of the horizon stays in
-    /// a thin band, as a clear sky's haze, and the sky is mostly blue by
-    /// 30 degrees up. Below, it goes from the horizon's to the ground's
-    /// along a smoothstep of the angle over a band of 5 degrees, then stays
-    /// the ground's. It is continuous everywhere.
-    #[must_use]
-    pub fn radiance(&self, direction: Vec3) -> Vec3 {
-        let up = direction.normalize_or_zero().z;
-        if up >= 0.0 {
-            self.horizon.lerp(self.zenith, up.sqrt())
-        } else {
-            let below = (-up).asin() / GROUND_BAND_ANGLE;
-            self.horizon.lerp(self.ground, smoothstep(below))
-        }
-    }
-}
-
 /// Second-order spherical harmonics of the light a white Lambert surface
-/// reflects, as a function of its normal: [`evaluate_irradiance`] of them
-/// gives (1/PI) * integral of radiance * max(n.l, 0), so that a constant
-/// sky of radiance L gives L. The sky's radiance is projected by numerical
-/// integration over a fixed grid of directions (rings of equal area times
-/// azimuths), then convolved with Ramamoorthi and Hanrahan's constants.
+/// reflects, as a function of its normal, from the sky whose radiance
+/// (linear) along each unit direction `sky` gives: [`evaluate_irradiance`]
+/// of them gives (1/PI) * integral of radiance * max(n.l, 0), so that a
+/// constant sky of radiance L gives L. As the shaders of the sky do, the
+/// sky is read at the centre of each texel of a cube of `face_size` texels
+/// a side (at least one), each texel weighed by the solid angle it covers
+/// and the whole scaled to the sphere, then convolved with Ramamoorthi and
+/// Hanrahan's constants.
 #[must_use]
-pub fn irradiance_coefficients(sky: &SkyGradient) -> [Vec3; IRRADIANCE_COEFFICIENT_COUNT] {
+pub fn irradiance_coefficients(
+    sky: impl Fn(Vec3) -> Vec3,
+    face_size: u32,
+) -> [Vec3; IRRADIANCE_COEFFICIENT_COUNT] {
+    let size = face_size.max(1);
     let mut sums = [Vec3::ZERO; IRRADIANCE_COEFFICIENT_COUNT];
-    for ring in 0..IRRADIANCE_RINGS {
-        let up = 2.0 * cell_centre(ring, IRRADIANCE_RINGS) - 1.0;
-        let across = (1.0 - up * up).sqrt();
-        for azimuth in 0..IRRADIANCE_AZIMUTHS {
-            let (sin, cos) = (TAU * cell_centre(azimuth, IRRADIANCE_AZIMUTHS)).sin_cos();
-            let direction = Vec3::new(across * cos, across * sin, up);
-            let radiance = sky.radiance(direction);
-            for (sum, harmonic) in sums.iter_mut().zip(harmonics(direction)) {
-                *sum += radiance * harmonic;
+    let mut total_solid_angle = 0.0;
+    for face in 0..CUBE_FACE_COUNT {
+        for row in 0..size {
+            for column in 0..size {
+                let (u, v) = (cell_centre(column, size), cell_centre(row, size));
+                let (across, down) = (2.0 * u - 1.0, 2.0 * v - 1.0);
+                let solid_angle = (1.0 + across * across + down * down).powf(-SOLID_ANGLE_EXPONENT);
+                let direction = cube_direction(face, u, v);
+                let radiance = sky(direction) * solid_angle;
+                for (sum, harmonic) in sums.iter_mut().zip(harmonics(direction)) {
+                    *sum += radiance * harmonic;
+                }
+                total_solid_angle += solid_angle;
             }
         }
     }
-    // The whole sphere, 4 pi, shared evenly between the directions.
-    let solid_angle = 2.0 * TAU / as_f32(IRRADIANCE_RINGS * IRRADIANCE_AZIMUTHS);
+    let scale = SPHERE_SOLID_ANGLE / total_solid_angle;
     for (sum, convolution) in sums.iter_mut().zip(LAMBERT_CONVOLUTION) {
-        *sum *= solid_angle * convolution;
+        *sum *= scale * convolution;
     }
     sums
+}
+
+/// What the shaders of the sky multiply each sum of radiance times
+/// [`harmonic_polynomials`] by, scaled to the sphere, to give the
+/// coefficients the shaders that light surfaces read: the factor of each
+/// harmonic twice, once for the projection and once folded for the
+/// evaluation, times its Lambert convolution.
+pub(crate) fn harmonic_weights() -> [f32; IRRADIANCE_COEFFICIENT_COUNT] {
+    let mut weights = LAMBERT_CONVOLUTION;
+    for (weight, factor) in weights.iter_mut().zip(HARMONIC_FACTORS) {
+        *weight *= factor * factor;
+    }
+    weights
 }
 
 /// The light a white Lambert surface of unit `normal` reflects, from the
@@ -385,7 +425,8 @@ pub struct PrefilteredSky {
 }
 
 impl PrefilteredSky {
-    /// Builds the sky as a cube image of `level_count` levels (at least
+    /// Builds the sky whose radiance (linear) along each unit direction
+    /// `sky` gives as a cube image of `level_count` levels (at least
     /// one, at most a full chain of mip levels), the first `face_size`
     /// texels a side (at least one), each next level half the one before.
     /// Level k is the sky prefiltered by the GGX lobe of roughness
@@ -394,7 +435,12 @@ impl PrefilteredSky {
     /// Karis' split sum, weighted by n.l. Level 0 is the sky itself at texel
     /// centres. Texels are linear RGB radiance.
     #[must_use]
-    pub fn build(sky: &SkyGradient, face_size: u32, level_count: u32, samples: u32) -> Self {
+    pub fn build(
+        sky: impl Fn(Vec3) -> Vec3,
+        face_size: u32,
+        level_count: u32,
+        samples: u32,
+    ) -> Self {
         let face_size = face_size.max(1);
         let full_chain = u32::BITS - face_size.leading_zeros();
         let level_count = level_count.clamp(1, full_chain);
@@ -412,9 +458,9 @@ impl PrefilteredSky {
                     })
                     .map(|direction| {
                         if level == 0 {
-                            sky.radiance(direction)
+                            sky(direction)
                         } else {
-                            prefiltered_radiance(sky, direction, alpha, samples)
+                            prefiltered_radiance(&sky, direction, alpha, samples)
                         }
                     })
                     .collect();
@@ -527,15 +573,9 @@ fn fresnel_weight(cos_theta: f32) -> f32 {
     (1.0 - cos_theta.clamp(0.0, 1.0)).powi(FRESNEL_EXPONENT)
 }
 
-/// A smooth step from 0 to 1 as `x` goes from 0 to 1, flat at both ends.
-fn smoothstep(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
-}
-
 /// The factor of each second-order spherical harmonic, in the order of
-/// [`harmonic_polynomials`]. The renderer multiplies the coefficients by
-/// them, so that the shaders evaluate the polynomials alone.
+/// [`harmonic_polynomials`]. The coefficients the shaders read are
+/// multiplied by them, so that the shaders evaluate the polynomials alone.
 pub(crate) const HARMONIC_FACTORS: [f32; IRRADIANCE_COEFFICIENT_COUNT] = [
     HARMONIC_CONSTANT,
     HARMONIC_LINEAR,
@@ -754,7 +794,12 @@ fn ggx_half_vector(point: Vec2, alpha: f32) -> Vec3 {
 
 /// The sky seen in unit direction `normal` through the GGX lobe of
 /// `alpha`, with the viewer and the reflection along the normal.
-fn prefiltered_radiance(sky: &SkyGradient, normal: Vec3, alpha: f32, samples: u32) -> Vec3 {
+fn prefiltered_radiance(
+    sky: &impl Fn(Vec3) -> Vec3,
+    normal: Vec3,
+    alpha: f32,
+    samples: u32,
+) -> Vec3 {
     let (tangent, bitangent) = normal.any_orthonormal_pair();
     let mut sum = Vec3::ZERO;
     let mut weight = 0.0;
@@ -764,14 +809,14 @@ fn prefiltered_radiance(sky: &SkyGradient, normal: Vec3, alpha: f32, samples: u3
         let light = 2.0 * normal.dot(half) * half - normal;
         let n_dot_l = normal.dot(light);
         if n_dot_l > 0.0 {
-            sum += sky.radiance(light) * n_dot_l;
+            sum += sky(light) * n_dot_l;
             weight += n_dot_l;
         }
     }
     if weight > 0.0 {
         sum / weight
     } else {
-        sky.radiance(normal)
+        sky(normal)
     }
 }
 
@@ -802,24 +847,38 @@ fn as_f32(count: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atmosphere::{AtmosphereLight, SkyLights, sky_radiance};
 
     /// Relative tolerance of a numerical integral.
     const TOLERANCE: f32 = 0.01;
 
-    /// A sky as the provisional one: blue above, light at the horizon, dark
-    /// grey below.
-    const SKY: SkyGradient = SkyGradient {
-        zenith: Vec3::new(0.15, 0.3, 0.8),
-        horizon: Vec3::new(0.7, 0.75, 0.8),
-        ground: Vec3::new(0.1, 0.1, 0.1),
-    };
+    /// Side of a face of the cube the sky is summed over, as the graphics
+    /// card's.
+    const FACE_SIZE: u32 = 32;
+
+    /// The radiance of a sky the same everywhere.
+    const CONSTANT_RADIANCE: Vec3 = Vec3::new(0.4, 0.5, 0.6);
 
     /// A sky of the same radiance everywhere.
-    const CONSTANT_SKY: SkyGradient = SkyGradient {
-        zenith: Vec3::new(0.4, 0.5, 0.6),
-        horizon: Vec3::new(0.4, 0.5, 0.6),
-        ground: Vec3::new(0.4, 0.5, 0.6),
-    };
+    fn constant_sky(_: Vec3) -> Vec3 {
+        CONSTANT_RADIANCE
+    }
+
+    /// The computed sky of an afternoon, seen from the ground, as the
+    /// scenes are lit, in thousands of nits.
+    fn afternoon_sky(direction: Vec3) -> Vec3 {
+        let lights = SkyLights {
+            sun: AtmosphereLight {
+                direction: Vec3::new(-0.45, -0.6, 0.8),
+                illuminance_lux: 120_000.0,
+            },
+            moon: AtmosphereLight {
+                direction: Vec3::NEG_Z,
+                illuminance_lux: 0.0,
+            },
+        };
+        sky_radiance(direction, &lights, 0.0) / 1000.0
+    }
 
     fn close(a: Vec3, b: Vec3, tolerance: f32) -> bool {
         (a - b).abs().max_element() <= tolerance * b.abs().max_element().max(1.0)
@@ -1023,11 +1082,11 @@ mod tests {
         };
         let below = Vec3::new(0.3, 0.0, -1.0).normalize();
         assert_eq!(
-            direct_light(&surface, Vec3::Z, below, Vec3::ONE),
+            direct_light(&surface, Vec3::Z, below, Vec3::ONE, 0.0),
             Vec3::ZERO
         );
         assert_eq!(
-            direct_light(&surface, Vec3::Z, Vec3::X, Vec3::ONE),
+            direct_light(&surface, Vec3::Z, Vec3::X, Vec3::ONE, 0.0),
             Vec3::ZERO
         );
     }
@@ -1041,7 +1100,7 @@ mod tests {
             normal: Vec3::Z,
         };
         let radiance = Vec3::new(3.0, 2.0, 1.0);
-        let reflected = direct_light(&surface, Vec3::Z, Vec3::Z, radiance);
+        let reflected = direct_light(&surface, Vec3::Z, Vec3::Z, radiance, 0.0);
         // D = 1 / PI and V = 1 / 4 at roughness 1, head on: the highlight
         // adds 4 % of a quarter, 1 %, to the diffuse.
         let expected = radiance / PI * (1.0 + DIELECTRIC_REFLECTANCE / 4.0);
@@ -1055,7 +1114,7 @@ mod tests {
             metal: 1.0,
             ..surface
         };
-        let reflected = direct_light(&gold, Vec3::Z, Vec3::Z, Vec3::ONE);
+        let reflected = direct_light(&gold, Vec3::Z, Vec3::Z, Vec3::ONE, 0.0);
         assert!(
             close(reflected, gold.base_colour / (4.0 * PI), 1e-5),
             "{reflected}"
@@ -1063,28 +1122,73 @@ mod tests {
     }
 
     #[test]
-    fn the_sky_is_continuous_and_reaches_its_colours() {
-        let at = |up: f32| SKY.radiance(Vec3::new((1.0 - up * up).sqrt(), 0.0, up));
-        assert!(close(SKY.radiance(Vec3::Z), SKY.zenith, 1e-6));
-        assert!(close(SKY.radiance(Vec3::NEG_Z), SKY.ground, 1e-6));
-        assert!(close(at(0.0), SKY.horizon, 1e-6));
-        let tiny = 1e-6;
-        assert!(close(at(tiny), at(-tiny), TOLERANCE));
-        let band_end = GROUND_BAND_ANGLE.sin();
-        assert!(close(at(-band_end * (1.0 - tiny)), SKY.ground, TOLERANCE));
-        assert!(close(at(-band_end * (1.0 + tiny)), SKY.ground, 1e-6));
-        // No jump anywhere: neighbouring directions see neighbouring colours.
-        let steps = 2000;
-        for step in 0..steps {
-            let up = 2.0 * as_f32(step) / as_f32(steps) - 1.0;
-            let next = up + 2.0 / as_f32(steps);
-            assert!(close(at(up), at(next), 0.05), "{up}");
+    fn a_surface_that_turns_within_a_pixel_shades_rougher() {
+        // Flat, it keeps its roughness, smooth or not.
+        for roughness in [0.0, 0.03, 0.5, 1.0] {
+            assert!((filtered_roughness(roughness, 0.0) - roughness).abs() < 1e-6);
         }
+        // The more its normal turns from one pixel to the next, the rougher,
+        // never less rough than it is, and never by more than the threshold.
+        let mut previous = filtered_roughness(0.03, 0.0);
+        for change in [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0] {
+            let filtered = filtered_roughness(0.03, change);
+            assert!(
+                filtered >= previous,
+                "{change}: {filtered} after {previous}"
+            );
+            previous = filtered;
+        }
+        let ceiling = (0.03_f32.powi(4) + MAX_FILTER_ALPHA_SQUARED).sqrt().sqrt();
+        assert!(
+            (previous - ceiling).abs() < 1e-6,
+            "{previous} against {ceiling}"
+        );
+        assert!(filtered_roughness(0.9, 1.0) <= 1.0);
+        // A sphere 300 pixels across turns by about 1/150 radian a pixel:
+        // the sun's highlight on its mirror grows past a pixel.
+        let sphere = filtered_roughness(0.0, 2.0 * (1.0_f32 / 150.0).powi(2));
+        assert!(sphere > 0.05 && sphere < 0.15, "{sphere}");
+    }
+
+    #[test]
+    fn the_sun_seen_as_a_disc_dims_the_peak_of_a_mirror_and_widens_it() {
+        let mirror = Surface {
+            base_colour: Vec3::ONE,
+            metal: 1.0,
+            roughness: 0.0,
+            normal: Vec3::Z,
+        };
+        let sun = 0.267_85_f32.to_radians().sin();
+        // A point and a disc of no size are the same.
+        assert!((disc_alpha_squared(0.1, 0.0, 0.7) - 0.1 * 0.1).abs() < 1e-9);
+        let point = direct_light(&mirror, Vec3::Z, Vec3::Z, Vec3::ONE, 0.0);
+        let disc = direct_light(&mirror, Vec3::Z, Vec3::Z, Vec3::ONE, sun);
+        assert!(disc.x < point.x / 4.0, "{} against {}", disc.x, point.x);
+        // Off the peak, by twice the sun's radius in the half vector, the
+        // disc still lights the mirror where the point no longer does much.
+        let aside = Vec3::new((2.0 * sun).sin(), 0.0, (2.0 * sun).cos());
+        let to_light = (2.0 * aside.z * aside - Vec3::Z).normalize();
+        let point_aside = direct_light(&mirror, Vec3::Z, to_light, Vec3::ONE, 0.0);
+        let disc_aside = direct_light(&mirror, Vec3::Z, to_light, Vec3::ONE, sun);
+        assert!(
+            disc_aside.x > point_aside.x,
+            "{} against {}",
+            disc_aside.x,
+            point_aside.x
+        );
+        // A rough surface hardly notices.
+        let rough = Surface {
+            roughness: 0.6,
+            ..mirror
+        };
+        let ratio = direct_light(&rough, Vec3::Z, Vec3::Z, Vec3::ONE, sun).x
+            / direct_light(&rough, Vec3::Z, Vec3::Z, Vec3::ONE, 0.0).x;
+        assert!((ratio - 1.0).abs() < 0.01, "{ratio}");
     }
 
     #[test]
     fn a_constant_sky_gives_its_own_radiance_to_any_surface() {
-        let coefficients = irradiance_coefficients(&CONSTANT_SKY);
+        let coefficients = irradiance_coefficients(constant_sky, FACE_SIZE);
         for normal in [
             Vec3::Z,
             Vec3::NEG_Z,
@@ -1093,7 +1197,7 @@ mod tests {
         ] {
             let light = evaluate_irradiance(&coefficients, normal);
             assert!(
-                close(light, CONSTANT_SKY.zenith, TOLERANCE),
+                close(light, CONSTANT_RADIANCE, TOLERANCE),
                 "{normal}: {light}"
             );
         }
@@ -1101,17 +1205,19 @@ mod tests {
 
     #[test]
     fn a_surface_facing_up_receives_more_blue_than_one_facing_down() {
-        let coefficients = irradiance_coefficients(&SKY);
+        let coefficients = irradiance_coefficients(afternoon_sky, FACE_SIZE);
         let up = evaluate_irradiance(&coefficients, Vec3::Z);
         let down = evaluate_irradiance(&coefficients, Vec3::NEG_Z);
-        assert!(up.z > down.z, "{up} against {down}");
+        // The ground below, lit by the sun, is brighter than the blue sky,
+        // but grey: the light from above is the bluer.
+        assert!(up.z / up.x > down.z / down.x, "{up} against {down}");
         // The harmonics follow the integral of the sky they stand for.
         for normal in [Vec3::Z, Vec3::NEG_Z, Vec3::X] {
             let (tangent, bitangent) = normal.any_orthonormal_pair();
             let channel = |pick: fn(Vec3) -> f32| {
-                integrate_hemisphere(256, 256, |local| {
+                integrate_hemisphere(64, 128, |local| {
                     let light = tangent * local.x + bitangent * local.y + normal * local.z;
-                    pick(SKY.radiance(light)) * local.z
+                    pick(afternoon_sky(light)) * local.z
                 }) / PI
             };
             let direct = Vec3::new(channel(|c| c.x), channel(|c| c.y), channel(|c| c.z));
@@ -1154,7 +1260,7 @@ mod tests {
 
     #[test]
     fn the_first_level_of_the_prefiltered_sky_is_the_sky_itself() {
-        let prefiltered = PrefilteredSky::build(&SKY, 8, 4, 16);
+        let prefiltered = PrefilteredSky::build(afternoon_sky, 8, 4, 16);
         assert_eq!(prefiltered.face_size(), 8);
         assert_eq!(prefiltered.level_count(), 4);
         for face in 0..CUBE_FACE_COUNT {
@@ -1163,7 +1269,7 @@ mod tests {
             for (index, texel) in (0..).zip(texels) {
                 let (row, column) = (index / 8, index % 8);
                 let direction = cube_direction(face, cell_centre(column, 8), cell_centre(row, 8));
-                assert_eq!(*texel, SKY.radiance(direction));
+                assert_eq!(*texel, afternoon_sky(direction));
             }
         }
         assert_eq!(prefiltered.texels(3, 0).len(), 1);
@@ -1173,18 +1279,18 @@ mod tests {
 
     #[test]
     fn the_prefiltered_sky_keeps_its_light() {
-        let constant = PrefilteredSky::build(&CONSTANT_SKY, 8, 4, 64);
+        let constant = PrefilteredSky::build(constant_sky, 8, 4, 64);
         for level in 0..constant.level_count() {
             for face in 0..CUBE_FACE_COUNT {
                 for texel in constant.texels(level, face) {
-                    assert!(close(*texel, CONSTANT_SKY.zenith, 1e-4), "{level}: {texel}");
+                    assert!(close(*texel, CONSTANT_RADIANCE, 1e-4), "{level}: {texel}");
                 }
             }
         }
         // Blurring moves light around the sphere without adding or losing
         // any: the average over the sphere, each texel weighed by the solid
         // angle it covers, stays that of the sky.
-        let gradient = PrefilteredSky::build(&SKY, 32, 4, 64);
+        let gradient = PrefilteredSky::build(afternoon_sky, 32, 4, 64);
         let average = |level: u32| {
             let size = gradient.face_size() >> level;
             let mut sum = Vec3::ZERO;
@@ -1193,7 +1299,7 @@ mod tests {
                 for (index, texel) in (0..).zip(gradient.texels(level, face)) {
                     let u = 2.0 * cell_centre(index % size, size) - 1.0;
                     let v = 2.0 * cell_centre(index / size, size) - 1.0;
-                    let weight = (1.0 + u * u + v * v).powf(-1.5);
+                    let weight = (1.0 + u * u + v * v).powf(-SOLID_ANGLE_EXPONENT);
                     sum += *texel * weight;
                     solid_angle += weight;
                 }
@@ -1210,7 +1316,7 @@ mod tests {
 
     #[test]
     fn levels_never_fall_below_one_texel() {
-        let prefiltered = PrefilteredSky::build(&SKY, 4, 10, 8);
+        let prefiltered = PrefilteredSky::build(constant_sky, 4, 10, 8);
         assert_eq!(prefiltered.level_count(), 3);
         assert_eq!(prefiltered.texels(2, 5).len(), 1);
     }
@@ -1244,7 +1350,7 @@ mod tests {
 
     #[test]
     fn the_shaders_evaluate_the_same_irradiance_from_folded_coefficients() {
-        let coefficients = irradiance_coefficients(&SKY);
+        let coefficients = irradiance_coefficients(afternoon_sky, FACE_SIZE);
         let folded: Vec<Vec3> = coefficients
             .iter()
             .zip(HARMONIC_FACTORS)

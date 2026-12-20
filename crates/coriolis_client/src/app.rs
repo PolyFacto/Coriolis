@@ -19,8 +19,8 @@ use coriolis_render::{
     RenderError, Renderer, SurfaceSize,
 };
 use coriolis_server::{
-    BuiltInDataError, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE, TargetMotion,
-    TestGroundNotice, TestGroundStatus, VISIBILITY_FILE,
+    BuiltInDataError, LIGHTING_FILE, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE,
+    TargetMotion, TestGroundNotice, TestGroundStatus, VISIBILITY_FILE,
 };
 use coriolis_sim::character::MovementIntent;
 use coriolis_sim::collision::Capsule;
@@ -43,14 +43,14 @@ use crate::debug_panel::{
 use crate::flight::{Flight, FlightRecorder, FlightSample, Replay, ReplayStep};
 use crate::free_camera::FreeCamera;
 use crate::hud::{self, Hud};
-use crate::input::InputState;
+use crate::input::{InputState, wheel_notches};
 use crate::internal_server::{DataStatus, InternalServer, InternalServerError};
 use crate::look::{LeftPress, LookControl};
 use crate::notice;
 use crate::predicted::Predicted;
 use crate::report::{self, Figures, Setting};
-use crate::scene::LIGHTING;
 use crate::settings::SETTINGS_FILE;
+use crate::sky::{FIXED_AFTERNOON, SceneLight};
 use crate::stage::Stage;
 
 /// Title of the client window.
@@ -488,6 +488,13 @@ impl Session {
                 };
                 self.input.set_trigger(fires);
             }
+            WindowEvent::MouseWheel { delta, .. }
+                if self.replay.is_none() && !is_on_overlay && self.input.scrolls_clock() =>
+            {
+                let minutes =
+                    wheel_notches(*delta) * self.stage.settings.value().clock_scroll_minutes;
+                self.stage.game.scroll_clock(minutes);
+            }
             _ => {}
         }
         Ok(Flow::Continue)
@@ -785,6 +792,27 @@ impl Session {
         lines
     }
 
+    /// What the debug panel shows of the connection to the server.
+    fn connection_info(&self, link: Option<LinkStats>) -> ConnectionInfo<'_> {
+        ConnectionInfo {
+            server: &self.stage.server_name,
+            state: self.stage.game.state().to_string(),
+            player: self.stage.game.admission().map(|(player, _)| player),
+            player_count: self.stage.game.player_count(),
+            link,
+            server_stats: self.stage.game.server_stats(),
+        }
+    }
+
+    /// What the debug panel shows of how the client holds its connection.
+    fn netcode_info(&self, now: Instant) -> NetcodeInfo {
+        NetcodeInfo {
+            simulator: self.stage.game.simulator(),
+            stats: self.stage.game.netcode_stats(now),
+            shows_ghosts: self.shows_ghosts,
+        }
+    }
+
     /// What the debug panel shows of a frame seen from `camera_position`.
     /// `data_status` says where the data files of the internal server
     /// stand, when there is one.
@@ -799,6 +827,7 @@ impl Session {
         let (tuning, shooting) = (self.stage.game.tuning(), self.stage.game.shooting());
         let surfaces = self.stage.game.surfaces();
         let visibility = self.stage.game.visibility();
+        let lighting = self.stage.game.lighting();
         PanelInfo {
             steps_per_second: self.stage.game.steps_per_second().get(),
             camera_position,
@@ -807,19 +836,8 @@ impl Session {
             figures: self.figures,
             flight: self.flight_status(),
             view_mode: self.view_mode,
-            connection: ConnectionInfo {
-                server: &self.stage.server_name,
-                state: self.stage.game.state().to_string(),
-                player: self.stage.game.admission().map(|(player, _)| player),
-                player_count: self.stage.game.player_count(),
-                link,
-                server_stats: self.stage.game.server_stats(),
-            },
-            netcode: NetcodeInfo {
-                simulator: self.stage.game.simulator(),
-                stats: self.stage.game.netcode_stats(now),
-                shows_ghosts: self.shows_ghosts,
-            },
+            connection: self.connection_info(link),
+            netcode: self.netcode_info(now),
             character: self.stage.game.own().map(Predicted::state),
             shooting: self.stage.game.own_status().zip(self.weapon_text()).map(
                 |(status, weapon)| ShootingInfo {
@@ -865,6 +883,15 @@ impl Session {
                     &VISIBILITY_VALUES,
                 )
             }),
+            lighting_values: lighting.map(|lighting| {
+                server_values(
+                    &lighting.values,
+                    lighting.revision,
+                    data_status,
+                    &LIGHTING_VALUES,
+                )
+            }),
+            world_time: self.stage.game.world_time(now),
             content: self.stage.content.as_ref().map(SceneContent::status),
             surface: SurfaceInfo {
                 aimed: self
@@ -911,6 +938,7 @@ impl Session {
                 &[],
                 None,
                 self.stage.detail(),
+                &self.stage.light_at(FIXED_AFTERNOON),
             )
         })?;
         let memory = self.stage.renderer.memory_in_use()?;
@@ -1046,6 +1074,7 @@ impl Session {
                 &lines,
                 Some(overlay),
                 self.stage.detail(),
+                &self.stage.light(now),
             )
         })?;
         self.note_figures(frame, panel_is_open)?;
@@ -1123,6 +1152,13 @@ const VISIBILITY_VALUES: ValuesFile = ValuesFile {
     status: |status| &status.visibility,
 };
 
+/// The values of exposure and bloom.
+const LIGHTING_VALUES: ValuesFile = ValuesFile {
+    title: "Lighting values",
+    path: LIGHTING_FILE,
+    status: |status| &status.lighting,
+};
+
 /// What the panel says of a set of values the server sent, read from
 /// `file`; where the file is only when the server is the internal one,
 /// which gives `data_status`.
@@ -1145,7 +1181,7 @@ fn server_values<'a>(
 
 /// A frame that shows the scene and `moving` from `position` along `view`,
 /// as they are and without counting what is culled, as detailed as
-/// `detail` says.
+/// `detail` says and lit by `light`.
 pub(crate) fn frame_of<'a>(
     moving: &'a [Instance],
     position: Vec3,
@@ -1153,6 +1189,7 @@ pub(crate) fn frame_of<'a>(
     lines: &'a [Line],
     overlay: Option<DebugOverlay>,
     detail: DetailSettings,
+    light: &SceneLight,
 ) -> Frame<'a> {
     Frame {
         camera: Camera {
@@ -1160,7 +1197,9 @@ pub(crate) fn frame_of<'a>(
             forward: view.forward(),
             vertical_fov: VERTICAL_FOV,
         },
-        lighting: LIGHTING,
+        sky: light.sky,
+        celestial: light.celestial,
+        picture: light.picture,
         moving,
         lines,
         overlay,

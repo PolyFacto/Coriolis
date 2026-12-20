@@ -14,9 +14,10 @@ use coriolis_core::math::Vec3;
 use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
-use coriolis_render::{DebugView, FrameFigures};
+use coriolis_render::{DebugView, ExposureFigures, FrameFigures};
 use coriolis_samples::SampleScene;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
+use coriolis_sim::clock::WorldTime;
 use coriolis_sim::projectile::{Passage, PassageKind};
 use coriolis_sim::surface::{CENTIMETRES_PER_METRE, SurfaceTypes};
 
@@ -27,6 +28,9 @@ use crate::shots::{HitTally, ServedShot};
 
 /// How far back the frame statistics go.
 const STATISTICS_SPAN: Duration = Duration::from_secs(1);
+
+/// Minutes in an hour, to display the world's clock.
+const MINUTES_PER_HOUR: f64 = 60.0;
 
 /// Bytes in a mebibyte, to display graphics memory.
 const BYTES_PER_MEBIBYTE: f64 = 1_048_576.0;
@@ -159,7 +163,7 @@ pub(crate) struct NetcodeInfo {
 }
 
 /// What drawing a frame took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DrawnFigures {
     /// What the renderer said of the frame.
     pub(crate) frame: FrameFigures,
@@ -203,6 +207,10 @@ pub(crate) struct PanelInfo<'a> {
     /// What the server leaves out of the picture when it looks small,
     /// once received.
     pub(crate) visibility_values: Option<ServerValues<'a>>,
+    /// The values of exposure and bloom the server imposes, once received.
+    pub(crate) lighting_values: Option<ServerValues<'a>>,
+    /// The moment of the world, once the server told its clock.
+    pub(crate) world_time: Option<WorldTime>,
     /// Where the imported content of the scene stands, once it is read.
     pub(crate) content: Option<&'a ContentStatus>,
     /// What the scene is made of where the centre of the screen aims.
@@ -225,6 +233,22 @@ pub(crate) struct SurfaceInfo<'a> {
     /// Whether the server collides against the same placed models as this
     /// client, once both are known.
     pub(crate) matches_server: Option<bool>,
+}
+
+/// What the panel says of the world's clock.
+fn world_time_text(time: Option<WorldTime>) -> String {
+    let Some(WorldTime { date, hour }) = time else {
+        return "World clock: not received from the server yet".to_owned();
+    };
+    let minutes = (hour * MINUTES_PER_HOUR).floor();
+    let whole_hours = (minutes / MINUTES_PER_HOUR).floor();
+    format!(
+        "World clock: {:04}-{:02}-{:02} {whole_hours:02}:{:02} (local solar time)",
+        date.year,
+        date.month,
+        date.day,
+        minutes - whole_hours * MINUTES_PER_HOUR,
+    )
 }
 
 /// What the panel says of the surface aimed at.
@@ -722,6 +746,17 @@ fn figures_text(frame: &FrameFigures) -> Vec<String> {
     ]
 }
 
+/// What the panel says of the exposure of a frame: where the eye is, the
+/// base it adapts around, and how far from it.
+fn exposure_text(exposure: &ExposureFigures) -> String {
+    format!(
+        "Exposure: EV100 {:.1} (base {:.1}, eye {:+.1} stops)",
+        exposure.ev100,
+        exposure.base_ev100,
+        exposure.adaptation_stops()
+    )
+}
+
 /// What the panel says of the levels of detail objects were drawn at: the
 /// number at each level, the full one first, up to the lightest any was
 /// drawn at.
@@ -753,6 +788,9 @@ fn show_rendering(ui: &mut egui::Ui, figures: Option<&DrawnFigures>, view: &mut 
     ui.label(memory_text(figures));
     for line in figures_text(&figures.frame) {
         ui.label(line);
+    }
+    if let Some(exposure) = &figures.frame.exposure {
+        ui.label(exposure_text(exposure));
     }
 }
 
@@ -810,6 +848,8 @@ pub(crate) fn show(
             show_values(ui, "Shooting", info.shooting_values.as_ref());
             show_values(ui, "Surface", info.surface_values.as_ref());
             show_values(ui, "Visibility", info.visibility_values.as_ref());
+            show_values(ui, "Lighting", info.lighting_values.as_ref());
+            ui.label(world_time_text(info.world_time));
             show_data_file(ui, &info.settings_file);
             show_content(ui, info.content);
             show_surface(ui, &info.surface);
@@ -825,6 +865,7 @@ pub(crate) fn show(
             ui.label("    and what it judged of your rounds: their path, the targets hit");
             ui.label("F5: record what is seen as a flight, on foot or flying; F5 again writes it");
             ui.label("F6: freeze the culling, then fly away with F1 to see what was left out");
+            ui.label("T + mouse wheel: ask the server to move the hour of the world");
             ui.label("W A S D (Z Q S D on AZERTY): move");
             ui.label("Left Shift: sprint");
             ui.label("Space: jump, or vault when moving towards an obstacle");
@@ -882,6 +923,19 @@ mod tests {
     }
 
     #[test]
+    fn the_exposure_is_shown_in_stops_around_its_base() {
+        let exposure = ExposureFigures {
+            ev100: 13.3,
+            base_ev100: 15.3,
+            measured_ev100: 12.0,
+        };
+        assert_eq!(
+            exposure_text(&exposure),
+            "Exposure: EV100 13.3 (base 15.3, eye -2.0 stops)"
+        );
+    }
+
+    #[test]
     fn what_drawing_takes_is_shown_in_figures() {
         let mut frame = FrameFigures {
             draw_calls: 2,
@@ -890,6 +944,7 @@ mod tests {
             triangles: 13_670_004,
             culling: None,
             aimed_instance: None,
+            exposure: None,
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");

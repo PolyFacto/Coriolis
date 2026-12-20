@@ -29,9 +29,9 @@ use coriolis_net::{
 };
 use coriolis_samples::{SampleScene, TestGround};
 use coriolis_server::{
-    BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING, BUILT_IN_SURFACE_TYPES,
-    BUILT_IN_VISIBILITY, MOVEMENT_FILE, NoRules, SHOOTING_FILE, SURFACE_TYPES_FILE, Scene, Server,
-    ServerConfig, VISIBILITY_FILE, sample_scene,
+    BUILT_IN_LIGHTING, BUILT_IN_MOVEMENT, BUILT_IN_SETTINGS, BUILT_IN_SHOOTING,
+    BUILT_IN_SURFACE_TYPES, BUILT_IN_VISIBILITY, LIGHTING_FILE, MOVEMENT_FILE, NoRules,
+    SHOOTING_FILE, SURFACE_TYPES_FILE, Scene, Server, ServerConfig, VISIBILITY_FILE, sample_scene,
 };
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
 use coriolis_sim::character::MovementIntent;
@@ -168,6 +168,11 @@ impl Raid {
                     data_file(VISIBILITY_FILE),
                     parse_record(BUILT_IN_VISIBILITY).unwrap(),
                 ),
+                lighting: WatchedRecord::open(
+                    data_file(LIGHTING_FILE),
+                    parse_record(BUILT_IN_LIGHTING).unwrap(),
+                ),
+                clock_file: None,
                 scene,
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,
                 rules: Box::new(NoRules),
@@ -239,6 +244,7 @@ impl Raid {
             let report = ClientReport {
                 tuning_revisions: [FIRST_TUNING_REVISION; TuningRecord::ALL.len()],
                 return_requests: 0,
+                clock_scroll: 0,
                 events_received: inbox.received(),
             };
             let sent = SentIntent {

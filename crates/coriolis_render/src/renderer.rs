@@ -15,7 +15,9 @@ use egui_ash_renderer::{DynamicRendering, Options, RenderMode};
 use gpu_allocator::MemoryLocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use crate::atmosphere::SkyLights;
 use crate::buffer::Buffer;
+use crate::celestial::{CelestialSphere, CelestialUniforms, Star, StarVertex};
 use crate::cluster_pipeline::{
     ClusterPipeline, DRAW_CONSTANT_STAGES, FrameImages, GeometryTables, Remembered,
 };
@@ -23,11 +25,10 @@ use crate::culling::Frustum;
 use crate::depth_pyramid::{DEPTH_READ_LAYOUT, DepthPyramid, PyramidPipeline};
 use crate::detail::{DetailProjection, HYSTERESIS};
 use crate::error::RenderError;
+use crate::exposure::{ExposureFigures, Picture};
 use crate::fade::UNKNOWN_STATE;
 use crate::gbuffer::{GBuffer, GEOMETRY_IMAGE_COUNT};
-use crate::gpu::{
-    DEPTH_FORMAT, DeviceInfo, ENVIRONMENT_BRDF_FORMAT, Gpu, IMAGE_FORMAT, SKY_FORMAT,
-};
+use crate::gpu::{DEPTH_FORMAT, DeviceInfo, ENVIRONMENT_BRDF_FORMAT, Gpu, IMAGE_FORMAT};
 use crate::image_target::ImageTarget;
 use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
@@ -35,25 +36,26 @@ use crate::interface::{
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
     DRAW_KEEPS_LEVELS, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
     InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
-    SKY_IRRADIANCE_COEFFICIENTS, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS,
-    VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
-    VIEW_OVERDRAW, VIEW_ROUGHNESS, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHTING_ONLY, VIEW_LIT,
+    VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
+    VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
 use crate::occlusion::{GridSize, ScreenProjection};
 use crate::pipeline::FAR_DEPTH;
+use crate::post::{Post, SCENE_COLOUR_TO_POST};
 use crate::projection::{clip_from_view, pixels_as_f32, view_from_camera_relative_world};
 use crate::scene::{
     Batch, BatchKind, Geometry, Instance, MISSING_TEXTURE, MeshHandle, TextureHandle, Totals,
     table_place,
 };
 use crate::shading::{
-    CUBE_FACE_COUNT, DIELECTRIC_REFLECTANCE, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP, FRESNEL_EXPONENT,
-    GROUND_BAND_ANGLE, HARMONIC_FACTORS, IRRADIANCE_COEFFICIENT_COUNT, MIN_COSINE, MIN_ROUGHNESS,
-    OVERDRAW_RAMP, PrefilteredSky, SkyGradient, environment_brdf_table, f16_bits,
-    irradiance_coefficients,
+    DIELECTRIC_REFLECTANCE, DISC_WIDENING, DISC_WIDENING_BIAS, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP,
+    FRESNEL_EXPONENT, MAX_FILTER_ALPHA_SQUARED, MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP,
+    PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
 };
+use crate::sky::{Sky, SkyUniforms};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
@@ -96,19 +98,12 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            each object at the level of detail the graphics card chose for it, \
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
-                           lit once per pixel by the sun and the provisional sky, leaves lit \
-                           from behind too; then glass, one draw per object from the farthest \
-                           to the nearest, filtering what is behind it (step 8)";
-
-/// Side of a face of the first level of the prefiltered sky, in texels.
-const SKY_FACE_SIZE: u32 = 32;
-
-/// Number of levels of the prefiltered sky, from a mirror to a roughness
-/// of 1.
-const SKY_LEVEL_COUNT: u32 = 6;
-
-/// Directions sampled per texel to prefilter the sky.
-const SKY_SAMPLES: u32 = 128;
+                           lit once per pixel by the sun, the moon and the computed sky, \
+                           leaves lit from behind too, seen through the haze of the \
+                           atmosphere; then glass, one draw per object from the farthest \
+                           to the nearest, filtering what is behind it; then exposed around a \
+                           base that follows the light, the eye adapting within its range, \
+                           with Unreal's Standard bloom and filmic tone mapping (step 9)";
 
 /// Number of texels along each side of the table of the environment BRDF.
 const ENVIRONMENT_BRDF_SIZE: u32 = 32;
@@ -117,17 +112,9 @@ const ENVIRONMENT_BRDF_SIZE: u32 = 32;
 /// BRDF.
 const ENVIRONMENT_BRDF_SAMPLES: u32 = 128;
 
-/// Radiance of the sky before the program gives one: a neutral grey from
-/// every direction.
-const NEUTRAL_SKY_RADIANCE: Vec3 = Vec3::splat(0.5);
-
-/// The sky until [`Renderer::set_sky`] gives one: a neutral grey from every
-/// direction, so that surfaces show their colours under it.
-const NEUTRAL_SKY: SkyGradient = SkyGradient {
-    zenith: NEUTRAL_SKY_RADIANCE,
-    horizon: NEUTRAL_SKY_RADIANCE,
-    ground: NEUTRAL_SKY_RADIANCE,
-};
+/// The colour map the moon is drawn with until the program gives its own:
+/// plain white, whose mean albedo is one.
+const PLAIN_MOON_MAP: [u8; 4] = [u8::MAX; 4];
 
 /// Texels per metre the texel-density view calls ideal until the program
 /// says otherwise, as Unreal's default.
@@ -220,8 +207,7 @@ const GEOMETRY_TO_DRAWABLE: LayoutChange = LayoutChange {
 };
 
 /// Image of the G-buffer drawn by the geometry passes, about to be read by
-/// the lighting pass; also the scene colour about to be read by the pass
-/// that brings it to the screen.
+/// the lighting pass.
 const GEOMETRY_TO_READABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -364,6 +350,31 @@ pub enum DebugView {
 }
 
 impl DebugView {
+    /// Whether the view shows light, which is exposed, bloomed and tone
+    /// mapped as in game; the views of data show their values as they are,
+    /// and the overdraw view its counts.
+    #[must_use]
+    pub fn shows_light(self) -> bool {
+        match self {
+            Self::Lit
+            | Self::Clusters
+            | Self::Objects
+            | Self::Lods
+            | Self::Surfaces
+            | Self::Emissive
+            | Self::LightingOnly
+            | Self::Layers => true,
+            Self::BaseColour
+            | Self::WorldNormal
+            | Self::Roughness
+            | Self::Metal
+            | Self::Occlusion
+            | Self::Unlit
+            | Self::TexelDensity
+            | Self::Overdraw => false,
+        }
+    }
+
     /// Every view, in the order a list shows them.
     pub const ALL: [Self; 16] = [
         Self::Lit,
@@ -465,7 +476,7 @@ pub struct CullingFigures {
 
 /// What drawing the scene of one frame took. The debug lines and the
 /// overlay are not counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FrameFigures {
     /// Number of draw calls.
     pub draw_calls: u64,
@@ -485,6 +496,9 @@ pub struct FrameFigures {
     /// couple of frames earlier, like the counts; none until the first
     /// frame after a new scene comes back.
     pub aimed_instance: Option<usize>,
+    /// The exposure of a recent frame, read back like the counts; none
+    /// until the first frame comes back.
+    pub exposure: Option<ExposureFigures>,
 }
 
 /// Where the scene is seen from.
@@ -496,17 +510,6 @@ pub struct Camera {
     pub forward: Vec3,
     /// Vertical field of view, in radians.
     pub vertical_fov: f32,
-}
-
-/// The light of the sun. Colours are linear, not sRGB. The sky, given by
-/// [`Renderer::set_sky`], adds its own light and shows where nothing is
-/// drawn.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Lighting {
-    /// Unit vector from the scene towards the sun.
-    pub direction_to_sun: Vec3,
-    /// Light received by a surface that faces the sun.
-    pub sun_radiance: Vec3,
 }
 
 /// One straight debug line to draw in a frame, hidden by what stands in
@@ -550,8 +553,13 @@ pub struct DetailSettings {
 pub struct Frame<'a> {
     /// Where the scene is seen from.
     pub camera: Camera,
-    /// The light that reaches the scene.
-    pub lighting: Lighting,
+    /// The sun and the moon, which light the scene and its sky through the
+    /// atmosphere.
+    pub sky: SkyLights,
+    /// The turn of the stars and the phase of the moon.
+    pub celestial: CelestialSphere,
+    /// How the light becomes the picture.
+    pub picture: Picture,
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
     /// The debug lines to draw.
@@ -965,6 +973,8 @@ struct FrameResources {
     /// Whether the frame shows how many times each pixel was drawn: the
     /// counts are cleared before it and read at the end.
     shows_overdraw: bool,
+    /// Which frame in flight it is.
+    slot: usize,
 }
 
 /// What a frame draws that is worked out before the frame is begun.
@@ -1009,93 +1019,6 @@ impl Surface {
     fn scene_colour(&self) -> (vk::Image, vk::ImageView) {
         let last = GEOMETRY_IMAGE_COUNT - 1;
         (self.geometry_images[last], self.geometry_views[last])
-    }
-}
-
-/// PROVISIONAL (step 9 replaces it with the computed atmosphere): the sky
-/// the scene is lit by and reflects, as the graphics card holds it.
-struct Sky {
-    gradient: SkyGradient,
-    /// The light a white Lambert surface reflects from it, as spherical
-    /// harmonics, each coefficient multiplied by the factor of its
-    /// harmonic.
-    irradiance: [Vec3; IRRADIANCE_COEFFICIENT_COUNT],
-    /// The sky prefiltered by roughness, a cube image whose levels go from
-    /// a mirror to a roughness of 1.
-    cube: GpuImage,
-    /// The level of that image a roughness of 1 reads.
-    top_level: f32,
-}
-
-impl Sky {
-    /// Prefilters `gradient` and copies it to graphics memory. Blocks until
-    /// the copy is done.
-    fn new(
-        gpu: &Arc<Gpu>,
-        upload_pool: vk::CommandPool,
-        gradient: &SkyGradient,
-    ) -> Result<Self, RenderError> {
-        let prefiltered =
-            PrefilteredSky::build(gradient, SKY_FACE_SIZE, SKY_LEVEL_COUNT, SKY_SAMPLES);
-        let opaque = f16_bits(1.0);
-        let mut faces = Vec::new();
-        for level in 0..prefiltered.level_count() {
-            for face in 0..CUBE_FACE_COUNT {
-                let texels: Vec<u16> = prefiltered
-                    .texels(level, face)
-                    .iter()
-                    .flat_map(|texel| {
-                        [
-                            f16_bits(texel.x),
-                            f16_bits(texel.y),
-                            f16_bits(texel.z),
-                            opaque,
-                        ]
-                    })
-                    .collect();
-                faces.push((level, face, texels));
-            }
-        }
-        let mut parts = Vec::with_capacity(faces.len());
-        for (level, face, texels) in &faces {
-            let side = (prefiltered.face_size() >> level).max(1);
-            parts.push(ImagePart {
-                level: *level,
-                layer: u32::try_from(*face).map_err(|_| RenderError::ResourceTooLarge)?,
-                extent: vk::Extent2D {
-                    width: side,
-                    height: side,
-                },
-                texels: bytemuck::cast_slice(texels),
-            });
-        }
-        let cube = upload_image(
-            gpu,
-            upload_pool,
-            &ImageDescription {
-                name: "prefiltered sky",
-                format: SKY_FORMAT,
-                extent: vk::Extent2D {
-                    width: prefiltered.face_size(),
-                    height: prefiltered.face_size(),
-                },
-                mip_levels: prefiltered.level_count(),
-                usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                aspect: vk::ImageAspectFlags::COLOR,
-                kind: ImageKind::Cube,
-            },
-            &parts,
-        )?;
-        let mut irradiance = irradiance_coefficients(gradient);
-        for (coefficient, factor) in irradiance.iter_mut().zip(HARMONIC_FACTORS) {
-            *coefficient *= factor;
-        }
-        Ok(Self {
-            gradient: *gradient,
-            irradiance,
-            cube,
-            top_level: prefiltered.roughness_level(1.0),
-        })
     }
 }
 
@@ -1238,15 +1161,29 @@ pub struct Renderer {
     /// The images of the G-buffer and the scene colour, once there is an
     /// output to draw to.
     gbuffer: Option<GBuffer>,
-    /// PROVISIONAL: the sky the scene is lit by and reflects.
+    /// The sky the scene is lit by, reflects and is seen through, filled
+    /// anew at the start of every frame.
     sky: Sky,
+    /// The colour map of the moon, kept for as long as the frame sets
+    /// sample it, and the mean albedo it shows.
+    moon_map: GpuImage,
+    moon_map_mean: f32,
+    /// The stars, once there are any, and how many.
+    stars: Option<Buffer>,
+    star_count: u32,
     /// The table of the environment BRDF, which the reflection of the sky
-    /// is weighed with.
+    /// is weighed with, kept for as long as the frame sets sample it.
+    #[expect(
+        dead_code,
+        reason = "only the frame sets read it; the renderer keeps it alive"
+    )]
     environment_brdf: GpuImage,
     /// Texels per metre the texel-density view calls ideal.
     texel_density_target: f32,
     /// Overlay textures to release with the next frame that is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
+    /// The passes that bring the picture to the screen.
+    post: Post,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
@@ -1319,7 +1256,14 @@ impl Renderer {
         let upload_pool = CommandPool::new(&gpu)?;
         let frame_count =
             u32::try_from(FRAMES_IN_FLIGHT).map_err(|_| RenderError::ResourceTooLarge)?;
-        let pipeline = ClusterPipeline::new(&gpu, color_format, frame_count)?;
+        let pipeline = ClusterPipeline::new(&gpu, frame_count)?;
+        let post = Post::new(
+            &gpu,
+            upload_pool.handle,
+            pipeline.frame_set_layout(),
+            color_format,
+            FRAMES_IN_FLIGHT,
+        )?;
         let line_pipeline = LinePipeline::new(&gpu, color_format)?;
         let pyramid_pipeline = PyramidPipeline::new(&gpu)?;
         let geometry_set = pipeline.create_geometry_set()?;
@@ -1329,9 +1273,13 @@ impl Renderer {
             frames.push(FrameSlot::new(&gpu, &pipeline)?);
         }
         let environment_brdf = upload_environment_brdf(&gpu, upload_pool.handle)?;
-        let sky = Sky::new(&gpu, upload_pool.handle, &NEUTRAL_SKY)?;
+        let frame_uniforms: Vec<vk::Buffer> =
+            frames.iter().map(|slot| slot.uniforms.handle()).collect();
+        let sky = Sky::new(&gpu, upload_pool.handle, &frame_uniforms)?;
+        let moon_map = upload_plain_moon_map(&gpu, upload_pool.handle)?;
         for slot in &frames {
-            pipeline.write_environment(slot.frame_set, sky.cube.view(), environment_brdf.view());
+            pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
+            pipeline.write_moon(slot.frame_set, moon_map.view());
         }
         let overlay = egui_ash_renderer::Renderer::with_gpu_allocator(
             gpu.shared_allocator(),
@@ -1366,9 +1314,14 @@ impl Renderer {
             aimed: None,
             gbuffer: None,
             sky,
+            moon_map,
+            moon_map_mean: 1.0,
+            stars: None,
+            star_count: 0,
             environment_brdf,
             texel_density_target: DEFAULT_TEXEL_DENSITY_TARGET,
             overlay_textures_to_free: Vec::new(),
+            post,
             pipeline,
             line_pipeline,
             pyramid: None,
@@ -1628,35 +1581,72 @@ impl Renderer {
         self.upload_scene()
     }
 
-    /// PROVISIONAL (step 9 replaces it with the computed atmosphere): the
-    /// sky the scene is lit by and reflects, and which shows where nothing
-    /// is drawn, kept until the next call. Until the first call the sky is
-    /// a neutral grey from every direction. Blocks while the sky is
-    /// prefiltered and copied to graphics memory.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the graphics driver reports an error.
-    pub fn set_sky(&mut self, sky: &SkyGradient) -> Result<(), RenderError> {
-        let replacement = Sky::new(&self.gpu, self.upload_pool.handle, sky)?;
-        // SAFETY: the device is alive. Waiting makes it safe to replace the
-        // image the frames in flight sample.
-        unsafe { self.gpu.device.device_wait_idle()? };
-        for slot in &self.frames {
-            self.pipeline.write_environment(
-                slot.frame_set,
-                replacement.cube.view(),
-                self.environment_brdf.view(),
-            );
-        }
-        self.sky = replacement;
-        Ok(())
-    }
-
     /// Sets the texels per metre the texel-density view calls ideal, from
     /// the next frame on.
     pub fn set_texel_density_target(&mut self, texels_per_metre: f32) {
         self.texel_density_target = texels_per_metre;
+    }
+
+    /// Draws the moon's disc with `map`, an equirectangular colour map of
+    /// its surface centred on the middle of its near side, north up, whose
+    /// texels average `mean_albedo` in linear light: only its variation
+    /// counts, the brightness of the disc following the moon's light.
+    /// Blocks until the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the map is empty or too large, or when the graphics driver
+    /// reports an error.
+    pub fn set_moon_map(
+        &mut self,
+        map: &EncodedTexture,
+        mean_albedo: f32,
+    ) -> Result<(), RenderError> {
+        let image = upload_texture(
+            &self.gpu,
+            self.upload_pool.handle,
+            map,
+            TextureRole::BaseColour,
+        )?;
+        // SAFETY: the device is alive. Waiting makes it safe to point the
+        // frame sets elsewhere and free the map the frames in flight may
+        // still sample.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        for slot in &self.frames {
+            self.pipeline.write_moon(slot.frame_set, image.view());
+        }
+        self.moon_map = image;
+        self.moon_map_mean = mean_albedo;
+        Ok(())
+    }
+
+    /// Draws `stars` in the sky from the next frame on, in place of those
+    /// given before. Blocks until the copy is done.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there are too many stars for one buffer, or when the
+    /// graphics driver reports an error.
+    pub fn set_stars(&mut self, stars: &[Star]) -> Result<(), RenderError> {
+        let vertices: Vec<StarVertex> = stars.iter().map(StarVertex::from).collect();
+        let count = u32::try_from(vertices.len()).map_err(|_| RenderError::ResourceTooLarge)?;
+        let buffer = if vertices.is_empty() {
+            None
+        } else {
+            Some(Buffer::device_local(
+                &self.gpu,
+                self.upload_pool.handle,
+                "stars",
+                bytemuck::cast_slice(&vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?)
+        };
+        // SAFETY: the device is alive. Waiting makes it safe to free the
+        // stars the frames in flight may still draw.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        self.stars = buffer;
+        self.star_count = count;
+        Ok(())
     }
 
     /// Lists what draws the instances of the scene and copies it to
@@ -1812,6 +1802,7 @@ impl Renderer {
         }
         Ok(FrameFigures {
             aimed_instance: self.aimed,
+            exposure: self.post.latest(),
             ..if frame.counts_culling {
                 self.counted
             } else {
@@ -1839,6 +1830,7 @@ impl Renderer {
         if let Some(counted) = self.slot(index)?.take_counted()? {
             self.counted = counted;
         }
+        self.post.reclaim(index)?;
         if let Some((scene, aimed)) = self.slot(index)?.take_aimed()?
             && scene.generation == self.scene_generation
         {
@@ -1983,14 +1975,17 @@ impl Renderer {
                 transparent_draws(self.scene_set, 0, &scene.transparent, !content.is_frozen)
             })
             .collect();
+        let pre_exposure = self
+            .post
+            .prepare(index, &frame.picture, frame.view.shows_light())?;
         let uniforms = frame_uniforms(
             frame,
             content,
             &FrameEnvironment {
-                sky: &self.sky.gradient,
-                irradiance: &self.sky.irradiance,
-                sky_top_level: self.sky.top_level,
+                sky_top_level: Sky::top_level(),
                 texel_density_target: self.texel_density_target,
+                pre_exposure,
+                moon_map_mean: self.moon_map_mean,
             },
         );
         let materials: Vec<MaterialRecord> = self
@@ -2038,6 +2033,7 @@ impl Renderer {
             clip_from_camera_relative: content.clip_from_camera_relative,
             is_frozen: content.is_frozen,
             shows_overdraw: frame.view == DebugView::Overdraw,
+            slot: index,
         };
         let figures = FrameFigures {
             draw_calls: draw_call_count(
@@ -2051,6 +2047,7 @@ impl Renderer {
             triangles: scene_totals.triangles + moving.totals.triangles,
             culling: None,
             aimed_instance: None,
+            exposure: None,
         };
         slot.awaited = frame.counts_culling.then_some(figures);
         Ok((resources, figures, transparent))
@@ -2080,6 +2077,7 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
+        self.sky.record(commands, slot_index)?;
         self.record_frame(
             commands,
             destination,
@@ -2242,6 +2240,12 @@ impl Renderer {
         };
         let depth = depth.view();
         let gbuffer = GBuffer::new(&self.gpu, extent)?;
+        let scene_colour = gbuffer
+            .views()
+            .last()
+            .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
+        self.post
+            .resize(self.upload_pool.handle, extent, scene_colour)?;
         let mut geometry = [vk::ImageView::null(); GEOMETRY_IMAGE_COUNT];
         for (slot, view) in geometry.iter_mut().zip(gbuffer.views()) {
             *slot = view;
@@ -2351,6 +2355,7 @@ impl Renderer {
         if resources.shows_overdraw {
             self.record_overdraw_barrier(commands);
         }
+        self.post.record(commands, resources.slot)?;
         let device = &self.gpu.device;
         change_layout(
             device,
@@ -2359,14 +2364,13 @@ impl Renderer {
             depth_range,
             DEPTH_AFTER_LIGHTING,
         );
-        self.record_fullscreen(
+        self.begin_fullscreen(commands, extent, &[color_view], Some(depth_view));
+        self.post.record_present(
             commands,
-            extent,
+            resources.slot,
             resources.frame_set,
-            &[color_view],
-            Some(depth_view),
-            self.pipeline.present(),
-        );
+            FULLSCREEN_VERTEX_COUNT,
+        )?;
         self.record_lines(commands, resources);
         let overlay = match &frame.overlay {
             Some(overlay) => self
@@ -2381,7 +2385,7 @@ impl Renderer {
             None => Ok(()),
         };
         let device = &self.gpu.device;
-        // SAFETY: rendering was begun by `record_fullscreen` on this command
+        // SAFETY: rendering was begun by `begin_fullscreen` on this command
         // buffer for the present pass.
         unsafe { device.cmd_end_rendering(commands) };
         self.record_counter_copy(commands, resources)?;
@@ -2433,11 +2437,12 @@ impl Renderer {
         unsafe { device.cmd_end_rendering(commands) };
     }
 
-    /// Records the drawing of what is seen through over the lit scene
-    /// colour, one draw call per instance in the order given, tested
-    /// against the depth buffer the lighting pass read, which stays as it
-    /// is; then leaves the scene colour to be read. The command buffer must
-    /// be outside a rendering scope, just after the lighting pass.
+    /// Records the drawing of the stars, then of what is seen through, over
+    /// the lit scene colour, one draw call per transparent instance in the
+    /// order given, tested against the depth buffer the lighting pass read,
+    /// which stays as it is; then leaves the scene colour to be read. The
+    /// command buffer must be outside a rendering scope, just after the
+    /// lighting pass.
     fn record_transparent(
         &self,
         commands: vk::CommandBuffer,
@@ -2448,7 +2453,8 @@ impl Renderer {
         let device = &self.gpu.device;
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let (scene_colour_image, scene_colour_view) = surface.scene_colour();
-        if !transparent.is_empty() {
+        let stars = self.stars.as_ref().map(Buffer::handle);
+        if !transparent.is_empty() || stars.is_some() {
             change_layout(
                 device,
                 commands,
@@ -2482,6 +2488,23 @@ impl Renderer {
             unsafe {
                 device.cmd_begin_rendering(commands, &rendering_info);
                 self.set_viewport(commands, surface.extent);
+                if let Some(stars) = stars {
+                    device.cmd_bind_pipeline(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.stars(),
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.layout(),
+                        FRAME_SET,
+                        &[frame_set],
+                        &[],
+                    );
+                    device.cmd_bind_vertex_buffers(commands, 0, &[stars], &[0]);
+                    device.cmd_draw(commands, self.star_count, 1, 0, 0);
+                }
                 device.cmd_bind_pipeline(
                     commands,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -2522,7 +2545,7 @@ impl Renderer {
             commands,
             scene_colour_image,
             color_range,
-            GEOMETRY_TO_READABLE,
+            SCENE_COLOUR_TO_POST,
         );
     }
 
@@ -2640,6 +2663,37 @@ impl Renderer {
         depth: Option<vk::ImageView>,
         pipeline: vk::Pipeline,
     ) {
+        self.begin_fullscreen(commands, extent, colors, depth);
+        let device = &self.gpu.device;
+        // SAFETY: the scope was just begun with attachments that match the
+        // formats of the pipeline, and the frame set belongs to the layout
+        // the pipeline was built with and holds the images it reads, in the
+        // layouts it reads them in.
+        unsafe {
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.layout(),
+                FRAME_SET,
+                &[frame_set],
+                &[],
+            );
+            device.cmd_draw(commands, FULLSCREEN_VERTEX_COUNT, 1, 0, 0);
+        }
+    }
+
+    /// Begins a rendering scope on `colors`, whose content is drawn over
+    /// whole or added to, with the depth buffer `depth` attached when
+    /// given, whose content is kept for what draws in it, and sets the
+    /// viewport that covers it.
+    fn begin_fullscreen(
+        &self,
+        commands: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        colors: &[vk::ImageView],
+        depth: Option<vk::ImageView>,
+    ) {
         let color_attachments: Vec<vk::RenderingAttachmentInfo<'_>> = colors
             .iter()
             .map(|view| {
@@ -2664,26 +2718,14 @@ impl Renderer {
         if let Some(depth_attachment) = &depth_attachment {
             rendering_info = rendering_info.depth_attachment(depth_attachment);
         }
-        let device = &self.gpu.device;
         // SAFETY: the command buffer is being recorded outside a rendering
-        // scope, every attachment is in the layout given here and matches
-        // the formats of the pipeline, the frame set belongs to the layout
-        // the pipeline was built with and holds the images it reads, in
-        // the layouts it reads them in.
+        // scope, and every attachment is in the layout given here.
         unsafe {
-            device.cmd_begin_rendering(commands, &rendering_info);
-            self.set_viewport(commands, extent);
-            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            device.cmd_bind_descriptor_sets(
-                commands,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.layout(),
-                FRAME_SET,
-                &[frame_set],
-                &[],
-            );
-            device.cmd_draw(commands, FULLSCREEN_VERTEX_COUNT, 1, 0, 0);
+            self.gpu
+                .device
+                .cmd_begin_rendering(commands, &rendering_info);
         }
+        self.set_viewport(commands, extent);
     }
 
     /// Records the viewport and scissor that cover an image of `extent`.
@@ -3035,18 +3077,24 @@ fn grid_size(extent: vk::Extent2D) -> GridSize {
     }
 }
 
-/// What a frame is lit by besides the sun, and the target of the
-/// texel-density view.
-struct FrameEnvironment<'a> {
-    /// PROVISIONAL: the sky.
-    sky: &'a SkyGradient,
-    /// Its spherical harmonics, each coefficient multiplied by the factor
-    /// of its harmonic.
-    irradiance: &'a [Vec3; IRRADIANCE_COEFFICIENT_COUNT],
+/// How the sky is read, and the target of the texel-density view.
+struct FrameEnvironment {
     /// The level of the prefiltered sky a roughness of 1 reads.
     sky_top_level: f32,
     /// Texels per metre the texel-density view calls ideal.
     texel_density_target: f32,
+    /// What every light written into the scene colour is multiplied by.
+    pre_exposure: f32,
+    /// The mean albedo the colour map of the moon shows.
+    moon_map_mean: f32,
+}
+
+/// Uploads the colour map the moon is drawn with until the program gives
+/// its own.
+fn upload_plain_moon_map(gpu: &Arc<Gpu>, pool: vk::CommandPool) -> Result<GpuImage, RenderError> {
+    let role = TextureRole::BaseColour;
+    let map = MipChain::build(Image::plain(1, 1, PLAIN_MOON_MAP), role, None);
+    upload_texture(gpu, pool, &EncodedTexture::uncompressed(&map), role)
 }
 
 /// The shader values of a frame of `content`, lit by `environment`.
@@ -3103,15 +3151,19 @@ fn draw_call_count(
 fn frame_uniforms(
     frame: &Frame<'_>,
     content: &FrameContent,
-    environment: &FrameEnvironment<'_>,
+    environment: &FrameEnvironment,
 ) -> FrameUniforms {
-    let lighting = &frame.lighting;
     let culling = &content.culling;
     let screen = ScreenProjection::new(culling.clip_from_viewpoint_relative, culling.depth_size);
-    let mut sky_irradiance = [[0.0; 4]; SKY_IRRADIANCE_COEFFICIENTS as usize];
-    for (slot, coefficient) in sky_irradiance.iter_mut().zip(environment.irradiance) {
-        *slot = coefficient.extend(0.0).to_array();
-    }
+    let sky = SkyUniforms::new(&frame.sky, frame.camera.position);
+    let celestial = CelestialUniforms::new(
+        &frame.celestial,
+        frame.sky.sun.illuminance_lux,
+        frame.sky.moon.illuminance_lux,
+        environment.moon_map_mean,
+        frame.camera.vertical_fov,
+        content.extent.height,
+    );
     #[expect(
         clippy::cast_precision_loss,
         reason = "a small exponent, which a float holds exactly"
@@ -3126,16 +3178,16 @@ fn frame_uniforms(
         screen_right: screen.right_and_scale(),
         screen_down: screen.down_and_scale(),
         view_forward: screen.forward_and_near(),
-        direction_to_sun: lighting
-            .direction_to_sun
-            .normalize_or_zero()
-            .extend(0.0)
-            .to_array(),
-        sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
-        sky_zenith: environment.sky.zenith.extend(0.0).to_array(),
-        sky_horizon: environment.sky.horizon.extend(0.0).to_array(),
-        sky_ground_band: environment.sky.ground.extend(GROUND_BAND_ANGLE).to_array(),
-        sky_irradiance,
+        direction_to_sun: sky.direction_to_sun,
+        sun_illuminance: sky.sun_illuminance,
+        direction_to_moon: sky.direction_to_moon,
+        moon_illuminance: sky.moon_illuminance,
+        atmosphere_planet: sky.planet,
+        atmosphere_rayleigh: sky.rayleigh,
+        atmosphere_mie: sky.mie,
+        atmosphere_ozone: sky.ozone,
+        atmosphere_layers: sky.layers,
+        night_sky: sky.night_sky,
         shading_rules: [
             MIN_ROUGHNESS,
             DIELECTRIC_REFLECTANCE,
@@ -3147,6 +3199,12 @@ fn frame_uniforms(
             environment.texel_density_target,
             FOLIAGE_WRAP,
             FOLIAGE_SCATTER_ALPHA,
+        ],
+        specular_filter: [
+            PIXEL_FILTER_VARIANCE,
+            MAX_FILTER_ALPHA_SQUARED,
+            DISC_WIDENING,
+            DISC_WIDENING_BIAS,
         ],
         level_choice: [
             culling.detail.error_scale(),
@@ -3166,10 +3224,13 @@ fn frame_uniforms(
         chooses_levels: u32::from(!content.is_frozen),
         target_width: content.extent.width,
         target_height: content.extent.height,
-        padding_0: 0,
+        pre_exposure: environment.pre_exposure,
         padding_1: 0,
         padding_2: 0,
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
+        moon_surface: celestial.moon_surface,
+        celestial: celestial.celestial,
+        world_from_equatorial: celestial.world_from_equatorial,
     }
 }
 
@@ -3195,15 +3256,42 @@ mod tests {
     use coriolis_core::math::{Vec4, WORLD_FORWARD};
 
     use super::*;
+    use crate::atmosphere::AtmosphereLight;
+    use crate::exposure::{BloomBlur, BloomSettings, ExposureSettings, MAX_BLOOM_BLURS};
 
     const TOLERANCE: f32 = 1e-3;
 
     fn frame(camera: Camera) -> Frame<'static> {
         Frame {
             camera,
-            lighting: Lighting {
-                direction_to_sun: Vec3::new(0.0, 0.0, 5.0),
-                sun_radiance: Vec3::ONE,
+            sky: SkyLights {
+                sun: AtmosphereLight {
+                    direction: Vec3::new(0.0, 0.0, 5.0),
+                    illuminance_lux: SUN_LUX,
+                },
+                moon: AtmosphereLight {
+                    direction: Vec3::new(1.0, 0.0, -1.0),
+                    illuminance_lux: MOON_LUX,
+                },
+            },
+            celestial: CelestialSphere::UNTURNED,
+            picture: Picture {
+                illuminance_lux: 1.0,
+                exposure: ExposureSettings {
+                    dusk_ev100: 8.0,
+                    night_darkness: 0.5,
+                    adaptation_stops: 2.0,
+                    speed_up: 3.0,
+                    speed_down: 1.0,
+                    low_percent: 10.0,
+                    high_percent: 90.0,
+                },
+                bloom: BloomSettings {
+                    intensity: 0.0,
+                    size_scale: 1.0,
+                    blurs: [BloomBlur::default(); MAX_BLOOM_BLURS],
+                },
+                eye_adapts: false,
             },
             moving: &[],
             lines: &[],
@@ -3227,13 +3315,11 @@ mod tests {
         height: 800,
     };
 
-    /// A sky as the provisional one: blue above, light at the horizon, dark
-    /// grey below.
-    const SKY: SkyGradient = SkyGradient {
-        zenith: Vec3::new(0.2, 0.4, 1.0),
-        horizon: Vec3::new(0.8, 0.85, 0.9),
-        ground: Vec3::new(0.1, 0.1, 0.1),
-    };
+    /// Illuminance of the sun of the tests above the atmosphere, in lux.
+    const SUN_LUX: f32 = 120_000.0;
+
+    /// Illuminance of the moon of the tests above the atmosphere, in lux.
+    const MOON_LUX: f32 = 0.26;
 
     /// What a frame drawn through `clip_from_camera_relative` and culled
     /// from `culling` holds, whose levels of detail are read from the word
@@ -3259,17 +3345,16 @@ mod tests {
         }
     }
 
-    /// The shader values of `frame` of `content`, under the sky of the
-    /// tests.
+    /// The shader values of `frame` of `content`.
     fn uniforms_of(frame: &Frame<'_>, content: &FrameContent) -> FrameUniforms {
         frame_uniforms(
             frame,
             content,
             &FrameEnvironment {
-                sky: &SKY,
-                irradiance: &[Vec3::new(0.5, 0.25, 0.125); IRRADIANCE_COEFFICIENT_COUNT],
                 sky_top_level: 5.0,
                 texel_density_target: 512.0,
+                pre_exposure: 0.5,
+                moon_map_mean: 0.25,
             },
         )
     }
@@ -3420,23 +3505,31 @@ mod tests {
         let back =
             Mat4::from_cols_array(&uniforms.camera_relative_from_clip) * (projected / projected.w);
         assert!((back.truncate() / back.w).abs_diff_eq(ahead, TOLERANCE));
-        assert_eq!(uniforms.sky_zenith[..3], SKY.zenith.to_array());
-        assert_eq!(uniforms.sky_horizon[..3], SKY.horizon.to_array());
-        assert_eq!(
-            uniforms.sky_ground_band,
-            SKY.ground.extend(GROUND_BAND_ANGLE).to_array()
-        );
-        assert!(
-            uniforms
-                .sky_irradiance
-                .iter()
-                .all(|coefficient| *coefficient == [0.5, 0.25, 0.125, 0.0])
-        );
+        // The lights and the atmosphere, seen from the camera's altitude.
+        let sky = SkyUniforms::new(&frame(camera).sky, camera.position);
+        assert_eq!(uniforms.direction_to_sun, sky.direction_to_sun);
+        assert_eq!(uniforms.direction_to_sun[3], SUN_LUX);
+        assert_eq!(uniforms.sun_illuminance, sky.sun_illuminance);
+        assert_eq!(uniforms.direction_to_moon[3], MOON_LUX);
+        assert_eq!(uniforms.moon_illuminance, sky.moon_illuminance);
+        assert_eq!(uniforms.atmosphere_planet, sky.planet);
+        assert_eq!(uniforms.atmosphere_layers, sky.layers);
+        assert_eq!(uniforms.night_sky, sky.night_sky);
+        assert_eq!(uniforms.pre_exposure, 0.5);
         assert_eq!(
             uniforms.shading_rules,
             [MIN_ROUGHNESS, DIELECTRIC_REFLECTANCE, MIN_COSINE, 5.0]
         );
         assert_eq!(uniforms.environment[..2], [5.0, 512.0]);
+        assert_eq!(
+            uniforms.specular_filter,
+            [
+                PIXEL_FILTER_VARIANCE,
+                MAX_FILTER_ALPHA_SQUARED,
+                DISC_WIDENING,
+                DISC_WIDENING_BIAS
+            ]
+        );
         assert_eq!((uniforms.target_width, uniforms.target_height), (800, 800));
     }
 

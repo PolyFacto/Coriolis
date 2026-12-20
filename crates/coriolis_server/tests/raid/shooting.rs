@@ -56,16 +56,18 @@ fn firing(intent: MovementIntent) -> MovementIntent {
     }
 }
 
-/// The events of a player that every client is told: not what only a
-/// shooter learns of its own rounds.
+/// The events of a player that every client is told alike: not what only a
+/// shooter learns of its own rounds, nor the clock told on arrival.
 fn public_events(player: &Player) -> Vec<RaidEvent> {
     player
         .events
         .iter()
+        // The clock a client is told on arrival is referred to the step it
+        // arrived at, so clients that arrived apart hear it differently.
         .filter(|event| {
             !matches!(
                 event,
-                RaidEvent::Compensation(_) | RaidEvent::JudgedTarget(_)
+                RaidEvent::Compensation(_) | RaidEvent::JudgedTarget(_) | RaidEvent::Clock(_)
             )
         })
         .cloned()
@@ -201,7 +203,7 @@ fn a_shot_is_told_to_every_client_with_where_it_ends() {
         "{:?}",
         ended[0]
     );
-    assert_eq!(witness.events, public_events(&shooter));
+    assert_eq!(public_events(&witness), public_events(&shooter));
     assert_eq!(raid.server.projectile_count(), 0);
 }
 
@@ -365,7 +367,7 @@ fn events_arrive_exactly_once_whatever_packets_are_lost() {
     let fired = shots(&witness);
     assert!(fired.len() > 2 * ROUNDS_PER_SECOND, "{}", fired.len());
     assert_eq!(ends(&witness).len(), fired.len());
-    assert_eq!(public_events(&lossy), witness.events);
+    assert_eq!(public_events(&lossy), public_events(&witness));
     // Nothing is sent any more once everything was reported.
     let (lossy_packets, witness_packets) = (lossy.event_messages, witness.event_messages);
     raid.run(
@@ -435,7 +437,7 @@ fn a_hit_says_who_where_from_how_far_and_how_hard() {
             .iter()
             .all(|hit| hit.target != CharacterId::from(shooter.id))
     );
-    assert_eq!(target.events, public_events(&shooter));
+    assert_eq!(public_events(&target), public_events(&shooter));
     assert_eq!(target.snapshot.as_ref().unwrap().placement.count, 0);
     assert!(shooter.snapshot.as_ref().unwrap().status.is_empty());
 }

@@ -62,6 +62,9 @@ pub(crate) enum ImageKind {
     /// Six faces of the same size, in Vulkan's order, seen as a cube that
     /// shaders sample along a direction.
     Cube,
+    /// A volume of this many pictures one behind the other, sampled in
+    /// three dimensions.
+    Volume(u32),
 }
 
 /// Number of faces of a cube image.
@@ -92,19 +95,32 @@ impl GpuImage {
         gpu: &Arc<Gpu>,
         description: &ImageDescription<'_>,
     ) -> Result<Self, RenderError> {
-        let (layers, flags, view_type) = match description.kind {
-            ImageKind::Flat => (1, vk::ImageCreateFlags::empty(), vk::ImageViewType::TYPE_2D),
+        let ((layers, image_type, depth), flags, view_type) = match description.kind {
+            ImageKind::Flat => (
+                (1, vk::ImageType::TYPE_2D, 1),
+                vk::ImageCreateFlags::empty(),
+                vk::ImageViewType::TYPE_2D,
+            ),
             ImageKind::Cube => (
-                CUBE_FACES,
+                (CUBE_FACES, vk::ImageType::TYPE_2D, 1),
                 vk::ImageCreateFlags::CUBE_COMPATIBLE,
                 vk::ImageViewType::CUBE,
+            ),
+            ImageKind::Volume(depth) => (
+                (1, vk::ImageType::TYPE_3D, depth),
+                vk::ImageCreateFlags::empty(),
+                vk::ImageViewType::TYPE_3D,
             ),
         };
         let create_info = vk::ImageCreateInfo::default()
             .flags(flags)
-            .image_type(vk::ImageType::TYPE_2D)
+            .image_type(image_type)
             .format(description.format)
-            .extent(description.extent.into())
+            .extent(vk::Extent3D {
+                width: description.extent.width,
+                height: description.extent.height,
+                depth,
+            })
             .mip_levels(description.mip_levels)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)

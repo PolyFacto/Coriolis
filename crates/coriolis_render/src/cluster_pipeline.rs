@@ -1,29 +1,35 @@
 //! The pipelines that draw the scene: the geometry passes, which draw it
-//! cluster by cluster into the G-buffer, the lighting pass, the pass that
-//! draws what is seen through over the lit picture, and the pass that brings
-//! the picture to the screen; with the layouts, the samplers and the
-//! descriptor sets they share.
+//! cluster by cluster into the G-buffer, the lighting pass, and the pass
+//! that draws the stars and what is seen through over the lit picture; with the layouts,
+//! the samplers and the descriptor sets they share. The passes after them,
+//! which bring the picture to the screen, are in `post.rs`.
 
 use std::sync::Arc;
 
 use ash::vk;
 
+use std::mem::offset_of;
+
+use crate::celestial::StarVertex;
 use crate::depth_pyramid::{DEPTH_READ_LAYOUT, DepthPyramid};
 use crate::error::RenderError;
 use crate::gbuffer::{GEOMETRY_FORMATS, GEOMETRY_IMAGE_COUNT, SCENE_COLOUR_FORMAT};
 use crate::gpu::Gpu;
 use crate::interface::{
-    AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING,
-    CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants, ENVIRONMENT_BRDF_BINDING, FRAME_SET,
-    FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
-    GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING,
-    LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, OVERDRAW_BINDING, PYRAMID_BINDING,
-    RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SKY_BINDING, TEXTURES_BINDING,
+    AERIAL_PERSPECTIVE_BINDING, AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING,
+    CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants,
+    ENVIRONMENT_BRDF_BINDING, FRAME_SET, FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING,
+    GBUFFER_NORMAL_BINDING, GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET,
+    INSTANCES_BINDING, LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING,
+    OVERDRAW_BINDING, PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
+    SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING,
     VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
+    vertex_attribute,
 };
+use crate::sky::{SKY_LAYOUT, SkyViews};
 
 /// Compiled task stage of `shaders/clusters.slang`.
 const TASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.task.spv"));
@@ -41,13 +47,17 @@ const TRANSPARENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tran
 
 /// Compiled vertex stage of `shaders/deferred.slang`: the triangle that
 /// covers the screen.
-const FULLSCREEN_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deferred.vert.spv"));
+pub(crate) const FULLSCREEN_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/deferred.vert.spv"));
 
 /// Compiled fragment stage of the lighting pass in `shaders/deferred.slang`.
 const LIGHTING_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lighting.frag.spv"));
 
-/// Compiled fragment stage of the present pass in `shaders/deferred.slang`.
-const PRESENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present.frag.spv"));
+/// Compiled vertex stage of `shaders/stars.slang`.
+const STARS_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stars.vert.spv"));
+
+/// Compiled fragment stage of `shaders/stars.slang`.
+const STARS_FRAGMENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stars.frag.spv"));
 
 /// Bindings of the images of the G-buffer and of the scene colour, in the
 /// order of [`GEOMETRY_FORMATS`].
@@ -60,9 +70,9 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
 ];
 
 /// Number of storage buffers of a frame set: the counters, what the centre
-/// of the screen shows, the materials and the count of what drew each
-/// pixel.
-const FRAME_BUFFER_COUNT: u32 = 4;
+/// of the screen shows, the materials, the count of what drew each pixel
+/// and the spherical harmonics of the sky.
+const FRAME_BUFFER_COUNT: u32 = 5;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
 /// depths, the images of the G-buffer and the scene colour, and the depth
@@ -73,9 +83,11 @@ const FRAME_BUFFER_COUNT: u32 = 4;
 )]
 const FRAME_IMAGE_COUNT: u32 = 2 + GEOMETRY_IMAGE_COUNT as u32;
 
-/// Number of images a frame set samples: the sky and the table of the
-/// environment BRDF.
-const FRAME_SAMPLED_COUNT: u32 = 2;
+/// Number of images a frame set samples: the sky prefiltered by roughness,
+/// the table of the environment BRDF, the sky seen from the camera, the
+/// haze between the camera and what it sees, the table of transmittance and
+/// the colour map of the moon.
+const FRAME_SAMPLED_COUNT: u32 = 6;
 
 /// Sharpest anisotropic filtering asked for, when the card allows it.
 const MAX_ANISOTROPY: f32 = 16.0;
@@ -100,9 +112,10 @@ pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFla
     vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
-/// Every stage of the pipeline.
+/// Every stage of the pipelines: the vertex stage is the stars'.
 const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
-    vk::ShaderStageFlags::TASK_EXT.as_raw()
+    vk::ShaderStageFlags::VERTEX.as_raw()
+        | vk::ShaderStageFlags::TASK_EXT.as_raw()
         | vk::ShaderStageFlags::MESH_EXT.as_raw()
         | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
@@ -176,18 +189,14 @@ pub(crate) struct ClusterPipeline {
     /// Draws clusters seen through over the scene colour, tested against
     /// the depth buffer, which it leaves as it is.
     transparent: vk::Pipeline,
-    /// Brings the scene colour to the image shown.
-    present: vk::Pipeline,
+    /// Adds the light of the stars to the scene colour where the sky shows.
+    stars: vk::Pipeline,
 }
 
 impl ClusterPipeline {
-    /// Builds the pipelines for a picture of the given colour format, with
-    /// room for the sets of `frame_count` frames in flight.
-    pub(crate) fn new(
-        gpu: &Arc<Gpu>,
-        color_format: vk::Format,
-        frame_count: u32,
-    ) -> Result<Self, RenderError> {
+    /// Builds the pipelines, with room for the sets of `frame_count` frames
+    /// in flight.
+    pub(crate) fn new(gpu: &Arc<Gpu>, frame_count: u32) -> Result<Self, RenderError> {
         let mut pipeline = Self {
             gpu: Arc::clone(gpu),
             set_layouts: [vk::DescriptorSetLayout::null(); SET_COUNT],
@@ -198,7 +207,7 @@ impl ClusterPipeline {
             geometry: vk::Pipeline::null(),
             lighting: vk::Pipeline::null(),
             transparent: vk::Pipeline::null(),
-            present: vk::Pipeline::null(),
+            stars: vk::Pipeline::null(),
         };
         pipeline.create_set_layouts()?;
         pipeline.create_layout_pool_and_samplers(frame_count)?;
@@ -229,7 +238,7 @@ impl ClusterPipeline {
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &[SCENE_COLOUR_FORMAT],
-                blend: Blend::Add,
+                blend: Blend::Filter,
                 depth: DepthUse::Absent,
             },
         )?;
@@ -250,23 +259,43 @@ impl ClusterPipeline {
                 depth: DepthUse::Tested,
             },
         )?;
-        // The lines and the overlay follow in the same scope, with the
-        // depth buffer attached.
-        pipeline.present = create_graphics_pipeline(
+        // A star is a point, added where nothing nearer than the sky stands:
+        // its light filters nothing.
+        let star_attributes = [
+            vertex_attribute(
+                0,
+                vk::Format::R32G32B32_SFLOAT,
+                offset_of!(StarVertex, direction),
+            )?,
+            vertex_attribute(
+                1,
+                vk::Format::R32G32B32_SFLOAT,
+                offset_of!(StarVertex, illuminance),
+            )?,
+        ];
+        pipeline.stars = create_graphics_pipeline(
             gpu,
             &PipelineDescription {
-                shape: Shape::Fullscreen {
-                    vertex_shader: FULLSCREEN_SHADER,
+                shape: Shape::Vertices {
+                    vertex_shader: STARS_VERTEX_SHADER,
+                    vertex_stride: size_as_u32::<StarVertex>()?,
+                    vertex_attributes: &star_attributes,
+                    topology: vk::PrimitiveTopology::POINT_LIST,
                 },
-                fragment_shader: PRESENT_SHADER,
+                fragment_shader: STARS_FRAGMENT_SHADER,
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
-                color_formats: &[color_format],
-                blend: Blend::Replace,
-                depth: DepthUse::Ignored,
+                color_formats: &[SCENE_COLOUR_FORMAT],
+                blend: Blend::Filter,
+                depth: DepthUse::Tested,
             },
         )?;
         Ok(pipeline)
+    }
+
+    /// The pipeline that adds the light of the stars.
+    pub(crate) fn stars(&self) -> vk::Pipeline {
+        self.stars
     }
 
     /// The pipeline of the geometry passes.
@@ -284,14 +313,15 @@ impl ClusterPipeline {
         self.transparent
     }
 
-    /// The pipeline that brings the picture to the image shown.
-    pub(crate) fn present(&self) -> vk::Pipeline {
-        self.present
-    }
-
     /// The layout descriptor sets and push constants are bound against.
     pub(crate) fn layout(&self) -> vk::PipelineLayout {
         self.layout
+    }
+
+    /// The layout of the set of a frame, which the passes after these also
+    /// read.
+    pub(crate) fn frame_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layouts[FRAME_SET as usize]
     }
 
     /// Creates the descriptor set of one frame in flight: its values, the
@@ -353,18 +383,29 @@ impl ClusterPipeline {
         );
     }
 
-    /// Points a frame set to the sky prefiltered by roughness and to the
-    /// table of the environment BRDF. No frame that uses the set may still
-    /// be drawing.
+    /// Points a frame set to the sky, its harmonics and its haze, and to
+    /// the table of the environment BRDF. No frame that uses the set may
+    /// still be drawing.
     pub(crate) fn write_environment(
         &self,
         set: vk::DescriptorSet,
-        sky: vk::ImageView,
+        sky: SkyViews,
         environment_brdf: vk::ImageView,
     ) {
-        for (place, view) in [
-            (SKY_BINDING, sky),
-            (ENVIRONMENT_BRDF_BINDING, environment_brdf),
+        for (place, view, layout) in [
+            (SKY_BINDING, sky.cube, SKY_LAYOUT),
+            (SKY_VIEW_BINDING, sky.sky_view, SKY_LAYOUT),
+            (TRANSMITTANCE_BINDING, sky.transmittance, SKY_LAYOUT),
+            (
+                AERIAL_PERSPECTIVE_BINDING,
+                sky.aerial_perspective,
+                SKY_LAYOUT,
+            ),
+            (
+                ENVIRONMENT_BRDF_BINDING,
+                environment_brdf,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
         ] {
             self.write_image(
                 set,
@@ -373,9 +414,29 @@ impl ClusterPipeline {
                 vk::DescriptorImageInfo::default()
                     .sampler(self.environment_sampler)
                     .image_view(view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                    .image_layout(layout),
             );
         }
+        self.write_buffer(
+            set,
+            SKY_IRRADIANCE_BINDING,
+            vk::DescriptorType::STORAGE_BUFFER,
+            sky.irradiance,
+        );
+    }
+
+    /// Points a frame set to the colour map of the moon. No frame that uses
+    /// the set may still be drawing.
+    pub(crate) fn write_moon(&self, set: vk::DescriptorSet, moon: vk::ImageView) {
+        self.write_image(
+            set,
+            MOON_BINDING,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            vk::DescriptorImageInfo::default()
+                .sampler(self.environment_sampler)
+                .image_view(moon)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        );
     }
 
     /// Creates the descriptor set of the geometry and the textures, with
@@ -552,6 +613,11 @@ impl ClusterPipeline {
             binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
             binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
             binding(OVERDRAW_BINDING, storage, 1, fragment),
+            binding(SKY_VIEW_BINDING, sampled, 1, fragment),
+            binding(AERIAL_PERSPECTIVE_BINDING, sampled, 1, fragment),
+            binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
+            binding(TRANSMITTANCE_BINDING, sampled, 1, fragment),
+            binding(MOON_BINDING, sampled, 1, fragment),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
         let geometry = [
@@ -710,7 +776,7 @@ impl Drop for ClusterPipeline {
         // handles is allowed, and the renderer waits for the device to be
         // idle before dropping resources.
         unsafe {
-            for pipeline in [self.geometry, self.lighting, self.transparent, self.present] {
+            for pipeline in [self.geometry, self.lighting, self.stars, self.transparent] {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_sampler(self.sampler, None);
@@ -747,7 +813,6 @@ mod tests {
             TRANSPARENT_SHADER,
             FULLSCREEN_SHADER,
             LIGHTING_SHADER,
-            PRESENT_SHADER,
         ] {
             assert!(ash::util::read_spv(&mut Cursor::new(shader)).is_ok());
         }

@@ -9,10 +9,14 @@
 //! run headless, in tests and on the server. It holds no game-specific
 //! gameplay; that belongs to the game's own repository.
 
+pub mod astronomy;
+pub mod calendar;
 pub mod character;
+pub mod clock;
 pub mod collision;
 mod fixed_step;
 pub mod hit_zones;
+mod lighting;
 mod movement_tuning;
 pub mod penetration;
 pub mod prediction;
@@ -25,6 +29,7 @@ pub mod weapon;
 mod zeroing;
 
 pub use fixed_step::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
+pub use lighting::{BloomBlur, BloomTuning, ExposureTuning, LightingTuning, MAX_BLOOM_BLURS};
 pub use movement_tuning::{
     Ground, Inertia, MovementTuning, Speeds, StanceShape, Stances, VaultTuning,
 };

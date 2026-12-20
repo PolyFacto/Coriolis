@@ -1,13 +1,15 @@
-//! Movement, shooting and visibility values: the server reads them and
-//! hands them to its clients.
+//! Movement, shooting, visibility and lighting values: the server reads them
+//! and hands them to its clients.
 
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::data::parse_record;
-use coriolis_server::{BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_VISIBILITY};
-use coriolis_sim::{MovementTuning, ShootingTuning, VisibilityTuning};
+use coriolis_server::{
+    BUILT_IN_LIGHTING, BUILT_IN_MOVEMENT, BUILT_IN_SHOOTING, BUILT_IN_VISIBILITY,
+};
+use coriolis_sim::{LightingTuning, MovementTuning, ShootingTuning, VisibilityTuning};
 
 use crate::common::{NORTH, Player, Raid, facing, walking};
 
@@ -29,6 +31,10 @@ fn shipped_shooting() -> ShootingTuning {
 
 fn shipped_visibility() -> VisibilityTuning {
     parse_record(BUILT_IN_VISIBILITY).unwrap()
+}
+
+fn shipped_lighting() -> LightingTuning {
+    parse_record(BUILT_IN_LIGHTING).unwrap()
 }
 
 /// Steps the raid in real time until `done` holds; panics when it takes
@@ -191,5 +197,36 @@ fn saving_the_visibility_file_changes_what_every_client_leaves_out() {
     assert!(raid.server.visibility_status().last_error.is_some());
     assert!(matches!(&player.visibility, Some((2, _))));
     // The other values were not sent again for that.
+    assert_eq!(player.tuning_messages, 1);
+}
+
+#[test]
+fn saving_the_lighting_file_changes_the_exposure_and_bloom_of_every_client() {
+    let mut raid = Raid::new("lighting_changed");
+    let mut player = raid.join();
+    assert_eq!(player.lighting, Some((1, shipped_lighting())));
+    let darker = BUILT_IN_LIGHTING.replace("night_darkness: 0.3", "night_darkness: 0.9");
+    assert_ne!(darker, BUILT_IN_LIGHTING);
+    fs::write(&raid.lighting_path, darker).unwrap();
+    step_until(
+        &mut raid,
+        &mut player,
+        |_, player| matches!(&player.lighting, Some((2, values)) if (values.exposure.night_darkness - 0.9).abs() < 1e-6),
+    );
+    assert!((raid.server.lighting().exposure.night_darkness - 0.9).abs() < 1e-6);
+
+    // A file that cannot be used keeps the values everywhere.
+    fs::write(
+        &raid.lighting_path,
+        BUILT_IN_LIGHTING.replace("night_darkness: 0.3", "night_darkness: 2.0"),
+    )
+    .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        thread::sleep(POLL_INTERVAL);
+        raid.step(&mut [(&mut player, facing(NORTH))]);
+    }
+    assert!(raid.server.lighting_status().last_error.is_some());
+    assert!(matches!(&player.lighting, Some((2, _))));
     assert_eq!(player.tuning_messages, 1);
 }

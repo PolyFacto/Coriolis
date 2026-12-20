@@ -43,7 +43,8 @@ pub(crate) const BC5_FORMAT: vk::Format = vk::Format::BC5_UNORM_BLOCK;
 /// Format of compressed height maps and masks: BC4, one linear channel.
 pub(crate) const BC4_FORMAT: vk::Format = vk::Format::BC4_UNORM_BLOCK;
 
-/// Format of the sky prefiltered by roughness: linear light in half floats.
+/// Format of the tables of the sky and of the sky prefiltered by roughness:
+/// linear light in half floats, written by the shaders of the sky.
 pub(crate) const SKY_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// Format of the table of the environment BRDF: two half floats.
@@ -92,7 +93,10 @@ const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 13] = [
     ),
     (
         SKY_FORMAT,
-        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        vk::FormatFeatureFlags::from_raw(
+            vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR.as_raw()
+                | vk::FormatFeatureFlags::STORAGE_IMAGE.as_raw(),
+        ),
     ),
     (
         ENVIRONMENT_BRDF_FORMAT,

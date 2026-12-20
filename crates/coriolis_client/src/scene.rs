@@ -5,6 +5,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 use coriolis_core::content::Compression;
+use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec2, Vec3, ViewAngles, WORLD_UP};
 use coriolis_core::mesh::Mesh;
@@ -13,7 +14,7 @@ use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LevelSettings, Lighting, Material, MaterialMap, MeshHandle, Renderer, Transmission,
+    Instance, LevelSettings, Material, MaterialMap, MeshHandle, Renderer, Transmission,
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
@@ -24,23 +25,6 @@ use coriolis_sim::collision::{Capsule, PlacedCapsule};
 use coriolis_sim::hit_zones::{HitZone, HitZones};
 
 use crate::app::ClientError;
-
-/// Direction from the scene towards the sun, before normalisation: high in
-/// the sky, to the south-west, so that each face of a box gets its own shade.
-const DIRECTION_TO_SUN: Vec3 = Vec3::new(-0.45, -0.6, 0.8);
-
-/// Light of the sun, linear: a white surface facing it shows this divided
-/// by pi, as in Unreal's Default Lit, on top of the light of the sky
-/// (`rendering.sky` in `data/client.ron`). PROVISIONAL until the sun and
-/// the exposure of step 9.
-const SUN_RADIANCE: Vec3 = Vec3::new(2.3, 2.15, 1.9);
-
-/// The light of the sample scenes: a fixed sun, no shadows. The sky lights
-/// the rest.
-pub(crate) const LIGHTING: Lighting = Lighting {
-    direction_to_sun: DIRECTION_TO_SUN,
-    sun_radiance: SUN_RADIANCE,
-};
 
 /// The tint that leaves a material as it is.
 const PLAIN: Vec3 = Vec3::ONE;
@@ -360,20 +344,28 @@ pub(crate) fn missing_material() -> Material {
     }
 }
 
-/// Gives the renderer a texture made by code, with its smaller versions,
+/// A texture made by code or read whole, with its smaller versions,
 /// compressed at high quality as an imported texture finally is.
+pub(crate) fn encoded_at_high_quality(
+    image: Image,
+    role: TextureRole,
+) -> Result<EncodedTexture, ClientError> {
+    encode(
+        &MipChain::build(image, role, None),
+        encoding_for(role, Compression::Automatic),
+        CompressionQuality::High,
+    )
+    .map_err(ClientError::GeneratedTexture)
+}
+
+/// Gives the renderer a texture made by code, compressed as
+/// [`encoded_at_high_quality`] does.
 fn upload_texture(
     renderer: &mut Renderer,
     image: Image,
     role: TextureRole,
 ) -> Result<MaterialMap, ClientError> {
-    let mips = MipChain::build(image, role, None);
-    let texture = encode(
-        &mips,
-        encoding_for(role, Compression::Automatic),
-        CompressionQuality::High,
-    )
-    .map_err(ClientError::GeneratedTexture)?;
+    let texture = encoded_at_high_quality(image, role)?;
     Ok(MaterialMap {
         texture: Some(renderer.add_texture(&texture, role)?),
         second_uv: false,

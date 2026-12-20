@@ -244,7 +244,7 @@ impl FlightRecorder {
 }
 
 /// What one measured frame of a replay took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MeasuredFrame {
     /// Time from the start of the frame to the start of the next.
     pub(crate) time: Duration,

@@ -946,3 +946,43 @@ Reason: confirmed by the owner while planning step 9. MSAA does not suit deferre
 
 The imported environment of step 9's check is Khronos' glTF of Crytek's Sponza. Its licence, the "Cryengine Limited License Agreement", is not free: it is downloaded by the owner into `content/local/`, never committed, and has no reference view.
 Reason: chosen by the owner while planning step 9, as a scene whose correct lighting is known. The repository is public: committing it would redistribute it, whatever use is made of it.
+
+## 2026-12-20 — The stars come from HYG, under CC BY-SA 4.0
+
+The 8,880 stars of the sky are those of the HYG database (v4.4, astronexus, https://codeberg.org/astronexus/hyg) to magnitude 6.5, converted to `content/samples/sky/stars.ron`. That file is a derived work under CC BY-SA 4.0: it is credited in `content/samples/sky/CREDITS.md`, and the share-alike binds the file only, not the engine's code.
+Reason: chosen by the owner on the assistant's recommendation. The Yale Bright Star Catalogue's terms are unclear (HEASARC says Yale may still hold its copyright and provides it for scientific research only); Hipparcos is CC BY-NC 3.0 IGO, non-commercial; HYG's licence is clear and allows commercial use.
+
+## 2026-12-20 — The moon is NASA's lunar map
+
+The moon's disc carries the colour map of NASA's CGI Moon Kit (Scientific Visualization Studio, LRO), reduced to 2048 by 1024, credited in `content/samples/sky/CREDITS.md`. Its absolute brightness comes from the light and the phase; the map only gives the variation.
+Reason: NASA's imagery is generally not subject to copyright in the United States and may be used commercially when NASA is credited and no endorsement is implied.
+
+## 2026-12-20 — The hour is local apparent solar time
+
+The clock's hour is the local apparent solar time of the map: at 12 the sun is at its highest, whatever the date. To place the moon and the stars, the map is taken on the Greenwich meridian: universal time is the hour minus the equation of time. Time zones are the game's affair.
+Reason: an artist reads noon as the sun's highest; a map needs no longitude.
+
+## 2026-12-20 — The night sky has its own glow
+
+A faint, slightly blue glow of the sky (3.0e-4 nits above the air, the airglow and the stars too faint to see one by one of a dark site, after Leinert et al. 1998) lights a moonless night with about 0.0007 lux, and `night_darkness` starts at 0.3.
+Reason: the owner saw the night pitch black, the screen of an OLED display off: without that glow a moonless night was exactly zero, and with 0.7 even a full-moon night was black.
+
+## 2026-12-20 — The sun and the moon reflect as discs, and turning surfaces shade rougher
+
+The sun and the moon widen the highlight they make as a source of their size, as Unreal's Source Angle of a Directional Light, and a pixel whose normal turns faster than the pixel can show shades rougher, as Unreal's Normal Curvature to Roughness (Tokuyoshi and Kaplanyan 2019).
+Reason: the owner saw the sun's highlight flicker on the smooth spheres of the gallery as the camera moved: smaller than a pixel, it fell on a pixel's centre or not, and the bloom spread the difference. The temporal anti-aliasing of the fourth branch will smooth what remains.
+
+## 2026-12-20 — A glTF emissive of 1 is 100 nits
+
+A glTF emissive of 1 stands for 100 cd/m², the reference white of an ordinary screen; a material file that gives `nits` keeps its own value.
+Reason: set with the owner on the gallery once exposure gave nits a meaning. 1000 nits blinded the night; in physical units no fixed value reads both by day and by night, as a real screen is dull in the sun and bright at night. 100 is what Khronos means by 1, the white of the display.
+
+## 2026-12-20 — The bloom has no ceiling, for now
+
+The bloom stays as Unreal's Standard bloom without threshold and without a ceiling on what feeds it. At night an emissive of a hundred nits veils the whole picture, as a lit screen dazzles on a moonless night.
+Reason: the owner judged it the normal physical behaviour and kept it for now. A ceiling on what feeds the bloom, and a setting by which a material's emissive follows the eye as Unreal's EyeAdaptationInverse, are open questions in `rendering.md`, to decide before flashlights exist.
+
+## 2026-12-20 — The planet's ground stays under the horizon
+
+The atmosphere draws the planet's ground under the horizon, with an albedo of 0.4, and it lights the faces turned down, as Unreal's Sky Atmosphere does.
+Reason: the owner left the choice to the assistant's recommendation: without indirect light, a black lower hemisphere (Unreal's Sky Light by default) would leave the underside of everything ink black by day, and a real map's terrain hides the ground at the horizon. Reconsidered once indirect light exists.

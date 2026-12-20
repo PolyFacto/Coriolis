@@ -5,6 +5,8 @@ use coriolis_core::data::{InvalidValue, Record, require};
 use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_render::DebugView;
 use coriolis_samples::SampleScene;
+use coriolis_sim::calendar::CalendarDate;
+use coriolis_sim::clock::{HOURS_PER_DAY, WorldTime};
 use serde::Deserialize;
 
 /// The file of the views, relative to the directory the client is started
@@ -29,6 +31,10 @@ struct ViewRecord {
     /// Where it looks: yaw and pitch in radians.
     yaw: f32,
     pitch: f32,
+    /// The date and the hour of the world it is drawn at, whatever the
+    /// server's clock says.
+    date: CalendarDate,
+    hour: f64,
 }
 
 /// The values of `data/reference_views.ron`.
@@ -104,6 +110,17 @@ impl Record for ViewsRecord {
                 &format!("be placed and turned by numbers, in the view {}", view.name),
             )?;
         }
+        for view in &self.views {
+            view.date.validate_as("views")?;
+            require(
+                (0.0..HOURS_PER_DAY).contains(&view.hour),
+                "views",
+                &format!(
+                    "be drawn at an hour from 0 to {HOURS_PER_DAY}, in the view {}",
+                    view.name
+                ),
+            )?;
+        }
         require(!self.views.is_empty(), "views", "list at least one view")?;
         let (first, last) = TRACK_SHARES;
         require(
@@ -129,6 +146,9 @@ pub(crate) struct ReferenceView {
     pub(crate) position: Vec3,
     /// Where it looks.
     pub(crate) angles: ViewAngles,
+    /// The moment of the world it shows, which places the sun, the moon
+    /// and the stars.
+    pub(crate) time: WorldTime,
 }
 
 /// What a pixel and a view may change before they count as changed.
@@ -166,6 +186,10 @@ impl ReferenceViews {
                     mode: DebugView::from_name(&view.mode)?,
                     position: Vec3::new(x, y, z),
                     angles: ViewAngles::new(view.yaw, view.pitch),
+                    time: WorldTime {
+                        date: view.date,
+                        hour: view.hour,
+                    },
                     name: view.name,
                 })
             })
@@ -216,9 +240,12 @@ impl ReferenceViews {
 
 #[cfg(test)]
 mod tests {
+    use coriolis_core::content::MapSettings;
     use coriolis_core::data::{DataError, parse_record};
+    use coriolis_sim::astronomy::sky_bodies;
 
     use super::*;
+    use crate::sky::FIXED_AFTERNOON;
 
     const SHIPPED: &str = include_str!("../../../../data/reference_views.ron");
 
@@ -234,9 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_twelve_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_sixteen_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 12);
+        assert_eq!(views.views.len(), 16);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -267,6 +294,58 @@ mod tests {
             .find(|view| view.name == "overview")
             .unwrap();
         assert!(overview.position.distance(Vec3::new(55.0, -20.0, 45.0)) < 1e-4);
+    }
+
+    fn view<'a>(views: &'a ReferenceViews, name: &str) -> &'a ReferenceView {
+        views.views.iter().find(|view| view.name == name).unwrap()
+    }
+
+    #[test]
+    fn the_views_of_daylight_share_one_afternoon_and_four_show_other_hours() {
+        let views = read(SHIPPED).unwrap();
+        let district: MapSettings =
+            parse_record(include_str!("../../../../content/maps/district.ron")).unwrap();
+        let other_hours = ["dawn", "dusk", "night"];
+        for view in &views.views {
+            if !other_hours.contains(&view.name.as_str()) {
+                assert_eq!(view.time, FIXED_AFTERNOON, "{}", view.name);
+            }
+        }
+        let sky_of = |name: &str| {
+            let time = view(&views, name).time;
+            assert_eq!(view(&views, name).scene, SampleScene::District);
+            sky_bodies(time.date, time.hour, &district)
+        };
+        let height = |direction: Vec3| direction.normalize().z.asin().to_degrees();
+        // The sun grazes the district at dawn and has just set at dusk.
+        let dawn = sky_of("dawn");
+        assert!((0.0..5.0).contains(&height(dawn.direction_to_sun)));
+        let dusk = sky_of("dusk");
+        assert!((-3.0..0.0).contains(&height(dusk.direction_to_sun)));
+        // A moon nearly full, high in a sky without the sun.
+        let night = sky_of("night");
+        assert!(height(night.direction_to_sun) < -18.0);
+        assert!(height(night.direction_to_moon) > 45.0);
+        assert!(night.moon_illuminated_fraction > 0.98);
+        // The view of the night looks at its moon.
+        let night_view = view(&views, "night").angles.forward();
+        assert!(
+            night_view
+                .angle_between(night.direction_to_moon)
+                .to_degrees()
+                < 30.0
+        );
+        assert_eq!(view(&views, "room_by_day").time, FIXED_AFTERNOON);
+    }
+
+    #[test]
+    fn an_hour_or_a_date_out_of_range_is_refused() {
+        let late = SHIPPED.replacen("hour: 13.7", "hour: 24.0", 1);
+        assert_ne!(late, SHIPPED);
+        assert_eq!(refused_field(&late), Some("views"));
+        let no_day = SHIPPED.replacen("month: 8, day: 21", "month: 2, day: 30", 1);
+        assert_ne!(no_day, SHIPPED);
+        assert_eq!(refused_field(&no_day), Some("views"));
     }
 
     #[test]

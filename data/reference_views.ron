@@ -22,40 +22,61 @@
     // roughness, metal, occlusion, emissive, lighting_only, unlit,
     // texel_density, layers, overdraw); where the eye
     // is, in metres (X east, Y north, Z up); where it looks, yaw and pitch
-    // in radians (yaw 0 looks north, pitch below 0 looks down).
+    // in radians (yaw 0 looks north, yaw above 0 turns west, pitch below 0
+    // looks down); the date and the hour of the world it shows, the local
+    // solar time of the map from 0 to 24, which place the sun, the moon and
+    // the stars whatever the server's clock says. The views of daylight
+    // are drawn on 21 August 2026 at 13:42, when the sun stands as the
+    // fixed sun of the views before step 9 did: 46 degrees high in the
+    // south-west of the district.
     views: [
         // The sight line of 300 m.
-        (name: "avenue", scene: "district", mode: "lit", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "avenue", scene: "district", mode: "lit", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The whole district, thousands of objects.
-        (name: "overview", scene: "district", mode: "lit", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
+        (name: "overview", scene: "district", mode: "lit", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // Fronts seen close, rooms through the windows.
-        (name: "street", scene: "district", mode: "lit", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0),
+        (name: "street", scene: "district", mode: "lit", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // Where occlusion leaves almost everything out.
-        (name: "room", scene: "district", mode: "lit", position: (24.3, 53.3, 8.26), yaw: 2.7, pitch: -0.1),
+        (name: "room", scene: "district", mode: "lit", position: (24.3, 53.3, 8.26), yaw: 2.7, pitch: -0.1, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // Any change in how models are cut into clusters.
-        (name: "overview_clusters", scene: "district", mode: "clusters", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555),
+        (name: "overview_clusters", scene: "district", mode: "clusters", position: (55.0, -20.0, 45.0), yaw: 1.222, pitch: -0.6555, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The other scene, its targets and the panels of step 6b.
-        (name: "firing_lane", scene: "test_ground", mode: "lit", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "firing_lane", scene: "test_ground", mode: "lit", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The models exported from Blender that the map of the test ground
         // places: the cube, the object with two materials and the stairs.
-        (name: "sample_models", scene: "test_ground", mode: "lit", position: (26.0, 0.0, 1.7), yaw: 0.45, pitch: -0.05),
+        (name: "sample_models", scene: "test_ground", mode: "lit", position: (26.0, 0.0, 1.7), yaw: 0.45, pitch: -0.05, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The LOD alley: the ice axe from 5 to 300 m, as it looks, then in
         // the colour of the level of detail each copy is drawn at. A level
         // that changes too early or too late changes these.
-        (name: "lod_alley", scene: "test_ground", mode: "lit", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
-        (name: "lod_alley_lods", scene: "test_ground", mode: "lods", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0),
+        (name: "lod_alley", scene: "test_ground", mode: "lit", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
+        (name: "lod_alley_lods", scene: "test_ground", mode: "lods", position: (-20.0, 20.0, 1.7), yaw: 0.0, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The material gallery: the Khronos test models of step 8, whose
         // correct look is known (content/samples/calibration/CREDITS.md).
         // Turned east enough to leave out the still target of the lane,
         // whose edge may move a pixel from one run to the next.
-        (name: "material_gallery", scene: "test_ground", mode: "lit", position: (24.0, 10.0, 4.0), yaw: -0.183, pitch: -0.14),
+        (name: "material_gallery", scene: "test_ground", mode: "lit", position: (24.0, 10.0, 4.0), yaw: -0.183, pitch: -0.14, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The layered wall of the gallery, close: bricks, plaster and dirt
         // mixed by vertex colour, the plaster and the dirt first in the
         // joints of the bricks.
-        (name: "layered_wall", scene: "test_ground", mode: "lit", position: (35.0, 17.5, 1.5), yaw: 0.0, pitch: 0.0),
+        (name: "layered_wall", scene: "test_ground", mode: "lit", position: (35.0, 17.5, 1.5), yaw: 0.0, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
         // The north row of the gallery, seen against the sun: leaves that
         // let it through, glass clean and dirty, two panes of one object,
         // and the Khronos models of transparency.
-        (name: "foliage_and_glass", scene: "test_ground", mode: "lit", position: (21.0, 58.0, 1.9), yaw: 3.0, pitch: -0.12),
+        (name: "foliage_and_glass", scene: "test_ground", mode: "lit", position: (21.0, 58.0, 1.9), yaw: 3.0, pitch: -0.12, date: (year: 2026, month: 8, day: 21), hour: 13.7),
+        // The district at sunrise in winter: the sun grazing the roofs
+        // from the south-east, long shadows, the sky still warm.
+        (name: "dawn", scene: "district", mode: "lit", position: (-30.0, -60.0, 30.0), yaw: -2.32, pitch: -0.25, date: (year: 2026, month: 12, day: 20), hour: 8.5),
+        // A quarter of an hour after sunset in winter, over the roofs towards
+        // where the sun went down: the glow of the horizon under a darkening
+        // sky. The street lamps come with step 9's lights.
+        (name: "dusk", scene: "district", mode: "lit", position: (40.0, 60.0, 35.0), yaw: 2.22, pitch: 0.05, date: (year: 2026, month: 12, day: 20), hour: 16.2),
+        // Night under a full moon 50 degrees high in the east, over the
+        // roofs: the moon, the stars when a catalogue is installed, and the
+        // district lit by the moon alone.
+        (name: "night", scene: "district", mode: "lit", position: (-40.0, 0.0, 20.0), yaw: -1.919, pitch: 0.45, date: (year: 2026, month: 12, day: 23), hour: 21.0),
+        // Inside a room of the district by day, facing its window, the sun
+        // outside: what the eye adapts to between the bright street and the
+        // walls of the room.
+        (name: "room_by_day", scene: "district", mode: "lit", position: (24.3, 53.3, 8.26), yaw: 3.3, pitch: -0.1, date: (year: 2026, month: 8, day: 21), hour: 13.7),
     ],
 )
