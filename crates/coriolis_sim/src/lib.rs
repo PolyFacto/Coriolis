@@ -9,6 +9,7 @@
 //! run headless, in tests and on the server. It holds no game-specific
 //! gameplay; that belongs to the game's own repository.
 
+pub mod calendar;
 pub mod character;
 pub mod collision;
 mod fixed_step;
