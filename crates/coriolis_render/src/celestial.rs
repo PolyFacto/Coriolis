@@ -8,7 +8,11 @@
 //! lit part, its phase, follows from where the sun is.
 //!
 //! The stars are points of light, each of its illuminance above the
-//! atmosphere spread over one pixel, turned with the sky about the pole.
+//! atmosphere spread over one pixel, turned with the sky about the pole. A
+//! star's light is shared among the two by two pixels nearest its exact
+//! place on the screen, in proportion to how near each is, so that it glides
+//! from one pixel to the next as the sky turns instead of jumping, its
+//! brightness the same wherever it falls.
 //! Their light crosses the air as the sun's does, so that they fade near the
 //! horizon, and the sky's own light hides them by day once the picture is
 //! exposed.
@@ -16,7 +20,9 @@
 use std::f32::consts::PI;
 
 use bytemuck::{Pod, Zeroable};
-use coriolis_core::math::{Mat3, Mat4, Vec3};
+use coriolis_core::math::{Mat3, Mat4, Vec2, Vec3};
+
+use crate::interface::STAR_FOOTPRINT_PIXELS;
 
 /// Angular radius of the moon's disc seen from the Earth, in radians: its
 /// mean, 0.259 degree.
@@ -104,6 +110,23 @@ pub fn moon_disc_albedo(sun_lux: f32, moon_lux: f32, phase_angle: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// The share of a star's light the pixel whose centre is at `pixel` gets,
+/// the star being at `centre`, both in pixels: the product along each axis
+/// of a tent reaching the edge of the star's point, half
+/// [`STAR_FOOTPRINT_PIXELS`] from its place, as `star_splat_weight` in
+/// `shaders/stars.slang`. Over the pixels the point covers the shares add
+/// up to one, wherever the star falls.
+#[must_use]
+pub fn star_splat_weight(pixel: Vec2, centre: Vec2) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a few pixels, which a float holds exactly"
+    )]
+    let radius = STAR_FOOTPRINT_PIXELS as f32 / 2.0;
+    let share = (Vec2::splat(radius) - (pixel - centre).abs()).max(Vec2::ZERO) / (radius * radius);
+    share.x * share.y
 }
 
 /// The solid angle one pixel at the centre of a picture `height` pixels
@@ -231,6 +254,57 @@ mod tests {
         assert_eq!(moon_disc_albedo(0.0, 0.3, 0.0), 0.0);
         assert_eq!(moon_disc_albedo(128_000.0, 0.01, PI), 0.0);
         assert_eq!(moon_disc_albedo(128_000.0, 0.01, 3.1), MAX_MOON_ALBEDO);
+    }
+
+    /// The centres of the pixels the point of a star at `centre` covers:
+    /// those inside its square of [`STAR_FOOTPRINT_PIXELS`] a side.
+    fn covered_pixels(centre: Vec2) -> Vec<Vec2> {
+        let half = f32::from(u8::try_from(STAR_FOOTPRINT_PIXELS).unwrap()) / 2.0;
+        let first = (centre - Vec2::splat(half)).floor();
+        let mut pixels = Vec::new();
+        for row in 0..=STAR_FOOTPRINT_PIXELS {
+            for column in 0..=STAR_FOOTPRINT_PIXELS {
+                let pixel = first
+                    + Vec2::new(
+                        f32::from(u8::try_from(column).unwrap()),
+                        f32::from(u8::try_from(row).unwrap()),
+                    )
+                    + Vec2::splat(0.5);
+                let offset = (pixel - centre).abs();
+                if offset.x < half && offset.y < half {
+                    pixels.push(pixel);
+                }
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn a_star_glides_across_pixels_with_its_whole_light() {
+        const STEPS: u16 = 300;
+        const ACROSS: Vec2 = Vec2::new(2.5, 0.7);
+        let watched = Vec2::new(11.5, 20.5);
+        let mut previous: Option<f32> = None;
+        for step in 0..=STEPS {
+            // Across three pixel edges in x, and slanting in y.
+            let along = f32::from(step) / f32::from(STEPS);
+            let centre = Vec2::new(10.2 + ACROSS.x * along, 20.1 + ACROSS.y * along);
+            // The shares of the pixels the point covers add up to the whole
+            // light, and no share falls outside the point.
+            let total: f32 = covered_pixels(centre)
+                .iter()
+                .map(|pixel| star_splat_weight(*pixel, centre))
+                .sum();
+            assert!((total - 1.0).abs() < TOLERANCE, "{centre}: {total}");
+            // A pixel's share changes no faster than the star moves along
+            // each axis: it fades in and out, never jumps.
+            let share = star_splat_weight(watched, centre);
+            if let Some(previous) = previous {
+                let moved = (ACROSS.x + ACROSS.y) / f32::from(STEPS);
+                assert!((share - previous).abs() <= moved + TOLERANCE, "{centre}");
+            }
+            previous = Some(share);
+        }
     }
 
     #[test]

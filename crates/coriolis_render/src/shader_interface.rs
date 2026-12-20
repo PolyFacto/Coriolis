@@ -126,6 +126,10 @@ shader_interface! {
         /// Number of colours of the overdraw view: the last stands for as
         /// many draws of a pixel as its place, or more.
         OVERDRAW_COLOURS = 6;
+        /// Side of the square of pixels a star's light is shared among, in
+        /// pixels: the two by two pixels nearest its exact place, so that it
+        /// glides from one pixel to the next as the sky turns.
+        STAR_FOOTPRINT_PIXELS = 2;
         /// Number of bits of each channel of a packed vertex colour, an
         /// unsigned normalised value, red in the lowest bits.
         COLOUR_CHANNEL_BITS = 8;
