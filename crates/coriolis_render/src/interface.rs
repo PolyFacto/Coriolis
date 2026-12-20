@@ -74,5 +74,8 @@ const _: () = assert!(COUNTER_OBJECTS_VANISHED + 1 == COUNTER_COUNT);
 const _: () =
     assert!(SKY_IRRADIANCE_COEFFICIENTS as usize == crate::shading::IRRADIANCE_COEFFICIENT_COUNT);
 
+// The far cascade of the shadows comes after the fine ones.
+const _: () = assert!(FAR_CASCADE == FINE_CASCADE_COUNT && FAR_CASCADE + 1 == CASCADE_COUNT);
+
 // A material without a map never names a place of the table of textures.
 const _: () = assert!(NO_TEXTURE >= MAX_TEXTURES);

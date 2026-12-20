@@ -185,7 +185,8 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// server said what may be left out of the picture (step 6b), before
     /// levels of detail cross-faded (step 7), then before the server kept
     /// the world's clock and sent the lighting values (step 9), and before
-    /// those values held sky occlusion (step 9).
+    /// those values held the shadows of the sun and the moon and sky
+    /// occlusion (step 9, second branch).
     const EARLIER_PROTOCOLS: [u16; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {

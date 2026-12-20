@@ -58,5 +58,6 @@ float3 decode_normal(float3 stored)
 // Whether a view mode shows the emissive light of the surfaces.
 bool shows_emissive(uint view_mode)
 {
-    return view_mode == VIEW_LIT || view_mode == VIEW_UNLIT || view_mode == VIEW_EMISSIVE;
+    return view_mode == VIEW_LIT || view_mode == VIEW_UNLIT || view_mode == VIEW_EMISSIVE
+        || view_mode == VIEW_SHADOW_CASCADES;
 }

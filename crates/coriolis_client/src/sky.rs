@@ -12,12 +12,13 @@ use coriolis_core::texture::{TextureRole, mean_luminance};
 use coriolis_import::decode_png;
 use coriolis_render::{
     AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, MAX_BLOOM_BLURS,
-    Picture, Renderer, SkyLights, SkyOcclusionSettings, Star, horizontal_illuminance,
+    Picture, Renderer, ShadowSettings, SkyLights, SkyOcclusionSettings, Star,
+    horizontal_illuminance,
 };
 use coriolis_sim::astronomy::sky_bodies;
 use coriolis_sim::calendar::CalendarDate;
 use coriolis_sim::clock::WorldTime;
-use coriolis_sim::{BloomTuning, ExposureTuning, LightingTuning, SkyOcclusionTuning};
+use coriolis_sim::{BloomTuning, ExposureTuning, LightingTuning, ShadowTuning, SkyOcclusionTuning};
 
 use crate::app::ClientError;
 use crate::scene::encoded_at_high_quality;
@@ -53,6 +54,8 @@ pub(crate) struct SceneLight {
     pub(crate) picture: Picture,
     /// How much of the sky each pixel sees is worked out.
     pub(crate) sky_occlusion: SkyOcclusionSettings,
+    /// How the sun and the moon cast shadows.
+    pub(crate) shadows: ShadowSettings,
 }
 
 impl SceneLight {
@@ -83,6 +86,7 @@ impl SceneLight {
                 eye_adapts: true,
             },
             sky_occlusion: sky_occlusion_settings(&lighting.sky_occlusion),
+            shadows: shadow_settings(&lighting.shadows),
         }
     }
 }
@@ -95,6 +99,18 @@ fn sky_occlusion_settings(tuning: &SkyOcclusionTuning) -> SkyOcclusionSettings {
         blur_radius: tuning.blur_radius,
         depth_threshold: tuning.depth_threshold,
         normal_threshold_degrees: tuning.normal_threshold,
+    }
+}
+
+/// The shadow values of the lighting file as the renderer takes them.
+fn shadow_settings(tuning: &ShadowTuning) -> ShadowSettings {
+    ShadowSettings {
+        cascade_ends: tuning.cascade_ends,
+        far_distance: tuning.far_distance,
+        far_interval: tuning.far_interval,
+        depth_bias: tuning.depth_bias,
+        normal_bias: tuning.normal_bias,
+        contact_length: tuning.contact_length,
     }
 }
 
@@ -190,6 +206,7 @@ pub(crate) fn upload_sky(renderer: &mut Renderer, content: &Path) -> Result<(), 
 mod tests {
     use coriolis_core::data::parse_record;
     use coriolis_core::math::Vec3;
+    use coriolis_render::cascades::ShadowedLight;
     use coriolis_server::BUILT_IN_LIGHTING;
 
     use super::*;
@@ -235,6 +252,11 @@ mod tests {
         assert!(night.celestial.moon_phase_angle < 0.4);
         let lux = night.picture.illuminance_lux;
         assert!(lux > 0.01 && lux < 1.0, "{lux}");
+        // The moon casts the shadows at night, the sun by day.
+        let ground = Vec3::new(0.0, 0.0, 2.0);
+        assert_eq!(ShadowedLight::of(&night.sky, ground), ShadowedLight::Moon);
+        let day = SceneLight::at(FIXED_AFTERNOON, &place(), &lighting());
+        assert_eq!(ShadowedLight::of(&day.sky, ground), ShadowedLight::Sun);
     }
 
     #[test]
@@ -246,12 +268,22 @@ mod tests {
         values.bloom.blurs.truncate(2);
         values.sky_occlusion.rays_per_pixel = 5;
         values.sky_occlusion.normal_threshold = 45.0;
+        values.shadows.far_distance = 800.0;
+        values.shadows.contact_length = 0.0;
         let light = SceneLight::at(FIXED_AFTERNOON, &place(), &values);
         assert_eq!(light.sky_occlusion.rays_per_pixel, 5);
         assert_eq!(light.sky_occlusion.normal_threshold_degrees, 45.0);
         assert_eq!(
             light.sky_occlusion.max_distance,
             values.sky_occlusion.max_distance
+        );
+        assert_eq!(light.shadows.far_distance, 800.0);
+        assert_eq!(light.shadows.contact_length, 0.0);
+        assert_eq!(light.shadows.cascade_ends, values.shadows.cascade_ends);
+        assert_eq!(light.shadows.far_interval, values.shadows.far_interval);
+        assert_eq!(
+            (light.shadows.depth_bias, light.shadows.normal_bias),
+            (values.shadows.depth_bias, values.shadows.normal_bias)
         );
         assert_eq!(light.picture.exposure.night_darkness, 0.25);
         assert_eq!(light.picture.bloom.intensity, 2.0);

@@ -344,6 +344,19 @@ impl Gpu {
             .map(|surface| (&surface.loader, surface.handle))
     }
 
+    /// What the graphics card can do with images of `format` laid out for
+    /// it.
+    pub(crate) fn optimal_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        // SAFETY: the physical device was enumerated from this instance,
+        // which is alive.
+        let properties = unsafe {
+            self.instance
+                .instance
+                .get_physical_device_format_properties(self.physical_device, format)
+        };
+        properties.optimal_tiling_features
+    }
+
     /// The memory allocator, shared with the debug overlay.
     pub(crate) fn shared_allocator(&self) -> Arc<Mutex<Allocator>> {
         Arc::clone(&self.allocator)

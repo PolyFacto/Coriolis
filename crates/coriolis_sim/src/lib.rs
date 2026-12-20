@@ -30,8 +30,9 @@ mod zeroing;
 
 pub use fixed_step::{DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance};
 pub use lighting::{
-    BloomBlur, BloomTuning, ExposureTuning, LightingTuning, MAX_BLOOM_BLURS, MAX_SKY_BLUR_RADIUS,
-    MAX_SKY_OCCLUSION_DISTANCE, MAX_SKY_RAYS_PER_PIXEL, SkyOcclusionTuning,
+    BloomBlur, BloomTuning, ExposureTuning, FINE_SHADOW_CASCADES, LightingTuning, MAX_BLOOM_BLURS,
+    MAX_SKY_BLUR_RADIUS, MAX_SKY_OCCLUSION_DISTANCE, MAX_SKY_RAYS_PER_PIXEL, ShadowTuning,
+    SkyOcclusionTuning,
 };
 pub use movement_tuning::{
     Ground, Inertia, MovementTuning, Speeds, StanceShape, Stances, VaultTuning,

@@ -20,6 +20,7 @@
 mod acceleration;
 pub mod atmosphere;
 mod buffer;
+pub mod cascades;
 pub mod celestial;
 mod cluster_pipeline;
 pub mod culling;
@@ -41,6 +42,7 @@ mod projection;
 mod renderer;
 mod scene;
 pub mod shading;
+mod shadow;
 mod sky;
 pub mod sky_occlusion;
 mod swapchain;
@@ -49,6 +51,7 @@ mod transparency;
 pub mod vanishing;
 
 pub use atmosphere::{AtmosphereLight, SkyLights, horizontal_illuminance};
+pub use cascades::{ShadowResolutions, ShadowSettings};
 pub use celestial::{CelestialSphere, Star};
 pub use error::RenderError;
 pub use exposure::{

@@ -25,6 +25,13 @@
 // next frame reads, so that no run reads what another run of the same frame
 // wrote.
 //
+// A draw call into a cascade of the shadows of the sun and the moon,
+// whose mesh and fragment shaders are those of `shadow_casting.slang`,
+// draws each instance at the level of detail the passes of the camera
+// chose for it in the frame, and leaves out what lies outside the cascade:
+// never what faces away, since a surface casts from both sides, nor what
+// the camera does not see.
+//
 // A frame draws in two passes. The early pass draws the clusters remembered
 // as visible in the previous frame. A pyramid of depths is built from the
 // depth buffer it leaves. The late pass judges everything against that
@@ -206,10 +213,10 @@ uint state_place(uint instance, uint copy)
     return (instance * LEVEL_STATE_COPIES + copy) * LEVEL_STATE_WORDS;
 }
 
-// What an instance showed in the frame before.
-LevelState read_state(uint instance)
+// What an instance showed, from the copy of its state `parity` names.
+LevelState read_state(uint instance, uint parity)
 {
-    uint place = state_place(instance, frame.level_parity);
+    uint place = state_place(instance, parity);
     uint packed = levels[place];
     LevelState state;
     state.shown = packed & LEVEL_MASK;
@@ -263,8 +270,9 @@ uint chosen_level(InstanceRecord instance, float distance, uint previous)
 // What an instance seen from `distance` shows in this frame. A change of
 // level starts a fade when the instance fades and fades take time; a fade
 // ends once its time is over. While the culling is frozen, an instance
-// keeps what it showed.
-LevelState frame_state(InstanceRecord instance, uint place, float distance)
+// keeps what it showed. A draw call that `casts_shadow` keeps what the
+// passes of the camera chose in the frame.
+LevelState frame_state(InstanceRecord instance, uint place, float distance, bool casts_shadow)
 {
     LevelState next;
     next.shown = 0;
@@ -274,9 +282,9 @@ LevelState frame_state(InstanceRecord instance, uint place, float distance)
     {
         return next;
     }
-    LevelState previous = read_state(place);
+    LevelState previous = read_state(place, casts_shadow ? shadows.level_parity : frame.level_parity);
     bool is_known = previous.shown != LEVEL_UNKNOWN;
-    if (frame.chooses_levels == 0 && is_known)
+    if ((casts_shadow || frame.chooses_levels == 0) && is_known)
     {
         previous.shown = min(previous.shown, instance.level_count - 1);
         return previous;
@@ -370,6 +378,46 @@ bool cone_faces_away(float3 apex, float3 axis, float cutoff)
     return dot(apex, axis) >= cutoff * length(apex);
 }
 
+// Whether a ball, placed relative to the camera, lies wholly outside
+// cascade `cascade`: beyond a side of its square, or beyond either end of
+// its depth.
+bool ball_is_out_of_cascade(uint cascade, float3 center, float radius)
+{
+    float3 clip = cascade_clip(cascade, center);
+    uint row = cascade * 3;
+    float3 reach = radius * float3(
+        length(shadows.cascade_rows[row].xyz),
+        length(shadows.cascade_rows[row + 1].xyz),
+        length(shadows.cascade_rows[row + 2].xyz));
+    return any(abs(clip.xy) - reach.xy > 1.0) || clip.z + reach.z < 0.0 || clip.z - reach.z > 1.0;
+}
+
+// Places in `payload` the clusters of a run that may cast a shadow into the
+// cascade its draw call names, and gives their number.
+uint shadow_clusters(RunRecord run, InstanceRecord instance, inout RunPayload payload)
+{
+    uint cascade = draw.flags >> DRAW_CASCADE_SHIFT;
+    float scale = instance.translation_scale.w;
+    float3 instance_center = to_camera_relative(instance, instance.bounds.xyz);
+    if (ball_is_out_of_cascade(cascade, instance_center, instance.bounds.w * scale))
+    {
+        return 0;
+    }
+    uint handed = 0;
+    for (uint place = 0; place < run.cluster_count; place++)
+    {
+        uint cluster_place = run.first_cluster + place;
+        ClusterRecord cluster = clusters[cluster_place];
+        float3 center = to_camera_relative(instance, cluster.bounds.xyz);
+        if (!ball_is_out_of_cascade(cascade, center, cluster.bounds.w * scale))
+        {
+            payload.clusters[handed] = cluster_place;
+            handed++;
+        }
+    }
+    return handed;
+}
+
 [shader("amplification")]
 [numthreads(1, 1, 1)]
 void task_main(uint3 group : SV_GroupID)
@@ -381,6 +429,7 @@ void task_main(uint3 group : SV_GroupID)
     bool is_early = (draw.flags & DRAW_IS_EARLY) != 0;
     bool remembers = (draw.flags & DRAW_REMEMBERS) != 0;
     bool keeps_levels = (draw.flags & DRAW_KEEPS_LEVELS) != 0;
+    bool casts_shadow = (draw.flags & DRAW_CASTS_SHADOW) != 0;
     // One bit per cluster of the run: set when it was visible last frame.
     uint remembered = remembers ? visibility[run_place] : 0;
 
@@ -388,7 +437,7 @@ void task_main(uint3 group : SV_GroupID)
     // perhaps fewer levels than its model.
     uint run_level = run.flags >> RUN_LEVEL_SHIFT;
     float distance = model_distance(instance);
-    LevelState state = frame_state(instance, run.instance, distance);
+    LevelState state = frame_state(instance, run.instance, distance, casts_shadow);
     float share;
     uint coverage = run_coverage(state, run_level, instance.mesh_level_count, share);
     bool is_vanished = vanishes(instance, distance);
@@ -424,7 +473,12 @@ void task_main(uint3 group : SV_GroupID)
     float3 instance_center = to_viewpoint_relative(instance, instance.bounds.xyz);
     float instance_radius = instance.bounds.w * scale;
     bool instance_is_out_of_view = sphere_is_out_of_view(instance_center, instance_radius);
-    if (!is_shown)
+    if (casts_shadow)
+    {
+        // A shadow judges against its cascade alone, and counts nothing.
+        handed = is_shown ? shadow_clusters(run, instance, payload) : 0;
+    }
+    else if (!is_shown)
     {
         // A level the instance does not show draws nothing and counts for
         // nothing; what it remembered is forgotten, since it may come back
@@ -501,7 +555,7 @@ void task_main(uint3 group : SV_GroupID)
     }
 
     // The late pass speaks for the whole frame: it remembers and it counts.
-    if (!is_early)
+    if (!is_early && !casts_shadow)
     {
         if (remembers)
         {
@@ -1161,7 +1215,7 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
     TransparentOutput output;
     output.light = float4(0.0);
     output.filter = float4(1.0);
-    bool is_lit = frame.view_mode == VIEW_LIT;
+    bool is_lit = frame.view_mode == VIEW_LIT || frame.view_mode == VIEW_SHADOW_CASCADES;
     if (!is_lit && frame.view_mode != VIEW_UNLIT)
     {
         return output;
@@ -1185,12 +1239,15 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         covered.metal = surface.metal;
         covered.roughness = filtered_roughness(surface.roughness, normal);
         covered.normal = normal;
+        // Glass reads the cascades: the depth buffer holds what is behind
+        // it, not the pane, so it has no contact shadows.
+        float2 visibility = light_visibility(cascade_shadow(input.relative_position, normal));
         // Clean glass, as most of a pane is, skips the light of its dirt.
-        dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer) : float3(0.0);
+        dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer, visibility) : float3(0.0);
         Surface pane = covered;
         pane.base_colour = tint * clear_opacity;
         pane.metal = 0.0;
-        clear = reflected_light(pane, surface.occlusion, to_viewer);
+        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility);
     }
     else
     {
