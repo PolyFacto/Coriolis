@@ -6,7 +6,9 @@
 
 use std::time::Instant;
 
-use coriolis_core::content::{ContentFolders, MaterialFiles, scenery_fingerprint};
+use coriolis_core::content::{
+    ContentFolders, MapSettings, MaterialFiles, read_map_settings, scenery_fingerprint,
+};
 use coriolis_core::data::{WatchedRecord, watch_with_built_in};
 use coriolis_core::math::Vec3;
 use coriolis_import::TexturePace;
@@ -36,6 +38,23 @@ fn generated_alone(generated: &StaticCollisionWorld, types: &SurfaceTypes) -> St
         tracing::warn!("{}: {}", problem.file, problem.reason);
     }
     world
+}
+
+/// Reads where on Earth `map` lies, from its settings file beside its
+/// folder. A file that cannot be used is reported to the console and the
+/// map is placed as one without a settings file.
+fn read_place_of_map(map: &str) -> MapSettings {
+    let settings = read_map_settings(&ContentFolders::beside_program().content, map)
+        .unwrap_or_else(|error| {
+            tracing::warn!("the settings of the map {map} are not used: {error}");
+            MapSettings::default()
+        });
+    tracing::info!(
+        "the map {map} lies at latitude {} degrees, its +Y axis at a bearing of {} degrees",
+        settings.latitude,
+        settings.north
+    );
+    settings
 }
 
 /// How the internal server is named to the user.
@@ -91,6 +110,9 @@ pub(crate) struct Stage {
     pub(crate) moving: Vec<Instance>,
     /// The scene the server simulates, once it named it and it is loaded.
     pub(crate) scene: Option<SampleScene>,
+    /// Where on Earth the map of the scene lies, once the scene is loaded:
+    /// what places the sun, the moon and the stars in its sky.
+    pub(crate) map_settings: Option<MapSettings>,
     /// What draws the scene besides what its map places.
     scene_instances: Vec<Generated>,
     /// What the scene is collided against besides what its map places,
@@ -183,6 +205,7 @@ impl Stage {
             renderer,
             moving: Vec::new(),
             scene: None,
+            map_settings: None,
             scene_instances: Vec::new(),
             generated: None,
             content: None,
@@ -303,6 +326,7 @@ impl Stage {
             .ok_or_else(|| ClientError::UnknownScene(name.to_owned()))?;
         // The map of a scene is the folder of its name.
         let map = name.to_owned();
+        self.map_settings = Some(read_place_of_map(&map));
         let loaded = scene::load(&mut self.renderer, scene, &self.materials)?;
         tracing::info!("{scene} loaded: {} objects to draw", loaded.instances.len());
         self.scene_instances = loaded.instances;

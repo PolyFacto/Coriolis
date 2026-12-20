@@ -11,8 +11,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use coriolis_core::content::{
-    ContentPath, Dependency, DependencyReading, FileFingerprints, LocateError, MaterialFiles,
-    find_model_source, list_files, list_maps, list_model_sources, read_map, scenery_fingerprint,
+    ContentPath, DEFAULT_LATITUDE, Dependency, DependencyReading, FileFingerprints, LocateError,
+    MapSettings, MaterialFiles, find_model_source, list_files, list_maps, list_model_sources,
+    read_map, read_map_settings, scenery_fingerprint,
 };
 use coriolis_core::data::DataError;
 use coriolis_core::fingerprint::Fingerprint;
@@ -51,6 +52,46 @@ fn the_maps_are_the_folders_under_maps() {
     );
     assert_eq!(list_maps(&content), ["alley", "yard"]);
     assert!(list_maps(&content.join("nowhere")).is_empty());
+}
+
+#[test]
+fn the_settings_of_a_map_are_the_file_beside_its_folder() {
+    let content = content_for(
+        "map_settings",
+        &[
+            ("maps/yard/crate.ron", "()"),
+            ("maps/yard.ron", "(latitude: -33.9, north: 30.0)"),
+            ("maps/south_pole.ron", "(latitude: -91.0, north: 0.0)"),
+            ("maps/spun.ron", "(latitude: 10.0, north: 400.0)"),
+            (
+                "maps/extra.ron",
+                "(latitude: 10.0, north: 0.0, altitude: 5.0)",
+            ),
+        ],
+    );
+    assert_eq!(
+        read_map_settings(&content, "yard"),
+        Ok(MapSettings {
+            latitude: -33.9,
+            north: 30.0
+        })
+    );
+    let missing = read_map_settings(&content, "alley").unwrap();
+    assert_eq!(missing, MapSettings::default());
+    assert!((missing.latitude - DEFAULT_LATITUDE).abs() < f64::EPSILON);
+    let refused = |name| match read_map_settings(&content, name) {
+        Err(DataError::OutOfRange { field, .. }) => Some(field),
+        _ => None,
+    };
+    assert_eq!(refused("south_pole"), Some("latitude"));
+    assert_eq!(refused("spun"), Some("north"));
+    assert!(matches!(
+        read_map_settings(&content, "extra"),
+        Err(DataError::Syntax { .. })
+    ));
+    // The settings file is not a map, nor read as a placed object.
+    assert_eq!(list_maps(&content), ["yard"]);
+    assert_eq!(read_map(&content, "yard").files.len(), 1);
 }
 
 #[test]
