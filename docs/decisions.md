@@ -890,3 +890,59 @@ Reason: found while building step 8's fourth branch. A shader that writes to mem
 
 Every window of a facade of the district holds a pane, one quad in the middle of the wall's thickness, and the panes of a building are one mesh. Nothing collides with them: characters walk and rounds fly through them as through an open window.
 Reason: decided while preparing step 8's fourth branch: the panes are there for the flights to measure what glass costs. Breakable glass comes with destruction (see `world.md`).
+
+
+## 2026-12-20 — Step 9 in four branches
+
+Step 9 is built in four branches, each checked by the owner in game: sky, clock and picture (atmosphere, sun, moon and stars, exposure, tone mapping, bloom); shadows of the sun and the moon with sky occlusion; lights fixed and mobile with shadows; temporal anti-aliasing.
+Reason: decided by the owner while planning step 9. Bloom goes with exposure, where emissive is finally judged; the anti-aliasing comes last because it moves every reference image at once.
+
+## 2026-12-20 — The engine offers mechanisms, the game sets the rules
+
+The engine offers a world clock, lights fixed or mobile and a priority mark for shadows. How the hour of a raid is chosen (Tarkov ties it to the real clock), what a flashlight is and when a lamp is lit belong to the game's repository; the sample scenes set them with test values.
+Reason: the owner's correction of 2026-12-20 while planning step 9: the engine is being founded, and nothing in it knows about a character holding a light.
+
+## 2026-12-20 — The server keeps the world clock
+
+The server holds the date, the hour, a speed and whether the clock is frozen, sends them to every client on connection and on change, and the game sets them through code. For the sample scenes, test values in `data/server.ron`. A development key scrolls the hour, accepted only when development requests are.
+Reason: decided by the owner while planning step 9. Every player sees the same sky, and a client never sets the hour.
+
+## 2026-12-20 — The sun and the moon follow astronomy
+
+A map declares its latitude and its north; the clock gives the date and the hour; the engine works out the true positions of the sun and the moon and the moon's phase. The moon is a real lunar texture, the stars a real catalogue of about 9,000, their licences checked before they are committed.
+Reason: decided by the owner on the preparation's recommendation. It costs almost nothing, an artist sets three readable values instead of angles, and a full-moon night and a moonless night become two moods of play with nothing more to do.
+
+## 2026-12-20 — Exposure in two stages, imposed by the server
+
+A base exposure follows the light of the sky and makes up only part of the night, by one setting, the darkness of night; around it the eye adapts by about ±2 stops. Unreal's filmic tone mapping and Standard bloom without threshold. These values are a set of tuning values the server sends to every client.
+Reason: decided by the owner while planning step 9. A single range as Unreal's Min and Max EV100 either lets a room brighten as by day and night turn grey, or makes night pitch black; two stages keep both rules of the questionnaire, that night stays night and a dark interior stays dark.
+
+## 2026-12-20 — A far shadow cascade over the sight lines
+
+Four fine cascades up to about 150 m and one coarse cascade over the map's sight lines, about 1 km, drawn less often. Quality settings change resolution only.
+Reason: decided by the owner while planning step 9. Shadows are game information: with shadows stopping at 200 m, as Unreal by default, a player hidden in the shadow of a building at 400 m would stand in full light in a scope.
+
+## 2026-12-20 — Sky occlusion by ray tracing until indirect light
+
+Each pixel casts a few rays to know how much of the sky it sees, so that interiors are not lit by the sky through their walls until the probes of indirect light exist.
+Reason: decided by the owner while planning step 9, over tolerating the leak until the probes: it would contradict the rule that a dark interior stays dark and spoil the check from morning to night. The scene built for ray tracing is the one the probes will need.
+
+## 2026-12-20 — Lights are immobile or mobile, never baked
+
+Point and spot lights in physical units, declared on a map, in a model's settings and overridden by a placed object. An immobile light does not move; the scenery's shadow from it is kept in memory during play. A mobile light is moved by the game. Nothing is precalculated; the word "static" is not used, to avoid Unreal's meaning.
+Reason: decided by the owner while planning step 9. A street lamp is set once and all its copies follow, and the fully dynamic lighting of 2026-12-17 holds.
+
+## 2026-12-20 — Two reserves of shadows
+
+Lights marked as priority always keep their shadow, up to 16 visible at once; of the other lights the 8 nearest cast one. Starting values, in a file. Quality changes only resolution.
+Reason: decided by the owner while planning step 9. Flashlights' shadows are game information and must never be lost to a lamp; the game marks them.
+
+## 2026-12-20 — Temporal anti-aliasing only
+
+Our temporal anti-aliasing is the only one of step 9, with a development key to turn it off. No FXAA, SMAA or MSAA as a player option; DLSS, FSR and XeSS come later on top.
+Reason: confirmed by the owner while planning step 9. MSAA does not suit deferred rendering, and the dithered fade, fine vegetation and sky occlusion rely on accumulation.
+
+## 2026-12-20 — Sponza is checked from a local folder only
+
+The imported environment of step 9's check is Khronos' glTF of Crytek's Sponza. Its licence, the "Cryengine Limited License Agreement", is not free: it is downloaded by the owner into `content/local/`, never committed, and has no reference view.
+Reason: chosen by the owner while planning step 9, as a scene whose correct lighting is known. The repository is public: committing it would redistribute it, whatever use is made of it.
