@@ -19,7 +19,10 @@ mod source;
 mod texture;
 
 pub use compression::{CompressionQuality, encode, encoding_for, has_qualities};
-pub use drawn::{DrawnMap, DrawnMaterial, ImageSource, Resolved, TextureKey, resolve_material};
+pub use drawn::{
+    DrawnLayers, DrawnMap, DrawnMaterial, ImageSource, MaterialDrawing, Resolved, ResolvedDrawing,
+    TextureKey, resolve_layers, resolve_material,
+};
 pub use import::{
     ENCODED_TEXTURE_KIND, ImportError, ImportOutcome, ImportProblem, ImportReport, Imported,
     Importer,

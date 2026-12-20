@@ -72,6 +72,7 @@ fn exported_tangents_second_uvs_and_colours_are_kept_in_both_kinds_of_file() {
         let part = &model.parts[0];
         assert!(!part.tangents_computed, "{file}");
         assert!(part.has_second_uvs, "{file}");
+        assert!(part.has_colours, "{file}");
         let mut seen = 0;
         for vertex in triangles_of(part.mesh.full()).iter().flatten() {
             let (tangent, sign) = tangent_of(vertex.tangent);
@@ -101,6 +102,7 @@ fn tangents_a_file_lacks_are_worked_out_and_said_so() {
     let part = &model.parts[0];
     assert!(part.tangents_computed);
     assert!(!part.has_second_uvs);
+    assert!(!part.has_colours);
     for vertex in triangles_of(part.mesh.full()).iter().flatten() {
         let (tangent, sign) = tangent_of(vertex.tangent);
         // The same frame as the one Blender exports for this square.

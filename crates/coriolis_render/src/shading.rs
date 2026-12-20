@@ -569,6 +569,68 @@ fn harmonics(direction: Vec3) -> [f32; IRRADIANCE_COEFFICIENT_COUNT] {
     values
 }
 
+/// Height a layer without a height map stands at, and the first layer
+/// when it has none: mid-way between the lowest and the highest.
+pub const LAYER_NEUTRAL_HEIGHT: f32 = 0.5;
+
+/// Contrast of the transitions between layers at a sharpness of 1: the
+/// share of a layer goes from 0 to 1 over a sixteenth of the paint.
+pub const LAYER_MAX_CONTRAST: f32 = 16.0;
+
+/// The share of a layer around which its transition turns, and what takes
+/// a difference of heights, from -1 to 1, to a value from 0 to 1 around it.
+const LAYER_TRANSITION_MIDDLE: f32 = 0.5;
+
+/// Colour of the layers view for a surface whose material is not layered:
+/// a neutral grey.
+pub const NOT_LAYERED_GREY: Vec3 = Vec3::splat(0.5);
+
+/// The contrast of the transitions of a layered material of `sharpness`,
+/// from 0 to 1: 1, a transition as wide as the paint allows, up to
+/// [`LAYER_MAX_CONTRAST`].
+#[must_use]
+pub fn layer_contrast(sharpness: f32) -> f32 {
+    1.0 + sharpness.clamp(0.0, 1.0) * (LAYER_MAX_CONTRAST - 1.0)
+}
+
+/// The share of a layer laid with `paint`, from 0 to 1, over what is below
+/// it, which stands at `below`: a height lerp, as Unreal's `HeightLerp`. A
+/// layer with a `height` comes first where it stands higher than what is
+/// below, in the joints of a brick wall for a layer over bricks, and covers
+/// everything once fully painted; `contrast` sharpens the transition. A
+/// layer without a height blends evenly with its paint. No paint never
+/// shows the layer and full paint always does.
+#[must_use]
+pub fn layer_share(below: f32, height: Option<f32>, paint: f32, contrast: f32) -> f32 {
+    let paint = paint.clamp(0.0, 1.0);
+    let Some(height) = height else {
+        return paint;
+    };
+    // How much higher the layer stands, from 0 (far lower) to 1 (far
+    // higher), moved by the paint so that 0 shows nothing and 1 everything.
+    let higher = (height - below) * LAYER_TRANSITION_MIDDLE + LAYER_TRANSITION_MIDDLE;
+    let reach = (higher + 2.0 * paint - 1.0).clamp(0.0, 1.0);
+    ((reach - LAYER_TRANSITION_MIDDLE) * contrast + LAYER_TRANSITION_MIDDLE).clamp(0.0, 1.0)
+}
+
+/// The share of each of the three layers of a layered material at a point:
+/// the first under everything, the second laid with `red`, the third over
+/// both with `green`. `heights` are those of the layers there, none for a
+/// layer without a height map. The shares add up to 1.
+#[must_use]
+pub fn layer_shares(heights: [Option<f32>; 3], red: f32, green: f32, contrast: f32) -> Vec3 {
+    let height_of = |layer: Option<f32>| layer.unwrap_or(LAYER_NEUTRAL_HEIGHT);
+    let first = height_of(heights[0]);
+    let second = layer_share(first, heights[1], red, contrast);
+    let below_third = first + (height_of(heights[1]) - first) * second;
+    let third = layer_share(below_third, heights[2], green, contrast);
+    Vec3::new(
+        (1.0 - second) * (1.0 - third),
+        second * (1.0 - third),
+        third,
+    )
+}
+
 /// Colour of the texel-density view for a density an octave or more below
 /// the target.
 pub const DENSITY_TOO_LOW: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -1063,6 +1125,90 @@ mod tests {
                 1e-5
             ));
         }
+    }
+
+    #[test]
+    fn no_paint_never_shows_a_layer_and_full_paint_always_does() {
+        for below in [0.0, 0.3, 1.0] {
+            for height in [None, Some(0.0), Some(0.5), Some(1.0)] {
+                for sharpness in [0.0, 0.5, 1.0] {
+                    let contrast = layer_contrast(sharpness);
+                    assert!(layer_share(below, height, 0.0, contrast).abs() < 1e-6);
+                    assert!((layer_share(below, height, 1.0, contrast) - 1.0).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_without_height_blends_evenly_with_its_paint() {
+        for paint in [0.0, 0.25, 0.5, 0.8, 1.0] {
+            for below in [0.0, 0.5, 1.0] {
+                assert!(
+                    (layer_share(below, None, paint, layer_contrast(1.0)) - paint).abs() < 1e-6
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_comes_first_where_it_stands_higher_than_what_it_covers() {
+        // A little paint of plaster, its surface flat, over bricks: it fills
+        // the joints, which stand low, before it covers the faces.
+        let contrast = layer_contrast(0.5);
+        let in_joint = layer_share(0.1, Some(0.5), 0.45, contrast);
+        let on_face = layer_share(0.9, Some(0.5), 0.45, contrast);
+        assert!(in_joint > 0.5, "{in_joint}");
+        assert!(on_face < 0.01, "{on_face}");
+        // More paint reaches the faces too.
+        assert!(layer_share(0.9, Some(0.5), 0.8, contrast) > on_face);
+    }
+
+    #[test]
+    fn sharpness_goes_from_a_soft_ramp_to_a_step() {
+        let below = 0.5;
+        let height = Some(0.5);
+        // Soft: the share follows the paint over half its range.
+        let soft = layer_contrast(0.0);
+        assert!((layer_share(below, height, 0.375, soft) - 0.25).abs() < 1e-6);
+        assert!((layer_share(below, height, 0.625, soft) - 0.75).abs() < 1e-6);
+        // Sharp: nothing below half the paint, everything above, but for a
+        // narrow band.
+        let sharp = layer_contrast(1.0);
+        assert!(layer_share(below, height, 0.47, sharp) < 1e-6);
+        assert!((layer_share(below, height, 0.53, sharp) - 1.0).abs() < 1e-6);
+        assert!((layer_contrast(2.0) - LAYER_MAX_CONTRAST).abs() < 1e-6);
+        assert!((layer_contrast(-1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_shares_of_three_layers_follow_the_paint_and_add_up_to_one() {
+        let contrast = layer_contrast(0.5);
+        let heights = [Some(0.7), Some(0.4), None];
+        assert!(close(
+            layer_shares(heights, 0.0, 0.0, contrast),
+            Vec3::X,
+            1e-6
+        ));
+        assert!(close(
+            layer_shares(heights, 1.0, 0.0, contrast),
+            Vec3::Y,
+            1e-6
+        ));
+        assert!(close(
+            layer_shares(heights, 0.3, 1.0, contrast),
+            Vec3::Z,
+            1e-6
+        ));
+        for red in [0.0, 0.2, 0.6, 1.0] {
+            for green in [0.0, 0.4, 0.9] {
+                let shares = layer_shares(heights, red, green, contrast);
+                assert!((shares.element_sum() - 1.0).abs() < 1e-5, "{shares}");
+                assert!(shares.cmpge(Vec3::ZERO).all(), "{shares}");
+            }
+        }
+        // The third layer, without height, follows the green alone.
+        assert!((layer_shares(heights, 0.5, 0.4, contrast).z - 0.4).abs() < 1e-6);
     }
 
     #[test]

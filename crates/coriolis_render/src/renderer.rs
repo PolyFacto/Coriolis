@@ -34,7 +34,7 @@ use crate::interface::{
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
     DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET, InstanceRecord,
     MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
-    SKY_IRRADIANCE_COEFFICIENTS, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE,
+    SKY_IRRADIANCE_COEFFICIENTS, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS,
     VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
     VIEW_ROUGHNESS, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
@@ -347,11 +347,15 @@ pub enum DebugView {
     /// it, red an octave or more above, with a checker of the texels; grey
     /// without a map. Unlit.
     TexelDensity,
+    /// The share of each layer of a layered material, its height included:
+    /// the first in red, the second in green, the third in blue; every
+    /// other surface grey. Lit.
+    Layers,
 }
 
 impl DebugView {
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -366,6 +370,7 @@ impl DebugView {
         Self::LightingOnly,
         Self::Unlit,
         Self::TexelDensity,
+        Self::Layers,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -386,6 +391,7 @@ impl DebugView {
             Self::LightingOnly => "lighting_only",
             Self::Unlit => "unlit",
             Self::TexelDensity => "texel_density",
+            Self::Layers => "layers",
         }
     }
 
@@ -411,6 +417,7 @@ impl DebugView {
             Self::LightingOnly => VIEW_LIGHTING_ONLY,
             Self::Unlit => VIEW_UNLIT,
             Self::TexelDensity => VIEW_TEXEL_DENSITY,
+            Self::Layers => VIEW_LAYERS,
         }
     }
 }
@@ -3083,7 +3090,8 @@ mod tests {
                 VIEW_EMISSIVE,
                 VIEW_LIGHTING_ONLY,
                 VIEW_UNLIT,
-                VIEW_TEXEL_DENSITY
+                VIEW_TEXEL_DENSITY,
+                VIEW_LAYERS
             ]
         );
     }

@@ -4,15 +4,17 @@
 
 use std::collections::HashMap;
 
+use coriolis_core::content::LAYER_COUNT;
 use coriolis_core::math::{Vec2, Vec3};
 
 use crate::error::RenderError;
 use crate::interface::{
     MATERIAL_BASE_COLOUR_UV1, MATERIAL_CUTOUT, MATERIAL_EMISSIVE_UV1, MATERIAL_FLIP_GREEN,
-    MATERIAL_NORMAL_UV1, MATERIAL_OCCLUSION_UV1, MATERIAL_ROUGHNESS_METAL_UV1, MATERIAL_TWO_SIDED,
-    MAX_MATERIALS, MaterialRecord, NO_TEXTURE,
+    MATERIAL_HEIGHT_UV1, MATERIAL_LAYERED, MATERIAL_NORMAL_UV1, MATERIAL_OCCLUSION_UV1,
+    MATERIAL_ROUGHNESS_METAL_UV1, MATERIAL_TWO_SIDED, MAX_MATERIALS, MaterialRecord, NO_TEXTURE,
 };
 use crate::scene::{MISSING_TEXTURE, TextureHandle, table_place};
+use crate::shading::layer_contrast;
 
 /// PROVISIONAL (step 9 brings exposure): the luminance, in nits (cd/m²),
 /// that the screen shows as full white. Emissive light in nits is divided
@@ -26,9 +28,6 @@ const PLAIN_ROUGHNESS: f32 = 1.0;
 
 /// A value that leaves what it multiplies as it is.
 const UNCHANGED: f32 = 1.0;
-
-/// Number of 32-bit words of a material as the shaders read it.
-const MATERIAL_WORDS: usize = size_of::<MaterialRecord>() / size_of::<u32>();
 
 /// Where a material reads one of its maps.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +87,9 @@ pub struct Material {
     /// Whether it is drawn from both sides, the back with its normal turned
     /// around; such a surface is never left out for facing away.
     pub two_sided: bool,
+    /// The height map, read in its red channel: what a layered material
+    /// lays this one by when it is one of its layers.
+    pub height_map: Option<MaterialMap>,
 }
 
 impl Material {
@@ -112,11 +114,12 @@ impl Material {
             tiling: Vec2::ONE,
             cutout: None,
             two_sided: false,
+            height_map: None,
         }
     }
 
     /// Whether one of its maps reads `texture`.
-    pub(crate) fn uses(&self, texture: TextureHandle) -> bool {
+    fn uses(&self, texture: TextureHandle) -> bool {
         self.maps()
             .into_iter()
             .flatten()
@@ -124,14 +127,15 @@ impl Material {
     }
 
     /// Its maps: base colour, normal, occlusion, roughness and metal,
-    /// emissive.
-    fn maps(&self) -> [Option<MaterialMap>; 5] {
+    /// emissive, height.
+    fn maps(&self) -> [Option<MaterialMap>; 6] {
         [
             self.base_colour_map,
             self.normal_map,
             self.occlusion_map,
             self.roughness_metal_map,
             self.emissive_map,
+            self.height_map,
         ]
     }
 
@@ -163,6 +167,7 @@ impl Material {
             MATERIAL_OCCLUSION_UV1,
             MATERIAL_ROUGHNESS_METAL_UV1,
             MATERIAL_EMISSIVE_UV1,
+            MATERIAL_HEIGHT_UV1,
         ]) {
             if map.is_some_and(|map| map.second_uv) {
                 flags |= flag;
@@ -195,21 +200,105 @@ impl Material {
             roughness_metal_map: place(self.roughness_metal_map, NO_TEXTURE)?,
             emissive_map: place(self.emissive_map, NO_TEXTURE)?,
             flags,
-            padding_0: 0,
-            padding_1: 0,
+            height_map: place(self.height_map, NO_TEXTURE)?,
+            padding: 0,
         })
     }
 }
 
+/// A layered material: three materials mixed by the colour painted on the
+/// vertices, as Unreal's Material Layers. Each layer keeps its maps and its
+/// tiling; it is drawn opaque, from one side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayeredMaterial {
+    /// The layers: the first where the vertex colour is black, the second
+    /// where it is red, the third where it is green.
+    pub layers: [Material; LAYER_COUNT],
+    /// How hard the transitions are, from 0, soft, to 1, sharp.
+    pub sharpness: f32,
+}
+
+impl LayeredMaterial {
+    /// What heads its layers in the table: the flag that says the layers
+    /// follow, and the contrast of their transitions.
+    fn header(&self) -> MaterialRecord {
+        MaterialRecord {
+            tiling: [0.0, 0.0, layer_contrast(self.sharpness), 0.0],
+            base_colour_map: NO_TEXTURE,
+            normal_map: NO_TEXTURE,
+            occlusion_map: NO_TEXTURE,
+            roughness_metal_map: NO_TEXTURE,
+            emissive_map: NO_TEXTURE,
+            flags: MATERIAL_LAYERED,
+            height_map: NO_TEXTURE,
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
+}
+
+/// How the triangles of an instance are drawn: one material, or layers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Look {
+    /// The engine's standard material, Unreal's Default Lit.
+    Standard(Material),
+    /// Three materials mixed by vertex colour.
+    Layered(Box<LayeredMaterial>),
+}
+
+impl From<Material> for Look {
+    fn from(material: Material) -> Self {
+        Self::Standard(material)
+    }
+}
+
+impl Look {
+    /// Whether it is drawn from both sides: never for layers.
+    #[must_use]
+    pub fn two_sided(&self) -> bool {
+        match self {
+            Self::Standard(material) => material.two_sided,
+            Self::Layered(_) => false,
+        }
+    }
+
+    /// Whether one of its maps reads `texture`.
+    pub(crate) fn uses(&self, texture: TextureHandle) -> bool {
+        match self {
+            Self::Standard(material) => material.uses(texture),
+            Self::Layered(layered) => layered.layers.iter().any(|layer| layer.uses(texture)),
+        }
+    }
+
+    /// Its records as the shaders read them, one after the other: the
+    /// material, or the head of the layers then each layer.
+    fn records(
+        &self,
+        holds_texture: &impl Fn(u32) -> bool,
+    ) -> Result<Vec<MaterialRecord>, RenderError> {
+        match self {
+            Self::Standard(material) => Ok(vec![material.record(holds_texture)?]),
+            Self::Layered(layered) => {
+                let mut records = Vec::with_capacity(LAYER_COUNT + 1);
+                records.push(layered.header());
+                for layer in &layered.layers {
+                    records.push(layer.record(holds_texture)?);
+                }
+                Ok(records)
+            }
+        }
+    }
+}
+
 /// The materials of a batch as the shaders read them, each once however
-/// many instances wear it. A table may start after another in the table of
-/// the frame: the scene's first, then that of what moves.
+/// many instances wear it, a layered material followed by its layers. A
+/// table may start after another in the table of the frame: the scene's
+/// first, then that of what moves.
 #[derive(Debug, Default)]
 pub(crate) struct MaterialTable {
     records: Vec<MaterialRecord>,
-    /// The place of each material among the materials of the frame, by its
-    /// words.
-    places: HashMap<[u32; MATERIAL_WORDS], u32>,
+    /// The place of each look among the materials of the frame, by the
+    /// words of its records.
+    places: HashMap<Vec<u32>, u32>,
     /// Place of its first material among the materials of the frame.
     first: u32,
 }
@@ -224,9 +313,10 @@ impl MaterialTable {
         }
     }
 
-    /// The place of a material among the materials of the frame, added to
-    /// the table unless an equal one is there. `holds_texture` says
-    /// whether the renderer holds a texture at a place.
+    /// The place of a look among the materials of the frame, added to the
+    /// table unless an equal one is there: that of the material, or of the
+    /// head of the layers. `holds_texture` says whether the renderer holds
+    /// a texture at a place.
     ///
     /// # Errors
     ///
@@ -234,19 +324,20 @@ impl MaterialTable {
     /// the frame would hold more materials than the renderer can.
     pub(crate) fn place(
         &mut self,
-        material: &Material,
+        look: &Look,
         holds_texture: impl Fn(u32) -> bool,
     ) -> Result<u32, RenderError> {
-        let record = material.record(holds_texture)?;
-        let words: [u32; MATERIAL_WORDS] = bytemuck::cast(record);
+        let records = look.records(&holds_texture)?;
+        let words: Vec<u32> = bytemuck::cast_slice(&records).to_vec();
         if let Some(place) = self.places.get(&words) {
             return Ok(*place);
         }
         let place = self.end()?;
-        if place >= MAX_MATERIALS {
+        let last = place.saturating_add(table_place(records.len())?);
+        if last > MAX_MATERIALS {
             return Err(RenderError::TooManyMaterials);
         }
-        self.records.push(record);
+        self.records.extend(records);
         self.places.insert(words, place);
         Ok(place)
     }
@@ -290,9 +381,10 @@ mod tests {
                 record.normal_map,
                 record.occlusion_map,
                 record.roughness_metal_map,
-                record.emissive_map
+                record.emissive_map,
+                record.height_map
             ],
-            [NO_TEXTURE; 5]
+            [NO_TEXTURE; 6]
         );
         assert_eq!(record.flags, 0);
     }
@@ -320,8 +412,9 @@ mod tests {
             tiling: Vec2::new(2.0, 3.0),
             cutout: Some(0.5),
             two_sided: true,
+            height_map: Some(map(6, true)),
         };
-        let record = material.record(|place| place < 6).unwrap();
+        let record = material.record(|place| place < 7).unwrap();
         assert_eq!(record.base_colour_opacity, [0.5, 0.25, 1.0, 0.75]);
         // Emissive light reaches the shaders in units of the screen.
         assert_eq!(record.emissive_normal_scale, [0.8, 0.16, 0.0, 0.5]);
@@ -333,9 +426,10 @@ mod tests {
                 record.normal_map,
                 record.occlusion_map,
                 record.roughness_metal_map,
-                record.emissive_map
+                record.emissive_map,
+                record.height_map
             ],
-            [1, 2, 3, 4, 5]
+            [1, 2, 3, 4, 5, 6]
         );
         assert_eq!(
             record.flags,
@@ -345,17 +439,21 @@ mod tests {
                 | MATERIAL_NORMAL_UV1
                 | MATERIAL_OCCLUSION_UV1
                 | MATERIAL_EMISSIVE_UV1
+                | MATERIAL_HEIGHT_UV1
         );
         for (one, other) in [
             (MATERIAL_BASE_COLOUR_UV1, MATERIAL_NORMAL_UV1),
             (MATERIAL_NORMAL_UV1, MATERIAL_OCCLUSION_UV1),
             (MATERIAL_OCCLUSION_UV1, MATERIAL_ROUGHNESS_METAL_UV1),
             (MATERIAL_ROUGHNESS_METAL_UV1, MATERIAL_EMISSIVE_UV1),
+            (MATERIAL_EMISSIVE_UV1, MATERIAL_HEIGHT_UV1),
+            (MATERIAL_HEIGHT_UV1, MATERIAL_LAYERED),
         ] {
             assert_eq!(one & other, 0);
         }
         assert!(material.uses(TextureHandle(4)));
-        assert!(!material.uses(TextureHandle(6)));
+        assert!(material.uses(TextureHandle(6)));
+        assert!(!material.uses(TextureHandle(7)));
     }
 
     #[test]
@@ -383,7 +481,7 @@ mod tests {
             ..Material::plain(RED)
         };
         assert!(matches!(
-            MaterialTable::default().place(&material, |place| place < 7),
+            MaterialTable::default().place(&material.into(), |place| place < 7),
             Err(RenderError::UnknownHandle)
         ));
     }
@@ -398,24 +496,79 @@ mod tests {
         };
         let places: Vec<u32> = [red, rough_red, red, rough_red, Material::plain(Vec3::ONE)]
             .iter()
-            .map(|material| scene.place(material, |_| true).unwrap())
+            .map(|material| scene.place(&(*material).into(), |_| true).unwrap())
             .collect();
         assert_eq!(places, [0, 1, 0, 1, 2]);
         assert_eq!(scene.records().len(), 3);
         assert_eq!(scene.end().unwrap(), 3);
         // What moves follows the scene in the table of the frame.
         let mut moving = MaterialTable::starting_at(scene.end().unwrap());
-        assert_eq!(moving.place(&red, |_| true).unwrap(), 3);
+        assert_eq!(moving.place(&red.into(), |_| true).unwrap(), 3);
         assert_eq!(moving.records()[0], scene.records()[0]);
     }
 
     #[test]
     fn a_frame_holds_no_more_materials_than_the_renderer_can() {
         let mut table = MaterialTable::starting_at(MAX_MATERIALS - 1);
-        assert!(table.place(&Material::plain(RED), |_| true).is_ok());
+        assert!(table.place(&Material::plain(RED).into(), |_| true).is_ok());
         assert!(matches!(
-            table.place(&Material::plain(Vec3::ONE), |_| true),
+            table.place(&Material::plain(Vec3::ONE).into(), |_| true),
             Err(RenderError::TooManyMaterials)
         ));
+    }
+
+    /// Three layers, red, green and blue, the second with a height map.
+    fn layered(sharpness: f32) -> Look {
+        Look::Layered(Box::new(LayeredMaterial {
+            layers: [
+                Material::plain(RED),
+                Material {
+                    height_map: Some(map(4, false)),
+                    ..Material::plain(Vec3::Y)
+                },
+                Material::plain(Vec3::Z),
+            ],
+            sharpness,
+        }))
+    }
+
+    #[test]
+    fn a_layered_material_is_its_head_then_its_layers_in_a_row() {
+        let mut table = MaterialTable::starting_at(0);
+        let red = table.place(&Material::plain(RED).into(), |_| true).unwrap();
+        let place = table.place(&layered(1.0), |_| true).unwrap();
+        assert_eq!((red, place), (0, 1));
+        let records = table.records();
+        assert_eq!(records.len(), 1 + 1 + LAYER_COUNT);
+        let header = records[1];
+        assert_eq!(header.flags, MATERIAL_LAYERED);
+        assert!((header.tiling[2] - layer_contrast(1.0)).abs() < f32::EPSILON);
+        assert_eq!(header.base_colour_map, NO_TEXTURE);
+        // Its layers follow it, the first equal to the material placed
+        // alone before: a layer is not shared with what wears it alone.
+        assert_eq!(records[2], records[0]);
+        assert_eq!(records[3].height_map, 4);
+        assert_eq!(
+            records[4].base_colour_opacity.map(f32::to_bits),
+            [0.0, 0.0, 1.0, 1.0].map(f32::to_bits)
+        );
+        // The same layers share their place; another sharpness does not.
+        assert_eq!(table.place(&layered(1.0), |_| true).unwrap(), 1);
+        assert_eq!(table.place(&layered(0.0), |_| true).unwrap(), 5);
+        assert!(layered(0.0).uses(TextureHandle(4)));
+        assert!(!layered(0.0).uses(TextureHandle(5)));
+        assert!(!layered(0.0).two_sided());
+    }
+
+    #[test]
+    fn a_layered_material_fits_whole_or_not_at_all() {
+        let mut table = MaterialTable::starting_at(MAX_MATERIALS - 3);
+        assert!(matches!(
+            table.place(&layered(0.5), |_| true),
+            Err(RenderError::TooManyMaterials)
+        ));
+        assert!(table.records().is_empty());
+        let mut table = MaterialTable::starting_at(MAX_MATERIALS - 4);
+        assert!(table.place(&layered(0.5), |_| true).is_ok());
     }
 }

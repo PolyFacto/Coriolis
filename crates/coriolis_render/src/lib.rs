@@ -38,7 +38,7 @@ pub mod vanishing;
 
 pub use error::RenderError;
 pub use gpu::DeviceInfo;
-pub use material::{Material, MaterialMap, PROVISIONAL_SCREEN_NITS};
+pub use material::{LayeredMaterial, Look, Material, MaterialMap, PROVISIONAL_SCREEN_NITS};
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
     FrameFigures, Lighting, Line, Pacing, Renderer, SurfaceSize,

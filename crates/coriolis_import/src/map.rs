@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use coriolis_core::content::{
     ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, MaterialFiles,
     ModelCollision, ModelSettings, PlacedCollision, PlacedObject, material_file, read_map,
+    read_material,
 };
 use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::fingerprint::Fingerprint;
@@ -18,7 +19,7 @@ use coriolis_core::math::Mat4;
 use coriolis_core::texture::MipChain;
 
 use crate::compression::{CompressionQuality, encode, has_qualities};
-use crate::drawn::{DrawnMaterial, ImageSource, TextureKey, resolve_material};
+use crate::drawn::{ImageSource, MaterialDrawing, TextureKey, resolve_layers, resolve_material};
 use crate::import::Importer;
 use crate::material::GltfMaterial;
 use crate::model::ImportedModel;
@@ -90,7 +91,7 @@ pub struct MapUpdate {
     /// content's material file laid over the glTF's. A texture named here
     /// was handed over in this update or an earlier one, unless it could
     /// not be read; textures no material names any more can be let go of.
-    pub materials: Vec<(String, DrawnMaterial)>,
+    pub materials: Vec<(String, MaterialDrawing)>,
     /// Everything the map places now. A model named here was handed over
     /// in this update or an earlier one; models that are no longer named
     /// can be let go of, and textures no model wears any more as well.
@@ -111,6 +112,7 @@ struct PartMaterial {
     gltf: GltfMaterial,
     tangents_computed: bool,
     has_second_uvs: bool,
+    has_colours: bool,
 }
 
 /// A PNG file of the content as last fingerprinted: the time it was
@@ -396,6 +398,7 @@ impl MapReader {
                         gltf: part.gltf.clone(),
                         tangents_computed: part.tangents_computed,
                         has_second_uvs: part.has_second_uvs,
+                        has_colours: part.has_colours,
                     })
                     .collect(),
                 collision: Arc::new(collided.collision),
@@ -414,32 +417,11 @@ impl MapReader {
         // describe one differently.
         let mut models: Vec<(&ContentPath, &HandedOver)> = self.models.iter().collect();
         models.sort_unstable_by_key(|(model, _)| *model);
-        let mut described: BTreeMap<&str, (&ContentPath, &GltfMaterial)> = BTreeMap::new();
-        for (model, handed) in &models {
-            for part in &handed.parts {
-                match described.get(part.name.as_str()) {
-                    None => {
-                        described.insert(&part.name, (model, &part.gltf));
-                    }
-                    Some((first, gltf)) if **gltf != part.gltf => {
-                        update.problems.push(ContentProblem::new(
-                            model.as_str(),
-                            &format!(
-                                "its material \"{}\" is not exported as {first} exports it: \
-                                 {first}'s is drawn (give both the same material in Blender, \
-                                 or name them apart)",
-                                part.name
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
+        let described = described_materials(&models, &mut update.problems);
         let content = self.importer.folders().content.clone();
         let files = MaterialFiles::read(&content, described.keys().copied());
         let mut sources: HashMap<Fingerprint, ImageSource> = HashMap::new();
-        let mut materials: HashMap<String, DrawnMaterial> = HashMap::new();
+        let mut materials: HashMap<String, MaterialDrawing> = HashMap::new();
         for (name, read) in files.materials {
             let Some((_, gltf)) = described.get(name.as_str()) else {
                 continue;
@@ -453,9 +435,19 @@ impl MapReader {
                 ));
                 None
             });
-            let resolved = resolve_material(gltf, file.as_ref(), &mut |path| {
-                fingerprint_of(&mut self.files, &content, path)
-            });
+            let mut fingerprint =
+                |path: &ContentPath| fingerprint_of(&mut self.files, &content, path);
+            let resolved = if let Some(layers) = file.as_ref().and_then(|file| file.layers.as_ref())
+            {
+                resolve_layers(
+                    layers,
+                    &mut |layer| read_material(&content, layer),
+                    &|layer| described.get(layer).map(|(_, gltf)| (*gltf).clone()),
+                    &mut fingerprint,
+                )
+            } else {
+                resolve_material(gltf, file.as_ref(), &mut fingerprint).into()
+            };
             update.problems.extend(
                 resolved
                     .problems
@@ -463,7 +455,7 @@ impl MapReader {
                     .map(|problem| ContentProblem::new(where_.clone(), problem)),
             );
             sources.extend(resolved.images);
-            materials.insert(name, resolved.material);
+            materials.insert(name, resolved.drawing);
         }
         for (model, handed) in &models {
             for part in &handed.parts {
@@ -477,7 +469,10 @@ impl MapReader {
             }
         }
 
-        let needed: HashSet<TextureKey> = materials.values().flat_map(drawn_textures).collect();
+        let needed: HashSet<TextureKey> = materials
+            .values()
+            .flat_map(MaterialDrawing::textures)
+            .collect();
         for key in &needed {
             if self.textures.contains(key) {
                 continue;
@@ -501,7 +496,7 @@ impl MapReader {
             })
             .collect();
         self.files.retain(|path, _| named.contains(path));
-        let mut materials: Vec<(String, DrawnMaterial)> = materials.into_iter().collect();
+        let mut materials: Vec<(String, MaterialDrawing)> = materials.into_iter().collect();
         materials.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         update.materials = materials;
     }
@@ -611,33 +606,18 @@ impl MapReader {
     }
 }
 
-/// Every texture a material reads.
-fn drawn_textures(material: &DrawnMaterial) -> impl Iterator<Item = TextureKey> + '_ {
-    [
-        material.base_colour_map,
-        material.normal_map,
-        material.occlusion_map,
-        material.roughness_metal_map,
-        material.emissive_map,
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|map| map.texture)
-}
-
 /// What looks wrong when a part wears a material: a second UV map the
-/// model does not have, or a normal map over tangents the export left out.
-fn part_problems(part: &PartMaterial, material: &DrawnMaterial) -> impl Iterator<Item = String> {
-    let reads_second_uvs = [
-        material.base_colour_map,
-        material.normal_map,
-        material.occlusion_map,
-        material.roughness_metal_map,
-        material.emissive_map,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|map| map.second_uv);
+/// model does not have, a normal map over tangents the export left out, or
+/// layers mixed by a vertex colour the model does not have.
+fn part_problems(
+    part: &PartMaterial,
+    material: &MaterialDrawing,
+) -> impl Iterator<Item = String> + use<> {
+    let reads_second_uvs = material.maps().any(|map| map.second_uv);
+    let has_normal_map = material
+        .materials()
+        .iter()
+        .any(|material| material.normal_map.is_some());
     let name = &part.name;
     let missing_uvs = (reads_second_uvs && !part.has_second_uvs).then(|| {
         format!(
@@ -645,14 +625,54 @@ fn part_problems(part: &PartMaterial, material: &DrawnMaterial) -> impl Iterator
              first stands in (add a second UV map in Blender)"
         )
     });
-    let computed = (material.normal_map.is_some() && part.tangents_computed).then(|| {
+    let computed = (has_normal_map && part.tangents_computed).then(|| {
         format!(
             "its material \"{name}\" has a normal map but the model was exported without \
              tangents: they were worked out, which may show seams where the normal map was baked \
              otherwise (tick Data > Mesh > Tangents in Blender's glTF export)"
         )
     });
-    missing_uvs.into_iter().chain(computed)
+    let unpainted =
+        (matches!(material, MaterialDrawing::Layered(_)) && !part.has_colours).then(|| {
+            format!(
+                "its material \"{name}\" is layered but the model has no vertex colour: every \
+                 vertex counts as white, which shows the third layer (paint a Color Attribute \
+                 in Blender and export it: Data > Mesh > Vertex Color, Active)"
+            )
+        });
+    missing_uvs.into_iter().chain(computed).chain(unpainted)
+}
+
+/// The glTF material each material name stands for: the one the first of
+/// `models` that wears it exports. A later model that exports it otherwise
+/// adds a problem to `problems`.
+fn described_materials<'a>(
+    models: &[(&'a ContentPath, &'a HandedOver)],
+    problems: &mut Vec<ContentProblem>,
+) -> BTreeMap<&'a str, (&'a ContentPath, &'a GltfMaterial)> {
+    let mut described: BTreeMap<&str, (&ContentPath, &GltfMaterial)> = BTreeMap::new();
+    for (model, handed) in models {
+        for part in &handed.parts {
+            match described.get(part.name.as_str()) {
+                None => {
+                    described.insert(&part.name, (model, &part.gltf));
+                }
+                Some((first, gltf)) if **gltf != part.gltf => {
+                    problems.push(ContentProblem::new(
+                        model.as_str(),
+                        &format!(
+                            "its material \"{}\" is not exported as {first} exports it: \
+                             {first}'s is drawn (give both the same material in Blender, \
+                             or name them apart)",
+                            part.name
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    described
 }
 
 /// The fingerprint of a PNG file of the content, read again only when it

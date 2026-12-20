@@ -76,18 +76,27 @@ pub enum TextureRole {
     Data,
     /// Emissive colour: sRGB.
     Emissive,
+    /// Relief in grey, white high, read from the red channel alone:
+    /// linear.
+    Height,
 }
 
 impl TextureRole {
     /// Every role, in this order.
-    pub const ALL: [Self; 4] = [Self::BaseColour, Self::Normal, Self::Data, Self::Emissive];
+    pub const ALL: [Self; 5] = [
+        Self::BaseColour,
+        Self::Normal,
+        Self::Data,
+        Self::Emissive,
+        Self::Height,
+    ];
 
     /// Whether its texels are sRGB-encoded colours.
     #[must_use]
     pub fn is_srgb(self) -> bool {
         match self {
             Self::BaseColour | Self::Emissive => true,
-            Self::Normal | Self::Data => false,
+            Self::Normal | Self::Data | Self::Height => false,
         }
     }
 }
@@ -117,7 +126,9 @@ impl MipChain {
                 add_smaller_levels(&mut levels, &LightAverage::new());
             }
             TextureRole::Normal => add_smaller_levels(&mut levels, &DirectionAverage),
-            TextureRole::Data => add_smaller_levels(&mut levels, &PlainAverage),
+            TextureRole::Data | TextureRole::Height => {
+                add_smaller_levels(&mut levels, &PlainAverage);
+            }
         }
         if let Some(cutout) = cutout {
             keep_cutout_coverage(&mut levels, cutout);
@@ -548,8 +559,10 @@ mod tests {
                 [HALF_LIGHT, HALF_LIGHT, HALF_LIGHT, 255]
             );
         }
-        let data = MipChain::build(checker(4, 4), TextureRole::Data, None);
-        assert_eq!(texel(&data.levels()[1], 0, 1), [128, 128, 128, 255]);
+        for role in [TextureRole::Data, TextureRole::Height] {
+            let data = MipChain::build(checker(4, 4), role, None);
+            assert_eq!(texel(&data.levels()[1], 0, 1), [128, 128, 128, 255]);
+        }
     }
 
     #[test]
@@ -720,6 +733,6 @@ mod tests {
     #[test]
     fn only_colours_are_srgb() {
         let srgb: Vec<bool> = TextureRole::ALL.iter().map(|role| role.is_srgb()).collect();
-        assert_eq!(srgb, [true, false, false, true]);
+        assert_eq!(srgb, [true, false, false, true, false]);
     }
 }

@@ -199,7 +199,8 @@ float3 shown_as_is(float3 value)
 bool shows_sky(uint view_mode)
 {
     return view_mode == VIEW_LIT || view_mode == VIEW_CLUSTERS || view_mode == VIEW_OBJECTS
-        || view_mode == VIEW_LODS || view_mode == VIEW_LIGHTING_ONLY || view_mode == VIEW_UNLIT;
+        || view_mode == VIEW_LODS || view_mode == VIEW_LIGHTING_ONLY || view_mode == VIEW_UNLIT
+        || view_mode == VIEW_LAYERS;
 }
 
 [shader("fragment")]

@@ -26,6 +26,21 @@ const OCTAVE_GAIN: f32 = 0.5;
 /// Middle of a noise value from 0 to 1, subtracted to centre it on zero.
 const NOISE_MIDDLE: f32 = 0.5;
 
+/// Grey of the height map of a surface without relief: mid-way.
+const FLAT_HEIGHT: f32 = 0.5;
+
+/// The folder of the content, from its root, that holds the textures of the
+/// layers of the layered wall of the material gallery.
+const LAYER_TEXTURES_FOLDER: &str = "samples/layers";
+
+/// The materials of the layered wall of the material gallery, in the order
+/// of its layers, with the name their textures carry.
+const LAYERED_WALL: [(GeneratedMaterial, &str); 3] = [
+    (GeneratedMaterial::Brick, "Brick"),
+    (GeneratedMaterial::Plaster, "Plaster"),
+    (GeneratedMaterial::Dirt, "Dirt"),
+];
+
 /// A colour as red, green and blue from 0 to 1, in sRGB.
 type Colour = [f32; 3];
 
@@ -42,6 +57,8 @@ pub enum GeneratedMaterial {
     PaintedMetal,
     /// Brown wooden planks with their grain along the texture's columns.
     Wood,
+    /// Brown grime in clumps with a fine grit, to lay over other materials.
+    Dirt,
 }
 
 /// The maps of a generated material, each [`TEXTURE_SIZE`] texels a side and
@@ -60,11 +77,64 @@ pub struct GeneratedTextures {
     /// Occlusion (red, cavities darker), roughness (green), metal (blue),
     /// linear, alpha opaque.
     pub orm: Image,
+    /// Relief in grey, linear, alpha opaque: the lowest texel black, the
+    /// highest white, as a height map exported from Substance Painter
+    /// spans its range.
+    pub height: Image,
+}
+
+impl GeneratedTextures {
+    /// Each map with the name Substance Painter's "glTF PBR Metal
+    /// Roughness" template gives it at the end of a file name.
+    #[must_use]
+    pub fn named_maps(&self) -> [(&'static str, &Image); 4] {
+        [
+            ("BaseColor", &self.base_colour),
+            ("Normal", &self.normal),
+            ("OcclusionRoughnessMetallic", &self.orm),
+            ("Height", &self.height),
+        ]
+    }
+}
+
+/// The textures of the layers of the layered wall of the material gallery,
+/// as the content holds them: each with its path from the root of the
+/// content, `samples/layers/T_Layer_Brick_BaseColor.png` for instance. They
+/// are written once, by the example `layer_textures` of `coriolis_import`,
+/// and imported as any exported texture is.
+#[must_use]
+pub fn layered_wall_textures() -> Vec<(String, Image)> {
+    LAYERED_WALL
+        .iter()
+        .flat_map(|(material, name)| {
+            let textures = material.textures();
+            textures
+                .named_maps()
+                .map(|(map, image)| {
+                    (
+                        format!("{LAYER_TEXTURES_FOLDER}/T_Layer_{name}_{map}.png"),
+                        image.clone(),
+                    )
+                })
+                .into_iter()
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 impl GeneratedMaterial {
     /// Every one, in this order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Concrete,
+        Self::Brick,
+        Self::Plaster,
+        Self::PaintedMetal,
+        Self::Wood,
+        Self::Dirt,
+    ];
+
+    /// Those the district wears, in this order.
+    pub const DISTRICT: [Self; 5] = [
         Self::Concrete,
         Self::Brick,
         Self::Plaster,
@@ -81,6 +151,7 @@ impl GeneratedMaterial {
             Self::Plaster => "generated/plaster",
             Self::PaintedMetal => "generated/painted_metal",
             Self::Wood => "generated/wood",
+            Self::Dirt => "generated/dirt",
         }
     }
 
@@ -93,6 +164,7 @@ impl GeneratedMaterial {
             Self::Plaster => plaster(),
             Self::PaintedMetal => painted_metal(),
             Self::Wood => wood(),
+            Self::Dirt => dirt(),
         };
         let shading = self.shading();
         let texels_per_metre = self.tiling() * exact_f32(TEXTURE_SIZE);
@@ -100,6 +172,7 @@ impl GeneratedMaterial {
             surfaces[texel_index(TEXTURE_SIZE, column, row)].height
         });
         let surroundings = height.box_blurred(shading.occlusion_radius);
+        let (lowest, highest) = height.range();
         GeneratedTextures {
             base_colour: Image::from_fn(TEXTURE_SIZE, TEXTURE_SIZE, |column, row| {
                 let [red, green, blue] = surfaces[texel_index(TEXTURE_SIZE, column, row)].colour;
@@ -117,6 +190,15 @@ impl GeneratedMaterial {
                     u8::MAX,
                 ]
             }),
+            height: Image::from_fn(TEXTURE_SIZE, TEXTURE_SIZE, |column, row| {
+                let relief = if highest > lowest {
+                    (height.at(column, row) - lowest) / (highest - lowest)
+                } else {
+                    FLAT_HEIGHT
+                };
+                let grey = to_byte(relief);
+                [grey, grey, grey, u8::MAX]
+            }),
         }
     }
 
@@ -130,6 +212,7 @@ impl GeneratedMaterial {
             Self::Plaster => PLASTER_TILING,
             Self::PaintedMetal => PAINTED_METAL_TILING,
             Self::Wood => WOOD_TILING,
+            Self::Dirt => DIRT_TILING,
         }
     }
 
@@ -141,6 +224,7 @@ impl GeneratedMaterial {
             Self::Plaster => PLASTER_SHADING,
             Self::PaintedMetal => PAINTED_METAL_SHADING,
             Self::Wood => WOOD_SHADING,
+            Self::Dirt => DIRT_SHADING,
         }
     }
 }
@@ -741,6 +825,66 @@ fn wood() -> Vec<Surface> {
     })
 }
 
+// --- Dirt -------------------------------------------------------------------
+
+/// Repeats of the dirt textures per metre: a tile of 1 m, 512 texels per
+/// metre.
+const DIRT_TILING: f32 = 1.0;
+/// Mean colour of the dirt.
+const DIRT_COLOUR: Colour = [0.33, 0.27, 0.2];
+/// Seed of the clumps.
+const DIRT_CLUMP_SEED: u64 = 0x00F0_0001;
+/// Lattice cells of the first octave of clumps along each side of a tile.
+const DIRT_CLUMP_CELLS: u32 = 6;
+/// Octaves of the clumps.
+const DIRT_CLUMP_OCTAVES: u32 = 4;
+/// Contrast applied to the clumps, which octaves average towards flat.
+const DIRT_CLUMP_CONTRAST: f32 = 1.8;
+/// Height swing of the clumps, in metres.
+const DIRT_CLUMP_RELIEF: f32 = 0.002;
+/// Brightness swing of the clumps: thick grime is darker.
+const DIRT_CLUMP_SHADE: f32 = 0.35;
+/// Seed of the grit.
+const DIRT_GRIT_SEED: u64 = 0x00F0_0002;
+/// Lattice cells of the grit along each side of a tile.
+const DIRT_GRIT_CELLS: u32 = 192;
+/// Height swing of the grit, in metres.
+const DIRT_GRIT_RELIEF: f32 = 0.0006;
+/// Brightness swing of the grit.
+const DIRT_GRIT_SHADE: f32 = 0.25;
+/// Roughness of the thinnest grime.
+const DIRT_ROUGHNESS_LOW: f32 = 0.9;
+/// Roughness of the thickest clumps.
+const DIRT_ROUGHNESS_HIGH: f32 = 1.0;
+/// Occlusion of the dirt: the gaps between clumps darken.
+const DIRT_SHADING: Shading = Shading {
+    occlusion_radius: 6,
+    occlusion_per_metre: 100.0,
+};
+
+/// Grime in soft clumps with a fine grit, darker where it is thick.
+fn dirt() -> Vec<Surface> {
+    let clumps = Fractal::new(
+        DIRT_CLUMP_SEED,
+        DIRT_CLUMP_CELLS,
+        DIRT_CLUMP_CELLS,
+        DIRT_CLUMP_OCTAVES,
+    );
+    let grit = ValueNoise::new(DIRT_GRIT_SEED, DIRT_GRIT_CELLS, DIRT_GRIT_CELLS);
+    surfaces(|u, v| {
+        let clump = contrasted(clumps.sample(u, v), DIRT_CLUMP_CONTRAST);
+        let grit = grit.sample(u, v) - NOISE_MIDDLE;
+        Surface::dielectric(
+            DIRT_CLUMP_RELIEF * (clump - NOISE_MIDDLE) + DIRT_GRIT_RELIEF * grit,
+            scaled(
+                DIRT_COLOUR,
+                1.0 - DIRT_CLUMP_SHADE * (clump - NOISE_MIDDLE) + DIRT_GRIT_SHADE * grit,
+            ),
+            lerp(DIRT_ROUGHNESS_LOW, DIRT_ROUGHNESS_HIGH, clump),
+        )
+    })
+}
+
 // --- Shared tools -----------------------------------------------------------
 
 /// One surface per texel, row by row from the top, from a function of the
@@ -795,6 +939,15 @@ impl Field {
     /// The value at a column and a row, both below `size`.
     fn at(&self, column: u32, row: u32) -> f32 {
         self.values[texel_index(self.size, column, row)]
+    }
+
+    /// The lowest and the highest value.
+    fn range(&self) -> (f32, f32) {
+        self.values
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), value| {
+                (low.min(*value), high.max(*value))
+            })
     }
 
     /// The mean of the square of side `2 * radius + 1` around each texel,
@@ -1028,12 +1181,13 @@ mod tests {
     /// Texel density bounds, in texels per metre.
     const TEXEL_DENSITY: (f32, f32) = (400.0, 1100.0);
     /// Plausible roughness bounds of each material.
-    const PLAUSIBLE_ROUGHNESS: [(GeneratedMaterial, f32, f32); 5] = [
+    const PLAUSIBLE_ROUGHNESS: [(GeneratedMaterial, f32, f32); 6] = [
         (GeneratedMaterial::Concrete, 0.85, 0.95),
         (GeneratedMaterial::Brick, 0.75, 0.92),
         (GeneratedMaterial::Plaster, 0.85, 0.95),
         (GeneratedMaterial::PaintedMetal, 0.35, 0.55),
         (GeneratedMaterial::Wood, 0.55, 0.65),
+        (GeneratedMaterial::Dirt, 0.9, 1.0),
     ];
 
     /// Every material and its maps, generated once for all tests.
@@ -1054,8 +1208,13 @@ mod tests {
             .unwrap()
     }
 
-    fn maps(textures: &GeneratedTextures) -> [&Image; 3] {
-        [&textures.base_colour, &textures.normal, &textures.orm]
+    fn maps(textures: &GeneratedTextures) -> [&Image; 4] {
+        [
+            &textures.base_colour,
+            &textures.normal,
+            &textures.orm,
+            &textures.height,
+        ]
     }
 
     fn texel(image: &Image, column: u32, row: u32) -> &[u8] {
@@ -1259,6 +1418,56 @@ mod tests {
         let joint = texel(&textures.orm, 0, middle_of_first_course)[OCCLUSION];
         let face = texel(&textures.orm, middle_of_first_brick, middle_of_first_course)[OCCLUSION];
         assert!(joint < face, "joint {joint}, face {face}");
+    }
+
+    #[test]
+    fn every_height_map_spans_black_to_white_in_grey() {
+        for (material, textures) in generated() {
+            let reds: Vec<u8> = channel(&textures.height, 0).collect();
+            assert_eq!(reds.iter().min(), Some(&0), "{}", material.name());
+            assert_eq!(reds.iter().max(), Some(&u8::MAX), "{}", material.name());
+            for texel in textures.height.pixels().chunks_exact(BYTES_PER_PIXEL) {
+                assert_eq!((texel[1], texel[2]), (texel[0], texel[0]));
+            }
+        }
+    }
+
+    #[test]
+    fn brick_joints_are_lower_than_brick_faces() {
+        let textures = textures_of(GeneratedMaterial::Brick);
+        let middle_of_first_course = TEXTURE_SIZE / BRICK_COURSES / 2;
+        let middle_of_first_brick = TEXTURE_SIZE / BRICKS_PER_COURSE / 2;
+        let joint = texel(&textures.height, 0, middle_of_first_course)[0];
+        let face = texel(
+            &textures.height,
+            middle_of_first_brick,
+            middle_of_first_course,
+        )[0];
+        assert!(joint < face, "joint {joint}, face {face}");
+    }
+
+    #[test]
+    fn the_district_wears_every_material_but_dirt() {
+        assert!(
+            GeneratedMaterial::DISTRICT
+                .iter()
+                .all(|material| GeneratedMaterial::ALL.contains(material))
+        );
+        assert!(!GeneratedMaterial::DISTRICT.contains(&GeneratedMaterial::Dirt));
+        assert_eq!(
+            GeneratedMaterial::DISTRICT.len() + 1,
+            GeneratedMaterial::ALL.len()
+        );
+    }
+
+    #[test]
+    fn the_layered_wall_has_four_maps_for_each_of_its_three_layers() {
+        let textures = layered_wall_textures();
+        assert_eq!(textures.len(), 3 * 4);
+        let names: HashSet<&str> = textures.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names.len(), textures.len());
+        assert!(names.contains("samples/layers/T_Layer_Dirt_Height.png"));
+        assert!(names.contains("samples/layers/T_Layer_Brick_OcclusionRoughnessMetallic.png"));
     }
 
     #[test]

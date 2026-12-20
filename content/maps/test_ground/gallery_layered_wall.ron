@@ -1,0 +1,10 @@
+// The material gallery: a wall painted by vertex in Blender, the bricks
+// showing where the plaster fell, dirt rising from its foot and running
+// under its window. Its material, M_Wall_Layers, mixes three materials;
+// plaster and dirt come first in the joints of the bricks.
+(
+    // The model, as its path in content/ without extension.
+    model: "samples/SM_Wall_Layers",
+    // Where its origin goes, in metres: X east, Y north, Z up.
+    position: (35.0, 22.0, 0.0),
+)

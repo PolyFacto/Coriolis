@@ -1,0 +1,12 @@
+// The layered wall of the material gallery: three materials mixed by the
+// colour painted on the vertices of samples/SM_Wall_Layers in Blender.
+// Black shows the bricks, red brings the plaster, green the dirt.
+(
+    // What a round meets, whichever layer it hits.
+    surface: "concrete",
+    layers: (
+        materials: ("M_Layer_Brick", "M_Layer_Plaster", "M_Layer_Dirt"),
+        // From 0, soft transitions, to 1, sharp ones.
+        sharpness: 0.5,
+    ),
+)

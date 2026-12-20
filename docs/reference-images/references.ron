@@ -12,6 +12,11 @@
             driver: "NVIDIA 616.92",
             validated: "2026-12-20",
         ),
+        "layered_wall": (
+            card: "NVIDIA GeForce RTX 4070 Ti",
+            driver: "NVIDIA 616.92",
+            validated: "2026-12-20",
+        ),
         "lod_alley": (
             card: "NVIDIA GeForce RTX 4070 Ti",
             driver: "NVIDIA 616.92",

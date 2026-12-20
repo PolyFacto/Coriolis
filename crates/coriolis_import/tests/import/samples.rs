@@ -1,12 +1,14 @@
 //! The engine's own sample content: the models the owner exported from
 //! Blender, and the program that imports them.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use coriolis_core::content::{ContentFolders, list_model_sources};
 use coriolis_core::math::Vec3;
-use coriolis_import::{ImportedModel, Importer};
+use coriolis_import::{ImportedModel, Importer, decode_png};
+use coriolis_samples::layered_wall_textures;
 
 use crate::common::{Project, path};
 
@@ -76,6 +78,39 @@ fn the_three_sample_models_import() {
 
     for model in [&cube, &stairs, &two] {
         assert!(model.warnings.is_empty(), "{:?}", model.warnings);
+    }
+}
+
+#[test]
+fn the_layered_wall_is_painted_for_its_layers() {
+    let project = Project::new("layered_wall");
+    let mut importer = Importer::new(ContentFolders {
+        content: sample_content(),
+        imported: project.folders().imported,
+    });
+    // A wall of 4 m by 3 m and 20 cm, with a window, cut in squares of
+    // 10 cm for its paint; its four collision boxes are not drawn.
+    let wall = sample(&mut importer, "samples/SM_Wall_Layers");
+    assert_eq!(wall.parts.len(), 1);
+    let part = &wall.parts[0];
+    assert_eq!(part.material, "M_Wall_Layers");
+    assert!(part.has_colours);
+    assert!(wall.warnings.is_empty(), "{:?}", wall.warnings);
+    let (low, high) = extent(&wall);
+    assert!(
+        (high - low).abs_diff_eq(Vec3::new(4.0, 0.2, 3.0), TOLERANCE),
+        "{low} {high}"
+    );
+}
+
+#[test]
+fn the_textures_of_the_layered_wall_are_those_the_samples_generate() {
+    // They are written by `cargo run -p coriolis_import --example
+    // layer_textures`: a change of the generated materials must write
+    // them again.
+    for (name, image) in layered_wall_textures() {
+        let committed = decode_png(&fs::read(sample_content().join(&name)).unwrap()).unwrap();
+        assert!(committed == image, "{name} differs from what is generated");
     }
 }
 

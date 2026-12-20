@@ -12,8 +12,8 @@ use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 use crate::buffer::{Buffer, free_allocation};
 use crate::error::RenderError;
 use crate::gpu::{
-    BC5_FORMAT, DEPTH_FORMAT, Gpu, LINEAR_BC7_FORMAT, LINEAR_TEXTURE_FORMAT, SRGB_BC7_FORMAT,
-    SRGB_TEXTURE_FORMAT,
+    BC4_FORMAT, BC5_FORMAT, DEPTH_FORMAT, Gpu, LINEAR_BC7_FORMAT, LINEAR_TEXTURE_FORMAT,
+    SRGB_BC7_FORMAT, SRGB_TEXTURE_FORMAT,
 };
 
 /// A change of layout of part of an image, with the accesses and pipeline
@@ -249,6 +249,7 @@ pub(crate) fn texture_format(encoding: TextureEncoding, role: TextureRole) -> vk
         (TextureEncoding::Bc7, true) => SRGB_BC7_FORMAT,
         (TextureEncoding::Bc7, false) => LINEAR_BC7_FORMAT,
         (TextureEncoding::Bc5, _) => BC5_FORMAT,
+        (TextureEncoding::Bc4, _) => BC4_FORMAT,
     }
 }
 
@@ -403,6 +404,10 @@ mod tests {
         assert_eq!(
             texture_format(TextureEncoding::Bc5, TextureRole::Normal),
             vk::Format::BC5_UNORM_BLOCK
+        );
+        assert_eq!(
+            texture_format(TextureEncoding::Bc4, TextureRole::Height),
+            vk::Format::BC4_UNORM_BLOCK
         );
     }
 }

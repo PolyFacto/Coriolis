@@ -3,11 +3,11 @@
 use std::fs;
 
 use coriolis_core::content::{
-    Disappearance, MaterialFiles, load_map_collisions, scenery_fingerprint,
+    DEFAULT_LAYER_SHARPNESS, Disappearance, MaterialFiles, load_map_collisions, scenery_fingerprint,
 };
 use coriolis_core::math::Vec3;
 use coriolis_core::texture::TextureRole;
-use coriolis_import::{DrawnMaterial, MapReader, MapUpdate, TexturePace};
+use coriolis_import::{DrawnMaterial, MapReader, MapUpdate, MaterialDrawing, TexturePace};
 
 use crate::common::{GltfBuilder, Project, path, png_of, square, two_material_model};
 
@@ -356,14 +356,22 @@ fn a_placed_copy_takes_the_fade_and_the_disappearance_of_its_model_unless_it_has
     assert_eq!(read, [allowed, never]);
 }
 
-/// The material of that name in an update.
-fn material<'a>(update: &'a MapUpdate, name: &str) -> &'a DrawnMaterial {
+/// How the material of that name is drawn in an update.
+fn drawing<'a>(update: &'a MapUpdate, name: &str) -> &'a MaterialDrawing {
     &update
         .materials
         .iter()
         .find(|(known, _)| known == name)
         .unwrap()
         .1
+}
+
+/// The material of that name in an update, which is not layered.
+fn material<'a>(update: &'a MapUpdate, name: &str) -> &'a DrawnMaterial {
+    match drawing(update, name) {
+        MaterialDrawing::Standard(material) => material,
+        MaterialDrawing::Layered(_) => panic!("{name} is layered"),
+    }
 }
 
 #[test]
@@ -453,6 +461,70 @@ fn two_models_that_export_one_material_differently_are_named() {
     assert_eq!(update.problems.len(), 1, "{:?}", update.problems);
     assert_eq!(update.problems[0].file, "b_blue");
     assert!(update.problems[0].reason.contains("a_red"));
+}
+
+#[test]
+fn a_layered_material_draws_its_layers_and_names_a_model_without_paint() {
+    let project = Project::new("map_layered");
+    let model = |painted: bool| {
+        let mut gltf = GltfBuilder::default();
+        let material = gltf.material("wall", [1.0; 3], None);
+        let mut primitive = square(&mut gltf, Some(material));
+        if painted {
+            primitive.colours = Some(gltf.vec4s(&[[1.0, 0.0, 0.0, 1.0]; 4]));
+        }
+        let mesh = gltf.mesh("Mesh", &[primitive]);
+        gltf.node("Object", mesh, "");
+        gltf
+    };
+    project.write("painted.glb", &model(true).glb());
+    project.write("bare.glb", &model(false).glb());
+    for name in ["painted", "bare"] {
+        project.write(
+            &format!("maps/yard/{name}.ron"),
+            format!(r#"(model: "{name}", position: (0, 0, 0))"#).as_bytes(),
+        );
+    }
+    project.write("textures/joints.png", &png_of(2, 2, [64, 64, 64, 255]));
+    project.write(
+        "materials/wall.ron",
+        br#"(surface: "concrete", layers: (materials: ("brick", "plaster", "dirt")))"#,
+    );
+    project.write(
+        "materials/brick.ron",
+        br#"(surface: "concrete", height: (texture: "textures/joints.png"))"#,
+    );
+    project.write("materials/plaster.ron", br#"(surface: "concrete")"#);
+    project.write("materials/dirt.ron", br#"(surface: "earth")"#);
+    let mut reader = reader(&project);
+    let update = reader.read();
+    let MaterialDrawing::Layered(layered) = drawing(&update, "wall") else {
+        panic!("{:?}", drawing(&update, "wall"));
+    };
+    assert!((layered.sharpness - DEFAULT_LAYER_SHARPNESS).abs() < f32::EPSILON);
+    let height = layered.layers[0].height_map.and_then(|map| map.texture);
+    assert_eq!(height.map(|key| key.role), Some(TextureRole::Height));
+    assert!(layered.layers[1].height_map.is_none());
+    assert_eq!(update.textures.len(), 1);
+    // The bare model shows its third layer: the panel says why.
+    assert_eq!(update.problems.len(), 1, "{:?}", update.problems);
+    assert_eq!(update.problems[0].file, "bare");
+    assert!(update.problems[0].reason.contains("no vertex colour"));
+
+    // A layer that goes missing shows the missing pattern and is named.
+    fs::remove_file(project.root().join("content/materials/dirt.ron")).unwrap();
+    let update = reader.read();
+    assert!(matches!(
+        drawing(&update, "wall"),
+        MaterialDrawing::Standard(_)
+    ));
+    assert!(
+        update
+            .problems
+            .iter()
+            .any(|problem| problem.file == "materials/wall.ron"
+                && problem.reason.contains("\"dirt\""))
+    );
 }
 
 #[test]

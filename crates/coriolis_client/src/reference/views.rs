@@ -234,9 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_ten_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_eleven_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 10);
+        assert_eq!(views.views.len(), 11);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -252,6 +252,8 @@ mod tests {
         );
         // The LOD alley is watched in the colours of the levels.
         assert!(views.views.iter().any(|view| view.mode == DebugView::Lods));
+        // The layered wall of the material gallery is watched close.
+        assert!(views.views.iter().any(|view| view.name == "layered_wall"));
         let overview = views
             .views
             .iter()

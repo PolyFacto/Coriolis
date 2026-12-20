@@ -19,13 +19,13 @@ use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::Vec3;
 use coriolis_core::watch::ChangeWatcher;
 use coriolis_import::{
-    DrawnMap, DrawnMaterial, ImportedModel, MapReader, MapUpdate, PlacedModel, Refinement,
-    TextureKey, TexturePace,
+    DrawnMap, DrawnMaterial, ImportedModel, MapReader, MapUpdate, MaterialDrawing, PlacedModel,
+    Refinement, TextureKey, TexturePace,
 };
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LevelSettings, Material, MaterialMap, MeshHandle, RenderError, Renderer,
-    TextureHandle,
+    Instance, LayeredMaterial, LevelSettings, Look, Material, MaterialMap, MeshHandle, RenderError,
+    Renderer, TextureHandle,
 };
 use coriolis_sim::surface::{MaterialSurfaces, Matter, SurfaceId, SurfaceTypes};
 
@@ -253,8 +253,8 @@ pub(crate) struct SceneContent {
     /// Plain white, which the view of surface types tints.
     white: Material,
     models: HashMap<ContentPath, Vec<DrawnPart>>,
-    /// Every material the placed models wear, by name.
-    materials: HashMap<String, Material>,
+    /// How each material the placed models wear is drawn, by name.
+    materials: HashMap<String, Look>,
     textures: HashMap<TextureKey, TextureHandle>,
     /// The name of the material of each instance last given to the
     /// renderer.
@@ -415,7 +415,7 @@ impl SceneContent {
             for part in parts {
                 let (material, tint) = match surface_view {
                     Some(types) => (
-                        self.white,
+                        self.white.into(),
                         surface_tint(types, self.surfaces.of(&part.material).surface),
                     ),
                     // A material always arrives with the models that wear
@@ -423,8 +423,8 @@ impl SceneContent {
                     None => (
                         self.materials
                             .get(&part.material)
-                            .copied()
-                            .unwrap_or_else(missing_material),
+                            .cloned()
+                            .unwrap_or_else(|| missing_material().into()),
                         Vec3::ONE,
                     ),
                 };
@@ -511,7 +511,7 @@ impl SceneContent {
         let read: HashSet<TextureKey> = update
             .materials
             .iter()
-            .flat_map(|(_, material)| material_textures(material))
+            .flat_map(|(_, material)| material.textures())
             .collect();
         self.materials = update
             .materials
@@ -591,23 +591,24 @@ impl SceneContent {
     }
 }
 
-/// Every texture a material reads.
-fn material_textures(material: &DrawnMaterial) -> impl Iterator<Item = TextureKey> + '_ {
-    [
-        material.base_colour_map,
-        material.normal_map,
-        material.occlusion_map,
-        material.roughness_metal_map,
-        material.emissive_map,
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|map| map.texture)
-}
-
 impl SceneContent {
+    /// How a material is drawn, as the renderer draws it, with the
+    /// textures it holds.
+    fn drawn(&self, drawing: &MaterialDrawing) -> Look {
+        match drawing {
+            MaterialDrawing::Standard(material) => self.drawn_material(material).into(),
+            MaterialDrawing::Layered(layered) => Look::Layered(Box::new(LayeredMaterial {
+                layers: layered
+                    .layers
+                    .each_ref()
+                    .map(|layer| self.drawn_material(layer)),
+                sharpness: layered.sharpness,
+            })),
+        }
+    }
+
     /// A material as the renderer draws it, with the textures it holds.
-    fn drawn(&self, material: &DrawnMaterial) -> Material {
+    fn drawn_material(&self, material: &DrawnMaterial) -> Material {
         let map = |map: Option<DrawnMap>| {
             map.map(|map| MaterialMap {
                 texture: map.texture.and_then(|key| self.textures.get(&key).copied()),
@@ -637,6 +638,7 @@ impl SceneContent {
             tiling: material.tiling,
             cutout: material.cutout,
             two_sided: material.two_sided,
+            height_map: map(material.height_map),
         }
     }
 }
@@ -682,12 +684,12 @@ pub(crate) fn surface_instances(
                     .and_then(|name| types.id_of(name))
                     .unwrap_or(SurfaceId::DEFAULT);
                 Instance {
-                    material: white,
+                    material: white.into(),
                     tint: surface_tint(types, surface),
                     ..generated.instance
                 }
             }
-            None => generated.instance,
+            None => generated.instance.clone(),
         };
         scene.push(instance, generated.material);
     }

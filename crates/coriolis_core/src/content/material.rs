@@ -26,6 +26,14 @@ pub const SECOND_UV_SET: u32 = 1;
 /// sets no threshold: Unreal's default Opacity Mask Clip Value.
 pub const DEFAULT_CUTOUT_THRESHOLD: f32 = 0.5;
 
+/// Number of materials a layered material mixes: the first shows where the
+/// vertex colour is black, the second comes with red, the third with green.
+pub const LAYER_COUNT: usize = 3;
+
+/// How hard the transitions between the layers of a layered material are
+/// when its file says nothing: halfway between soft and sharp.
+pub const DEFAULT_LAYER_SHARPNESS: f32 = 0.5;
+
 /// The extension of the only texture format read: PNG.
 pub const TEXTURE_EXTENSION: &str = "png";
 
@@ -88,6 +96,17 @@ pub struct MaterialSettings {
     /// Sided. Left out, the glTF's double-sided flag is used.
     #[serde(default, deserialize_with = "written_bare")]
     pub two_sided: Option<bool>,
+    /// The relief of the surface, Unreal's Height (or Displacement): white
+    /// is high, black is low. It draws no relief by itself; a layered
+    /// material reads it to lay its layers in the hollows first.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub height: Option<HeightMap>,
+    /// When set, the material is a layered material: it mixes three other
+    /// materials by the colour painted on the vertices, as Unreal's
+    /// Material Layers. It then sets nothing of how it is drawn besides,
+    /// only its surface type and its thickness.
+    #[serde(default, deserialize_with = "written_bare")]
+    pub layers: Option<LayerSettings>,
 }
 
 impl MaterialSettings {
@@ -107,8 +126,47 @@ impl MaterialSettings {
             tiling: None,
             cutout_threshold: None,
             two_sided: None,
+            height: None,
+            layers: None,
         }
     }
+
+    /// Whether the file sets anything of how the material is drawn by
+    /// itself, which a layered material takes from its layers instead.
+    fn sets_drawing(&self) -> bool {
+        self.mode.is_some()
+            || self.base_colour.is_some()
+            || self.normal.is_some()
+            || self.orm.is_some()
+            || self.emissive.is_some()
+            || self.tiling.is_some()
+            || self.cutout_threshold.is_some()
+            || self.two_sided.is_some()
+            || self.height.is_some()
+    }
+}
+
+/// What a layered material mixes, and how.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerSettings {
+    /// The names of the three materials it mixes, each with its own file
+    /// and none of them layered: the first shows where the vertex colour is
+    /// black, the second where it is red, the third where it is green. Blue
+    /// is kept for puddles. Each keeps its own textures and tiling.
+    pub materials: [String; LAYER_COUNT],
+    /// How hard the transitions are, from 0, soft, to 1, sharp. A layer
+    /// with a height map comes first where it stands higher than what it
+    /// covers, in the joints of a brick wall for instance; one without
+    /// blends evenly whatever this says. Left out,
+    /// [`DEFAULT_LAYER_SHARPNESS`].
+    #[serde(default = "default_layer_sharpness")]
+    pub sharpness: f32,
+}
+
+/// The sharpness of a layered material whose file sets none.
+fn default_layer_sharpness() -> f32 {
+    DEFAULT_LAYER_SHARPNESS
 }
 
 /// How a material lets what is behind it show, Unreal's Blend Mode.
@@ -300,7 +358,24 @@ macro_rules! texture_map {
     };
 }
 
-texture_map!(ColourMap, NormalMap, OrmMap, EmissiveMap);
+/// A height map: the relief of a surface in grey, white high and black low,
+/// as Substance Painter's Height channel exports it.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HeightMap {
+    /// The texture, a PNG file named from the content folder:
+    /// `"textures/T_Brick_Height.png"`. Only its red channel is read.
+    #[serde(deserialize_with = "written_bare")]
+    pub texture: Option<String>,
+    /// The UV set the texture reads: 0, the first, unless it says 1, the
+    /// second.
+    pub uv: u32,
+    /// `Uncompressed` keeps the texture as exported, for one where
+    /// compression shows; left out, it is compressed.
+    pub compression: Compression,
+}
+
+texture_map!(ColourMap, NormalMap, OrmMap, EmissiveMap, HeightMap);
 
 /// Reads a value that a file either leaves out or writes as it is, without
 /// the `Some(...)` the format otherwise asks for.
@@ -379,7 +454,27 @@ impl Record for MaterialSettings {
             .into_iter()
             .flatten()
             .try_for_each(|repeats| require_positive(repeats, "tiling"))?;
-        validate_fraction(self.cutout_threshold, "cutout_threshold")
+        validate_fraction(self.cutout_threshold, "cutout_threshold")?;
+        if let Some(map) = &self.height {
+            validate_map(map, "height.texture", "height.uv")?;
+        }
+        if let Some(layers) = &self.layers {
+            require(
+                !self.sets_drawing(),
+                "layers",
+                "be all that draws the material: a layered material takes its maps, its \
+                 tiling and its mode from its layers",
+            )?;
+            for name in &layers.materials {
+                require(
+                    !name.trim().is_empty() && material_file(name).is_ok(),
+                    "layers.materials",
+                    "name materials, each a name a file can have",
+                )?;
+            }
+            validate_fraction(Some(layers.sharpness), "layers.sharpness")?;
+        }
+        Ok(())
     }
 }
 
@@ -468,6 +563,17 @@ mod tests {
         tiling: (2.0, 3.0),
         cutout_threshold: 0.3,
         two_sided: true,
+        height: (texture: "textures/T_Crate_Height.png", uv: 1, compression: Uncompressed),
+    )"#;
+
+    /// A layered material: three materials mixed by vertex colour.
+    const LAYERED: &str = r#"(
+        surface: "brick",
+        sheet_thickness_cm: 12.0,
+        layers: (
+            materials: ("M_Brick", "M_Plaster", "M_Dirt"),
+            sharpness: 0.8,
+        ),
     )"#;
 
     fn path(text: &str) -> ContentPath {
@@ -512,6 +618,11 @@ mod tests {
                 tiling: Some([2.0, 3.0]),
                 cutout_threshold: Some(0.3),
                 two_sided: Some(true),
+                height: Some(HeightMap {
+                    texture: Some("textures/T_Crate_Height.png".to_owned()),
+                    uv: SECOND_UV_SET,
+                    compression: Compression::Uncompressed,
+                }),
                 ..MaterialSettings::of_surface("wood")
             }
         );
@@ -577,6 +688,11 @@ mod tests {
             ("orm: (roughness: -0.1)", "orm.roughness"),
             ("orm: (occlusion: 1.1)", "orm.occlusion"),
             ("orm: (metal: NaN)", "orm.metal"),
+            ("height: (uv: 2)", "height.uv"),
+            (
+                r#"height: (texture: "textures/T_Height.tga")"#,
+                "height.texture",
+            ),
             (
                 "base_colour: (colour: (1.0, NaN, 1.0))",
                 "base_colour.colour",
@@ -615,6 +731,81 @@ mod tests {
         ] {
             let refused =
                 parse_record::<MaterialSettings>(&format!(r#"(surface: "wood", {written})"#));
+            assert!(
+                matches!(refused, Err(DataError::Syntax { .. })),
+                "{written}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layered_material_names_three_materials_and_its_sharpness() {
+        let material: MaterialSettings = parse_record(LAYERED).unwrap();
+        assert_eq!(
+            material,
+            MaterialSettings {
+                sheet_thickness_cm: Some(12.0),
+                layers: Some(LayerSettings {
+                    materials: ["M_Brick", "M_Plaster", "M_Dirt"].map(str::to_owned),
+                    sharpness: 0.8,
+                }),
+                ..MaterialSettings::of_surface("brick")
+            }
+        );
+        let soft: MaterialSettings = parse_record(
+            r#"(surface: "brick", layers: (materials: ("M_Brick", "M_Plaster", "M_Dirt")))"#,
+        )
+        .unwrap();
+        assert_eq!(
+            soft.layers.map(|layers| layers.sharpness),
+            Some(DEFAULT_LAYER_SHARPNESS)
+        );
+    }
+
+    #[test]
+    fn a_layered_material_that_draws_by_itself_or_names_no_material_is_refused() {
+        const NAMES: &str = r#"materials: ("M_Brick", "M_Plaster", "M_Dirt")"#;
+        for (written, field) in [
+            (
+                format!(r"layers: ({NAMES}), base_colour: (colour: (1.0, 1.0, 1.0))"),
+                "layers",
+            ),
+            (format!("layers: ({NAMES}), tiling: (2.0, 2.0)"), "layers"),
+            (format!("layers: ({NAMES}), mode: Cutout"), "layers"),
+            (format!("layers: ({NAMES}), height: ()"), "layers"),
+            (format!("layers: ({NAMES}), two_sided: true"), "layers"),
+            (
+                format!("layers: ({NAMES}, sharpness: 1.5)"),
+                "layers.sharpness",
+            ),
+            (
+                format!("layers: ({NAMES}, sharpness: NaN)"),
+                "layers.sharpness",
+            ),
+            (
+                r#"layers: (materials: ("M_Brick", " ", "M_Dirt"))"#.to_owned(),
+                "layers.materials",
+            ),
+            (
+                r#"layers: (materials: ("M_Brick", "M_Plaster", "../M_Dirt"))"#.to_owned(),
+                "layers.materials",
+            ),
+        ] {
+            let refused =
+                parse_record::<MaterialSettings>(&format!(r#"(surface: "brick", {written})"#));
+            assert!(
+                matches!(&refused, Err(DataError::OutOfRange { field: found, .. }) if *found == field),
+                "{written}: {refused:?}"
+            );
+        }
+        for written in [
+            r#"layers: (materials: ("M_Brick", "M_Plaster"))"#,
+            r#"layers: (materials: ("M_Brick", "M_Plaster", "M_Dirt", "M_Moss"))"#,
+            r#"layers: (materials: ("M_Brick", "M_Plaster", "M_Dirt"), contrast: 1.0)"#,
+            "layers: ()",
+        ] {
+            let refused =
+                parse_record::<MaterialSettings>(&format!(r#"(surface: "brick", {written})"#));
             assert!(
                 matches!(refused, Err(DataError::Syntax { .. })),
                 "{written}: {refused:?}"

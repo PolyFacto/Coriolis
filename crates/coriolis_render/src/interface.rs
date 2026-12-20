@@ -58,6 +58,9 @@ const _: () = assert!(MAX_CLUSTER_TRIANGLES as usize == coriolis_geometry::MAX_C
 // instance, a colour in the view of the levels and a counter, and the
 // level it showed always tells apart from the unknown one.
 const _: () = assert!(MAX_DETAIL_LEVELS as usize == coriolis_geometry::MAX_DETAIL_LEVELS);
+
+// A layered material file names as many layers as the shaders mix.
+const _: () = assert!(LAYER_COUNT as usize == coriolis_core::content::LAYER_COUNT);
 const _: () = assert!(MAX_DETAIL_LEVELS <= LEVEL_UNKNOWN);
 const _: () = assert!(LEVEL_UNKNOWN <= LEVEL_MASK && LEVEL_MASK < 1 << LEVEL_LEAVING_SHIFT);
 const _: () = assert!(COUNTER_OBJECTS_AT_LEVEL + MAX_DETAIL_LEVELS == COUNTER_OBJECTS_FADING);

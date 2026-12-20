@@ -167,6 +167,8 @@ pub(crate) struct SourcePart {
     pub(crate) tangents_computed: bool,
     /// Whether the part has second texture coordinates of its own.
     pub(crate) has_second_uvs: bool,
+    /// Whether colours were painted on the vertices of the part.
+    pub(crate) has_colours: bool,
 }
 
 /// What a glTF file holds that the engine draws.
@@ -278,6 +280,7 @@ pub(crate) fn read_source(
             gltf,
             tangents_computed: builder.lacks_tangents,
             has_second_uvs: !builder.lacks_second_uvs,
+            has_colours: !builder.lacks_colours,
         });
     }
     if parts.iter().all(|part| part.mesh.is_empty()) {
@@ -555,6 +558,9 @@ struct PartBuilder {
     /// Whether some of the triangles came without second texture
     /// coordinates, which then repeat the first.
     lacks_second_uvs: bool,
+    /// Whether some of the triangles came without colours, which are then
+    /// white.
+    lacks_colours: bool,
 }
 
 impl PartBuilder {
@@ -599,6 +605,7 @@ impl PartBuilder {
             }
         };
         self.lacks_second_uvs |= triangles.second_uvs.is_none();
+        self.lacks_colours |= triangles.colours.is_none();
         let corners = triangles
             .indices
             .chunks_exact(TRIANGLE_CORNERS)
