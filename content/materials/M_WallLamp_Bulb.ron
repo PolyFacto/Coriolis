@@ -1,0 +1,11 @@
+// The frosted bulb of the wall lamp. Its light follows the lamp's light,
+// which names this material as its glow: on, off or dimmed with it.
+(
+    // What a round meets: a thin glass bulb.
+    surface: "glass",
+    sheet_thickness_cm: 0.1,
+    // The colour of 2700 K at a luminance of 1, the light's own, and the
+    // luminance of a frosted bulb 3 cm in radius giving 600 lm: lumens over
+    // pi times its area, 600 / (pi x 0.0113 m²), about 16,900 cd/m².
+    emissive: (colour: (1.9296, 0.8051, 0.193), nits: 16900.0),
+)

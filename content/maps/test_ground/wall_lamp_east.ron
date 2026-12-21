@@ -1,0 +1,11 @@
+// The same wall lamp, east of the middle of the south wall. This copy
+// changes the light of its model, as an override of a component of one
+// instance in Unreal: it follows the switch of the district's street lamps,
+// which the server lights while the sun is below the horizon, so by day its
+// light and its bulb are out.
+(
+    model: "samples/SM_WallLamp",
+    position: (2.5, -5.0, 2.3),
+    rotation: (0.0, 0.0, 180.0),
+    lights: [(light: Name("bulb"), switch: Some("street_lamps"))],
+)

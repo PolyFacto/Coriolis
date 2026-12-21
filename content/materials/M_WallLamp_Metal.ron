@@ -1,0 +1,7 @@
+// The enamelled steel of the wall lamp: its plate, arm and shade, their
+// dark green from Blender.
+(
+    // What a round meets: thin sheet steel.
+    surface: "metal",
+    sheet_thickness_cm: 0.2,
+)

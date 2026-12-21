@@ -1,0 +1,9 @@
+// A wall lamp on the south wall of the room, west of its middle, its shade
+// over the floor: its light is the one its model declares.
+(
+    model: "samples/SM_WallLamp",
+    // On the inner face of the south wall, 2.3 m up.
+    position: (-2.5, -5.0, 2.3),
+    // Turned to stand out into the room, towards +Y.
+    rotation: (0.0, 0.0, 180.0),
+)

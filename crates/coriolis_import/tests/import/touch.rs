@@ -502,10 +502,11 @@ fn test_ground_map(project: &Project) -> (Vec<PlacedCollision>, MaterialFiles) {
         assert_eq!(*file, expected_file);
         assert!(reason.contains(word), "{reason}");
     }
-    // The three sample models, the seven ice axes of the LOD alley and its
-    // copy at a tenth of the size, and the twelve models of the material
-    // gallery with its layered wall and its window.
-    assert_eq!(update.collisions.len(), 24);
+    // The three sample models, the two wall lamps of the room, the seven ice
+    // axes of the LOD alley and its copy at a tenth of the size, and the
+    // twelve models of the material gallery with its layered wall and its
+    // window.
+    assert_eq!(update.collisions.len(), 26);
     // The test models of the gallery are only there to be looked at: their
     // materials have no file, and they stand away from what is touched.
     let mut collisions = update.collisions;
