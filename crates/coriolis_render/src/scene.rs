@@ -104,6 +104,10 @@ pub(crate) enum BatchKind {
     Moving,
 }
 
+/// What multiplies the light the material of an instance emits when it emits
+/// as its material says.
+pub const EMISSIVE_AS_MATERIAL: f32 = 1.0;
+
 /// One mesh placed in the world.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
@@ -114,6 +118,10 @@ pub struct Instance {
     pub material: Look,
     /// Linear colour multiplied with the base colour of its material.
     pub tint: Vec3,
+    /// What multiplies the light its material emits, on this copy alone:
+    /// [`EMISSIVE_AS_MATERIAL`] as the material says, 0 to turn it off, as
+    /// the bulb of a lamp whose light is off.
+    pub emissive: f32,
     /// Placement of the mesh in the world. It may move, rotate and scale
     /// the mesh along its own axes, but not skew or mirror it.
     pub world_from_local: Mat4,
@@ -425,7 +433,7 @@ impl Batch {
                 world_y_axis: y_axis,
                 world_z_axis: z_axis,
                 translation_scale: placement.translation().extend(placement.scale()).to_array(),
-                tint: instance.tint.extend(1.0).to_array(),
+                tint_emissive: instance.tint.extend(instance.emissive).to_array(),
                 bounds: mesh.bounds.center.extend(mesh.bounds.radius).to_array(),
                 level_bounds: mesh
                     .level_bounds
@@ -572,6 +580,7 @@ mod tests {
             mesh,
             material: Material::plain(Vec3::ONE).into(),
             tint: Vec3::ONE,
+            emissive: 1.0,
             world_from_local,
             levels: LevelSettings::default(),
         }

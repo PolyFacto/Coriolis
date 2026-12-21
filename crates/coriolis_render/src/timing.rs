@@ -1,6 +1,7 @@
 //! How long the graphics card takes over the passes whose cost is followed
 //! from one change to the next: the shadows of the sun and the moon, sky
-//! occlusion and the building of the top-level acceleration structure.
+//! occlusion, the light grid and the building of the top-level acceleration
+//! structure.
 //!
 //! A frame that counts what it draws also notes the time at the start and
 //! at the end of each of these passes, by timestamps the graphics card
@@ -39,10 +40,14 @@ pub(crate) enum Mark {
     SkyOcclusionStart,
     /// Once sky occlusion is brought to the picture.
     SkyOcclusionEnd,
+    /// Before the light grid is filled.
+    LightGridStart,
+    /// Once it is filled.
+    LightGridEnd,
 }
 
 /// Number of marks of a frame, as Vulkan counts queries.
-const MARK_QUERIES: u32 = 7;
+const MARK_QUERIES: u32 = 9;
 
 /// Number of marks of a frame.
 pub(crate) const MARK_COUNT: usize = MARK_QUERIES as usize;
@@ -58,6 +63,8 @@ impl Mark {
             Self::ShadowsEnd => 4,
             Self::SkyOcclusionStart => 5,
             Self::SkyOcclusionEnd => 6,
+            Self::LightGridStart => 7,
+            Self::LightGridEnd => 8,
         }
     }
 }
@@ -77,6 +84,9 @@ pub struct PassTimes {
     /// Building or refitting the top-level acceleration structure; about
     /// nothing in a frame that keeps the one it had.
     pub top_level: f64,
+    /// Filling the light grid with the point and spot lights of each of its
+    /// cells; about nothing in a frame without them.
+    pub light_grid: f64,
 }
 
 impl PassTimes {
@@ -102,6 +112,7 @@ impl PassTimes {
             far_cascade: span(Mark::FarCascadeStart, Mark::ShadowsEnd),
             sky_occlusion: span(Mark::SkyOcclusionStart, Mark::SkyOcclusionEnd),
             top_level: span(Mark::TopLevelStart, Mark::TopLevelEnd),
+            light_grid: span(Mark::LightGridStart, Mark::LightGridEnd),
         }
     }
 
@@ -116,6 +127,7 @@ impl PassTimes {
             sum.far_cascade += time.far_cascade;
             sum.sky_occlusion += time.sky_occlusion;
             sum.top_level += time.top_level;
+            sum.light_grid += time.light_grid;
         }
         (count > 0).then(|| {
             let count = f64::from(count);
@@ -124,6 +136,7 @@ impl PassTimes {
                 far_cascade: sum.far_cascade / count,
                 sky_occlusion: sum.sky_occlusion / count,
                 top_level: sum.top_level / count,
+                light_grid: sum.light_grid / count,
             }
         })
     }
@@ -259,12 +272,14 @@ mod tests {
             Mark::ShadowsEnd,
             Mark::SkyOcclusionStart,
             Mark::SkyOcclusionEnd,
+            Mark::LightGridStart,
+            Mark::LightGridEnd,
         ]
         .map(Mark::query)
         .to_vec();
         places.sort_unstable();
         places.dedup();
-        assert_eq!(places, (0..7).collect::<Vec<u32>>());
+        assert_eq!(places, (0..MARK_QUERIES).collect::<Vec<u32>>());
     }
 
     #[test]
@@ -277,8 +292,11 @@ mod tests {
             (Mark::ShadowsEnd, 600_000),
             (Mark::SkyOcclusionStart, 700_000),
             (Mark::SkyOcclusionEnd, 850_000),
+            (Mark::LightGridStart, 900_000),
+            (Mark::LightGridEnd, 925_000),
         ]);
         let times = PassTimes::between(&ticks, CLOCK);
+        assert!((times.light_grid - 0.05).abs() < 1e-12);
         // Two nanoseconds a tick.
         assert!((times.top_level - 0.1).abs() < 1e-12);
         assert!((times.shadows - 1.0).abs() < 1e-12);
@@ -301,6 +319,8 @@ mod tests {
             (Mark::ShadowsEnd, 0),
             (Mark::SkyOcclusionStart, 0),
             (Mark::SkyOcclusionEnd, 0),
+            (Mark::LightGridStart, 0),
+            (Mark::LightGridEnd, 0),
         ]);
         let times = PassTimes::between(&ticks, clock);
         assert!((times.top_level - 0.002).abs() < 1e-12);
@@ -314,18 +334,21 @@ mod tests {
             far_cascade: 0.2,
             sky_occlusion: 0.3,
             top_level: 0.0,
+            light_grid: 0.02,
         };
         let other = PassTimes {
             shadows: 2.0,
             far_cascade: 0.4,
             sky_occlusion: 0.5,
             top_level: 0.1,
+            light_grid: 0.04,
         };
         let mean = PassTimes::mean([one, other]).unwrap();
         assert!((mean.shadows - 1.5).abs() < 1e-12);
         assert!((mean.far_cascade - 0.3).abs() < 1e-12);
         assert!((mean.sky_occlusion - 0.4).abs() < 1e-12);
         assert!((mean.top_level - 0.05).abs() < 1e-12);
+        assert!((mean.light_grid - 0.03).abs() < 1e-12);
         assert_eq!(PassTimes::mean([]), None);
     }
 }

@@ -881,7 +881,9 @@ impl Acceleration {
 
     /// Takes the scene `instances`, whose records the renderer drew up with
     /// `materials`, and forgets the structures of the meshes the geometry no
-    /// longer holds. No frame may still be drawing.
+    /// longer holds. A scene the rays meet as they met the last one, as when
+    /// only the tint or the emissive light of an instance changed, keeps
+    /// every structure as it is. No frame may still be drawing.
     pub(crate) fn set_scene(
         &mut self,
         geometry: &Geometry,
@@ -892,7 +894,11 @@ impl Acceleration {
     ) -> Result<(), RenderError> {
         self.bottom_levels
             .retain(|_, (mesh, _)| geometry.holds(*mesh));
-        self.scene = TracedScene::new(geometry, instances, records, materials)?;
+        let scene = TracedScene::new(geometry, instances, records, materials)?;
+        if scene == self.scene {
+            return Ok(());
+        }
+        self.scene = scene;
         tracing::info!(
             "the rays meet {} of the {} instances of the scene, {} of them cut out by their alpha; \
              the others are glass",
@@ -1185,6 +1191,7 @@ mod tests {
             mesh,
             material: material.into(),
             tint: Vec3::ONE,
+            emissive: 1.0,
             world_from_local,
             levels: LevelSettings::default(),
         }
@@ -1312,6 +1319,32 @@ mod tests {
             .collect();
         assert_eq!(traced.corners, corners);
         assert_eq!(traced.cutouts[0][1], 0);
+    }
+
+    #[test]
+    fn the_rays_meet_the_same_scene_when_only_tints_and_emissive_light_change() {
+        let (geometry, mut instances, traced) = scene();
+        for instance in &mut instances {
+            instance.emissive = 0.0;
+            instance.tint = Vec3::new(0.2, 0.4, 0.6);
+        }
+        let mut materials = MaterialTable::default();
+        let batch = Batch::new(
+            &geometry,
+            &instances,
+            BatchKind::Scene,
+            &mut materials,
+            |_| true,
+        )
+        .unwrap();
+        let changed =
+            TracedScene::new(&geometry, &instances, &batch.instances, materials.records()).unwrap();
+        assert_eq!(changed, traced);
+        // A move is another scene.
+        instances[0].world_from_local = Mat4::from_translation(Vec3::Z);
+        let moved =
+            TracedScene::new(&geometry, &instances, &batch.instances, materials.records()).unwrap();
+        assert_ne!(moved, traced);
     }
 
     #[test]

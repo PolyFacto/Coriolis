@@ -72,6 +72,10 @@ shader_interface! {
         /// the shadows of the sun and the moon it reads, as Unreal's Shadow
         /// Cascades visualisation.
         VIEW_SHADOW_CASCADES = 16;
+        /// View mode: how many point and spot lights reach each pixel, as
+        /// Unreal's Light Complexity: black for none, then up its ramp of
+        /// colours to near white for many.
+        VIEW_LIGHT_COMPLEXITY = 17;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -135,6 +139,9 @@ shader_interface! {
         /// Number of colours of the overdraw view: the last stands for as
         /// many draws of a pixel as its place, or more.
         OVERDRAW_COLOURS = 6;
+        /// Number of colours of the light complexity view: the last stands
+        /// for as many lights reaching a pixel as its place, or more.
+        LIGHT_COMPLEXITY_COLOURS = 11;
         /// Side of the square of pixels a star's light is shared among, in
         /// pixels: the two by two pixels nearest its exact place, so that it
         /// glides from one pixel to the next as the sky turns.
@@ -254,8 +261,14 @@ shader_interface! {
         COUNTER_OBJECTS_FADING = 14;
         /// Counter of the instances in view left out for looking small.
         COUNTER_OBJECTS_VANISHED = 15;
+        /// Counter of the most point and spot lights that touch one cell of
+        /// the light grid, those it has no room for included.
+        COUNTER_MOST_LIGHTS_IN_CELL = 16;
+        /// Counter of the lights left out of a cell of the light grid that
+        /// had no room for them, one per light and cell.
+        COUNTER_LIGHTS_LEFT_OUT = 17;
         /// Number of counters.
-        COUNTER_COUNT = 16;
+        COUNTER_COUNT = 18;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -321,6 +334,34 @@ shader_interface! {
         /// Binding of how much of the sky each pixel sees, from 0 to 1, which
         /// the passes of sky occlusion leave for the lighting pass.
         SKY_VISIBILITY_BINDING = 22;
+        /// Binding of the point and spot lights of the frame, those in view
+        /// alone, nearest first.
+        LIGHTS_BINDING = 23;
+        /// Binding of the light grid: for each cell, the number of lights
+        /// it lists, then their places among the lights of the frame, in
+        /// `LIGHT_CELL_WORDS` words per cell, the cells row by row, then
+        /// slice by slice.
+        LIGHT_GRID_BINDING = 24;
+
+        /// Side of the square of pixels of one tile of the light grid, as
+        /// Unreal's light grid.
+        LIGHT_TILE_PIXELS = 64;
+        /// Number of slices of depth of the light grid, as Unreal's.
+        LIGHT_GRID_SLICES = 32;
+        /// Most lights one cell of the light grid lists, as Unreal's: those
+        /// beyond are left out of it and counted.
+        MAX_LIGHTS_PER_CELL = 32;
+        /// Number of words of one cell of the light grid: the number of
+        /// lights it lists, then a place for each it may list.
+        LIGHT_CELL_WORDS = 33;
+        /// Most point and spot lights one frame draws: the nearest of
+        /// those in view; the others are left out of the frame and counted.
+        MAX_VISIBLE_LIGHTS = 1024;
+        /// Number of cells one group of the pass that fills the light grid
+        /// fills, one per thread.
+        LIGHT_GRID_GROUP_SIZE = 64;
+        /// Flag of a spot light: its light is held to a cone.
+        LIGHT_IS_SPOT = 1;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -619,8 +660,9 @@ shader_interface! {
         /// so that the brightest stay within what half floats hold: the
         /// exposure the picture is expected to be shown at.
         pre_exposure: float,
-        /// Unused.
-        padding_1: uint,
+        /// Number of point and spot lights of the frame; zero when there
+        /// are none, and the light grid is then not filled.
+        light_count: uint,
         /// Unused.
         padding_2: uint,
         /// The colour of the overdraw view for a pixel drawn as many times
@@ -637,6 +679,44 @@ shader_interface! {
         /// Takes a direction of the equatorial frame to the axes of the
         /// world: the turn of the sky.
         world_from_equatorial: float4x4,
+        /// Unit vector the camera looks along, in the axes of the world:
+        /// what the depth of the light grid is measured along. The last is
+        /// unused.
+        camera_forward: float4,
+        /// The rules of the light grid and of the falloff of point and spot
+        /// lights, of `light_grid.rs` and `shading.rs`: the depth at which
+        /// the first slice ends, in metres; how many slices span each
+        /// natural logarithm of depth beyond it; what is added to the square
+        /// of the distance to a light before dividing by it, in square
+        /// metres; an unused value.
+        light_grid: float4,
+        /// The colour of the light complexity view for a pixel reached by as
+        /// many lights as its place, the last for that many or more, in the
+        /// colours of the screen: the ramp of `shading.rs`.
+        light_complexity_ramp: [float4; 11],
+    }
+
+    /// One point or spot light of a frame, as the light grid and the
+    /// passes that light surfaces read it: the rules of `shading.rs`.
+    struct LightRecord {
+        /// Where the light is relative to the camera, in the axes of the
+        /// world, in metres, then its attenuation radius, in metres.
+        position_radius: float4,
+        /// Its linear colour times its intensity, in candela, red, green
+        /// and blue. The last is unused.
+        intensity: float4,
+        /// For a spot, the unit vector it points along, then the cosine of
+        /// its outer half angle.
+        direction_cone: float4,
+        /// For a spot, one over the difference between the cosines of its
+        /// inner and outer half angles.
+        cone_scale: float,
+        /// Flags of the light.
+        flags: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
     }
 
     /// What the passes that draw the shadows of the sun and the moon and
@@ -811,8 +891,9 @@ shader_interface! {
         /// Where the mesh's origin is in the world, then the largest of
         /// the scales along the three axes.
         translation_scale: float4,
-        /// Linear colour multiplied with the base colour of its material.
-        tint: float4,
+        /// Linear colour multiplied with the base colour of its material,
+        /// then what multiplies the light its material emits.
+        tint_emissive: float4,
         /// Centre, then radius, of a ball that contains the mesh, in the
         /// mesh's own space.
         bounds: float4,

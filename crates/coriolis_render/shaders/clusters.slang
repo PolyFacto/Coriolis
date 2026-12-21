@@ -1121,14 +1121,14 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
     }
     else
     {
-        colour = surface.base_colour * instance.tint.rgb;
+        colour = surface.base_colour * instance.tint_emissive.rgb;
         normal = mapped_normal(surface.normal, vertex_normal, input.world_tangent);
         ambient_occlusion = surface.occlusion;
         roughness = filtered_roughness(surface.roughness, normal);
         metal = surface.metal;
         if (shows_emissive(frame.view_mode))
         {
-            output.emitted = float4(surface.emitted * frame.pre_exposure, 0.0);
+            output.emitted = float4(surface.emitted * instance.tint_emissive.a * frame.pre_exposure, 0.0);
         }
         // Foliage lights up from behind in its subsurface colour, which
         // may take the colour of its face.
@@ -1183,7 +1183,7 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
     // A cut-out pane is cut by the alpha of its map: its opacity alone
     // says how much of what is left its maps cover.
     float coverage = (material.flags & MATERIAL_CUTOUT) != 0 ? material.base_colour_opacity.a : surface.alpha;
-    float3 base_colour = surface.base_colour * instance.tint.rgb;
+    float3 base_colour = surface.base_colour * instance.tint_emissive.rgb;
     bool is_tinted = (material.flags & MATERIAL_TINT_BY_BASE_COLOUR) != 0;
     float3 tint = surface.transmission * (is_tinted ? base_colour : float3(1.0));
     float clear_opacity = material.transmission.w;
@@ -1200,18 +1200,24 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         // it, not the pane, so it has no contact shadows.
         float2 visibility = light_visibility(cascade_shadow(input.relative_position, normal, input.clip_position.xy));
         // Clean glass, as most of a pane is, skips the light of its dirt.
-        dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer, visibility) : float3(0.0);
+        float3 relative = input.relative_position;
+        float2 pixel = input.clip_position.xy;
+        dirt = coverage > 0.0
+            ? reflected_light(covered, surface.occlusion, to_viewer, visibility)
+                + point_lights(covered, to_viewer, relative, pixel, false, float3(0.0))
+            : float3(0.0);
         Surface pane = covered;
         pane.base_colour = tint * clear_opacity;
         pane.metal = 0.0;
-        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility);
+        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility)
+            + point_lights(pane, to_viewer, relative, pixel, false, float3(0.0));
     }
     else
     {
         dirt = base_colour;
         clear = tint * clear_opacity;
     }
-    float3 light = lerp(clear, dirt, saturate(coverage)) + surface.emitted * frame.pre_exposure;
+    float3 light = lerp(clear, dirt, saturate(coverage)) + surface.emitted * instance.tint_emissive.a * frame.pre_exposure;
     float3 filter = glass_transmittance(coverage, clear_opacity, tint, dot(normal, to_viewer));
     if (is_lit)
     {

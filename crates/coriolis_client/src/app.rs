@@ -944,7 +944,7 @@ impl Session {
         })?;
         let memory = self.stage.renderer.memory_in_use()?;
         if let Some(run) = &mut self.replay {
-            run.replay.note_drawn(figures, memory);
+            run.replay.note_drawn(&figures, memory);
         }
         Ok(())
     }
@@ -1079,7 +1079,7 @@ impl Session {
             )
         })?;
         self.stats.note_passes(frame.pass_times);
-        self.note_figures(frame, panel_is_open)?;
+        self.note_figures(&frame, panel_is_open)?;
         self.debug_view = debug_view;
         self.panel_is_open = panel_is_open;
         Ok(Flow::Continue)
@@ -1102,12 +1102,12 @@ impl Session {
     /// Keeps what drawing a frame took for the panel, while it is open.
     fn note_figures(
         &mut self,
-        frame: FrameFigures,
+        frame: &FrameFigures,
         panel_is_open: bool,
     ) -> Result<(), ClientError> {
         self.figures = if panel_is_open {
             Some(DrawnFigures {
-                frame,
+                frame: *frame,
                 memory_in_use: self.stage.renderer.memory_in_use()?,
                 memory_budget: self.stage.renderer.memory_budget(),
             })
@@ -1205,6 +1205,7 @@ pub(crate) fn frame_of<'a>(
         sky_occlusion: light.sky_occlusion,
         shadows: light.shadows,
         moving,
+        moving_lights: &[],
         lines,
         overlay,
         view: DebugView::Lit,

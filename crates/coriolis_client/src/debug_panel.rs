@@ -14,7 +14,7 @@ use coriolis_core::math::Vec3;
 use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
-use coriolis_render::{DebugView, ExposureFigures, FrameFigures, PassTimes};
+use coriolis_render::{DebugView, ExposureFigures, FrameFigures, LightFigures, PassTimes};
 use coriolis_samples::SampleScene;
 use coriolis_sim::LightSwitches;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
@@ -799,8 +799,25 @@ fn exposure_text(exposure: &ExposureFigures) -> String {
 fn passes_text(times: &PassTimes) -> String {
     format!(
         "Graphics card over the last second: shadows {:.2} ms (far cascade {:.2} ms), \
-         sky occlusion {:.2} ms, top-level structure {:.2} ms",
-        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level
+         sky occlusion {:.2} ms, top-level structure {:.2} ms, light grid {:.2} ms",
+        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level, times.light_grid
+    )
+}
+
+/// What the panel says of the point and spot lights of a frame: how many
+/// the scene has, how many are in view, and how many the frame and the
+/// cells of the light grid had no room for. What the graphics card counted
+/// is missing from the first frames drawn with the panel open.
+fn lights_text(lights: &LightFigures) -> String {
+    let grid = lights.grid.map_or_else(String::new, |grid| {
+        format!(
+            ", at most {} in one cell, {} left out of full cells",
+            grid.most_in_cell, grid.left_out_of_cells
+        )
+    });
+    format!(
+        "Lights: {} immobile, {} moving, {} in view, {} left out of the frame{grid}",
+        lights.immobile, lights.moving, lights.visible, lights.left_out
     )
 }
 
@@ -841,6 +858,7 @@ fn show_rendering(
     for line in figures_text(&figures.frame) {
         ui.label(line);
     }
+    ui.label(lights_text(&figures.frame.lights));
     if let Some(times) = &pass_times {
         ui.label(passes_text(times));
     }
@@ -993,6 +1011,7 @@ mod tests {
             far_cascade: shadows / 4.0,
             sky_occlusion: 0.3,
             top_level: 0.0,
+            light_grid: 0.05,
         };
         stats.record(Duration::from_millis(900));
         stats.note_passes(Some(times(4.0)));
@@ -1014,7 +1033,7 @@ mod tests {
         assert_eq!(
             passes_text(&mean),
             "Graphics card over the last second: shadows 2.00 ms (far cascade 0.50 ms), \
-             sky occlusion 0.30 ms, top-level structure 0.00 ms"
+             sky occlusion 0.30 ms, top-level structure 0.00 ms, light grid 0.05 ms"
         );
     }
 
@@ -1061,6 +1080,7 @@ mod tests {
             aimed_instance: None,
             exposure: None,
             pass_times: None,
+            lights: LightFigures::default(),
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");
@@ -1090,6 +1110,26 @@ mod tests {
             ]
         );
         assert_eq!(levels_text(&[0; 8]), "Levels of detail: 0 at 0");
+        frame.lights = LightFigures {
+            immobile: 40,
+            moving: 2,
+            visible: 12,
+            left_out: 0,
+            grid: None,
+        };
+        assert_eq!(
+            lights_text(&frame.lights),
+            "Lights: 40 immobile, 2 moving, 12 in view, 0 left out of the frame"
+        );
+        frame.lights.grid = Some(coriolis_render::LightGridFigures {
+            most_in_cell: 5,
+            left_out_of_cells: 0,
+        });
+        assert_eq!(
+            lights_text(&frame.lights),
+            "Lights: 40 immobile, 2 moving, 12 in view, 0 left out of the frame, \
+             at most 5 in one cell, 0 left out of full cells"
+        );
         let memory = memory_text(&DrawnFigures {
             frame,
             memory_in_use: 64 * 1_048_576,

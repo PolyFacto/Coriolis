@@ -68,7 +68,13 @@ const _: () = assert!(MAX_DETAIL_LEVELS <= LEVEL_UNKNOWN);
 const _: () = assert!(LEVEL_UNKNOWN <= LEVEL_MASK && LEVEL_MASK < 1 << LEVEL_LEAVING_SHIFT);
 const _: () = assert!(COUNTER_OBJECTS_AT_LEVEL + MAX_DETAIL_LEVELS == COUNTER_OBJECTS_FADING);
 const _: () = assert!(COUNTER_OBJECTS_FADING + 1 == COUNTER_OBJECTS_VANISHED);
-const _: () = assert!(COUNTER_OBJECTS_VANISHED + 1 == COUNTER_COUNT);
+const _: () = assert!(COUNTER_OBJECTS_VANISHED + 1 == COUNTER_MOST_LIGHTS_IN_CELL);
+const _: () = assert!(COUNTER_MOST_LIGHTS_IN_CELL + 1 == COUNTER_LIGHTS_LEFT_OUT);
+const _: () = assert!(COUNTER_LIGHTS_LEFT_OUT + 1 == COUNTER_COUNT);
+
+// A cell of the light grid holds its count, then a place for each light it
+// may list.
+const _: () = assert!(LIGHT_CELL_WORDS == MAX_LIGHTS_PER_CELL + 1);
 
 // The frame holds every coefficient of the light of the sky.
 const _: () =
