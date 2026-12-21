@@ -20,6 +20,7 @@ use std::f32::consts::PI;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use coriolis_core::content::MapSettings;
 use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_net::{
@@ -172,6 +173,7 @@ impl Raid {
                     data_file(LIGHTING_FILE),
                     parse_record(BUILT_IN_LIGHTING).unwrap(),
                 ),
+                map: MapSettings::default(),
                 clock_file: None,
                 scene,
                 steps_per_second: DEFAULT_STEPS_PER_SECOND,

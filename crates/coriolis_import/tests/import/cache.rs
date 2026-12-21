@@ -254,6 +254,22 @@ fn only_the_settings_import_reads_import_a_model_again() {
     // Read when the model is drawn: nothing to import.
     project.write("ground.ron", b"(detail: 2.0, lod_count: Some(1))");
     assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::UpToDate);
+    // Its lights too.
+    project.write(
+        "ground.ron",
+        br#"(detail: 2.0, lod_count: Some(1), lights: [
+            (name: Some("bulb"), shape: Point, position: (0, 0, 2), lumens: 800.0),
+        ])"#,
+    );
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::UpToDate);
+    project.write(
+        "ground.ron",
+        br#"(detail: 2.0, lod_count: Some(1), lights: [
+            (name: Some("bulb"), shape: Point, position: (0, 0, 3), lumens: 1600.0,
+                switch: Some("street_lamps"), glow: Some("M_Bulb")),
+        ])"#,
+    );
+    assert_eq!(outcome(&project, "ground.glb"), ImportOutcome::UpToDate);
 
     // How the levels are made: imported again.
     project.write("ground.ron", b"(detail: 2.0, reduction: 0.8)");

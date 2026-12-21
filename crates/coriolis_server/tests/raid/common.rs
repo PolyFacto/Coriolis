@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use coriolis_core::content::MapSettings;
 use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::{Aabb, StartPoint, Vec3, ViewAngles};
 use coriolis_core::solid::Solid;
@@ -164,6 +165,7 @@ pub(crate) fn server_config(
             parse_record(BUILT_IN_VISIBILITY).unwrap(),
         ),
         lighting: WatchedRecord::open(&paths.lighting, parse_record(BUILT_IN_LIGHTING).unwrap()),
+        map: MapSettings::default(),
         clock_file: None,
         scene,
         steps_per_second: DEFAULT_STEPS_PER_SECOND,

@@ -8,6 +8,7 @@
 
 mod cache;
 mod collision;
+mod light;
 mod map;
 mod material;
 mod path;
@@ -30,9 +31,14 @@ pub use collision::{
     MaterialRun, ModelCollision, MovementShape, PlacedCollision, load_map_collisions,
     scenery_fingerprint,
 };
+pub use light::{
+    DEFAULT_ATTENUATION_RADIUS, LightColour, LightOverride, LightSettings, LightShape, LightTarget,
+    MAX_ATTENUATION_RADIUS, MAX_CONE_ANGLE, MAX_LUMENS, MAX_SWITCH_NAME_LENGTH, Mobility,
+    PlacedLight, WHITE, validate_switch_name,
+};
 pub use map::{
-    DEFAULT_LATITUDE, DEFAULT_NORTH, MAP_SETTINGS_EXTENSION, MAPS_DIRECTORY, MapFile, MapFiles,
-    MapSettings, PLACED_OBJECT_EXTENSION, list_maps, read_map, read_map_settings,
+    DEFAULT_LATITUDE, DEFAULT_NORTH, MAP_SETTINGS_EXTENSION, MAPS_DIRECTORY, MapEntry, MapFile,
+    MapFiles, MapSettings, PLACED_OBJECT_EXTENSION, list_maps, read_map, read_map_settings,
 };
 pub use material::{
     ColourMap, Compression, DEFAULT_CUTOUT_THRESHOLD, DEFAULT_GLASS_OPACITY, DEFAULT_GLASS_TINT,

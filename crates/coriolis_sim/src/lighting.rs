@@ -1,5 +1,5 @@
-//! The values of exposure, bloom, the shadows of the sun and the moon, and
-//! sky occlusion.
+//! The values of exposure, bloom, the shadows of the sun, the moon and the
+//! lights, and sky occlusion; and the switches of the lights.
 //!
 //! How bright the picture is made, how much the brightest light spreads, how
 //! far shadows reach and how dark the sky leaves an interior decide what a
@@ -7,7 +7,13 @@
 //! building and in a room, so these are the server's values, sent to its
 //! clients as the other tuning values are: nobody sees better than the
 //! others. The renderer applies them.
+//!
+//! Whether a light is on, and how bright, is the server's too: a light may
+//! name a switch, which the server sets and tells every client.
 
+use std::collections::BTreeMap;
+
+use coriolis_core::content::validate_switch_name;
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +60,16 @@ const MAX_SHADOW_FILTER_RADIUS: f32 = 8.0;
 
 /// Longest contact shadow, in metres: they are for small detail.
 const MAX_CONTACT_SHADOW_LENGTH: f32 = 2.0;
+
+/// Most priority lights that may cast a shadow at once.
+pub const MAX_PRIORITY_LIGHT_SHADOWS: u32 = 32;
+
+/// Most of the other lights that may cast a shadow at once.
+pub const MAX_NEAREST_LIGHT_SHADOWS: u32 = 32;
+
+/// Brightest a switch may make its lights, as a multiplier of the lumens
+/// they are declared with.
+pub const MAX_SWITCH_INTENSITY: f32 = 10.0;
 
 /// How the exposure of the picture follows the light, as Unreal's
 /// Auto Exposure Histogram in two stages: a base that follows the light of
@@ -175,6 +191,31 @@ pub struct ShadowTuning {
     pub contact_length: f32,
 }
 
+/// How many point and spot lights cast a shadow, and how their shadows are
+/// kept clean. The same for every player: quality settings change only the
+/// resolution of these shadows, never how many there are.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalLightTuning {
+    /// The priority lights that cast a shadow, at most this many seen at
+    /// once, from 0 to [`MAX_PRIORITY_LIGHT_SHADOWS`]: the first reserve.
+    pub priority_shadows: u32,
+    /// Of the other lights, how many of the nearest cast a shadow, from 0
+    /// to [`MAX_NEAREST_LIGHT_SHADOWS`]: the second reserve. The next ones
+    /// light without a shadow.
+    pub nearest_shadows: u32,
+    /// How far the shadow test is pushed towards the light, in texels of
+    /// each light's shadow map, as Unreal's Shadow Bias.
+    pub depth_bias: f32,
+    /// How far the point tested is pushed out of its surface, along its
+    /// normal, in texels of each light's shadow map, as Unreal's Shadow
+    /// Slope Bias.
+    pub normal_bias: f32,
+    /// Radius of the disc of comparisons that softens the edge of a shadow,
+    /// in texels of each light's shadow map; 0 reads one texel.
+    pub filter_radius: f32,
+}
+
 /// The values of exposure, bloom, shadows and sky occlusion.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -185,8 +226,54 @@ pub struct LightingTuning {
     pub bloom: BloomTuning,
     /// How far the sun and the moon cast shadows.
     pub shadows: ShadowTuning,
+    /// How many point and spot lights cast a shadow.
+    pub lights: LocalLightTuning,
     /// How much of the sky each pixel sees is worked out.
     pub sky_occlusion: SkyOcclusionTuning,
+}
+
+/// Checks the biases and the filter radius of shadow maps, in texels, each
+/// refused with its name in `fields`: depth bias, normal bias, filter.
+fn validate_shadow_filtering(
+    (depth_bias, normal_bias, filter_radius): (f32, f32, f32),
+    (depth_field, normal_field, filter_field): (&'static str, &'static str, &'static str),
+) -> Result<(), InvalidValue> {
+    for (bias, field) in [(depth_bias, depth_field), (normal_bias, normal_field)] {
+        require(
+            (0.0..=MAX_SHADOW_BIAS_TEXELS).contains(&bias),
+            field,
+            &format!("be between 0 and {MAX_SHADOW_BIAS_TEXELS} texels"),
+        )?;
+    }
+    require(
+        (0.0..=MAX_SHADOW_FILTER_RADIUS).contains(&filter_radius),
+        filter_field,
+        &format!("be between 0 and {MAX_SHADOW_FILTER_RADIUS} texels"),
+    )
+}
+
+impl LocalLightTuning {
+    /// Checks the values, each refused with its name under `lights`.
+    fn validate(&self) -> Result<(), InvalidValue> {
+        require(
+            self.priority_shadows <= MAX_PRIORITY_LIGHT_SHADOWS,
+            "lights.priority_shadows",
+            &format!("be from 0 to {MAX_PRIORITY_LIGHT_SHADOWS}"),
+        )?;
+        require(
+            self.nearest_shadows <= MAX_NEAREST_LIGHT_SHADOWS,
+            "lights.nearest_shadows",
+            &format!("be from 0 to {MAX_NEAREST_LIGHT_SHADOWS}"),
+        )?;
+        validate_shadow_filtering(
+            (self.depth_bias, self.normal_bias, self.filter_radius),
+            (
+                "lights.depth_bias",
+                "lights.normal_bias",
+                "lights.filter_radius",
+            ),
+        )
+    }
 }
 
 impl ShadowTuning {
@@ -213,20 +300,13 @@ impl ShadowTuning {
             "shadows.far_interval",
             &format!("be from 1, every frame, to {MAX_FAR_SHADOW_INTERVAL} frames"),
         )?;
-        for (bias, field) in [
-            (self.depth_bias, "shadows.depth_bias"),
-            (self.normal_bias, "shadows.normal_bias"),
-        ] {
-            require(
-                (0.0..=MAX_SHADOW_BIAS_TEXELS).contains(&bias),
-                field,
-                &format!("be between 0 and {MAX_SHADOW_BIAS_TEXELS} texels"),
-            )?;
-        }
-        require(
-            (0.0..=MAX_SHADOW_FILTER_RADIUS).contains(&self.filter_radius),
-            "shadows.filter_radius",
-            &format!("be between 0 and {MAX_SHADOW_FILTER_RADIUS} texels"),
+        validate_shadow_filtering(
+            (self.depth_bias, self.normal_bias, self.filter_radius),
+            (
+                "shadows.depth_bias",
+                "shadows.normal_bias",
+                "shadows.filter_radius",
+            ),
         )?;
         require(
             (0.0..=MAX_CONTACT_SHADOW_LENGTH).contains(&self.contact_length),
@@ -304,7 +384,118 @@ impl Record for LightingTuning {
             "sky_occlusion.normal_threshold",
             &format!("be above 0 and at most {MAX_NORMAL_THRESHOLD_DEGREES} degrees"),
         )?;
-        self.shadows.validate()
+        self.shadows.validate()?;
+        self.lights.validate()
+    }
+}
+
+/// What a switch says to the lights that name it: whether they are on,
+/// and how bright.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightSwitch {
+    /// Whether its lights are on.
+    pub on: bool,
+    /// How bright they are when on, as a multiplier of the lumens they are
+    /// declared with, from 0 to [`MAX_SWITCH_INTENSITY`]: 1 as declared.
+    pub intensity: f32,
+}
+
+impl LightSwitch {
+    /// On, as bright as declared.
+    pub const ON: Self = Self {
+        on: true,
+        intensity: 1.0,
+    };
+
+    /// Off.
+    pub const OFF: Self = Self {
+        on: false,
+        intensity: 1.0,
+    };
+
+    /// The share of their declared lumens its lights give: nothing when
+    /// off, its intensity when on.
+    #[must_use]
+    pub fn brightness(self) -> f32 {
+        if self.on { self.intensity } else { 0.0 }
+    }
+
+    /// Checks the intensity.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it is not from 0 to [`MAX_SWITCH_INTENSITY`].
+    pub fn validate(self) -> Result<(), InvalidValue> {
+        require(
+            (0.0..=MAX_SWITCH_INTENSITY).contains(&self.intensity),
+            "intensity",
+            &format!("be from 0 to {MAX_SWITCH_INTENSITY} times the declared lumens"),
+        )
+    }
+}
+
+/// The switches of a raid, by name, as the server sets them and its clients
+/// are told. A light whose switch was never set stays as it is declared.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LightSwitches {
+    states: BTreeMap<String, LightSwitch>,
+}
+
+impl LightSwitches {
+    /// No switch set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What the switch named `name` says, once set.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<LightSwitch> {
+        self.states.get(name).copied()
+    }
+
+    /// Sets the switch named `name`. Returns whether that changed what it
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is empty or longer than
+    /// [`coriolis_core::content::MAX_SWITCH_NAME_LENGTH`] bytes, or the
+    /// intensity is out of range; nothing is set then.
+    pub fn set(&mut self, name: &str, switch: LightSwitch) -> Result<bool, InvalidValue> {
+        validate_switch_name(name, "switch")?;
+        switch.validate()?;
+        Ok(self.states.insert(name.to_owned(), switch) != Some(switch))
+    }
+
+    /// Every switch set, in the order of their names.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, LightSwitch)> {
+        self.states
+            .iter()
+            .map(|(name, switch)| (name.as_str(), *switch))
+    }
+
+    /// Number of switches set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Whether no switch is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// The share of its declared lumens a light gives: what its `switch`
+    /// says once set, else all of them when it is declared `on` and none
+    /// when not. The glow of its material follows the same share.
+    #[must_use]
+    pub fn brightness(&self, switch: Option<&str>, on: bool) -> f32 {
+        switch
+            .and_then(|name| self.get(name))
+            .map_or(f32::from(u8::from(on)), LightSwitch::brightness)
     }
 }
 
@@ -325,6 +516,8 @@ mod tests {
             depth_threshold: 0.03, normal_threshold: 30.0),
         shadows: (cascade_ends: (4.0, 15.0, 50.0, 150.0), far_distance: 1000.0, far_interval: 4,
             depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
+        lights: (priority_shadows: 16, nearest_shadows: 8, depth_bias: 0.5, normal_bias: 1.25,
+            filter_radius: 1.5),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -536,8 +729,112 @@ mod tests {
         let start = VALUES.find("shadows:").unwrap();
         let end = VALUES[start..].find("),").unwrap() + start + 2;
         let without = format!("{}{}", &VALUES[..start], &VALUES[end..]);
-        assert!(!without.contains("shadows"));
+        assert!(!without.contains("cascade_ends"));
         assert!(parse_record::<LightingTuning>(&without).is_err());
+    }
+
+    #[test]
+    fn values_without_the_lights_are_refused() {
+        let start = VALUES.find("lights:").unwrap();
+        let end = VALUES[start..].find("),").unwrap() + start + 2;
+        let without = format!("{}{}", &VALUES[..start], &VALUES[end..]);
+        assert!(!without.contains("priority_shadows"));
+        assert!(parse_record::<LightingTuning>(&without).is_err());
+    }
+
+    #[test]
+    fn the_lights_are_read_and_refused_out_of_range_with_the_name_of_the_field() {
+        let values: LightingTuning = parse_record(VALUES).unwrap();
+        assert_eq!(
+            values.lights,
+            LocalLightTuning {
+                priority_shadows: 16,
+                nearest_shadows: 8,
+                depth_bias: 0.5,
+                normal_bias: 1.25,
+                filter_radius: 1.5,
+            }
+        );
+        assert_refused(&[
+            (
+                "priority_shadows: 16",
+                "priority_shadows: 33",
+                "lights.priority_shadows",
+            ),
+            (
+                "nearest_shadows: 8",
+                "nearest_shadows: 33",
+                "lights.nearest_shadows",
+            ),
+            ("depth_bias: 0.5", "depth_bias: -0.5", "lights.depth_bias"),
+            (
+                "normal_bias: 1.25",
+                "normal_bias: 16.5",
+                "lights.normal_bias",
+            ),
+            (
+                "filter_radius: 1.5",
+                "filter_radius: 8.5",
+                "lights.filter_radius",
+            ),
+            (
+                "filter_radius: 1.5",
+                "filter_radius: NaN",
+                "lights.filter_radius",
+            ),
+        ]);
+        let most = VALUES
+            .replace("priority_shadows: 16", "priority_shadows: 32")
+            .replace("nearest_shadows: 8", "nearest_shadows: 32");
+        assert!(parse_record::<LightingTuning>(&most).is_ok());
+    }
+
+    #[test]
+    fn a_switch_is_set_by_its_name_and_says_how_bright_its_lights_are() {
+        let mut switches = LightSwitches::new();
+        assert!(switches.is_empty());
+        // A light whose switch was never set stays as declared.
+        assert!((switches.brightness(Some("street_lamps"), true) - 1.0).abs() < f32::EPSILON);
+        assert!(switches.brightness(Some("street_lamps"), false).abs() < f32::EPSILON);
+        assert!((switches.brightness(None, true) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(switches.set("street_lamps", LightSwitch::ON), Ok(true));
+        assert_eq!(switches.set("street_lamps", LightSwitch::ON), Ok(false));
+        let dimmed = LightSwitch {
+            on: true,
+            intensity: 0.25,
+        };
+        assert_eq!(switches.set("porch", dimmed), Ok(true));
+        // A switch decides over how the light was declared.
+        assert!((switches.brightness(Some("street_lamps"), false) - 1.0).abs() < f32::EPSILON);
+        assert!((switches.brightness(Some("porch"), true) - 0.25).abs() < f32::EPSILON);
+        assert_eq!(switches.set("porch", LightSwitch::OFF), Ok(true));
+        assert!(switches.brightness(Some("porch"), true).abs() < f32::EPSILON);
+        let names: Vec<&str> = switches.iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["porch", "street_lamps"]);
+        assert_eq!(switches.len(), 2);
+    }
+
+    #[test]
+    fn a_switch_without_a_usable_name_or_intensity_is_refused() {
+        let mut switches = LightSwitches::new();
+        let field = |outcome: Result<bool, InvalidValue>| outcome.map_err(|error| error.field);
+        assert_eq!(field(switches.set("", LightSwitch::ON)), Err("switch"));
+        assert_eq!(
+            field(switches.set(&"s".repeat(33), LightSwitch::ON)),
+            Err("switch")
+        );
+        assert_eq!(
+            field(switches.set(&"s".repeat(32), LightSwitch::ON)),
+            Ok(true)
+        );
+        for intensity in [-0.1, MAX_SWITCH_INTENSITY + 0.1, f32::NAN] {
+            let switch = LightSwitch {
+                on: true,
+                intensity,
+            };
+            assert_eq!(field(switches.set("porch", switch)), Err("intensity"));
+        }
+        assert_eq!(switches.get("porch"), None);
     }
 
     #[test]
@@ -555,6 +852,8 @@ mod tests {
             shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,
                 depth_bias: 0.0, normal_bias: 0.0, filter_radius: 0.0,
                 contact_length: 0.0),
+            lights: (priority_shadows: 0, nearest_shadows: 0, depth_bias: 0.0, normal_bias: 0.0,
+                filter_radius: 0.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
     }

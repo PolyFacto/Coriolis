@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::bytes::ByteWriter;
+use crate::content::light::{LightSettings, validate_model_lights};
 use crate::content::{CollisionSettings, ContentPath};
 use crate::data::{InvalidValue, Record, parse_record, require};
 use crate::fingerprint::Fingerprint;
@@ -82,9 +83,9 @@ impl Disappearance {
 /// source, of the same name. A model without that file has the defaults.
 ///
 /// `collision`, `reduction` and `keep_seams` are part of what import
-/// makes: changing one imports the model again. The others are read when
-/// the model is drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+/// makes: changing one imports the model again. The others, its lights
+/// included, are read when the model is drawn.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSettings {
     /// What the model does on each collision channel.
@@ -115,6 +116,12 @@ pub struct ModelSettings {
     /// Whether the model may stop being drawn when it looks small and far.
     #[serde(default)]
     pub disappears: Disappearance,
+    /// The lights every copy of the model brings, placed from its origin,
+    /// as the lights of a Blueprint: a street lamp and its light. A placed
+    /// copy overrides one by its name or its place in this list. None when
+    /// left out.
+    #[serde(default)]
+    pub lights: Vec<LightSettings>,
 }
 
 impl Default for ModelSettings {
@@ -127,6 +134,7 @@ impl Default for ModelSettings {
             keep_seams: true,
             fade: true,
             disappears: Disappearance::Auto,
+            lights: Vec::new(),
         }
     }
 }
@@ -215,7 +223,8 @@ impl Record for ModelSettings {
             (MIN_REDUCTION..=MAX_REDUCTION).contains(&self.reduction),
             "reduction",
             &format!("be between {MIN_REDUCTION} and {MAX_REDUCTION}"),
-        )
+        )?;
+        validate_model_lights(&self.lights)
     }
 }
 
@@ -294,6 +303,10 @@ mod tests {
             "(disappears: Allowed)",
             "(\n    // A comment changes nothing.\n)",
             "(reduction: 0.5, keep_seams: true)",
+            "(lights: [(shape: Point, position: (0, 0, 2), lumens: 800.0)])",
+            "(lights: [(shape: Spot(inner_angle: 20.0, outer_angle: 40.0), position: (0, 0, 5), \
+             lumens: 8000.0, colour: Temperature(3000.0), switch: Some(\"street_lamps\"), \
+             glow: Some(\"M_Lantern\"))])",
         ];
         for text in same {
             assert_eq!(ModelSettings::import_fingerprint(text), base, "{text}");

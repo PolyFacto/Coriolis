@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use coriolis_core::content::MapSettings;
 use coriolis_core::data::{WatchedRecord, parse_record};
 use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_net::{LinkConditions, MemoryNetwork, PeerAddress, PlayerId};
@@ -271,6 +272,7 @@ impl World {
                     data_file("lighting", BUILT_IN_LIGHTING),
                     parse_record(BUILT_IN_LIGHTING).unwrap(),
                 ),
+                map: MapSettings::default(),
                 clock_file: None,
                 raid_seed: RAID_SEED,
                 scene: Scene::new(
@@ -392,6 +394,8 @@ const EAST: f32 = -90.0;
 const SETTLING_TIME: f32 = 4.0;
 
 mod tiers {
+    use coriolis_samples::STREET_LAMP_SWITCH;
+    use coriolis_sim::LightSwitch;
     use coriolis_sim::character::{Locomotion, Stance};
 
     use super::*;
@@ -529,6 +533,37 @@ mod tiers {
         let moved = world.server.world_time().hour - before;
         assert!((moved - 1.5).abs() < 0.01, "{moved}");
         assert!(apart(&client, &world) < SAME_MOMENT);
+    }
+
+    #[test]
+    fn a_game_keeps_the_switches_of_the_lights_the_server_sets() {
+        let mut world = World::new("light_switches", vec![start_at(OPEN_GROUND_X, 0.0, NORTH)]);
+        let dimmed = LightSwitch {
+            on: true,
+            intensity: 0.5,
+        };
+        world.server.set_light_switch("hall", dimmed).unwrap();
+        let mut client = world.client(None);
+        world.run(&mut [&mut client], 1.0);
+        let switches = client.game.light_switches();
+        assert_eq!(switches.get("hall"), Some(dimmed));
+        // The rules of the sample scenes set the street lamps from the start.
+        assert_eq!(
+            switches.get(STREET_LAMP_SWITCH),
+            world.server.light_switches().get(STREET_LAMP_SWITCH)
+        );
+        assert!(switches.get(STREET_LAMP_SWITCH).is_some());
+
+        world
+            .server
+            .set_light_switch("hall", LightSwitch::OFF)
+            .unwrap();
+        world.run(&mut [&mut client], 1.0);
+        assert_eq!(
+            client.game.light_switches().get("hall"),
+            Some(LightSwitch::OFF)
+        );
+        assert_eq!(client.game.light_switches(), world.server.light_switches());
     }
 
     #[test]

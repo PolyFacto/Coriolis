@@ -16,6 +16,7 @@ use coriolis_net::{
 };
 use coriolis_render::{DebugView, ExposureFigures, FrameFigures, PassTimes};
 use coriolis_samples::SampleScene;
+use coriolis_sim::LightSwitches;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 use coriolis_sim::clock::WorldTime;
 use coriolis_sim::projectile::{Passage, PassageKind};
@@ -226,6 +227,8 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) lighting_values: Option<ServerValues<'a>>,
     /// The moment of the world, once the server told its clock.
     pub(crate) world_time: Option<WorldTime>,
+    /// The switches of the lights, as the server last told them.
+    pub(crate) light_switches: &'a LightSwitches,
     /// Where the imported content of the scene stands, once it is read.
     pub(crate) content: Option<&'a ContentStatus>,
     /// What the scene is made of where the centre of the screen aims.
@@ -264,6 +267,25 @@ fn world_time_text(time: Option<WorldTime>) -> String {
         date.day,
         minutes - whole_hours * MINUTES_PER_HOUR,
     )
+}
+
+/// What the panel says of the switches of the lights: each by its name,
+/// off, or on at the share of their brightness its lights shine with.
+fn light_switches_text(switches: &LightSwitches) -> String {
+    if switches.is_empty() {
+        return "Light switches: none set by the server".to_owned();
+    }
+    let states: Vec<String> = switches
+        .iter()
+        .map(|(name, switch)| {
+            if switch.on {
+                format!("{name} on at {:.0} %", switch.intensity * PERCENT)
+            } else {
+                format!("{name} off")
+            }
+        })
+        .collect();
+    format!("Light switches: {}", states.join(", "))
 }
 
 /// What the panel says of the surface aimed at.
@@ -883,6 +905,7 @@ pub(crate) fn show(
             show_values(ui, "Visibility", info.visibility_values.as_ref());
             show_values(ui, "Lighting", info.lighting_values.as_ref());
             ui.label(world_time_text(info.world_time));
+            ui.label(light_switches_text(info.light_switches));
             show_data_file(ui, &info.settings_file);
             show_content(ui, info.content);
             show_surface(ui, &info.surface);
@@ -912,11 +935,36 @@ pub(crate) fn show(
 
 #[cfg(test)]
 mod tests {
+    use coriolis_sim::LightSwitch;
     use coriolis_sim::character::StanceState;
 
     use super::*;
 
     const TOLERANCE: f32 = 1e-3;
+
+    #[test]
+    fn the_switches_of_the_lights_are_listed_by_name() {
+        let mut switches = LightSwitches::new();
+        assert_eq!(
+            light_switches_text(&switches),
+            "Light switches: none set by the server"
+        );
+        switches.set("street_lamps", LightSwitch::ON).unwrap();
+        switches.set("porch", LightSwitch::OFF).unwrap();
+        switches
+            .set(
+                "hall",
+                LightSwitch {
+                    on: true,
+                    intensity: 0.25,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            light_switches_text(&switches),
+            "Light switches: hall on at 25 %, porch off, street_lamps on at 100 %"
+        );
+    }
 
     #[test]
     fn there_is_nothing_to_report_before_the_first_frame() {
