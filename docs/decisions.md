@@ -996,12 +996,12 @@ Reason: decided by the owner while starting the second branch of step 9. The dis
 
 ## 2026-12-21 — Shadow edges are filtered by a turning disc
 
-The edge of a shadow is read through a disc of 16 comparisons, turned by an angle of its own at each pixel, of a radius set in the server's lighting values (`filter_radius`, 2 texels to start), in place of a fixed square of 3 × 3. The angle of a pixel stays the same from frame to frame until the temporal anti-aliasing, which will turn it and smooth the grain away.
+The edge of a shadow is read through a disc of 16 comparisons, turned by an angle of its own at each pixel, of a radius set in the server's lighting values (`filter_radius`, 2 texels to start), in place of a fixed square of 3 × 3. The angle of a pixel stays the same from frame to frame until the temporal anti-aliasing, which will turn it and smooth the grain away. The disc turns from frame to frame since 2026-12-21 (below).
 Reason: the owner saw steps on the edges of shadows in game. The temporal anti-aliasing alone would not remove steps several pixels wide that do not move; a filter that turns them into a fine grain does, and the anti-aliasing then erases the grain, as Unreal's shadows rely on it.
 
 ## 2026-12-20 — Sky occlusion is smoothed at once
 
-The few rays per pixel of sky occlusion are smoothed by a blur that depth and normals stop, so a wall is not mixed with the floor, built in the second branch of step 9 rather than left to the temporal anti-aliasing of the fourth. The rays of a pixel stay the same from frame to frame so that the result does not crawl, and the blur stays under the temporal anti-aliasing later, as Unreal's denoisers do.
+The few rays per pixel of sky occlusion are smoothed by a blur that depth and normals stop, so a wall is not mixed with the floor, built in the second branch of step 9 rather than left to the temporal anti-aliasing of the fourth. The rays of a pixel stay the same from frame to frame so that the result does not crawl, and the blur stays under the temporal anti-aliasing later, as Unreal's denoisers do. Replaced on 2026-12-21: the rays of a pixel change from frame to frame under the temporal anti-aliasing (below).
 Reason: chosen by the owner on the assistant's recommendation, so that the rooms are judged in the second branch without grain, at a cost of a fraction of a millisecond.
 
 ## 2026-12-21 — The server switches the lights
@@ -1038,3 +1038,33 @@ Reason: decided by the owner on 2026-12-21. Once the exposure is right the halos
 
 Every reference view is drawn with the eye settled at once where it comes to rest on the view, within its range and without its speeds, instead of frozen at the base; the first frame of a game settles the same way.
 Reason: decided by the owner on 2026-12-21. Frozen at the base, every night view showed worse than what a player sees once used to the place; settling at once keeps two drawings of a view identical, since it depends only on the picture; the eye rests on steps of a 64th of a stop, so that a few pixels drawn otherwise do not move it. One rule for every view, rather than a line between night and day views that dusk would fall on.
+
+## 2026-12-21 — What is grainy changes from frame to frame under the temporal anti-aliasing
+
+The dither of the fade between levels of detail, the disc of the shadow filter, the rays of sky occlusion and the start of the march of contact shadows change with the frame of a cycle of 16, so that the temporal anti-aliasing averages them; the blur of sky occlusion stays over its rays. The frame's rank is its number with its four bits reversed, so that any run of frames in a row spreads its ranks evenly. The dither XORs each pixel's place in the Bayer pattern with that rank, which keeps every frame an ordered dither and an arriving and a leaving level exactly complementary; the disc and the start of the march add the rank over 16 to the interleaved gradient noise of the pixel, so that over the cycle a pixel's angles are a sixteenth of a turn apart; the pattern of rays of a tile of sky occlusion is shifted each frame by Roberts's R2 sequence. With the anti-aliasing off (F7) they stand still, as before.
+Reason: decided by the owner on 2026-12-21 at the start of the fourth branch of step 9, replacing the decision of 2026-12-20 that the rays of a pixel stay the same from frame to frame. The anti-aliasing can smooth only a grain that changes; one that stands still it keeps. A slight crawl in dark corners while the camera moves fast is the price.
+
+## 2026-12-21 — The values of the temporal anti-aliasing are the server's
+
+The share of each new frame in the picture, the sharpening and how far the history may stray from the colours around a pixel are a block `temporal_aa` of `data/lighting.ron`, imposed by the server as exposure and bloom (protocol version 13). F7 turns the anti-aliasing off to compare; it is a development key, not a player's option.
+Reason: decided by the owner on 2026-12-21. They decide how clearly a distant player shows when moving, a trail behind or a sharper pixel: nobody sees better than the others.
+
+## 2026-12-21 — The temporal anti-aliasing works at the resolution of the screen
+
+The picture is drawn at the resolution of the screen and smoothed there: no internal resolution below it, as Unreal's Screen Percentage.
+Reason: decided by the owner on 2026-12-21. The renderer is far from its budget (about 2 ms a frame on the owner's card, about 4 estimated on the target card); reconstruction from a lower resolution comes with DLSS, FSR and XeSS.
+
+## 2026-12-21 — A wire fence and an overhead line judge fine detail
+
+The test ground gains a wire fence of 3 mm wires as geometry and three cables between two poles, and a reference view `fence` along them (twenty-one views).
+Reason: decided by the owner on 2026-12-21. Nothing in the sample scenes was thinner than a pixel at a distance, the worst case of aliasing and a common sight in an extraction shooter.
+
+## 2026-12-21 — The reference views hold the other characters still
+
+While a reference view is drawn, the other characters stay where its first frame placed them, on a grid of a tenth of a millimetre, and the anti-aliasing starts each view from an empty history at the first frame of its cycle.
+Reason: found while building the fourth branch: a target held still by the server settles by a few tenths of a micrometre from step to step, which the history kept as motion, and two drawings of the test ground's views differed by a few pixels. Held so, three drawings of the twenty-one views are identical to the pixel.
+
+## 2026-12-21 — A still pixel keeps its history as far as it varies by nature
+
+Under the temporal anti-aliasing, a pixel that does not move keeps, beside its history, how much it varies from frame to frame. Its history is held to the colours around it, as Unreal's, or, when that is wider, to `still_history_spread` (3) deviations of that variation; a pixel that moves keeps the first rule alone. Two values of `data/lighting.ron`, the server's.
+Reason: found while building the fourth branch of step 9. Held to the colours around alone, a wire thinner than a pixel, absent from the neighbourhood in some frames, was thrown out of the history in those frames, and the cables of the `fence` view stayed broken into dashes under a still camera, as the grain of sky occlusion stayed on walls; without that hold, a shadow moving over still ground would trail behind it, and the shadow of a player is game information. A pixel that flickers by nature now keeps its history and settles; a still pixel whose light changes at once is held as before, without trail (a pillar's shadow swinging across a floor is within 12 levels of a fresh picture after 4 frames).
