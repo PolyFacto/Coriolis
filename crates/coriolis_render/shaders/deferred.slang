@@ -154,7 +154,7 @@ LightingOutput lighting_main(float4 position : SV_Position)
         // What darkens the light of the sky: the material's ambient
         // occlusion, and what hides the sky from the pixel.
         float sky_occlusion = base_colour_occlusion.a * sky_visibility.Load(texel);
-        float cascades = cascade_shadow(relative, surface.normal);
+        float cascades = cascade_shadow(relative, surface.normal, position.xy);
         // What a leaf lets through comes from behind it, where the depth
         // buffer holds nothing of what may shade it: only the cascades
         // shadow it.

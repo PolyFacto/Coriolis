@@ -26,11 +26,11 @@
 //! camera through the atmosphere. The sun wins a tie, and the moon is only
 //! brighter at night.
 
-use coriolis_core::math::{Vec3, Vec4, WORLD_FORWARD, WORLD_UP};
+use coriolis_core::math::{Vec2, Vec3, Vec4, WORLD_FORWARD, WORLD_UP};
 
 use crate::atmosphere::{LUMINANCE, METRES_PER_KM, SkyLights, transmitted_illuminance};
 use crate::interface::{
-    FINE_CASCADE_COUNT, SHADOW_FILTER_TAPS, SHADOWED_LIGHT_MOON, SHADOWED_LIGHT_SUN,
+    FINE_CASCADE_COUNT, SHADOW_FILTER_SAMPLES, SHADOWED_LIGHT_MOON, SHADOWED_LIGHT_SUN,
     SLICE_PLANE_COUNT,
 };
 
@@ -59,13 +59,51 @@ pub const FAR_TURN_LIMIT: f32 = 0.01;
 /// side, rounded up.
 const SNAP_TEXELS: f32 = 1.0;
 
-/// Texels around a point the shadow filter reads: half its square of
-/// comparisons, plus the texel each one filters bilinearly with.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a handful of comparisons, which a float holds exactly"
-)]
-const FILTER_REACH_TEXELS: f32 = (SHADOW_FILTER_TAPS / 2 + 1) as f32;
+/// Texels beyond the radius of the shadow filter it reads: the texel each
+/// comparison filters bilinearly with.
+const BILINEAR_REACH_TEXELS: f32 = 1.0;
+
+/// Angle between two points of the spiral of the shadow filter, the golden
+/// angle, in radians: `TAU × (1 − 1/φ)`.
+pub const GOLDEN_ANGLE: f32 = 2.399_963;
+
+/// The weights of interleaved gradient noise (Jimenez 2014): a value from 0
+/// to 1 that changes from pixel to pixel without a visible pattern. The
+/// shaders use the same.
+const GRADIENT_NOISE: [f32; 3] = [0.067_110_56, 0.005_837_15, 52.982_918];
+
+/// Where comparison `index` of the shadow filter reads, as a share of its
+/// radius, for a pixel whose pattern is turned by `rotation` radians: the
+/// points of a Vogel disc, a spiral by the golden angle, each at the root
+/// of its share of the area so that they cover the disc evenly. The shader
+/// of the shadows reads the same points.
+#[must_use]
+pub fn filter_sample(index: u32, rotation: f32) -> Vec2 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a handful of comparisons, which a float holds exactly"
+    )]
+    let (place, count) = (index as f32, SHADOW_FILTER_SAMPLES as f32);
+    let radius = ((place + 0.5) / count).sqrt();
+    let angle = place.mul_add(GOLDEN_ANGLE, rotation);
+    Vec2::new(angle.cos(), angle.sin()) * radius
+}
+
+/// The angle, in radians, by which the pattern of the shadow filter is
+/// turned at the pixel whose centre is `pixel`: interleaved gradient noise
+/// over a full turn, the same from frame to frame so that the grain it
+/// leaves does not crawl, different from a pixel to its neighbours so that
+/// the steps of the shadow maps become a fine grain.
+#[must_use]
+pub fn filter_rotation(pixel: Vec2) -> f32 {
+    let [across, down, scale] = GRADIENT_NOISE;
+    (scale * pixel.dot(Vec2::new(across, down)).fract()).fract() * std::f32::consts::TAU
+}
+
+/// Texels around a point the shadow filter of `settings` reads.
+fn filter_reach_texels(settings: &ShadowSettings) -> f32 {
+    settings.filter_radius + BILINEAR_REACH_TEXELS
+}
 
 /// Below this cosine between the light and the vertical, the light basis
 /// is built around the vertical; above it, around north.
@@ -85,6 +123,8 @@ pub struct ShadowSettings {
     pub depth_bias: f32,
     /// How far the point tested is pushed out of its surface, in texels.
     pub normal_bias: f32,
+    /// Radius of the disc the shadow filter reads, in texels.
+    pub filter_radius: f32,
     /// Length of the contact shadows, in metres; 0 switches them off.
     pub contact_length: f32,
 }
@@ -221,7 +261,7 @@ impl Cascade {
         resolution: u32,
         settings: &ShadowSettings,
     ) -> Self {
-        let margin = SNAP_TEXELS + FILTER_REACH_TEXELS + settings.normal_bias;
+        let margin = SNAP_TEXELS + filter_reach_texels(settings) + settings.normal_bias;
         let texels = resolution_as_f32(resolution);
         let half_size = radius * texels / (texels - 2.0 * margin);
         let texel = 2.0 * half_size / texels;
@@ -415,8 +455,8 @@ pub fn fine_slice_planes(
 ) -> [[Vec4; SLICE_PLANES]; FINE_CASCADES] {
     let starts = slice_starts(settings);
     std::array::from_fn(|cascade| {
-        let margin =
-            (SNAP_TEXELS + FILTER_REACH_TEXELS + settings.normal_bias) * cascades[cascade].texel();
+        let margin = (SNAP_TEXELS + filter_reach_texels(settings) + settings.normal_bias)
+            * cascades[cascade].texel();
         slice_planes(
             view,
             starts[cascade],
@@ -650,7 +690,8 @@ pub fn far_part_of(instance: u32, part_count: u32) -> u32 {
 /// be read with the filter and the normal bias kept inside it.
 #[must_use]
 pub fn readable_extent(cascade: &Cascade, settings: &ShadowSettings) -> f32 {
-    1.0 - (FILTER_REACH_TEXELS + settings.normal_bias) * cascade.texel() / cascade.half_size
+    1.0 - (filter_reach_texels(settings) + settings.normal_bias) * cascade.texel()
+        / cascade.half_size
 }
 
 #[cfg(test)]
@@ -666,6 +707,7 @@ mod tests {
         far_interval: 4,
         depth_bias: 1.0,
         normal_bias: 1.5,
+        filter_radius: 2.0,
         contact_length: 0.25,
     };
 
@@ -1110,6 +1152,72 @@ mod tests {
             Vec3::new(0.0, 0.0, -30.0),
             1.0
         ));
+    }
+
+    /// Every comparison of the filter, at a given turn of the pattern.
+    fn filter_points(rotation: f32) -> Vec<Vec2> {
+        (0..SHADOW_FILTER_SAMPLES)
+            .map(|index| filter_sample(index, rotation))
+            .collect()
+    }
+
+    #[test]
+    fn the_filter_covers_its_disc_evenly() {
+        let points = filter_points(0.0);
+        #[expect(clippy::cast_precision_loss, reason = "sixteen points")]
+        let count = points.len() as f32;
+        assert!(points.iter().all(|point| point.length() <= 1.0));
+        // Each point holds an equal share of the area: the share of points
+        // within a radius follows the share of the area within it.
+        for radius in [0.25_f32, 0.5, 0.75, 1.0] {
+            let inside = points
+                .iter()
+                .filter(|point| point.length() <= radius)
+                .count();
+            #[expect(clippy::cast_precision_loss, reason = "sixteen points")]
+            let share = inside as f32 / count;
+            assert!((share - radius * radius).abs() <= 1.5 / count, "{radius}");
+        }
+        // No side is favoured.
+        let centre = points.iter().copied().sum::<Vec2>() / count;
+        assert!(centre.length() < 0.1, "{centre}");
+        // No two points read the same place.
+        for (first, point) in points.iter().enumerate() {
+            for other in &points[first + 1..] {
+                assert!(point.distance(*other) > 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn turning_the_filter_keeps_its_points_on_their_circles() {
+        let turned = filter_points(1.234);
+        for (point, plain) in turned.iter().zip(filter_points(0.0)) {
+            assert!((point.length() - plain.length()).abs() < 1e-5);
+            assert!(point.distance(plain) > 1e-3);
+        }
+    }
+
+    #[test]
+    fn each_pixel_turns_the_filter_by_the_same_angle_every_frame_and_its_neighbours_otherwise() {
+        let pixel = Vec2::new(640.5, 360.5);
+        let angle = filter_rotation(pixel);
+        assert!((0.0..std::f32::consts::TAU).contains(&angle));
+        assert_eq!(angle.to_bits(), filter_rotation(pixel).to_bits());
+        for neighbour in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
+            assert!((filter_rotation(pixel + neighbour) - angle).abs() > 0.1);
+        }
+    }
+
+    #[test]
+    fn a_wider_filter_widens_what_a_cascade_must_hold() {
+        let narrow = filter_reach_texels(&SETTINGS);
+        let wide = filter_reach_texels(&ShadowSettings {
+            filter_radius: SETTINGS.filter_radius + 1.0,
+            ..SETTINGS
+        });
+        assert!((wide - narrow - 1.0).abs() < f32::EPSILON);
+        assert!(narrow > SETTINGS.filter_radius);
     }
 
     #[test]

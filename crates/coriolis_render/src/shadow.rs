@@ -1193,7 +1193,7 @@ fn shadow_uniforms(
             settings.depth_bias,
             settings.normal_bias,
             CASCADE_BLEND_SHARE,
-            0.0,
+            settings.filter_radius,
         ],
         cascade_ends: settings.cascade_ends,
         camera_forward: view.forward.extend(NEAR_PLANE).to_array(),
@@ -1254,6 +1254,7 @@ mod tests {
         far_interval: 4,
         depth_bias: 1.0,
         normal_bias: 1.5,
+        filter_radius: 2.0,
         contact_length: 0.25,
     };
 

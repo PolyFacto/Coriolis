@@ -3496,6 +3496,7 @@ mod tests {
                 far_interval: 4,
                 depth_bias: 1.0,
                 normal_bias: 1.5,
+                filter_radius: 2.0,
                 contact_length: 0.25,
             },
             counts_culling: true,

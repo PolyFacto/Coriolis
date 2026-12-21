@@ -9,9 +9,11 @@
 // shadows fade out at its edge, and beyond that nothing shadows it. The
 // point is first pushed out of its surface, towards the light, by the
 // normal bias, and its depth towards the light by the depth bias, both in
-// texels of the cascade read. Each reading is a fixed square of comparisons
-// one texel apart, each filtered bilinearly by the sampler: the softness
-// does not change with the distance to what casts. A short march towards
+// texels of the cascade read. Each reading is a disc of comparisons, the
+// points of a spiral by the golden angle turned by an angle of its own at
+// each pixel, each filtered bilinearly by the sampler: the steps of the
+// shadow maps become a fine grain, and the softness does not change with
+// the distance to what casts. A short march towards
 // the light in the depth buffer adds the contact shadows of what the
 // cascades are too coarse for. The rules of where cascades lie are those of
 // `cascades.rs`, where they are tested.
@@ -34,6 +36,28 @@ static const float3 CASCADE_COLOURS[CASCADE_COUNT] = {
     float3(1.0, 1.0, 0.0),
     float3(1.0, 0.0, 1.0),
 };
+
+// Interleaved gradient noise, after Jimenez: a value from 0 to 1 that
+// changes from pixel to pixel without a visible pattern.
+static const float3 GRADIENT_NOISE = float3(0.06711056, 0.00583715, 52.9829189);
+
+float gradient_noise(float2 pixel)
+{
+    return frac(GRADIENT_NOISE.z * frac(dot(pixel, GRADIENT_NOISE.xy)));
+}
+
+// Angle between two points of the spiral of the shadow filter, the golden
+// angle, in radians.
+static const float GOLDEN_ANGLE = 2.399963;
+
+// Where comparison `index` of the shadow filter reads, as a share of its
+// radius, turned by `rotation` radians: as `cascades::filter_sample`.
+float2 filter_sample(uint index, float rotation)
+{
+    float radius = sqrt((float(index) + 0.5) / float(SHADOW_FILTER_SAMPLES));
+    float angle = float(index) * GOLDEN_ANGLE + rotation;
+    return radius * float2(cos(angle), sin(angle));
+}
 
 // Which cascades a point reads, and how.
 struct CascadeChoice
@@ -85,8 +109,9 @@ CascadeChoice choose_cascade(float3 relative)
 }
 
 // How much of the light a position relative to the camera, on a surface of
-// unit `normal`, receives through cascade `cascade`: 0 in shadow, 1 lit.
-float cascade_visibility(uint cascade, float3 relative, float3 normal)
+// unit `normal`, receives through cascade `cascade`, its filter turned by
+// `rotation` radians: 0 in shadow, 1 lit.
+float cascade_visibility(uint cascade, float3 relative, float3 normal, float rotation)
 {
     float3 to_light = shadows.to_light.xyz;
     float4 texels = shadows.cascade_texels[cascade];
@@ -109,38 +134,37 @@ float cascade_visibility(uint cascade, float3 relative, float3 normal)
         cascade_maps.GetDimensions(size.x, size.y, layers);
     }
     texel_uv = 1.0 / size.x;
-    int half_taps = int(SHADOW_FILTER_TAPS / 2);
+    float radius_uv = shadows.biases.w * texel_uv;
     float lit = 0.0;
-    for (int y = -half_taps; y <= half_taps; y++)
+    for (uint index = 0; index < SHADOW_FILTER_SAMPLES; index++)
     {
-        for (int x = -half_taps; x <= half_taps; x++)
-        {
-            float2 tap = uv + float2(x, y) * texel_uv;
-            lit += cascade == FAR_CASCADE
-                ? far_cascade_maps.SampleCmpLevelZero(float3(tap, float(shadows.far_layer)), reference)
-                : cascade_maps.SampleCmpLevelZero(float3(tap, float(cascade)), reference);
-        }
+        float2 tap = uv + filter_sample(index, rotation) * radius_uv;
+        lit += cascade == FAR_CASCADE
+            ? far_cascade_maps.SampleCmpLevelZero(float3(tap, float(shadows.far_layer)), reference)
+            : cascade_maps.SampleCmpLevelZero(float3(tap, float(cascade)), reference);
     }
-    return lit / float(SHADOW_FILTER_TAPS * SHADOW_FILTER_TAPS);
+    return lit / float(SHADOW_FILTER_SAMPLES);
 }
 
 // How much of the light of the shadowed light a position relative to the
-// camera, on a surface of unit `normal`, receives through the cascades.
-float cascade_shadow(float3 relative, float3 normal)
+// camera, on a surface of unit `normal` drawn at `pixel`, receives through
+// the cascades.
+float cascade_shadow(float3 relative, float3 normal, float2 pixel)
 {
     CascadeChoice choice = choose_cascade(relative);
     if (choice.cascade == CASCADE_COUNT)
     {
         return 1.0;
     }
-    float visibility = cascade_visibility(choice.cascade, relative, normal);
+    float rotation = gradient_noise(pixel) * FULL_TURN;
+    float visibility = cascade_visibility(choice.cascade, relative, normal, rotation);
     if (choice.cascade == FAR_CASCADE)
     {
         return lerp(visibility, 1.0, choice.blend);
     }
     if (choice.blend > 0.0)
     {
-        float next = cascade_visibility(choice.cascade + 1, relative, normal);
+        float next = cascade_visibility(choice.cascade + 1, relative, normal, rotation);
         visibility = lerp(visibility, next, choice.blend);
     }
     return visibility;
@@ -172,15 +196,6 @@ float2 light_visibility(float visibility)
 
 // Number of steps a contact shadow marches towards the light.
 static const uint CONTACT_SHADOW_STEPS = 12;
-
-// Interleaved gradient noise, after Jimenez: a value from 0 to 1 that
-// changes from pixel to pixel without a visible pattern.
-static const float3 GRADIENT_NOISE = float3(0.06711056, 0.00583715, 52.9829189);
-
-float gradient_noise(float2 pixel)
-{
-    return frac(GRADIENT_NOISE.z * frac(dot(pixel, GRADIENT_NOISE.xy)));
-}
 
 // How much of the light of the shadowed light reaches a position relative
 // to the camera past what the depth buffer `depth` holds just around it,

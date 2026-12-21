@@ -49,6 +49,9 @@ const MAX_FAR_SHADOW_INTERVAL: u32 = 60;
 /// Largest bias of the shadows, in texels of a cascade.
 const MAX_SHADOW_BIAS_TEXELS: f32 = 16.0;
 
+/// Largest radius of the shadow filter, in texels of a cascade.
+const MAX_SHADOW_FILTER_RADIUS: f32 = 8.0;
+
 /// Longest contact shadow, in metres: they are for small detail.
 const MAX_CONTACT_SHADOW_LENGTH: f32 = 2.0;
 
@@ -159,6 +162,12 @@ pub struct ShadowTuning {
     /// what keeps surfaces lit at a grazing angle from shadowing
     /// themselves.
     pub normal_bias: f32,
+    /// Radius of the disc of comparisons that softens the edge of a shadow,
+    /// in texels of each cascade, the disc turned at each pixel, as the
+    /// filtering of Unreal's shadow maps: larger turns the steps of the
+    /// shadow maps into a fine grain and softens the edge; 0 reads one
+    /// texel.
+    pub filter_radius: f32,
     /// Length of the contact shadows, in metres, as Unreal's Contact Shadow
     /// Length in world space units: a short march towards the light in the
     /// depth of the picture, which gives small detail the shadow the
@@ -214,6 +223,11 @@ impl ShadowTuning {
                 &format!("be between 0 and {MAX_SHADOW_BIAS_TEXELS} texels"),
             )?;
         }
+        require(
+            (0.0..=MAX_SHADOW_FILTER_RADIUS).contains(&self.filter_radius),
+            "shadows.filter_radius",
+            &format!("be between 0 and {MAX_SHADOW_FILTER_RADIUS} texels"),
+        )?;
         require(
             (0.0..=MAX_CONTACT_SHADOW_LENGTH).contains(&self.contact_length),
             "shadows.contact_length",
@@ -310,7 +324,7 @@ mod tests {
         sky_occlusion: (rays_per_pixel: 2, max_distance: 10.0, blur_radius: 4,
             depth_threshold: 0.03, normal_threshold: 30.0),
         shadows: (cascade_ends: (4.0, 15.0, 50.0, 150.0), far_distance: 1000.0, far_interval: 4,
-            depth_bias: 1.0, normal_bias: 1.5, contact_length: 0.25),
+            depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -348,6 +362,7 @@ mod tests {
         assert!((shadows.far_distance - 1000.0).abs() < f32::EPSILON);
         assert_eq!(shadows.far_interval, 4);
         assert!((shadows.contact_length - 0.25).abs() < f32::EPSILON);
+        assert!((shadows.filter_radius - 2.0).abs() < f32::EPSILON);
     }
 
     /// Checks that each change of the built-in values, from one text to
@@ -494,6 +509,16 @@ mod tests {
                 "shadows.normal_bias",
             ),
             (
+                "filter_radius: 2.0",
+                "filter_radius: -0.5",
+                "shadows.filter_radius",
+            ),
+            (
+                "filter_radius: 2.0",
+                "filter_radius: 9.0",
+                "shadows.filter_radius",
+            ),
+            (
                 "contact_length: 0.25",
                 "contact_length: -0.1",
                 "shadows.contact_length",
@@ -528,7 +553,8 @@ mod tests {
             sky_occlusion: (rays_per_pixel: 1, max_distance: 100.0, blur_radius: 0,
                 depth_threshold: 1.0, normal_threshold: 180.0),
             shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,
-                depth_bias: 0.0, normal_bias: 0.0, contact_length: 0.0),
+                depth_bias: 0.0, normal_bias: 0.0, filter_radius: 0.0,
+                contact_length: 0.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
     }

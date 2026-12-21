@@ -110,6 +110,7 @@ fn shadow_settings(tuning: &ShadowTuning) -> ShadowSettings {
         far_interval: tuning.far_interval,
         depth_bias: tuning.depth_bias,
         normal_bias: tuning.normal_bias,
+        filter_radius: tuning.filter_radius,
         contact_length: tuning.contact_length,
     }
 }
@@ -270,6 +271,7 @@ mod tests {
         values.sky_occlusion.normal_threshold = 45.0;
         values.shadows.far_distance = 800.0;
         values.shadows.contact_length = 0.0;
+        values.shadows.filter_radius = 3.5;
         let light = SceneLight::at(FIXED_AFTERNOON, &place(), &values);
         assert_eq!(light.sky_occlusion.rays_per_pixel, 5);
         assert_eq!(light.sky_occlusion.normal_threshold_degrees, 45.0);
@@ -279,6 +281,7 @@ mod tests {
         );
         assert_eq!(light.shadows.far_distance, 800.0);
         assert_eq!(light.shadows.contact_length, 0.0);
+        assert_eq!(light.shadows.filter_radius, 3.5);
         assert_eq!(light.shadows.cascade_ends, values.shadows.cascade_ends);
         assert_eq!(light.shadows.far_interval, values.shadows.far_interval);
         assert_eq!(

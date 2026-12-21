@@ -1198,7 +1198,7 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         covered.normal = normal;
         // Glass reads the cascades: the depth buffer holds what is behind
         // it, not the pane, so it has no contact shadows.
-        float2 visibility = light_visibility(cascade_shadow(input.relative_position, normal));
+        float2 visibility = light_visibility(cascade_shadow(input.relative_position, normal, input.clip_position.xy));
         // Clean glass, as most of a pane is, skips the light of its dirt.
         dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer, visibility) : float3(0.0);
         Surface pane = covered;

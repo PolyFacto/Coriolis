@@ -9,29 +9,29 @@ Driver: NVIDIA 616.92
 Resolution: 1920 x 1080
 Presentation: not waiting for the display
 
-Frame time, mean: 2.019 ms
-Frame time, worst: 3.717 ms
-Frame time, worst without the slowest 1 %: 2.855 ms
-Video memory, peak: 343.9 MiB
+Frame time, mean: 2.150 ms
+Frame time, worst: 6.760 ms
+Frame time, worst without the slowest 1 %: 3.113 ms
+Video memory, peak: 343.8 MiB
 Objects in the scene: 5098
 Clusters in the scene: 170443
 Triangles in the scene: 13674076
 Objects left after culling: mean 461, peak 2380
-Clusters culled, out of view: mean 21864, peak 35382
+Clusters culled, out of view: mean 21815, peak 35226
 Clusters culled, facing away: mean 54, peak 525
-Clusters culled, hidden: mean 9640, peak 21202
-Clusters drawn: mean 3455, peak 17060
-Triangles drawn: mean 162641, peak 810063
+Clusters culled, hidden: mean 9631, peak 21202
+Clusters drawn: mean 3449, peak 16986
+Triangles drawn: mean 162304, peak 805848
 Objects drawn at level of detail 0: mean 15, peak 26
 Objects drawn at level of detail 1: mean 1, peak 4
 Objects drawn at level of detail 2: mean 13, peak 60
 Objects drawn at level of detail 3: mean 224, peak 993
 Objects drawn at level of detail 4: mean 208, peak 1382
-Objects fading between two levels: mean 21, peak 180
+Objects fading between two levels: mean 20, peak 175
 Objects left out as too small: mean 0, peak 0
 (Counted by the graphics card and read back a few frames late: the first view of
 the flight stands in for its last few.)
 Draw calls: mean 22, peak 22
-Shadows of the sun and the moon on the graphics card, mean: 0.465 ms (of which the far cascade 0.041 ms)
-Sky occlusion on the graphics card, mean: 0.355 ms
+Shadows of the sun and the moon on the graphics card, mean: 0.485 ms (of which the far cascade 0.045 ms)
+Sky occlusion on the graphics card, mean: 0.360 ms
 Top-level acceleration structure on the graphics card, mean: 0.000 ms

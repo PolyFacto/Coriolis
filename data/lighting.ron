@@ -93,6 +93,12 @@
         // as Unreal's Shadow Slope Bias: what keeps a surface the sun
         // grazes from shadowing itself.
         normal_bias: 1.5,
+        // Radius of the disc of samples that softens the edge of a shadow,
+        // in texels of each shadow map, the disc turned differently at each
+        // pixel, as the filtering of Unreal's shadow maps. Larger hides the
+        // steps of the shadow maps under a fine grain and softens the edge;
+        // too large blurs shadows. 0 reads a single texel. At most 8.
+        filter_radius: 2.0,
         // Length of the contact shadows, in metres, as Unreal's Contact
         // Shadow Length with "In World Space Units": a short search towards
         // the light in the depth of the picture, which gives small detail

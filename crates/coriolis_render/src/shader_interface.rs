@@ -221,10 +221,10 @@ shader_interface! {
         /// Number of runs one group of the selection pass of the shadows
         /// judges, one per thread.
         SHADOW_SELECT_GROUP_SIZE = 64;
-        /// Number of comparisons of the shadow filter along each side of
-        /// its square, one texel apart, each filtered bilinearly by the
-        /// sampler: a fixed kernel.
-        SHADOW_FILTER_TAPS = 3;
+        /// Number of comparisons of the shadow filter, points of a disc
+        /// turned by an angle of its own at each pixel, each filtered
+        /// bilinearly by the sampler.
+        SHADOW_FILTER_SAMPLES = 16;
         /// Which light casts the shadows: the sun.
         SHADOWED_LIGHT_SUN = 0;
         /// Which light casts the shadows: the moon.
@@ -663,7 +663,8 @@ shader_interface! {
         to_light: float4,
         /// The depth bias and the normal bias, in texels of a cascade; the
         /// share of the length of the slice of each fine cascade in which it
-        /// blends into the next; unused.
+        /// blends into the next; the radius of the shadow filter, in texels
+        /// of a cascade.
         biases: float4,
         /// Where each fine cascade ends, in metres ahead of the camera.
         cascade_ends: float4,
