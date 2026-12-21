@@ -3560,11 +3560,17 @@ fn line_vertices(lines: &[Line], camera_position: Vec3) -> Result<Vec<LineVertex
 
 #[cfg(test)]
 mod tests {
-    use coriolis_core::math::{Vec4, WORLD_FORWARD};
+    use coriolis_core::math::{Aabb, Vec2, Vec4, WORLD_FORWARD};
+    use coriolis_core::mesh::Mesh;
+    use coriolis_core::solid::Solid;
+    use coriolis_geometry::{ClusteredMesh, DetailedMesh};
 
     use super::*;
     use crate::atmosphere::AtmosphereLight;
     use crate::exposure::{BloomBlur, BloomSettings, ExposureSettings, MAX_BLOOM_BLURS};
+    use crate::lights::{LightKey, LightShadow, LightShape};
+    use crate::material::Material;
+    use crate::scene::LevelSettings;
 
     const TOLERANCE: f32 = 1e-3;
 
@@ -3974,5 +3980,112 @@ mod tests {
             line_vertices(&lines, Vec3::ZERO),
             Err(RenderError::TooManyLines)
         ));
+    }
+
+    /// Brightness of the pixel of `picture` where `point`, relative to
+    /// the camera, lands through `clip`: the sum of its three channels.
+    fn brightness_at(picture: &Image, clip: Mat4, point: Vec3) -> u32 {
+        let projected = clip * point.extend(1.0);
+        let ndc = projected.truncate() / projected.w;
+        let share = (ndc.truncate() + Vec2::ONE) * 0.5;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a point in view lands on a pixel of the picture"
+        )]
+        let (column, row) = (
+            (share.x * pixels_as_f32(picture.width())) as usize,
+            (share.y * pixels_as_f32(picture.height())) as usize,
+        );
+        let start = (row * picture.width() as usize + column) * 4;
+        picture.pixels()[start..start + 3]
+            .iter()
+            .map(|channel| u32::from(*channel))
+            .sum()
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_point_light_lights_the_ground_near_it_more_than_far_from_it() {
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = Mesh::from_solids([Solid::Box(Aabb::from_corners(
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        ))])
+        .unwrap();
+        let clustered = ClusteredMesh::build(&ground).unwrap();
+        let mesh = renderer
+            .add_mesh(
+                &DetailedMesh::from_parts(
+                    vec![clustered.clone()],
+                    vec![0.0],
+                    clustered.bounds(),
+                    Vec3::new(100.0, 100.0, 0.1),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        renderer
+            .set_scene(&[Instance {
+                mesh,
+                material: Material::plain(Vec3::splat(0.5)).into(),
+                tint: Vec3::ONE,
+                emissive: 1.0,
+                world_from_local: Mat4::IDENTITY,
+                levels: LevelSettings::default(),
+            }])
+            .unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -6.0, 4.0),
+            forward: Vec3::new(0.0, 6.0, -4.0).normalize(),
+            vertical_fov: 1.0,
+        };
+        // Night: the sun and the moon below the horizon.
+        let night = || {
+            let below = Vec3::new(0.0, 0.2, -1.0);
+            let mut night = frame(camera);
+            night.sky.sun.direction = below;
+            night.sky.moon.direction = below;
+            night.view = DebugView::Lit;
+            night.picture.illuminance_lux = 20.0;
+            night
+        };
+        let lamp = Light {
+            shape: LightShape::Point,
+            position: Vec3::new(0.0, 0.0, 1.0),
+            direction: Vec3::NEG_Z,
+            colour: Vec3::ONE,
+            intensity: 100.0,
+            attenuation_radius: 20.0,
+            shadow: LightShadow::None,
+            key: LightKey(1),
+        };
+        let mut draw = |lights: &[Light]| {
+            renderer.set_lights(lights).unwrap();
+            for _ in 0..=FRAMES_IN_FLIGHT {
+                renderer.draw(night()).unwrap();
+            }
+            renderer.picture().unwrap()
+        };
+        let (dark, lit) = (draw(&[]), draw(&[lamp]));
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        let near = Vec3::ZERO - camera.position;
+        let far = Vec3::new(0.0, 15.0, 0.0) - camera.position;
+        let (near_lit, far_lit) = (
+            brightness_at(&lit, clip, near),
+            brightness_at(&lit, clip, far),
+        );
+        assert!(near_lit > far_lit + 30, "{near_lit} near, {far_lit} far");
+        assert!(near_lit > brightness_at(&dark, clip, near) + 30);
     }
 }
