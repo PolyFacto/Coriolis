@@ -1073,3 +1073,8 @@ Reason: found while building the fourth branch of step 9. Held to the colours ar
 
 The fourth branch of step 9 is merged with two defects the owner saw in game: under a still camera the anti-aliasing makes the acne of shadows of a low sun flicker, and the grain of sky occlusion in rooms is worse in motion than before it. They are fixed with the defects of the shadows already listed (acne and teeth on their edges), before the owner judges step 9 and validates its reference views.
 Reason: the owner's choice on 2026-12-21. The flicker comes from the acne, which the anti-aliasing turns from a still pattern into a moving one; removing the acne removes most of it, and the shadows are reworked next anyway.
+
+## 2026-12-21 — Rooms stay dark until the probes of indirect light
+
+Rooms lit only through their windows stay as dark as sky occlusion makes them (nearly black by day) until the probes of indirect light: no floor of sky occlusion, as the Min Occlusion of Unreal's Sky Light, and no bounce of light by the rays of sky occlusion.
+Reason: chosen by the owner on 2026-12-21 while planning the fix of the shadows, over a floor (which would light a closed room as well, against the rule that a dark interior stays dark, and show a player hidden in the dark) and over one bounce by ray tracing (a larger piece of work, the noisiest to make clean, that the probes would take over). The fix of grain in rooms is `docs/plans/step-9-shadow-fixes.md`.
