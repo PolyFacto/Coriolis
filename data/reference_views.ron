@@ -98,5 +98,11 @@
         // at its two wall lamps, the second following the switch of the
         // street lamps: a room lit only by its lamps.
         (name: "room_night", scene: "test_ground", mode: "lit", position: (0.0, 3.5, 1.7), yaw: 3.1416, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        // The wire fence west of the open ground of the test ground, seen
+        // along its length from 3.5 m to 22 m, against the light, and the
+        // three cables of the overhead line across the sky beyond it: wires
+        // of 3 mm and cables of 1.5 cm, thinner than a pixel from a few
+        // metres, the worst case for anti-aliasing.
+        (name: "fence", scene: "test_ground", mode: "lit", position: (-19.5, -0.5, 1.7), yaw: 3.0, pitch: 0.0, date: (year: 2026, month: 8, day: 21), hour: 13.7),
     ],
 )

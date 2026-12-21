@@ -296,6 +296,23 @@ enum Flow {
     Quit,
 }
 
+/// Whether the temporal anti-aliasing is on: F7 turns it off to compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Smoothing {
+    On,
+    Off,
+}
+
+impl Smoothing {
+    /// The other state.
+    fn toggled(self) -> Self {
+        match self {
+            Self::On => Self::Off,
+            Self::Off => Self::On,
+        }
+    }
+}
+
 /// Everything that lives while the window is open.
 struct Session {
     /// The renderer, the game and the scene, which the window shows.
@@ -333,6 +350,8 @@ struct Session {
     is_looking: bool,
     /// Whether the ghosts of what the server last said are drawn.
     shows_ghosts: bool,
+    /// Whether the temporal anti-aliasing is on.
+    smoothing: Smoothing,
     last_frame: Instant,
     stats: FrameStats,
     window: Arc<Window>,
@@ -413,6 +432,7 @@ impl Session {
             look: LookControl::default(),
             is_looking: false,
             shows_ghosts: false,
+            smoothing: Smoothing::On,
             last_frame: Instant::now(),
             stats: FrameStats::default(),
             window,
@@ -469,6 +489,7 @@ impl Session {
                             KeyCode::F4 => self.shows_ghosts = !self.shows_ghosts,
                             KeyCode::F5 => self.toggle_flight_recording(),
                             KeyCode::F6 => self.toggle_frozen_culling(),
+                            KeyCode::F7 => self.smoothing = self.smoothing.toggled(),
                             _ => {}
                         }
                     }
@@ -1045,10 +1066,7 @@ impl Session {
         self.camera_view = view;
         let hud = (self.view_mode == ViewMode::Character && drawn.is_some()).then(|| self.hud(now));
 
-        let content_differs = self
-            .stage
-            .scenery_comparison
-            .shows_mention(self.stage.game.server_scenery(), now);
+        let mentions = self.mentions(now);
         let data_status = self
             .stage
             .internal_server
@@ -1071,7 +1089,7 @@ impl Session {
             if let Some(connection_notice) = &connection_notice {
                 notice::show(ui, connection_notice);
             }
-            hud::show_mentions(ui, self.frozen_view.is_some(), content_differs);
+            hud::show_mentions(ui, mentions);
         });
         self.overlay_input
             .handle_platform_output(&self.window, overlay_output.platform_output);
@@ -1082,26 +1100,42 @@ impl Session {
             textures_delta: overlay_output.textures_delta,
             pixels_per_point: overlay_output.pixels_per_point,
         };
+        let shown = frame_of(
+            (&self.stage.moving, &self.stage.moving_lights),
+            camera_position,
+            view,
+            &lines,
+            Some(overlay),
+            self.stage.detail(),
+            &self.stage.light(now),
+        );
         let frame = self.stage.renderer.draw(Frame {
             view: debug_view,
             // The figures shown are those the panel asked for a frame ago.
             counts_culling: self.panel_is_open,
             freezes_culling: self.frozen_view.is_some(),
-            ..frame_of(
-                (&self.stage.moving, &self.stage.moving_lights),
-                camera_position,
-                view,
-                &lines,
-                Some(overlay),
-                self.stage.detail(),
-                &self.stage.light(now),
-            )
+            temporal_aa: shown
+                .temporal_aa
+                .filter(|_| self.smoothing == Smoothing::On),
+            ..shown
         })?;
         self.stats.note_passes(frame.pass_times);
         self.note_figures(&frame, panel_is_open)?;
         self.debug_view = debug_view;
         self.panel_is_open = panel_is_open;
         Ok(Flow::Continue)
+    }
+
+    /// What the screen says at `now` of the state of the program.
+    fn mentions(&mut self, now: Instant) -> hud::Mentions {
+        hud::Mentions {
+            culling_is_frozen: self.frozen_view.is_some(),
+            content_differs: self
+                .stage
+                .scenery_comparison
+                .shows_mention(self.stage.game.server_scenery(), now),
+            smoothing_is_off: self.smoothing == Smoothing::Off,
+        }
     }
 
     /// The lines of a frame: those of `debug_lines` and, while the
@@ -1232,6 +1266,7 @@ pub(crate) fn frame_of<'a>(
         detail,
         counts_culling: false,
         freezes_culling: false,
+        temporal_aa: Some(light.temporal_aa),
     }
 }
 

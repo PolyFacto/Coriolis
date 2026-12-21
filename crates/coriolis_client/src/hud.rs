@@ -51,6 +51,17 @@ const CONTENT_MENTION_COLOR: egui::Color32 = egui::Color32::from_rgb(235, 70, 60
 pub(crate) const CONTENT_MENTION: &str = "Content differs from the server's: it collides against \
                                           what it read when it started. Restart the server";
 
+/// Distance from the top of the screen of the mention that the temporal
+/// anti-aliasing is off, in points: under the one of the content.
+const SMOOTHING_MENTION_MARGIN: f32 = 4.0 * EDGE_MARGIN;
+
+/// Colour of the frame around the mention that the temporal anti-aliasing
+/// is off: a yellow, a comparison and not a fault.
+const SMOOTHING_MENTION_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 210, 60);
+
+/// What the screen says while the temporal anti-aliasing is off.
+pub(crate) const SMOOTHING_MENTION: &str = "Temporal anti-aliasing off. F7 turns it back on";
+
 /// What separates the parts of the weapon line.
 const PART_SEPARATOR: &str = "    ";
 
@@ -124,9 +135,27 @@ fn show_mention(ui: &egui::Ui, text: &str, margin: f32, color: egui::Color32) {
         });
 }
 
-/// Says on screen that the culling is frozen and that the content differs
-/// from the server's, each for as long as it lasts.
-pub(crate) fn show_mentions(ui: &egui::Ui, culling_is_frozen: bool, content_differs: bool) {
+/// What the screen says of the state of the program, each for as long as
+/// it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mentions {
+    /// The culling is frozen.
+    pub(crate) culling_is_frozen: bool,
+    /// The content differs from the server's.
+    pub(crate) content_differs: bool,
+    /// The temporal anti-aliasing is off.
+    pub(crate) smoothing_is_off: bool,
+}
+
+/// Says on screen that the culling is frozen, that the content differs
+/// from the server's and that the temporal anti-aliasing is off, each for
+/// as long as it lasts.
+pub(crate) fn show_mentions(ui: &egui::Ui, mentions: Mentions) {
+    let Mentions {
+        culling_is_frozen,
+        content_differs,
+        smoothing_is_off,
+    } = mentions;
     if culling_is_frozen {
         show_mention(
             ui,
@@ -141,6 +170,14 @@ pub(crate) fn show_mentions(ui: &egui::Ui, culling_is_frozen: bool, content_diff
             CONTENT_MENTION,
             CONTENT_MENTION_MARGIN,
             CONTENT_MENTION_COLOR,
+        );
+    }
+    if smoothing_is_off {
+        show_mention(
+            ui,
+            SMOOTHING_MENTION,
+            SMOOTHING_MENTION_MARGIN,
+            SMOOTHING_MENTION_COLOR,
         );
     }
 }

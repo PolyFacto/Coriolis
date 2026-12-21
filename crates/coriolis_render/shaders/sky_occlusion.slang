@@ -7,12 +7,12 @@
 // - trace_main: each traced pixel stands on the pixel of the picture at the
 //   top left of its two by two, casts a few rays over the hemisphere of its
 //   surface, spread as the cosine, in directions that are its share of a
-//   pattern spread over a square of pixels and the same in every frame, and
-//   counts those that meet nothing within the distance: the share of the sky
-//   it sees. The structure places the instances around an anchor near the
-//   camera, which the rays are moved to. Glass is not in the structure; a
-//   surface cut out by its alpha hides the sky where the geometry passes
-//   draw it.
+//   pattern spread over a square of pixels and moved from each frame of the
+//   cycle of the temporal anti-aliasing to the next, and counts those that
+//   meet nothing within the distance: the share of the sky it sees. The
+//   structure places the instances around an anchor near the camera, which
+//   the rays are moved to. Glass is not in the structure; a surface cut out
+//   by its alpha hides the sky where the geometry passes draw it.
 // - blur_main, across then down: a Gaussian blur that the depth and the
 //   normal stop, so that a wall is not mixed with the floor.
 // - upsample_main: each pixel of the picture takes the traced pixels around
@@ -182,7 +182,7 @@ uint mixed_bits(uint value)
 // The share from 0 to 1 the high bits of `bits` stand for.
 float unit_share(uint bits)
 {
-    return float(bits >> (WORD_BITS - SHARE_BITS)) / SHARE_STEPS;
+    return float(bits >> (UINT_BITS - SHARE_BITS)) / SHARE_STEPS;
 }
 
 // How the pattern of the square of pixels `traced_pixel` is in is turned
@@ -192,6 +192,18 @@ float2 tile_rotation(uint2 traced_pixel)
     uint2 tile = traced_pixel / SKY_RAY_TILE_SIDE;
     uint first = mixed_bits(tile.x + mixed_bits(tile.y));
     return float2(unit_share(first), unit_share(mixed_bits(first)));
+}
+
+// How far the pattern of rays is moved around the unit square from a frame
+// of the cycle of the temporal anti-aliasing to the next, as
+// `sky_occlusion::FRAME_SHIFT_STEP`.
+static const float2 FRAME_SHIFT_STEP = float2(0.7548777, 0.5698403);
+
+// How the pattern of rays is moved around the unit square in frame `index`
+// of the cycle, as `sky_occlusion::frame_shift`: nothing in the first.
+float2 frame_shift(uint index)
+{
+    return frac(FRAME_SHIFT_STEP * float(index % TEMPORAL_CYCLE));
 }
 
 // The point of the unit sphere a point of the unit square stands for, as
@@ -210,7 +222,7 @@ float3 ray_direction(float3 normal, uint2 traced_pixel, uint ray)
 {
     uint tile = SKY_RAY_TILE_SIDE * SKY_RAY_TILE_SIDE;
     float2 point = frac(hammersley(ray * tile + tile_place(traced_pixel), constants.rays_per_pixel * tile)
-        + tile_rotation(traced_pixel));
+        + tile_rotation(traced_pixel) + frame_shift(frame.temporal_index));
     float3 direction = normal + sphere_point(point);
     float direction_length = length(direction);
     return direction_length > NORMALISABLE_LENGTH ? direction / direction_length : normal;

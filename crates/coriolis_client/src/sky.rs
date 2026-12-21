@@ -13,13 +13,14 @@ use coriolis_import::decode_png;
 use coriolis_render::{
     AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, Eye,
     LightShadowSettings, MAX_BLOOM_BLURS, Picture, Renderer, ShadowSettings, SkyLights,
-    SkyOcclusionSettings, Star, horizontal_illuminance,
+    SkyOcclusionSettings, Star, TemporalAaSettings, horizontal_illuminance,
 };
 use coriolis_sim::astronomy::sky_bodies;
 use coriolis_sim::calendar::CalendarDate;
 use coriolis_sim::clock::WorldTime;
 use coriolis_sim::{
-    BloomTuning, ExposureTuning, LightingTuning, LocalLightTuning, ShadowTuning, SkyOcclusionTuning,
+    BloomTuning, ExposureTuning, LightingTuning, LocalLightTuning, ShadowTuning,
+    SkyOcclusionTuning, TemporalAaTuning,
 };
 
 use crate::app::ClientError;
@@ -60,6 +61,8 @@ pub(crate) struct SceneLight {
     pub(crate) shadows: ShadowSettings,
     /// How many point and spot lights cast shadows, and how those are read.
     pub(crate) light_shadows: LightShadowSettings,
+    /// How each frame is mixed with the ones before it.
+    pub(crate) temporal_aa: TemporalAaSettings,
 }
 
 impl SceneLight {
@@ -92,7 +95,19 @@ impl SceneLight {
             sky_occlusion: sky_occlusion_settings(&lighting.sky_occlusion),
             shadows: shadow_settings(&lighting.shadows),
             light_shadows: light_shadow_settings(&lighting.lights),
+            temporal_aa: temporal_aa_settings(&lighting.temporal_aa),
         }
+    }
+}
+
+/// The values of the lighting file for the temporal anti-aliasing as the
+/// renderer takes them.
+fn temporal_aa_settings(tuning: &TemporalAaTuning) -> TemporalAaSettings {
+    TemporalAaSettings {
+        current_frame_weight: tuning.current_frame_weight,
+        sharpening: tuning.sharpening,
+        history_spread: tuning.history_spread,
+        still_history_spread: tuning.still_history_spread,
     }
 }
 

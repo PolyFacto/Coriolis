@@ -37,12 +37,12 @@ use crate::interface::{
     COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_LIGHTS_LEFT_OUT,
     COUNTER_MOST_LIGHTS_IN_CELL, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
-    DRAW_KEEPS_LEVELS, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
-    InstanceRecord, LightRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord,
-    RunRecord, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY,
-    VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
-    VIEW_OVERDRAW, VIEW_ROUGHNESS, VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY,
-    VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    DRAW_KEEPS_LEVELS, DRAW_MOVES, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms,
+    GEOMETRY_SET, InstanceRecord, LightRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES,
+    MaterialRecord, MotionRecord, RunRecord, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE,
+    VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY, VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL,
+    VIEW_MOTION_VECTORS, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
+    VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::light_grid::{FIRST_SLICE_END, LightGrid, slices_per_log};
 use crate::light_shadow_maps::{Casters, LightShadowFrame, LightShadowMaps};
@@ -68,6 +68,8 @@ use crate::shadow::{ShadowBatch, ShadowFrame, ShadowMaps, ShadowPass};
 use crate::sky::{Sky, SkyUniforms};
 use crate::sky_occlusion::{SkyOcclusion, SkyOcclusionSettings};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
+use crate::temporal::TemporalAaSettings;
+use crate::temporal_aa::{FrameMotion, TemporalAa};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
     subresource_range, upload_image, upload_texture,
@@ -151,7 +153,13 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            half resolution and smoothed by a blur that depth and normals \
                            stop, leaves lit from behind too, seen through the haze of the \
                            atmosphere; then glass, one draw per object from the farthest \
-                           to the nearest, filtering what is behind it; then exposed around a \
+                           to the nearest, filtering what is behind it; then smoothed over \
+                           time, each frame drawn from a camera shifted by a fraction of a \
+                           pixel along a cycle of 16 and mixed with the frames before it, \
+                           found where each surface was, its history held to the colours \
+                           around each pixel, or for a still pixel to how much it varies \
+                           from frame to frame when that is wider, and lightly sharpened; \
+                           then exposed around a \
                            base that follows the light, the eye adapting far towards light \
                            and little towards darkness and measuring the lit part of the \
                            picture at night, with Unreal's Standard bloom held below a \
@@ -301,7 +309,8 @@ const DEPTH_TO_LIGHTING: LayoutChange = LayoutChange {
     destination_stage: LIGHTING_READERS,
 };
 
-/// Depth buffer the lighting pass read, about to test the debug lines.
+/// Depth buffer the lighting pass and the temporal anti-aliasing read,
+/// about to test the debug lines.
 const DEPTH_AFTER_LIGHTING: LayoutChange = LayoutChange {
     old_layout: DEPTH_READ_LAYOUT,
     new_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -310,7 +319,7 @@ const DEPTH_AFTER_LIGHTING: LayoutChange = LayoutChange {
         vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
     ),
-    source_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+    source_stage: LIGHTING_READERS,
     destination_stage: DEPTH_STAGES,
 };
 
@@ -419,6 +428,12 @@ pub enum DebugView {
     /// Light Complexity: black for none, then dark blue, blue, green,
     /// yellow, orange, red, purple and pink to near white for ten or more.
     LightComplexity,
+    /// How each pixel moved since the previous frame, as Unreal's velocity
+    /// visualisation: black where it stands still, a colour per direction,
+    /// brighter the farther it moved, at its brightest from 8 pixels. The
+    /// sky moves by the turn of the camera. Drawn without the temporal
+    /// anti-aliasing.
+    MotionVectors,
 }
 
 impl DebugView {
@@ -446,12 +461,13 @@ impl DebugView {
             | Self::TexelDensity
             | Self::Overdraw
             | Self::SkyOcclusion
-            | Self::LightComplexity => false,
+            | Self::LightComplexity
+            | Self::MotionVectors => false,
         }
     }
 
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -471,6 +487,7 @@ impl DebugView {
         Self::SkyOcclusion,
         Self::ShadowCascades,
         Self::LightComplexity,
+        Self::MotionVectors,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -496,6 +513,7 @@ impl DebugView {
             Self::SkyOcclusion => "sky_occlusion",
             Self::ShadowCascades => "shadow_cascades",
             Self::LightComplexity => "light_complexity",
+            Self::MotionVectors => "motion_vectors",
         }
     }
 
@@ -526,6 +544,7 @@ impl DebugView {
             Self::SkyOcclusion => VIEW_SKY_OCCLUSION,
             Self::ShadowCascades => VIEW_SHADOW_CASCADES,
             Self::LightComplexity => VIEW_LIGHT_COMPLEXITY,
+            Self::MotionVectors => VIEW_MOTION_VECTORS,
         }
     }
 }
@@ -682,6 +701,10 @@ pub struct Frame<'a> {
     /// out, while the scene is drawn from the camera of this frame. A
     /// development tool, to fly around what was left out.
     pub freezes_culling: bool,
+    /// How each frame is mixed with the ones before it, as the server
+    /// says; `None` turns the temporal anti-aliasing off, to compare, and
+    /// what changes from frame to frame for it then stands still.
+    pub temporal_aa: Option<TemporalAaSettings>,
 }
 
 /// One of the two passes that draw the scene.
@@ -810,6 +833,9 @@ struct BatchDraw {
     instance_offset: u32,
     /// Whether the batch remembers which of its clusters were visible.
     remembers: bool,
+    /// Whether its instances move, and it says where each was in the
+    /// previous frame.
+    moves: bool,
 }
 
 /// A pool command buffers are allocated from.
@@ -870,6 +896,8 @@ struct FrameSlot {
     aimed_scene: Option<AimedScene>,
     moving_instances: Buffer,
     moving_runs: Buffer,
+    /// Where each instance that moves was in the previous frame.
+    moving_motions: Buffer,
     moving_set: vk::DescriptorSet,
     /// The ends of the debug lines of this slot's frame.
     line_vertices: Buffer,
@@ -918,27 +946,8 @@ impl FrameSlot {
             aimed.handle(),
             materials.handle(),
         )?;
-        let moving_instances = Buffer::cpu_writable(
-            gpu,
-            "moving instances",
-            MAX_MOVING_INSTANCES * size_of::<InstanceRecord>(),
-            storage,
-        )?;
-        let moving_runs = Buffer::cpu_writable(
-            gpu,
-            "moving runs",
-            MAX_MOVING_RUNS * size_of::<RunRecord>(),
-            storage,
-        )?;
-        let moving_set = pipeline.create_batch_set()?;
-        // Instances that move have no place to remember from: all of them
-        // are judged in the late pass, and they have no levels of detail.
-        pipeline.write_batch(
-            moving_set,
-            moving_instances.handle(),
-            moving_runs.handle(),
-            None,
-        );
+        let (moving_instances, moving_runs, moving_motions, moving_set) =
+            moving_tables(gpu, pipeline)?;
         let line_vertices = Buffer::cpu_writable(
             gpu,
             "debug lines",
@@ -961,6 +970,7 @@ impl FrameSlot {
             aimed_scene: None,
             moving_instances,
             moving_runs,
+            moving_motions,
             moving_set,
             line_vertices,
             awaited: None,
@@ -1052,6 +1062,44 @@ impl Drop for FrameSlot {
     }
 }
 
+/// The tables of the batch of what moves of one frame in flight: its
+/// instances, its runs and where each instance was in the previous frame,
+/// and the set that points to them.
+fn moving_tables(
+    gpu: &Arc<Gpu>,
+    pipeline: &ClusterPipeline,
+) -> Result<(Buffer, Buffer, Buffer, vk::DescriptorSet), RenderError> {
+    let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+    let instances = Buffer::cpu_writable(
+        gpu,
+        "moving instances",
+        MAX_MOVING_INSTANCES * size_of::<InstanceRecord>(),
+        storage,
+    )?;
+    let runs = Buffer::cpu_writable(
+        gpu,
+        "moving runs",
+        MAX_MOVING_RUNS * size_of::<RunRecord>(),
+        storage,
+    )?;
+    let motions = Buffer::cpu_writable(
+        gpu,
+        "moving motions",
+        MAX_MOVING_INSTANCES * size_of::<MotionRecord>(),
+        storage,
+    )?;
+    let set = pipeline.create_batch_set()?;
+    // Instances that move have no place to remember from: all of them are
+    // judged in the late pass, and they have no levels of detail.
+    pipeline.write_batch(
+        set,
+        (instances.handle(), runs.handle()),
+        None,
+        Some(motions.handle()),
+    );
+    Ok((instances, runs, motions, set))
+}
+
 /// Where the shaders of a frame report what the centre of the screen
 /// shows, in the graphics card's own memory, and where it is copied for the
 /// CPU to read.
@@ -1088,6 +1136,9 @@ struct FrameResources {
     batches: [Option<BatchDraw>; 2],
     line_vertices: vk::Buffer,
     line_vertex_count: u32,
+    /// What the debug lines are drawn through: the projection of the frame,
+    /// without the shift of the camera for the temporal anti-aliasing, so
+    /// that they stand still.
     clip_from_camera_relative: Mat4,
     /// Whether the culling is frozen: nothing is remembered and the
     /// pyramid of depths is not built again.
@@ -1112,6 +1163,8 @@ struct FrameContent {
     /// Their materials, after those of the scene.
     moving_materials: MaterialTable,
     line_vertices: Vec<LineVertex>,
+    /// The projection the scene is drawn through, the camera shifted for
+    /// the temporal anti-aliasing.
     clip_from_camera_relative: Mat4,
     /// Size of the images the frame is drawn into.
     extent: vk::Extent2D,
@@ -1125,6 +1178,9 @@ struct FrameContent {
     /// The time of the frame, in seconds, from the creation of the
     /// renderer: what fades are timed with.
     now: f32,
+    /// Where it is drawn from and where its surfaces were in the frame
+    /// before.
+    motion: FrameMotion,
 }
 
 /// What a frame is drawn to, besides the image shown.
@@ -1316,6 +1372,8 @@ pub struct Renderer {
     acceleration: Acceleration,
     /// The passes that work out how much of the sky each pixel sees.
     sky_occlusion: SkyOcclusion,
+    /// The passes of the temporal anti-aliasing and their history.
+    temporal_aa: TemporalAa,
     /// The shadows of the sun and the moon.
     shadows: ShadowMaps,
     /// The point and spot lights, those of each frame and the grid that
@@ -1421,6 +1479,7 @@ impl Renderer {
         }
         let acceleration = Acceleration::new(&gpu, upload_pool.handle)?;
         let sky_occlusion = SkyOcclusion::new(&gpu, &pipeline, &acceleration)?;
+        let temporal_aa = TemporalAa::new(&gpu, pipeline.frame_set_layout())?;
         let shadows = ShadowMaps::new(&gpu, &pipeline, &frame_sets(&frames))?;
         let light_shadows = LightShadowMaps::new(
             &gpu,
@@ -1460,6 +1519,7 @@ impl Renderer {
             post,
             acceleration,
             sky_occlusion,
+            temporal_aa,
             shadows,
             light_grid,
             light_shadows,
@@ -1887,12 +1947,12 @@ impl Renderer {
         };
         self.pipeline.write_batch(
             self.scene_set,
-            instances.handle(),
-            remembered.runs_table.handle(),
+            (instances.handle(), remembered.runs_table.handle()),
             Some(Remembered {
                 visibility: remembered.visibility.handle(),
                 levels: remembered.levels.handle(),
             }),
+            None,
         );
         self.scene = Some(SceneBatch {
             _instances: instances,
@@ -1948,7 +2008,12 @@ impl Renderer {
             return Err(RenderError::TooManyMovingInstances);
         }
         self.light_grid.check_moving(frame.moving_lights)?;
-        let clip_from_camera_relative = clip_from_camera_relative(&frame.camera, surface.extent);
+        let motion = self.temporal_aa.prepare(
+            &frame,
+            clip_from_camera_relative(&frame.camera, surface.extent),
+            (surface.extent, self.output_generation),
+        );
+        let clip_from_camera_relative = motion.clip_from_camera_relative();
         // Culling stays frozen only while the pyramid of depths still holds
         // what the frame it was frozen at drew.
         let frozen = self.culling.filter(|_| frame.freezes_culling);
@@ -1977,6 +2042,7 @@ impl Renderer {
             is_frozen: frozen.is_some(),
             level_parity: self.level_parity,
             now: self.created.elapsed().as_secs_f32(),
+            motion,
         };
 
         let slot_index = self.next_frame;
@@ -2002,6 +2068,8 @@ impl Renderer {
         if frozen.is_none() {
             self.level_parity = 1 - self.level_parity;
         }
+        self.temporal_aa
+            .finish(&frame, &content.motion, self.output_generation);
         Ok(FrameFigures {
             aimed_instance: self.aimed,
             exposure: self.post.latest(),
@@ -2011,6 +2079,14 @@ impl Renderer {
                 figures
             }
         })
+    }
+
+    /// Starts the temporal anti-aliasing afresh: the next frame keeps
+    /// nothing of those before it and is the first of the cycle of the
+    /// shifts of the camera, so that a still picture drawn again the same
+    /// number of frames after a restart comes out the same to the pixel.
+    pub fn restart_history(&mut self) {
+        self.temporal_aa.restart();
     }
 
     /// The slot of one frame in flight.
@@ -2189,6 +2265,7 @@ impl Renderer {
             run_count: scene.run_count,
             instance_offset: 0,
             remembers: true,
+            moves: false,
         });
         let max_task_groups = self.gpu.max_task_groups;
         let moving = &content.moving;
@@ -2216,6 +2293,8 @@ impl Renderer {
             generation: self.scene_generation,
             objects: scene_totals.objects,
         };
+        self.temporal_aa
+            .begin(content.motion.mixing.as_ref(), uniforms.pre_exposure);
         let slot = self.slot(index)?;
         slot.uniforms.write(bytemuck::bytes_of(&uniforms))?;
         slot.materials.write(bytemuck::cast_slice(&materials))?;
@@ -2223,6 +2302,8 @@ impl Renderer {
         slot.moving_instances
             .write(bytemuck::cast_slice(&moving.instances))?;
         slot.moving_runs.write(bytemuck::cast_slice(&moving.runs))?;
+        slot.moving_motions
+            .write(bytemuck::cast_slice(&content.motion.moving))?;
         slot.line_vertices
             .write(bytemuck::cast_slice(&content.line_vertices))?;
         let moving_batch = (moving.opaque_run_count > 0).then_some(BatchDraw {
@@ -2230,6 +2311,7 @@ impl Renderer {
             run_count: moving.opaque_run_count,
             instance_offset: moving_offset,
             remembers: false,
+            moves: true,
         });
         let moving_transparent =
             transparent_draws(slot.moving_set, moving_offset, &moving.transparent, false);
@@ -2247,7 +2329,7 @@ impl Renderer {
             line_vertices: slot.line_vertices.handle(),
             line_vertex_count: u32::try_from(content.line_vertices.len())
                 .map_err(|_| RenderError::TooManyLines)?,
-            clip_from_camera_relative: content.clip_from_camera_relative,
+            clip_from_camera_relative: content.motion.unshifted_clip_from_camera_relative,
             is_frozen: content.is_frozen,
             shows_overdraw: frame.view == DebugView::Overdraw,
             sky_occlusion: frame.sky_occlusion,
@@ -2556,6 +2638,8 @@ impl Renderer {
             overdraw: gbuffer.overdraw(),
         };
         let sky_visibility = self.sky_occlusion.resize(self.upload_pool.handle, extent)?;
+        self.temporal_aa
+            .resize(self.upload_pool.handle, extent, scene_colour)?;
         self.light_grid
             .resize(extent, &self.pipeline, &frame_sets(&self.frames))?;
         for slot in &self.frames {
@@ -2660,6 +2744,12 @@ impl Renderer {
 
         self.record_lighting(commands, &surface, resources)?;
         self.record_transparent(commands, &surface, resources.frame_set, transparent);
+        // Every mark is written, so that a frame without the temporal
+        // anti-aliasing is timed too.
+        self.mark(commands, resources, Mark::TemporalAaStart);
+        self.temporal_aa
+            .record(commands, resources.frame_set, surface.scene_colour().0)?;
+        self.mark(commands, resources, Mark::TemporalAaEnd);
         if resources.shows_overdraw {
             self.record_overdraw_barrier(commands);
         }
@@ -3265,6 +3355,9 @@ impl Renderer {
             if pass == Pass::Early {
                 flags |= DRAW_IS_EARLY;
             }
+            if batch.moves {
+                flags |= DRAW_MOVES;
+            }
             // While the culling is frozen nothing is remembered: the late
             // pass judges and draws everything, and each instance keeps the
             // level it showed.
@@ -3521,6 +3614,7 @@ fn frame_uniforms(
     content: &FrameContent,
     environment: &FrameEnvironment,
 ) -> FrameUniforms {
+    let motion = &content.motion;
     let culling = &content.culling;
     let screen = ScreenProjection::new(culling.clip_from_viewpoint_relative, culling.depth_size);
     let sky = SkyUniforms::new(&frame.sky, frame.camera.position);
@@ -3594,7 +3688,11 @@ fn frame_uniforms(
         target_height: content.extent.height,
         pre_exposure: environment.pre_exposure,
         light_count: environment.light_count,
-        padding_2: 0,
+        temporal_index: motion.temporal_index,
+        previous_clip_from_camera_relative: motion
+            .previous_clip_from_camera_relative
+            .to_cols_array(),
+        temporal_jitter: [motion.jitter_share.x, motion.jitter_share.y, 0.0, 0.0],
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
         moon_surface: celestial.moon_surface,
         celestial: celestial.celestial,
@@ -3651,6 +3749,8 @@ mod tests {
     use crate::lights::{LightKey, LightShadow, LightShape};
     use crate::material::Material;
     use crate::scene::LevelSettings;
+    use crate::temporal::TEMPORAL_CYCLE;
+    use crate::temporal_aa::{jitter, screen_share, shifted};
 
     const TOLERANCE: f32 = 1e-3;
 
@@ -3729,6 +3829,7 @@ mod tests {
                 depth_threshold: 0.03,
                 normal_threshold_degrees: 30.0,
             },
+            temporal_aa: None,
         }
     }
 
@@ -3764,6 +3865,14 @@ mod tests {
             is_frozen,
             level_parity,
             now,
+            motion: FrameMotion {
+                temporal_index: 0,
+                jitter_share: Vec2::ZERO,
+                unshifted_clip_from_camera_relative: clip_from_camera_relative,
+                previous_clip_from_camera_relative: clip_from_camera_relative,
+                moving: Vec::new(),
+                mixing: None,
+            },
         }
     }
 
@@ -3890,9 +3999,62 @@ mod tests {
                 VIEW_OVERDRAW,
                 VIEW_SKY_OCCLUSION,
                 VIEW_SHADOW_CASCADES,
-                VIEW_LIGHT_COMPLEXITY
+                VIEW_LIGHT_COMPLEXITY,
+                VIEW_MOTION_VECTORS
             ]
         );
+    }
+
+    #[test]
+    #[expect(clippy::float_cmp, reason = "the values are copied unchanged")]
+    fn the_shaders_draw_through_the_shifted_camera_and_find_the_previous_frame() {
+        let camera = Camera {
+            position: Vec3::new(4.0, 5.0, 1.7),
+            forward: WORLD_FORWARD,
+            vertical_fov: 1.0,
+        };
+        let unshifted = clip_from_camera_relative(&camera, EXTENT);
+        let jitter_share = screen_share(jitter(3), EXTENT);
+        let drawn_through = shifted(unshifted, jitter_share);
+        let previous = unshifted * Mat4::from_translation(Vec3::new(0.1, 0.0, 0.0));
+        let frame = frame(camera);
+        let culling = CullingView {
+            position: camera.position,
+            clip_from_viewpoint_relative: drawn_through,
+            depth_size: grid_size(EXTENT),
+            detail: DetailProjection::new(
+                &ScreenProjection::new(drawn_through, grid_size(EXTENT)),
+                frame.detail.level_threshold,
+            ),
+        };
+        let content = FrameContent {
+            motion: FrameMotion {
+                temporal_index: 3,
+                jitter_share,
+                unshifted_clip_from_camera_relative: unshifted,
+                previous_clip_from_camera_relative: previous,
+                moving: Vec::new(),
+                mixing: None,
+            },
+            ..content(drawn_through, culling, 0, false, 0.0)
+        };
+        assert_eq!(content.motion.clip_from_camera_relative(), drawn_through);
+        let uniforms = uniforms_of(&frame, &content);
+        assert_eq!(
+            uniforms.clip_from_camera_relative,
+            drawn_through.to_cols_array()
+        );
+        let undone = Mat4::from_cols_array(&uniforms.camera_relative_from_clip) * drawn_through;
+        assert!(undone.abs_diff_eq(Mat4::IDENTITY, TOLERANCE));
+        assert_eq!(
+            uniforms.previous_clip_from_camera_relative,
+            previous.to_cols_array()
+        );
+        assert_eq!(
+            uniforms.temporal_jitter,
+            [jitter_share.x, jitter_share.y, 0.0, 0.0]
+        );
+        assert_eq!(uniforms.temporal_index, 3);
     }
 
     #[test]
@@ -3918,8 +4080,13 @@ mod tests {
             DebugView::from_name("light_complexity"),
             Some(DebugView::LightComplexity)
         );
-        assert_eq!(DebugView::ALL.last(), Some(&DebugView::LightComplexity));
         assert!(!DebugView::LightComplexity.shows_light());
+        assert_eq!(
+            DebugView::from_name("motion_vectors"),
+            Some(DebugView::MotionVectors)
+        );
+        assert_eq!(DebugView::ALL.last(), Some(&DebugView::MotionVectors));
+        assert!(!DebugView::MotionVectors.shows_light());
         // The view of the normals is named after the axes it is drawn in.
         assert_eq!(DebugView::from_name("normal"), None);
         assert_eq!(
@@ -4179,6 +4346,235 @@ mod tests {
         );
         assert!(near_lit > far_lit + 30, "{near_lit} near, {far_lit} far");
         assert!(near_lit > brightness_at(&dark, clip, near) + 30);
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_still_picture_drawn_again_after_a_restart_is_the_same_and_differs_without_smoothing() {
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        // A box turned against the pixels, whose edges come out jagged
+        // without the anti-aliasing.
+        let crate_box = Instance {
+            world_from_local: Mat4::from_rotation_z(0.4),
+            ..grey_box(
+                &mut renderer,
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 1.5),
+            )
+        };
+        renderer.set_scene(&[ground, crate_box]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -6.0, 3.0),
+            forward: Vec3::new(0.0, 6.0, -2.5).normalize(),
+            vertical_fov: 1.0,
+        };
+        let smoothed = |temporal_aa| Frame {
+            view: DebugView::Lit,
+            temporal_aa,
+            ..frame(camera)
+        };
+        let settings = smoothing(STILL_HISTORY_SPREAD);
+        let frames = usize::try_from(2 * TEMPORAL_CYCLE).unwrap();
+        let mut draw = |temporal_aa| {
+            renderer.restart_history();
+            for _ in 0..frames {
+                renderer.draw(smoothed(temporal_aa)).unwrap();
+            }
+            renderer.picture().unwrap()
+        };
+        // The first frames of a renderer are drawn before the eye has
+        // measured the scene, and the history would keep a trace of them.
+        draw(None);
+        // The edges of the box flicker under the shifts of the camera: the
+        // variance of their pixels the first drawing leaves, as its colours,
+        // must not reach the second.
+        let first = draw(Some(settings));
+        let again = draw(Some(settings));
+        let without = draw(None);
+        assert_eq!(first, again);
+        assert_ne!(first, without);
+    }
+
+    /// The values of the temporal anti-aliasing of `data/lighting.ron`,
+    /// the history of still pixels as wide as `still_history_spread`.
+    fn smoothing(still_history_spread: f32) -> TemporalAaSettings {
+        TemporalAaSettings {
+            current_frame_weight: 0.1,
+            sharpening: 0.25,
+            history_spread: 1.0,
+            still_history_spread,
+        }
+    }
+
+    /// How far the history of still pixels strays in the GPU tests of
+    /// smoothing, as in `data/lighting.ron`.
+    const STILL_HISTORY_SPREAD: f32 = 3.0;
+
+    /// Frames a still picture is drawn for its history to settle: four
+    /// cycles of the shifts of the camera.
+    const SETTLING_FRAMES: u32 = 4 * TEMPORAL_CYCLE;
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_change_of_light_on_a_still_surface_leaves_no_trail() {
+        /// Frames drawn in the new light before the picture is compared
+        /// with one whose history knew no other.
+        const FRAMES_AFTER_CHANGE: u32 = 4;
+        /// Largest difference of brightness, over the three channels from
+        /// 0 to 255, between the two at a point the shadow left or reached.
+        const TRAIL_TOLERANCE: u32 = 12;
+        /// Least difference of brightness the change of light makes there.
+        const CHANGE_OF_LIGHT: u32 = 60;
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        let pillar = grey_box(
+            &mut renderer,
+            Vec3::new(-0.5, -0.5, 0.0),
+            Vec3::new(0.5, 0.5, 1.5),
+        );
+        renderer.set_scene(&[ground, pillar]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -6.0, 4.0),
+            forward: Vec3::new(0.0, 6.0, -4.0).normalize(),
+            vertical_fov: 1.0,
+        };
+        // The sun as high in the east, then in the west: the light of the
+        // picture stays, the shadow of the pillar swings across.
+        let (east, west) = (Vec3::new(1.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, 1.0));
+        let lit_from = |direction: Vec3| {
+            let mut lit = frame(camera);
+            lit.sky.sun.direction = direction;
+            lit.view = DebugView::Lit;
+            lit.temporal_aa = Some(smoothing(STILL_HISTORY_SPREAD));
+            lit
+        };
+        let mut draw = |direction: Vec3, frames: u32, restarts: bool| {
+            if restarts {
+                renderer.restart_history();
+            }
+            for _ in 0..frames {
+                renderer.draw(lit_from(direction)).unwrap();
+            }
+            renderer.picture().unwrap()
+        };
+        let before = draw(east, SETTLING_FRAMES, true);
+        let changed = draw(west, FRAMES_AFTER_CHANGE, false);
+        let fresh = draw(west, SETTLING_FRAMES, true);
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        for point in [Vec3::new(-1.3, 0.0, 0.0), Vec3::new(1.3, 0.0, 0.0)] {
+            let relative = point - camera.position;
+            let (was, is, should) = (
+                brightness_at(&before, clip, relative),
+                brightness_at(&changed, clip, relative),
+                brightness_at(&fresh, clip, relative),
+            );
+            assert!(
+                was.abs_diff(should) >= CHANGE_OF_LIGHT,
+                "{point}: {was} before, {should} after"
+            );
+            assert!(
+                is.abs_diff(should) <= TRAIL_TOLERANCE,
+                "{point}: {is}, fresh {should}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_bar_thinner_than_a_pixel_stays_in_every_frame_under_a_still_camera() {
+        /// Least the bar darkens its pixel against the sky beside it, over
+        /// the three channels from 0 to 255, in every frame of a cycle.
+        const VISIBLE_DARKENING: u32 = 8;
+        /// Most a pixel the bar vanished from differs from the sky beside it.
+        const VANISHED: u32 = 2;
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        // At 10 m, a third of a pixel wide against the sky.
+        let bar = grey_box(
+            &mut renderer,
+            Vec3::new(-0.0075, 0.0, 0.0),
+            Vec3::new(0.0075, 0.1, 4.0),
+        );
+        renderer.set_scene(&[ground, bar]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -10.0, 1.5),
+            forward: Vec3::Y,
+            vertical_fov: 1.0,
+        };
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        let watched = Vec3::new(0.0, 0.0, 3.0) - camera.position;
+        let beside = watched + Vec3::new(0.5, 0.0, 0.0);
+        // How much the bar darkens its pixel in each frame of a cycle once
+        // the history settled.
+        let mut darkening = |still_history_spread| {
+            let lit = || {
+                let mut lit = frame(camera);
+                lit.view = DebugView::Lit;
+                lit.temporal_aa = Some(smoothing(still_history_spread));
+                lit
+            };
+            renderer.restart_history();
+            for _ in 0..SETTLING_FRAMES {
+                renderer.draw(lit()).unwrap();
+            }
+            (0..TEMPORAL_CYCLE)
+                .map(|_| {
+                    renderer.draw(lit()).unwrap();
+                    let picture = renderer.picture().unwrap();
+                    brightness_at(&picture, clip, beside)
+                        .saturating_sub(brightness_at(&picture, clip, watched))
+                })
+                .collect::<Vec<u32>>()
+        };
+        let settled = darkening(STILL_HISTORY_SPREAD);
+        let held_to_the_neighbourhood = darkening(0.0);
+        assert!(
+            settled.iter().all(|seen| *seen >= VISIBLE_DARKENING),
+            "{settled:?}"
+        );
+        assert!(
+            held_to_the_neighbourhood
+                .iter()
+                .any(|seen| *seen <= VANISHED),
+            "{held_to_the_neighbourhood:?}"
+        );
     }
 
     /// Adds to `renderer` a mesh of a box between `min` and `max`, and says

@@ -51,6 +51,8 @@ mod shadow;
 mod sky;
 pub mod sky_occlusion;
 mod swapchain;
+pub mod temporal;
+pub mod temporal_aa;
 mod texture;
 pub mod timing;
 mod transparency;
@@ -75,5 +77,6 @@ pub use renderer::{
 };
 pub use scene::{EMISSIVE_AS_MATERIAL, Instance, LevelSettings, MeshHandle, TextureHandle};
 pub use sky_occlusion::SkyOcclusionSettings;
+pub use temporal::{TEMPORAL_CYCLE, TemporalAaSettings};
 pub use timing::PassTimes;
 pub use vanishing::Vanishing;

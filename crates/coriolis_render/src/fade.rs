@@ -3,8 +3,11 @@
 //! while, the level it leaves losing pixels through a fixed pattern while
 //! the level it goes to appears in the holes. The two never cover the same
 //! pixel and together cover every pixel, so the object is never seen
-//! through. Until the temporal anti-aliasing of step 9 smooths it, the
-//! pattern shows as a grain while the fade lasts.
+//! through. The pattern changes from frame to frame of the cycle of the
+//! temporal anti-aliasing, so that over the cycle each pixel shows each
+//! level for its share of the fade and the anti-aliasing smooths the grain
+//! into a blend; with the anti-aliasing off it stands still and shows as a
+//! grain while the fade lasts.
 //!
 //! The graphics card applies these rules in its shaders, object by object,
 //! each frame. They are written here too, in the same terms, so that they
@@ -12,6 +15,7 @@
 //! the other.
 
 use crate::interface::{DITHER_SIDE, LEVEL_LEAVING_SHIFT, LEVEL_STATE_WORDS, LEVEL_UNKNOWN};
+use crate::temporal::{TEMPORAL_CYCLE, temporal_rank};
 
 /// Number of pixels of the square of the pattern.
 #[expect(
@@ -23,9 +27,17 @@ const DITHER_CELL_COUNT: u16 = (DITHER_SIDE * DITHER_SIDE) as u16;
 /// The same, as a length.
 const DITHER_CELLS: usize = DITHER_CELL_COUNT as usize;
 
+const _: () = assert!(
+    TEMPORAL_CYCLE == DITHER_CELL_COUNT as u32,
+    "over the cycle of the temporal anti-aliasing, each pixel takes each place of the pattern once"
+);
+
 /// The order in which the pixels of a square of the pattern change, row by
 /// row: an ordered (Bayer) dither, in which a pixel is far from those that
-/// change just before and just after it.
+/// change just before and just after it. The order of a pixel mixed by an
+/// exclusive or with the rank of a frame is the order of another pixel of
+/// the square, the same for all, so that each frame still draws an ordered
+/// dither.
 const DITHER_ORDER: [u8; DITHER_CELLS] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 /// What a frame reads of an instance whose levels are not known yet: in a
@@ -137,22 +149,33 @@ impl LevelState {
     }
 }
 
-/// The place of a pixel of the screen in the pattern, between 0 and 1.
+/// The place of a pixel of the screen in the pattern in frame
+/// `temporal_index` of the cycle of the temporal anti-aliasing, between 0
+/// and 1: its order mixed by an exclusive or with the rank of the frame
+/// ([`temporal_rank`]). Over the cycle a pixel takes every place once, and
+/// in the first frame, the only one drawn while the anti-aliasing is off,
+/// its order alone.
 #[must_use]
-pub fn dither_threshold(x: u32, y: u32) -> f32 {
+pub fn dither_threshold(x: u32, y: u32, temporal_index: u32) -> f32 {
     let cell = (y % DITHER_SIDE) * DITHER_SIDE + x % DITHER_SIDE;
-    let order = DITHER_ORDER[cell as usize];
-    (f32::from(order) + 0.5) / f32::from(DITHER_CELL_COUNT)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a rank of the cycle, which has as many frames as the pattern has places"
+    )]
+    let rank = temporal_rank(temporal_index) as u8;
+    let place = DITHER_ORDER[cell as usize] ^ rank;
+    (f32::from(place) + 0.5) / f32::from(DITHER_CELL_COUNT)
 }
 
 impl Coverage {
-    /// Whether the pixel at `x`, `y` of the screen is drawn.
+    /// Whether the pixel at `x`, `y` of the screen is drawn in frame
+    /// `temporal_index` of the cycle of the temporal anti-aliasing.
     #[must_use]
-    pub fn covers(self, x: u32, y: u32) -> bool {
+    pub fn covers(self, x: u32, y: u32, temporal_index: u32) -> bool {
         match self {
             Self::Whole => true,
-            Self::Arriving(share) => dither_threshold(x, y) < share,
-            Self::Leaving(share) => dither_threshold(x, y) >= share,
+            Self::Arriving(share) => dither_threshold(x, y, temporal_index) < share,
+            Self::Leaving(share) => dither_threshold(x, y, temporal_index) >= share,
         }
     }
 }
@@ -228,28 +251,109 @@ mod tests {
 
     #[test]
     fn the_two_patterns_never_cover_the_same_pixel_and_together_cover_every_pixel() {
-        for step in 0..=20_u16 {
-            let share = f32::from(step) / 20.0;
-            let (arriving, leaving) = (Coverage::Arriving(share), Coverage::Leaving(share));
-            let mut covered = 0_u16;
-            for y in 0..2 * DITHER_SIDE {
-                for x in 0..2 * DITHER_SIDE {
-                    assert_ne!(arriving.covers(x, y), leaving.covers(x, y), "{x} {y}");
-                    covered += u16::from(arriving.covers(x, y));
+        for index in 0..TEMPORAL_CYCLE {
+            for step in 0..=20_u16 {
+                let share = f32::from(step) / 20.0;
+                let (arriving, leaving) = (Coverage::Arriving(share), Coverage::Leaving(share));
+                let mut covered = 0_u16;
+                for y in 0..2 * DITHER_SIDE {
+                    for x in 0..2 * DITHER_SIDE {
+                        assert_ne!(
+                            arriving.covers(x, y, index),
+                            leaving.covers(x, y, index),
+                            "{x} {y} {index}"
+                        );
+                        covered += u16::from(arriving.covers(x, y, index));
+                    }
                 }
+                // The new level takes the pixels as the fade goes on.
+                let cells = f32::from(4 * DITHER_CELL_COUNT);
+                let taken = f32::from(covered) / cells;
+                let step = 1.0 / f32::from(DITHER_CELL_COUNT);
+                assert!(
+                    (taken - share).abs() <= step + 1e-6,
+                    "{share} {taken} {index}"
+                );
             }
-            // The new level takes the pixels as the fade goes on.
-            let cells = f32::from(4 * DITHER_CELL_COUNT);
-            let taken = f32::from(covered) / cells;
-            let step = 1.0 / f32::from(DITHER_CELL_COUNT);
-            assert!((taken - share).abs() <= step + 1e-6, "{share} {taken}");
+            // At the start the old level is whole, at the end the new one.
+            let all = |coverage: Coverage| {
+                (0..DITHER_SIDE).all(|y| (0..DITHER_SIDE).all(|x| coverage.covers(x, y, index)))
+            };
+            assert!(all(Coverage::Leaving(0.0)));
+            assert!(all(Coverage::Arriving(1.0)));
         }
-        // At the start the old level is whole, at the end the new one.
-        let all = |coverage: Coverage| {
-            (0..DITHER_SIDE).all(|y| (0..DITHER_SIDE).all(|x| coverage.covers(x, y)))
-        };
-        assert!(all(Coverage::Leaving(0.0)));
-        assert!(all(Coverage::Arriving(1.0)));
+    }
+
+    #[test]
+    fn the_first_frame_draws_the_pattern_of_the_order_alone() {
+        for y in 0..2 * DITHER_SIDE {
+            for x in 0..2 * DITHER_SIDE {
+                let cell = (y % DITHER_SIDE) * DITHER_SIDE + x % DITHER_SIDE;
+                let order = f32::from(DITHER_ORDER[cell as usize]);
+                let plain = (order + 0.5) / f32::from(DITHER_CELL_COUNT);
+                assert_eq!(
+                    dither_threshold(x, y, 0).to_bits(),
+                    plain.to_bits(),
+                    "{x} {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn over_the_cycle_each_pixel_takes_every_place_once() {
+        for y in 0..DITHER_SIDE {
+            for x in 0..DITHER_SIDE {
+                let mut places: Vec<u16> = (0..TEMPORAL_CYCLE)
+                    .map(|index| {
+                        let threshold = dither_threshold(x, y, index);
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "a place of the pattern, below sixteen"
+                        )]
+                        let place = (threshold * f32::from(DITHER_CELL_COUNT)) as u16;
+                        place
+                    })
+                    .collect();
+                places.sort_unstable();
+                assert!(places.iter().copied().eq(0..DITHER_CELL_COUNT), "{x} {y}");
+            }
+        }
+        // So over the cycle each pixel shows the level a fade goes to for
+        // the share of the fade, whatever that share.
+        for step in 0..=8_u16 {
+            let share = f32::from(step) / 8.0;
+            let shown = (0..TEMPORAL_CYCLE)
+                .filter(|index| Coverage::Arriving(share).covers(1, 2, *index))
+                .count();
+            #[expect(clippy::cast_precision_loss, reason = "a few frames")]
+            let shown_share = shown as f32 / f32::from(DITHER_CELL_COUNT);
+            assert!((shown_share - share).abs() < 1e-6, "{share} {shown_share}");
+        }
+    }
+
+    #[test]
+    fn every_frame_draws_an_ordered_dither() {
+        // Mixing the orders with a rank exchanges the pixels of the square,
+        // the same exchange for every pixel: the pattern of each frame is
+        // the ordered dither of the first, its pixels moved.
+        for index in 0..TEMPORAL_CYCLE {
+            let rank = temporal_rank(index);
+            let moved = (0..DITHER_CELL_COUNT).find(|moved| {
+                (0..DITHER_SIDE).all(|y| {
+                    (0..DITHER_SIDE).all(|x| {
+                        let (moved_x, moved_y) = (
+                            x ^ (u32::from(*moved) % DITHER_SIDE),
+                            y ^ (u32::from(*moved) / DITHER_SIDE),
+                        );
+                        dither_threshold(x, y, index).to_bits()
+                            == dither_threshold(moved_x, moved_y, 0).to_bits()
+                    })
+                })
+            });
+            assert!(moved.is_some(), "frame {index}, rank {rank}");
+        }
     }
 
     #[test]

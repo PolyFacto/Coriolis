@@ -19,14 +19,14 @@ use crate::interface::{
     AERIAL_PERSPECTIVE_BINDING, AIMED_BINDING, BATCH_SET, CASCADES_BINDING,
     CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING, COUNTERS_BINDING,
     DrawConstants, ENVIRONMENT_BRDF_BINDING, FAR_CASCADE_BINDING, FRAME_SET,
-    FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
-    GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING,
-    LEVELS_BINDING, LIGHT_GRID_BINDING, LIGHT_SHADOWS_BINDING, LIGHT_VIEWS_BINDING, LIGHTS_BINDING,
-    MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING, OVERDRAW_BINDING, POINT_SHADOWS_BINDING,
-    PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
-    SHADOW_UNIFORMS_BINDING, SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING,
-    SKY_VISIBILITY_BINDING, SPOT_SHADOWS_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING,
-    VERTICES_BINDING, VISIBILITY_BINDING,
+    FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_MOTION_BINDING,
+    GBUFFER_NORMAL_BINDING, GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET,
+    INSTANCES_BINDING, LEVELS_BINDING, LIGHT_GRID_BINDING, LIGHT_SHADOWS_BINDING,
+    LIGHT_VIEWS_BINDING, LIGHTS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING,
+    MOTIONS_BINDING, OVERDRAW_BINDING, POINT_SHADOWS_BINDING, PYRAMID_BINDING, RUNS_BINDING,
+    SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SHADOW_UNIFORMS_BINDING, SKY_BINDING,
+    SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, SKY_VISIBILITY_BINDING, SPOT_SHADOWS_BINDING,
+    TEXTURES_BINDING, TRANSMITTANCE_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
@@ -71,6 +71,7 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
     GBUFFER_NORMAL_BINDING,
     GBUFFER_SURFACE_BINDING,
     GBUFFER_SUBSURFACE_BINDING,
+    GBUFFER_MOTION_BINDING,
     SCENE_COLOUR_BINDING,
 ];
 
@@ -113,10 +114,10 @@ const SET_COUNT: usize = 3;
 /// Number of storage buffers of the geometry set.
 const GEOMETRY_BUFFER_COUNT: u32 = 4;
 
-/// Number of storage buffers of a batch set: its instances, its runs, and
-/// what it remembers of which clusters were visible and of the level each
-/// instance showed.
-const BATCH_BUFFER_COUNT: u32 = 4;
+/// Number of storage buffers of a batch set: its instances, its runs, what
+/// it remembers of which clusters were visible and of the level each
+/// instance showed, and where its instances were in the previous frame.
+const BATCH_BUFFER_COUNT: u32 = 5;
 
 /// Stages that read the values of a draw call.
 pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
@@ -136,8 +137,9 @@ const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
-/// The stages that read what the passes of sky occlusion or the pass that
-/// fills the light grid read besides the fragment shaders: theirs.
+/// The stages that read what the passes of sky occlusion, the pass that
+/// fills the light grid or those of the temporal anti-aliasing read besides
+/// the fragment shaders: theirs.
 const FRAGMENT_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
@@ -191,7 +193,7 @@ fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         binding(GBUFFER_NORMAL_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
         binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
         binding(SCENE_DEPTH_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
-        binding(SCENE_COLOUR_BINDING, image, 1, fragment),
+        binding(SCENE_COLOUR_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
         binding(SKY_BINDING, sampled, 1, fragment),
         binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
         binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
@@ -211,6 +213,7 @@ fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         binding(POINT_SHADOWS_BINDING, sampled, 1, fragment),
         binding(LIGHT_SHADOWS_BINDING, storage, 1, fragment),
         binding(LIGHT_VIEWS_BINDING, storage, 1, TASK_AND_MESH),
+        binding(GBUFFER_MOTION_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
     ]
 }
 
@@ -660,17 +663,26 @@ impl ClusterPipeline {
         );
     }
 
-    /// Points a batch set to the tables of its batch, and to what the
-    /// batch remembers from one frame to the next when it does: which
-    /// clusters were visible, and the level each instance showed. No frame
-    /// that uses the set may still be drawing.
+    /// Points a batch set to the tables of its batch, to what the batch
+    /// remembers from one frame to the next when it does: which clusters
+    /// were visible, and the level each instance showed; and to where its
+    /// instances were in the previous frame, `motions`, when they move. No
+    /// frame that uses the set may still be drawing.
     pub(crate) fn write_batch(
         &self,
         set: vk::DescriptorSet,
-        instances: vk::Buffer,
-        runs: vk::Buffer,
+        (instances, runs): (vk::Buffer, vk::Buffer),
         remembered: Option<Remembered>,
+        motions: Option<vk::Buffer>,
     ) {
+        if let Some(motions) = motions {
+            self.write_buffer(
+                set,
+                MOTIONS_BINDING,
+                vk::DescriptorType::STORAGE_BUFFER,
+                motions,
+            );
+        }
         if let Some(remembered) = remembered {
             self.write_buffer(
                 set,
@@ -810,13 +822,15 @@ impl ClusterPipeline {
                 vk::ShaderStageFlags::TASK_EXT,
             ),
             binding(LEVELS_BINDING, storage, 1, TASK_AND_COMPUTE),
+            binding(MOTIONS_BINDING, storage, 1, vk::ShaderStageFlags::FRAGMENT),
         ];
-        // A batch that remembers nothing leaves those bindings empty: its
-        // draw calls say so to the shaders, and its instances have a single
-        // level.
+        // A batch that remembers nothing leaves those bindings empty, and
+        // one that does not move the last: its draw calls say so to the
+        // shaders, and its instances have a single level.
         let batch_flags = [
             plain,
             plain,
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND,
             vk::DescriptorBindingFlags::PARTIALLY_BOUND,
             vk::DescriptorBindingFlags::PARTIALLY_BOUND,
         ];

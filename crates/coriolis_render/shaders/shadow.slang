@@ -11,12 +11,15 @@
 // normal bias, and its depth towards the light by the depth bias, both in
 // texels of the cascade read. Each reading is a disc of comparisons, the
 // points of a spiral by the golden angle turned by an angle of its own at
-// each pixel, each filtered bilinearly by the sampler: the steps of the
-// shadow maps become a fine grain, and the softness does not change with
-// the distance to what casts. A short march towards
+// each pixel and at each frame of the cycle of the temporal anti-aliasing,
+// each filtered bilinearly by the sampler: the steps of the shadow maps
+// become a fine grain, which the anti-aliasing smooths, and the softness
+// does not change with the distance to what casts. A short march towards
 // the light in the depth buffer adds the contact shadows of what the
 // cascades are too coarse for. The rules of where cascades lie are those of
 // `cascades.rs`, where they are tested.
+
+#include "sampling.slang"
 
 [[vk::binding(SHADOW_UNIFORMS_BINDING, FRAME_SET)]] ConstantBuffer<ShadowUniforms> shadows;
 [[vk::binding(CASCADES_BINDING, FRAME_SET)]] Sampler2DArrayShadow cascade_maps;
@@ -36,15 +39,6 @@ static const float3 CASCADE_COLOURS[CASCADE_COUNT] = {
     float3(1.0, 1.0, 0.0),
     float3(1.0, 0.0, 1.0),
 };
-
-// Interleaved gradient noise, after Jimenez: a value from 0 to 1 that
-// changes from pixel to pixel without a visible pattern.
-static const float3 GRADIENT_NOISE = float3(0.06711056, 0.00583715, 52.9829189);
-
-float gradient_noise(float2 pixel)
-{
-    return frac(GRADIENT_NOISE.z * frac(dot(pixel, GRADIENT_NOISE.xy)));
-}
 
 // Angle between two points of the spiral of the shadow filter, the golden
 // angle, in radians.
@@ -156,7 +150,7 @@ float cascade_shadow(float3 relative, float3 normal, float2 pixel)
     {
         return 1.0;
     }
-    float rotation = gradient_noise(pixel) * FULL_TURN;
+    float rotation = temporal_noise(pixel, frame.temporal_index) * FULL_TURN;
     float visibility = cascade_visibility(choice.cascade, relative, normal, rotation);
     if (choice.cascade == FAR_CASCADE)
     {
@@ -201,8 +195,10 @@ static const uint CONTACT_SHADOW_STEPS = 12;
 // to the camera past what the depth buffer `depth` holds just around it,
 // towards the light: a march of CONTACT_SHADOW_STEPS steps over the length
 // of contact shadows, started at a place within the first step that
-// changes from pixel to pixel. A step is in shadow when it lies behind the
-// depth buffer by less than the thickness taken for what it holds.
+// changes from pixel to pixel and from frame to frame of the cycle of the
+// temporal anti-aliasing, so that the steps become a grain it smooths. A
+// step is in shadow when it lies behind the depth buffer by less than the
+// thickness taken for what it holds.
 float contact_shadow(Texture2D<float> depth, float3 relative, float2 pixel)
 {
     float march_length = shadows.contact.x;
@@ -214,7 +210,7 @@ float contact_shadow(Texture2D<float> depth, float3 relative, float2 pixel)
     float step_length = march_length / float(CONTACT_SHADOW_STEPS);
     float3 to_light = shadows.to_light.xyz;
     float near = shadows.camera_forward.w;
-    float offset = gradient_noise(pixel);
+    float offset = temporal_noise(pixel, frame.temporal_index);
     for (uint step = 0; step < CONTACT_SHADOW_STEPS; step++)
     {
         float3 point = relative + to_light * (step_length * (float(step) + offset));

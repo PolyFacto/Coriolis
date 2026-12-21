@@ -16,7 +16,8 @@
 // between the camera and the surface then dims all of it, the light the
 // surface emits included, and adds its own. Where nothing is drawn the sky
 // shows, with the sun's disc, the moon and the stars. The view modes that
-// show what a buffer holds show it instead. Everything it adds is
+// show what a buffer holds show it instead; the view of motion, how each
+// pixel moved, the sky by the turn of the camera. Everything it adds is
 // multiplied by the pre-exposure of the frame, as every light written into
 // the scene colour is; `post.slang` brings it to the screen.
 //
@@ -40,9 +41,11 @@
 [[vk::binding(SKY_IRRADIANCE_BINDING, FRAME_SET)]] StructuredBuffer<float4> sky_harmonics;
 [[vk::binding(MOON_BINDING, FRAME_SET)]] Sampler2D<float4> moon_map;
 [[vk::binding(SKY_VISIBILITY_BINDING, FRAME_SET)]] Texture2D<float> sky_visibility;
+[[vk::binding(GBUFFER_MOTION_BINDING, FRAME_SET)]] Texture2D<float4> gbuffer_motion;
 
 #include "lighting.slang"
 #include "atmosphere.slang"
+#include "motion.slang"
 
 // The bit of the place of a corner of the triangle that covers the screen
 // which says it lies beyond the right of the screen, once shifted left by
@@ -59,6 +62,28 @@ static const float3 LIGHTING_ONLY_GREY = float3(0.5, 0.5, 0.5);
 // Share of the base colour of a surface the colour of its cascade takes in
 // the view of the cascades.
 static const float CASCADE_TINT = 0.6;
+
+// How far a pixel moves for the view of motion to show it at its brightest,
+// in pixels; it shows slower ones darker, in proportion.
+static const float MOTION_VIEW_BRIGHTEST_PIXELS = 8.0;
+
+// What turns a hue, from 0 to 1 round the circle of colours, into its red,
+// green and blue: the offsets of the three channels round the circle, the
+// number of sixths of it, and the middle of the ramp each channel follows.
+static const float3 HUE_CHANNEL_OFFSETS = float3(1.0, 2.0 / 3.0, 1.0 / 3.0);
+static const float HUE_SIXTHS = 6.0;
+static const float HUE_RAMP_MIDDLE = 3.0;
+
+// How the view of motion shows a motion, in shares of the screen, as a
+// value from 0 to 1 of each channel: black for none, the hue of its
+// direction, brighter the longer it is.
+float3 motion_colour(float2 motion)
+{
+    float2 pixels = motion * picture_size();
+    float hue = atan2(pixels.y, pixels.x) / FULL_TURN;
+    float3 channels = saturate(abs(frac(hue + HUE_CHANNEL_OFFSETS) * HUE_SIXTHS - HUE_RAMP_MIDDLE) - 1.0);
+    return channels * saturate(length(pixels) / MOTION_VIEW_BRIGHTEST_PIXELS);
+}
 
 // One triangle that covers the screen: its corners are the top left of the
 // screen, twice its width to the right and twice its height below.
@@ -95,6 +120,14 @@ LightingOutput lighting_main(float4 position : SV_Position)
     uint shading_model = decode_shading_model(stored_surface.a);
     LightingOutput output;
     output.filter = float4(1.0);
+    if (frame.view_mode == VIEW_MOTION_VECTORS)
+    {
+        float2 motion = shading_model == SHADING_MODEL_NONE
+            ? camera_motion(position.xy, scene_depth.Load(texel))
+            : gbuffer_motion.Load(texel).xy;
+        output.light = float4(shown_as_is(motion_colour(motion)) * frame.pre_exposure, 0.0);
+        return output;
+    }
     if (shading_model == SHADING_MODEL_NONE)
     {
         float3 view = view_direction(ndc);

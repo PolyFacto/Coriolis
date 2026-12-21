@@ -65,5 +65,15 @@
             crossing: SpeedLossPerCm(40.0),
             ricochet: Below(angle_degrees: 8.0, chance: 0.3, speed_kept: 0.4),
         ),
+        // A fence of wire mesh, as one thin panel: a round goes through
+        // between the wires or nicks one, and loses on average what the
+        // steel wires of 3 mm of squares of 5 cm cost, 18 m/s across the
+        // 6 mm of the panel before the penetration of the munition divides
+        // it.
+        (
+            name: "wire_mesh",
+            colour: (0.70, 0.40, 0.80),
+            crossing: SpeedLossPerCm(30.0),
+        ),
     ],
 )

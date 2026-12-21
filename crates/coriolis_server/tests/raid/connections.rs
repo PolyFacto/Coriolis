@@ -191,7 +191,7 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// third branch), and before those values held an eye adapting apart
     /// to light and darkness, its measure at night and the ceiling of the
     /// bloom (step 9, night exposure).
-    const EARLIER_PROTOCOLS: [u16; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const EARLIER_PROTOCOLS: [u16; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {
