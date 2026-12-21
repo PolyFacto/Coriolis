@@ -1001,3 +1001,23 @@ Reason: the owner saw steps on the edges of shadows in game. The temporal anti-a
 
 The few rays per pixel of sky occlusion are smoothed by a blur that depth and normals stop, so a wall is not mixed with the floor, built in the second branch of step 9 rather than left to the temporal anti-aliasing of the fourth. The rays of a pixel stay the same from frame to frame so that the result does not crawl, and the blur stays under the temporal anti-aliasing later, as Unreal's denoisers do.
 Reason: chosen by the owner on the assistant's recommendation, so that the rooms are judged in the second branch without grain, at a cost of a fraction of a millisecond.
+
+## 2026-12-21 — The server switches the lights
+
+A light may name a switch; the server keeps every switch the game sets, on or off with an intensity, and tells every client, as it tells the clock. A client never switches a light. The game decides in a required method of its rules, `Rules::switch_lights`, which the game's repository must add.
+Reason: decided by the owner while planning the third branch of step 9. Whether a lamp is lit is information every player must share: a lamp lit for one player and out for another would show one of them what the other cannot see.
+
+## 2026-12-21 — A spot spreads its lumens over its cone, as Unreal's
+
+A spot light's intensity is its lumens over the solid angle of its outer cone, lm / (2π (1 − cos θ)) candela; a point light's over the whole sphere, lm / 4π.
+Reason: found against Unreal's documentation while planning the third branch, after the owner had approved a plan that spread a spot's lumens over the sphere as a point light's. Unreal's spot lights work so, and a light set in Unreal then gives the same light here; a narrower spot of the same lumens is brighter along its axis, as a real one.
+
+## 2026-12-21 — A light may make a material of its model glow with it
+
+A light declared in a model's settings may name one of the model's materials (`glow`); the emissive of that material follows the light's switch, at the same share, dark when it is out. The share is a multiplier of each drawn instance, so the acceleration structure of the scene is not built again when a lamp is switched.
+Reason: decided by the owner while planning the third branch. A lantern whose bulb stays lit when its light is out reads as a mistake; in Unreal it takes a Blueprint to tie them, here the settings file does.
+
+## 2026-12-21 — The night look of lights is corrected at the end of step 9
+
+Seen in the third branch's views: under the exposure of a night, what a light falls on burns white and the emissive of lamps veils the picture through the bloom. It is corrected at the end of step 9 with the defects seen in the second branch, not in the third branch.
+Reason: the owner's choice on 2026-12-21, keeping to judging step 9 as a whole. The proposed correction (the eye adapting further towards the light when lights fill part of the night's picture, a ceiling on what feeds the bloom) is in `rendering.md`, open questions.
