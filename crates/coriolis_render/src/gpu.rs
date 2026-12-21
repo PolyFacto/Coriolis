@@ -14,7 +14,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::error::RenderError;
 use crate::gbuffer::{BASE_COLOUR_FORMAT, NORMAL_FORMAT, SCENE_COLOUR_FORMAT, SURFACE_FORMAT};
 use crate::interface::{CLUSTERS_PER_RUN, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES};
-use crate::sky_occlusion::{GUIDE_FORMAT, TRACED_FORMAT, VISIBILITY_FORMAT};
+use crate::sky_occlusion::{BLURRED_FORMAT, GUIDE_FORMAT, TRACED_FORMAT, VISIBILITY_FORMAT};
 use crate::temporal_aa::VARIANCE_FORMAT;
 
 /// Layer that checks every Vulkan call in development builds.
@@ -59,7 +59,7 @@ pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 /// What the renderer does with each format it draws into or samples
 /// whatever the window, and what the graphics card must allow for it.
-const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 17] = [
+const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 18] = [
     // Shaders read the depth buffer to build the pyramid of depths and to
     // light the scene.
     (
@@ -112,9 +112,10 @@ const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 17] = [
     // reads the last.
     (GUIDE_FORMAT, SKY_OCCLUSION_FEATURES),
     (TRACED_FORMAT, SKY_OCCLUSION_FEATURES),
+    (BLURRED_FORMAT, SKY_OCCLUSION_FEATURES),
     (VISIBILITY_FORMAT, SKY_OCCLUSION_FEATURES),
-    // The temporal anti-aliasing writes the variance of each pixel and the
-    // next frame reads it filtered.
+    // The temporal anti-aliasing writes the variance of each pixel and for
+    // how many frames it stood still, and the next frame reads them filtered.
     (
         VARIANCE_FORMAT,
         vk::FormatFeatureFlags::from_raw(

@@ -42,6 +42,11 @@ pub const MAX_SKY_RAYS_PER_PIXEL: u32 = 16;
 pub const MAX_SKY_OCCLUSION_DISTANCE: f32 = 100.0;
 /// Widest radius of the blur of sky occlusion, in traced pixels.
 pub const MAX_SKY_BLUR_RADIUS: u32 = 16;
+
+/// Most frames the history of sky occlusion gathers: four seconds at 60
+/// frames a second, beyond which a door opened would take too long to
+/// light the room.
+pub const MAX_SKY_HISTORY_FRAMES: u32 = 240;
 /// Widest angle between the normals of two pixels the blur may mix, in
 /// degrees: a surface and the one facing it.
 const MAX_NORMAL_THRESHOLD_DEGREES: f32 = 180.0;
@@ -188,6 +193,15 @@ pub struct SkyOcclusionTuning {
     /// The widest angle between the normals of two pixels the blur mixes,
     /// in degrees, above 0 and at most 180.
     pub normal_threshold: f32,
+    /// Frames the history of each traced pixel gathers, as Unreal's
+    /// Distance Field Ambient Occlusion keeps its own history: each new
+    /// frame of rays weighs one over the frames gathered, up to this, the
+    /// history kept where the surface is the same as in the frame before
+    /// (by the thresholds of the blur) and started afresh where it was
+    /// uncovered. From 1, no history, to [`MAX_SKY_HISTORY_FRAMES`]. More
+    /// is smoother on still and moving surfaces alike, but the sky a
+    /// surface sees takes longer to follow a change (a door opened).
+    pub history_frames: u32,
 }
 
 /// How the temporal anti-aliasing mixes each frame with the ones before
@@ -217,6 +231,15 @@ pub struct TemporalAaTuning {
     /// wire thinner than a pixel or the grain of sky occlusion, settle;
     /// less holds a light that changes on a still surface closer.
     pub still_history_spread: f32,
+    /// Share of each new frame in the picture where a pixel has stood
+    /// still, camera and surface, for a cycle of frames: from
+    /// [`Self::current_frame_weight`] when it starts to stand still down to
+    /// this, as Unreal's lower weight of a pixel whose history has gathered
+    /// many frames. Above 0 and at most `current_frame_weight`. Less
+    /// smooths what still flickers on a still picture further; the share
+    /// goes back up at once when the pixel moves or its history is thrown
+    /// out, so that nothing trails.
+    pub still_frame_weight: f32,
 }
 
 impl TemporalAaTuning {
@@ -241,6 +264,11 @@ impl TemporalAaTuning {
             (0.0..=MAX_STILL_HISTORY_SPREAD).contains(&self.still_history_spread),
             "temporal_aa.still_history_spread",
             &format!("be between 0, never wider, and {MAX_STILL_HISTORY_SPREAD}"),
+        )?;
+        require(
+            self.still_frame_weight > 0.0 && self.still_frame_weight <= self.current_frame_weight,
+            "temporal_aa.still_frame_weight",
+            "be above 0 and at most current_frame_weight",
         )
     }
 }
@@ -519,6 +547,11 @@ impl Record for LightingTuning {
             "sky_occlusion.normal_threshold",
             &format!("be above 0 and at most {MAX_NORMAL_THRESHOLD_DEGREES} degrees"),
         )?;
+        require(
+            (1..=MAX_SKY_HISTORY_FRAMES).contains(&sky.history_frames),
+            "sky_occlusion.history_frames",
+            &format!("be from 1, no history, to {MAX_SKY_HISTORY_FRAMES}"),
+        )?;
         self.shadows.validate()?;
         self.lights.validate()?;
         self.temporal_aa.validate()
@@ -651,13 +684,13 @@ mod tests {
             (size: 10.0, weight: 0.066), (size: 30.0, weight: 0.066), (size: 64.0, weight: 0.061),
         ]),
         sky_occlusion: (rays_per_pixel: 2, max_distance: 10.0, blur_radius: 4,
-            depth_threshold: 0.03, normal_threshold: 30.0),
+            depth_threshold: 0.03, normal_threshold: 30.0, history_frames: 16),
         shadows: (cascade_ends: (4.0, 15.0, 50.0, 150.0), far_distance: 1000.0, far_interval: 4,
             depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
         lights: (priority_shadows: 16, nearest_shadows: 8, depth_bias: 0.5, normal_bias: 1.25,
             filter_radius: 1.5),
         temporal_aa: (current_frame_weight: 0.1, sharpening: 0.25, history_spread: 1.0,
-            still_history_spread: 3.0),
+            still_history_spread: 3.0, still_frame_weight: 0.04),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -678,6 +711,7 @@ mod tests {
                 blur_radius: 4,
                 depth_threshold: 0.03,
                 normal_threshold: 30.0,
+                history_frames: 16,
             }
         );
         let exposure = values.exposure;
@@ -710,6 +744,7 @@ mod tests {
                 sharpening: 0.25,
                 history_spread: 1.0,
                 still_history_spread: 3.0,
+                still_frame_weight: 0.04,
             }
         );
     }
@@ -766,6 +801,21 @@ mod tests {
                 "still_history_spread: 3.0",
                 "still_history_spread: NaN",
                 "temporal_aa.still_history_spread",
+            ),
+            (
+                "still_frame_weight: 0.04",
+                "still_frame_weight: 0.0",
+                "temporal_aa.still_frame_weight",
+            ),
+            (
+                "still_frame_weight: 0.04",
+                "still_frame_weight: 0.2",
+                "temporal_aa.still_frame_weight",
+            ),
+            (
+                "still_frame_weight: 0.04",
+                "still_frame_weight: NaN",
+                "temporal_aa.still_frame_weight",
             ),
         ]);
     }
@@ -926,6 +976,16 @@ mod tests {
                 "normal_threshold: 30.0",
                 "normal_threshold: 181.0",
                 "sky_occlusion.normal_threshold",
+            ),
+            (
+                "history_frames: 16",
+                "history_frames: 0",
+                "sky_occlusion.history_frames",
+            ),
+            (
+                "history_frames: 16",
+                "history_frames: 241",
+                "sky_occlusion.history_frames",
             ),
         ]);
     }
@@ -1108,19 +1168,22 @@ mod tests {
                 night_low_percent: 0.0, night_high_percent: 100.0),
             bloom: (intensity: 1.0, size_scale: 0.0, ceiling_stops: 0.0, blurs: []),
             sky_occlusion: (rays_per_pixel: 1, max_distance: 100.0, blur_radius: 0,
-                depth_threshold: 1.0, normal_threshold: 180.0),
+                depth_threshold: 1.0, normal_threshold: 180.0, history_frames: 1),
             shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,
                 depth_bias: 0.0, normal_bias: 0.0, filter_radius: 0.0,
                 contact_length: 0.0),
             lights: (priority_shadows: 0, nearest_shadows: 0, depth_bias: 0.0, normal_bias: 0.0,
                 filter_radius: 0.0),
             temporal_aa: (current_frame_weight: 1.0, sharpening: 1.0, history_spread: 4.0,
-                still_history_spread: 8.0),
+                still_history_spread: 8.0, still_frame_weight: 1.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
         let unsharpened = VALUES.replace("sharpening: 0.25", "sharpening: 0.0");
         assert!(parse_record::<LightingTuning>(&unsharpened).is_ok());
         let never_wider = VALUES.replace("still_history_spread: 3.0", "still_history_spread: 0.0");
         assert!(parse_record::<LightingTuning>(&never_wider).is_ok());
+        // A still pixel may mix its new frames as a moving one does.
+        let never_lower = VALUES.replace("still_frame_weight: 0.04", "still_frame_weight: 0.1");
+        assert!(parse_record::<LightingTuning>(&never_lower).is_ok());
     }
 }

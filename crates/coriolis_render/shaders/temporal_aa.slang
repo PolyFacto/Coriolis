@@ -24,6 +24,12 @@
 // while a steady pixel whose light changes at once varies little and is
 // held to the new colours, leaving no trail.
 //
+// The history also counts for how many frames each pixel has stood still,
+// its history kept and inside the box: the share of the new frame comes
+// down from that of a moving pixel to the lower share of a still one over a
+// cycle of frames, and goes back up at once when the pixel moves, its
+// history is thrown out or pulled into the box.
+//
 // Colours are mixed as tone mapped, each divided by one plus its luminance
 // (Karis 2014), so that a very bright pixel weighs as a bright one and
 // neither flickers nor leaves a trail. The history keeps, in its alpha, the
@@ -45,9 +51,9 @@
 [[vk::binding(TEMPORAL_HISTORY_BINDING, TEMPORAL_AA_SET)]] Sampler2D<float4> history;
 [[vk::binding(TEMPORAL_RESOLVED_BINDING, TEMPORAL_AA_SET)]] RWTexture2D<float4> resolved;
 [[vk::binding(TEMPORAL_SCENE_COLOUR_BINDING, TEMPORAL_AA_SET)]] RWTexture2D<float4> sharpened;
-[[vk::binding(TEMPORAL_VARIANCE_HISTORY_BINDING, TEMPORAL_AA_SET)]] Sampler2D<float> variance_history;
-[[vk::binding(TEMPORAL_VARIANCE_RESOLVED_BINDING, TEMPORAL_AA_SET)]] [[vk::image_format("r16f")]]
-RWTexture2D<float> variance_resolved;
+[[vk::binding(TEMPORAL_VARIANCE_HISTORY_BINDING, TEMPORAL_AA_SET)]] Sampler2D<float2> variance_history;
+[[vk::binding(TEMPORAL_VARIANCE_RESOLVED_BINDING, TEMPORAL_AA_SET)]] [[vk::image_format("rg16f")]]
+RWTexture2D<float2> variance_resolved;
 
 [[vk::push_constant]] ConstantBuffer<TemporalAaConstants> constants;
 
@@ -237,15 +243,34 @@ float variance_scale(float scale, float luminance)
     return slope * slope;
 }
 
-// The variance of the luma of a pixel once the frame is mixed in: that of
-// the history, `variance`, and the square of how far the new luma,
-// `current`, lies from the history's, `kept`, mixed with the weight of the
-// new frame.
-float next_variance(float variance, float kept, float current)
+// The variance of the luma of a pixel once the frame is mixed in with
+// `weight`: that of the history, `variance`, and the square of how far the
+// new luma, `current`, lies from the history's, `kept`, mixed as the
+// colours are; all of it for a pixel of `still` 1, none once it moves
+// fully, so that what passes over a pixel does not widen its history once
+// it stands still again. As `temporal_aa::next_variance`.
+float next_variance(float variance, float kept, float current, float weight, float still)
 {
-    float weight = constants.mixing.x;
     float offset = current - kept;
-    return (1.0 - weight) * (variance + weight * offset * offset);
+    return (1.0 - weight) * (variance + weight * offset * offset) * still;
+}
+
+// For how many frames a pixel has stood still once this frame is mixed in,
+// up to the length of the ramp: one more than `previous` for a pixel of
+// `still` 1, less as it moves, none when its history is thrown out or
+// pulled into the box (`kept` false).
+float next_still_frames(float previous, float still, bool kept)
+{
+    return kept ? min((previous + 1.0) * still, constants.still_mixing.y) : 0.0;
+}
+
+// The share of the new frame in a pixel that has stood still for
+// `still_frames`: from that of a moving pixel down to that of a still one
+// at the end of the ramp, in a straight line.
+float frame_weight(float still_frames)
+{
+    float share = saturate(still_frames / constants.still_mixing.y);
+    return lerp(constants.mixing.x, constants.still_mixing.x, share);
 }
 
 // The history pulled towards the mean of the neighbourhood until it lies in
@@ -322,19 +347,22 @@ void resolve_main(uint3 thread : SV_DispatchThreadID)
         && history_holds(history_share, near.y, far.y);
     float3 mixed = current;
     float variance = 0.0;
+    float still_frames = 0.0;
     if (keeps_history)
     {
         float3 light = kept_colour(history_at(history_share) * constants.mixing.w);
         float3 previous = mul(YCOCG_FROM_RGB, tone_mapped(light));
-        float previous_variance = variance_history.SampleLevel(history_share, 0.0)
-            * variance_scale(constants.mixing.w, dot(light, LUMINANCE));
+        float2 kept_statistics = variance_history.SampleLevel(history_share, 0.0);
+        float previous_variance = kept_statistics.x * variance_scale(constants.mixing.w, dot(light, LUMINANCE));
         float3 spread = max(deviation * constants.mixing.z,
             sqrt(previous_variance) * constants.still_history_spread * still);
-        float3 kept = mul(RGB_FROM_YCOCG, clipped(previous, mean, spread));
-        mixed = lerp(kept, current, constants.mixing.x);
-        variance = next_variance(previous_variance, previous.x, mul(YCOCG_FROM_RGB, current).x);
+        float3 inside = clipped(previous, mean, spread);
+        still_frames = next_still_frames(kept_statistics.y, still, all(inside == previous));
+        float weight = frame_weight(still_frames);
+        mixed = lerp(mul(RGB_FROM_YCOCG, inside), current, weight);
+        variance = next_variance(previous_variance, previous.x, mul(YCOCG_FROM_RGB, current).x, weight, still);
     }
-    variance_resolved[pixel] = min(variance, HALF_FLOAT_MAX);
+    variance_resolved[pixel] = float2(min(variance, HALF_FLOAT_MAX), still_frames);
     resolved[pixel] = float4(light_of(mixed), distance);
 }
 

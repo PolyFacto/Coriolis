@@ -570,13 +570,19 @@ shader_interface! {
         /// Binding of what the traced pixels stand on: their normal, then
         /// their distance from the camera, zero where the sky shows.
         SKY_OCCLUSION_GUIDE_BINDING = 3;
-        /// Binding of how much of the sky each traced pixel sees, as traced
-        /// and once blurred down.
+        /// Binding of how much of the sky each traced pixel sees, gathered
+        /// over the frames, and over how many, then once blurred down.
         SKY_OCCLUSION_TRACED_BINDING = 4;
         /// Binding of the same once blurred across.
         SKY_OCCLUSION_BLURRED_BINDING = 5;
         /// Binding of how much of the sky each pixel of the picture sees.
         SKY_OCCLUSION_VISIBILITY_BINDING = 6;
+        /// Binding of what the traced pixels stood on in the previous frame,
+        /// as the guide.
+        SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING = 7;
+        /// Binding of how much of the sky each traced pixel saw in the
+        /// previous frame, gathered over how many frames, before the blur.
+        SKY_OCCLUSION_HISTORY_BINDING = 8;
         /// Number of texels along each side of the square one group of a
         /// pass of sky occlusion writes.
         SKY_OCCLUSION_GROUP_SIDE = 8;
@@ -592,6 +598,9 @@ shader_interface! {
         /// Flag of a pass of the blur of sky occlusion that runs down the
         /// picture; without it, it runs across.
         SKY_BLUR_DOWN = 1;
+        /// Flag of a frame whose sky occlusion keeps nothing of the frames
+        /// before it.
+        SKY_HISTORY_RESTARTS = 2;
 
         /// Descriptor set of the lists of the shadows of the sun and the
         /// moon, after the frame set, the geometry set and the batch set.
@@ -1194,6 +1203,11 @@ shader_interface! {
         /// position relative to the camera to trace from it. The last is
         /// unused.
         camera_offset: float4,
+        /// How far the camera moved since the previous frame, in metres:
+        /// what is added to a position relative to the camera to have it
+        /// relative to the camera of that frame; then the most frames the
+        /// history of a traced pixel gathers.
+        history: float4,
         /// Rays each traced pixel casts.
         rays_per_pixel: uint,
         /// Texels the blur reads on each side of each texel.
@@ -1259,5 +1273,9 @@ shader_interface! {
         /// Motion from which a pixel moves fully, in pixels: between the
         /// two, its history strays less and less as it moves faster.
         moving_motion_pixels: float,
+        /// The share of the new frame in a pixel that has stood still long
+        /// enough; the number of frames it takes to come down to it from
+        /// the share of a moving pixel; unused; unused.
+        still_mixing: float4,
     }
 }

@@ -12,7 +12,11 @@
 //   meet nothing within the distance: the share of the sky it sees. The
 //   structure places the instances around an anchor near the camera, which
 //   the rays are moved to. Glass is not in the structure; a surface cut out
-//   by its alpha hides the sky where the geometry passes draw it.
+//   by its alpha hides the sky where the geometry passes draw it. That
+//   share is then gathered with what the pixel gathered in the frames
+//   before, found where its surface was by the motion of the picture and
+//   kept where the surface is the same; the renderer copies the result and
+//   the guide for the next frame before the blur.
 // - blur_main, across then down: a Gaussian blur that the depth and the
 //   normal stop, so that a wall is not mixed with the floor.
 // - upsample_main: each pixel of the picture takes the traced pixels around
@@ -27,6 +31,7 @@
 [[vk::binding(FRAME_UNIFORMS_BINDING, FRAME_SET)]] ConstantBuffer<FrameUniforms> frame;
 [[vk::binding(MATERIALS_BINDING, FRAME_SET)]] StructuredBuffer<MaterialRecord> materials;
 [[vk::binding(GBUFFER_NORMAL_BINDING, FRAME_SET)]] Texture2D<float4> gbuffer_normal;
+[[vk::binding(GBUFFER_MOTION_BINDING, FRAME_SET)]] Texture2D<float4> gbuffer_motion;
 [[vk::binding(SCENE_DEPTH_BINDING, FRAME_SET)]] Texture2D<float> scene_depth;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
@@ -37,12 +42,16 @@
 [[vk::binding(SKY_OCCLUSION_CORNERS_BINDING, SKY_OCCLUSION_SET)]] StructuredBuffer<uint> corners;
 [[vk::binding(SKY_OCCLUSION_GUIDE_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> guide;
-[[vk::binding(SKY_OCCLUSION_TRACED_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("r16f")]]
-RWTexture2D<float> traced;
+[[vk::binding(SKY_OCCLUSION_TRACED_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("rg16f")]]
+RWTexture2D<float2> traced;
 [[vk::binding(SKY_OCCLUSION_BLURRED_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("r16f")]]
 RWTexture2D<float> blurred;
 [[vk::binding(SKY_OCCLUSION_VISIBILITY_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("r8")]]
 RWTexture2D<float> visibility;
+[[vk::binding(SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("rgba16f")]]
+RWTexture2D<float4> previous_guide;
+[[vk::binding(SKY_OCCLUSION_HISTORY_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("rg16f")]]
+RWTexture2D<float2> history;
 
 [[vk::push_constant]] ConstantBuffer<SkyOcclusionConstants> constants;
 
@@ -70,8 +79,9 @@ static const uint EVERY_RAY = 0xFF;
 static const float WHOLE_SKY = 1.0;
 static const float NO_DISTANCE = 0.0;
 
-// Number of traced pixels around a pixel of the picture it may take from:
-// two by two.
+// Number of traced pixels around a pixel of the picture it may take from,
+// and around the place a traced pixel was in the previous frame: two by
+// two.
 static const uint UPSAMPLE_SIDE = 2;
 
 // The pixel of the picture a traced pixel stands on.
@@ -156,33 +166,6 @@ uint tile_place(uint2 traced_pixel)
 {
     uint2 inside = traced_pixel % SKY_RAY_TILE_SIDE;
     return inside.y * SKY_RAY_TILE_SIDE + inside.x;
-}
-
-// Shifts and multipliers of `mixed_bits`, as `sky_occlusion`'s.
-static const uint HASH_FIRST_SHIFT = 16;
-static const uint HASH_SECOND_SHIFT = 15;
-static const uint HASH_FIRST_MULTIPLIER = 0x7feb352d;
-static const uint HASH_SECOND_MULTIPLIER = 0x846ca68b;
-
-// Bits of a share of the unit square, and the number of their steps.
-static const uint SHARE_BITS = 24;
-static const float SHARE_STEPS = 16777216.0;
-
-// Mixes the bits of `value`, as `sky_occlusion::mixed_bits`.
-uint mixed_bits(uint value)
-{
-    uint bits = value;
-    bits ^= bits >> HASH_FIRST_SHIFT;
-    bits *= HASH_FIRST_MULTIPLIER;
-    bits ^= bits >> HASH_SECOND_SHIFT;
-    bits *= HASH_SECOND_MULTIPLIER;
-    return bits ^ (bits >> HASH_FIRST_SHIFT);
-}
-
-// The share from 0 to 1 the high bits of `bits` stand for.
-float unit_share(uint bits)
-{
-    return float(bits >> (UINT_BITS - SHARE_BITS)) / SHARE_STEPS;
 }
 
 // How the pattern of the square of pixels `traced_pixel` is in is turned
@@ -276,6 +259,73 @@ bool meets_something(float3 origin, float3 direction)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
+// Where the traced pixel standing on the picture pixel `pixel` stood in the
+// traced images of the previous frame, in traced pixels, the centre of the
+// first at 0, as `sky_occlusion::previous_place`.
+float2 previous_place(uint2 pixel)
+{
+    float2 size = float2(frame.target_width, frame.target_height);
+    float2 motion = gbuffer_motion.Load(int3(pixel, 0)).xy;
+    float2 previous = ((float2(pixel) + PIXEL_CENTRE) / size + motion) * size - PIXEL_CENTRE;
+    return previous / float(1u << SKY_OCCLUSION_RESOLUTION_SHIFT);
+}
+
+// Whether a traced pixel at `position` relative to the camera, on a surface
+// of unit `normal`, shows the surface `kept`, the guide of the previous
+// frame, stood on, as `sky_occlusion::is_same_surface`.
+bool is_same_surface(float4 kept, float3 position, float3 normal)
+{
+    float3 before = position + constants.history.xyz;
+    float distance = length(before);
+    float facing = abs(dot(normal, before / distance));
+    float off_plane = abs(kept.w - distance) * facing;
+    return kept.w > NO_DISTANCE
+        && off_plane <= constants.blur.x * distance
+        && dot(kept.xyz, normal) >= constants.tracing.w;
+}
+
+// What the traced pixel standing on the picture pixel `pixel`, at
+// `position` on a surface of unit `normal`, gathered in the frames before:
+// how much of the sky it saw and over how many frames, from the traced
+// pixels around where it was that stood on the same surface, weighed
+// bilinearly; nothing where none did, or when the frame keeps no history.
+float2 kept_history(uint2 pixel, float3 position, float3 normal)
+{
+    if ((constants.flags & SKY_HISTORY_RESTARTS) != 0)
+    {
+        return float2(0.0);
+    }
+    float2 place = previous_place(pixel);
+    float2 first = floor(place);
+    float2 share = place - first;
+    int2 size = int2(constants.traced_width, constants.traced_height);
+    float2 sum = float2(0.0);
+    float total = 0.0;
+    for (uint corner = 0; corner < UPSAMPLE_SIDE * UPSAMPLE_SIDE; corner++)
+    {
+        uint2 offset = uint2(corner % UPSAMPLE_SIDE, corner / UPSAMPLE_SIDE);
+        int2 texel = int2(first) + int2(offset);
+        float2 bilinear = float2(offset.x == 1 ? share.x : 1.0 - share.x, offset.y == 1 ? share.y : 1.0 - share.y);
+        float weight = bilinear.x * bilinear.y;
+        if (all(texel >= 0) && all(texel < size) && weight > 0.0
+            && is_same_surface(previous_guide[uint2(texel)], position, normal))
+        {
+            sum += weight * history[uint2(texel)];
+            total += weight;
+        }
+    }
+    return total > 0.0 ? sum / total : float2(0.0);
+}
+
+// How much of the sky a traced pixel sees once the share of its rays that
+// met nothing, `share`, is gathered with what it kept, and over how many
+// frames, as `sky_occlusion::gathered`.
+float2 gathered(float share, float2 kept)
+{
+    float frames = min(kept.y + 1.0, constants.history.w);
+    return float2(kept.x + (share - kept.x) / frames, frames);
+}
+
 [shader("compute")]
 [numthreads(SKY_OCCLUSION_GROUP_SIDE, SKY_OCCLUSION_GROUP_SIDE, 1)]
 void trace_main(uint3 thread : SV_DispatchThreadID)
@@ -290,7 +340,7 @@ void trace_main(uint3 thread : SV_DispatchThreadID)
     if (!(depth > FAR_DEPTH))
     {
         guide[traced_pixel] = float4(0.0, 0.0, 0.0, NO_DISTANCE);
-        traced[traced_pixel] = WHOLE_SKY;
+        traced[traced_pixel] = float2(WHOLE_SKY, 0.0);
         return;
     }
     float3 position = camera_relative(pixel, depth);
@@ -307,7 +357,8 @@ void trace_main(uint3 thread : SV_DispatchThreadID)
         }
     }
     guide[traced_pixel] = float4(normal, distance);
-    traced[traced_pixel] = float(open) / float(constants.rays_per_pixel);
+    float share = float(open) / float(constants.rays_per_pixel);
+    traced[traced_pixel] = gathered(share, kept_history(pixel, position, normal));
 }
 
 // What a traced pixel stands on, as the blur compares it with another.
@@ -355,7 +406,7 @@ float gaussian_weight(int offset)
 // blurred across down.
 float blur_source(uint2 traced_pixel, bool down)
 {
-    return down ? blurred[traced_pixel] : traced[traced_pixel];
+    return down ? blurred[traced_pixel] : traced[traced_pixel].x;
 }
 
 [shader("compute")]
@@ -392,7 +443,7 @@ void blur_main(uint3 thread : SV_DispatchThreadID)
     }
     if (down)
     {
-        traced[traced_pixel] = result;
+        traced[traced_pixel] = float2(result, 0.0);
     }
     else
     {
@@ -437,7 +488,7 @@ void upsample_main(uint3 thread : SV_DispatchThreadID)
         {
             continue;
         }
-        float value = traced[traced_pixel];
+        float value = traced[traced_pixel].x;
         float2 bilinear = float2(offset.x == 1 ? share.x : 1.0 - share.x, offset.y == 1 ? share.y : 1.0 - share.y);
         float weight = bilinear.x * bilinear.y * edge_weight(here, other);
         sum += weight * value;

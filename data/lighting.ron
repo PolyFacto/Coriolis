@@ -105,13 +105,18 @@
         // little from one frame to the next. 1 draws it every frame.
         far_interval: 4,
         // How far the shadow test is pushed towards the light, in texels of
-        // each shadow map, as Unreal's Shadow Bias. More removes shadow
-        // acne (stripes of shadow on lit surfaces); too much detaches the
-        // shadow from what casts it (peter-panning).
+        // each shadow map, as Unreal's Shadow Bias, the same whatever the
+        // angle of the surface: each comparison of the filter is made
+        // against the plane of the surface, which removes most of the acne
+        // (stripes of shadow on lit surfaces). More removes what is left;
+        // too much detaches the shadow from what casts it (peter-panning)
+        // and lets light under walls in the distance, where a texel is wide.
         depth_bias: 1.0,
         // How far the point tested is pushed out of its surface, in texels,
-        // as Unreal's Shadow Slope Bias: what keeps a surface the sun
-        // grazes from shadowing itself.
+        // as Unreal's Shadow Slope Bias, for a surface the light grazes: it
+        // grows with the sine of the angle between the surface's normal and
+        // the light, nothing for a surface facing the light. What keeps a
+        // surface the sun grazes from shadowing itself.
         normal_bias: 1.5,
         // Radius of the disc of samples that softens the edge of a shadow,
         // in texels of each shadow map, the disc turned differently at each
@@ -146,7 +151,8 @@
         // above.
         depth_bias: 1.0,
         // How far the point tested is pushed out of its surface, in texels,
-        // as Unreal's Shadow Slope Bias.
+        // as Unreal's Shadow Slope Bias: as for the sun above, growing as
+        // the light grazes the surface.
         normal_bias: 1.5,
         // Radius of the disc of samples that softens the edge of a shadow,
         // in texels of each light's shadow map. 0 reads a single texel. At
@@ -186,6 +192,14 @@
         // mixes: a wall and the floor it meets stay apart. Above 0, at most
         // 180.
         normal_threshold: 30.0,
+        // Frames of rays each pixel gathers before the blur, as the history
+        // of Unreal's Distance Field Ambient Occlusion: 16 is a quarter of a
+        // second at 60 frames a second, the cycle the rays turn over. A
+        // pixel keeps what it gathered while it shows the same surface (by
+        // the two thresholds above) and starts afresh where something moved
+        // away from it. More is smoother, still and moving, but the darkness
+        // of a room follows a door opened more slowly. From 1, none, to 240.
+        history_frames: 16,
     ),
     // The temporal anti-aliasing, as Unreal's Temporal AA: each frame is
     // drawn from a point shifted by less than a pixel, and the picture keeps
@@ -216,7 +230,17 @@
         // wire thinner than a pixel, cables against the sky, the grain of
         // sky occlusion); less holds a light that changes on a still
         // surface (a shadow that passes, a lamp switched on) closer, with
-        // less of a trail.
-        still_history_spread: 3.0,
+        // less of a trail. 0 since the owner saw trails behind what passes
+        // at 3: at hundreds of frames a second, what moves slowly counts
+        // as still.
+        still_history_spread: 0.0,
+        // Share of each new frame in the picture where the camera and the
+        // surface have stood still for a moment: from current_frame_weight
+        // when a pixel stops, it comes down to this over 16 frames (a
+        // quarter of a second at 60 frames a second), and goes back up at
+        // once when the pixel moves or the light on it changes, so that
+        // nothing trails. As Unreal's 0.04. Less smooths what still flickers
+        // on a still picture further; at most current_frame_weight.
+        still_frame_weight: 0.04,
     ),
 )

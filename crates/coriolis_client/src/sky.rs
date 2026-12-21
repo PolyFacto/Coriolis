@@ -108,6 +108,7 @@ fn temporal_aa_settings(tuning: &TemporalAaTuning) -> TemporalAaSettings {
         sharpening: tuning.sharpening,
         history_spread: tuning.history_spread,
         still_history_spread: tuning.still_history_spread,
+        still_frame_weight: tuning.still_frame_weight,
     }
 }
 
@@ -131,6 +132,7 @@ fn sky_occlusion_settings(tuning: &SkyOcclusionTuning) -> SkyOcclusionSettings {
         blur_radius: tuning.blur_radius,
         depth_threshold: tuning.depth_threshold,
         normal_threshold_degrees: tuning.normal_threshold,
+        history_frames: tuning.history_frames,
     }
 }
 

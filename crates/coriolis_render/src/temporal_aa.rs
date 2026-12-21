@@ -45,7 +45,7 @@ use crate::pipeline::{create_compute_pipeline, size_as_u32};
 use crate::projection::pixels_as_f32;
 use crate::renderer::{DebugView, Frame};
 use crate::scene::MeshHandle;
-use crate::temporal::{TEMPORAL_CYCLE, TemporalAaSettings, next_temporal_index};
+use crate::temporal::{STILL_RAMP_FRAMES, TEMPORAL_CYCLE, TemporalAaSettings, next_temporal_index};
 use crate::texture::{
     GpuImage, ImageDescription, ImageKind, LayoutChange, change_layout, subresource_range,
 };
@@ -107,8 +107,9 @@ const HISTORY_COUNT: usize = 2;
 const HISTORY_FORMAT: vk::Format = SCENE_COLOUR_FORMAT;
 
 /// Format of how much each pixel of the history varies from frame to frame:
-/// the variance of its luma, a half float.
-pub(crate) const VARIANCE_FORMAT: vk::Format = vk::Format::R16_SFLOAT;
+/// the variance of its luma, then for how many frames it has stood still,
+/// half floats.
+pub(crate) const VARIANCE_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
 
 /// Motion below which a pixel is still, in pixels: its history may then
 /// stray as far as the pixel varies from frame to frame.
@@ -375,12 +376,47 @@ pub fn widened_spread(
 /// The variance of the luma of a pixel once a new frame is mixed in with
 /// `current_frame_weight`: that of the history, `variance`, and the square
 /// of how far the new luma, `current`, lies from the history's, `kept`,
-/// mixed as the colours are. The rule of `next_variance` in
-/// `temporal_aa.slang`.
+/// mixed as the colours are; all of it for a pixel of `stillness` 1, less
+/// as it moves, none once it moves fully. What passes over a pixel, or the
+/// pixel over it, changes it at once, which is no flicker: kept, it would
+/// widen the history of the pixel once still and leave a trail of what
+/// passed. The rule of `next_variance` in `temporal_aa.slang`.
 #[must_use]
-pub fn next_variance(variance: f32, (kept, current): (f32, f32), current_frame_weight: f32) -> f32 {
+pub fn next_variance(
+    variance: f32,
+    (kept, current): (f32, f32),
+    current_frame_weight: f32,
+    stillness: f32,
+) -> f32 {
     let offset = current - kept;
-    (1.0 - current_frame_weight) * (variance + current_frame_weight * offset * offset)
+    (1.0 - current_frame_weight) * (variance + current_frame_weight * offset * offset) * stillness
+}
+
+/// For how many frames a pixel has stood still once this frame is mixed
+/// in, up to [`STILL_RAMP_FRAMES`]: one more than `previous` for a pixel of
+/// `stillness` 1, less as it moves, none once it moves fully or when its
+/// history is thrown out or held to the colours around it (`kept` false).
+/// The rule of `next_still_frames` in `temporal_aa.slang`.
+#[must_use]
+pub fn next_still_frames(previous: f32, stillness: f32, kept: bool) -> f32 {
+    if kept {
+        ((previous + 1.0) * stillness).min(STILL_RAMP_FRAMES)
+    } else {
+        0.0
+    }
+}
+
+/// The share of the new frame in a pixel that has stood still for
+/// `still_frames`: from `current_frame_weight` when it starts to stand
+/// still down to `still_frame_weight` after [`STILL_RAMP_FRAMES`], in a
+/// straight line. The rule of `frame_weight` in `temporal_aa.slang`.
+#[must_use]
+pub fn frame_weight(settings: &TemporalAaSettings, still_frames: f32) -> f32 {
+    let share = (still_frames / STILL_RAMP_FRAMES).clamp(0.0, 1.0);
+    share.mul_add(
+        settings.still_frame_weight - settings.current_frame_weight,
+        settings.current_frame_weight,
+    )
 }
 
 /// What the variance of the tone-mapped luma of the history is multiplied
@@ -440,6 +476,7 @@ pub(crate) fn constants(
         still_history_spread: settings.still_history_spread,
         still_motion_pixels: STILL_MOTION_PIXELS,
         moving_motion_pixels: MOVING_MOTION_PIXELS,
+        still_mixing: [settings.still_frame_weight, STILL_RAMP_FRAMES, 0.0, 0.0],
     }
 }
 
@@ -485,6 +522,16 @@ impl FrameMotion {
     #[must_use]
     pub(crate) fn clip_from_camera_relative(&self) -> Mat4 {
         shifted(self.unshifted_clip_from_camera_relative, self.jitter_share)
+    }
+
+    /// How far the camera moved since the previous frame, when the frame
+    /// follows on from it with the temporal anti-aliasing on: what the
+    /// other histories, kept only then, reproject theirs by.
+    #[must_use]
+    pub(crate) fn kept_camera_motion(&self) -> Option<Vec3> {
+        self.mixing
+            .filter(|mixing| mixing.keeps_history)
+            .map(|mixing| mixing.camera_motion)
     }
 }
 
@@ -1215,27 +1262,53 @@ mod tests {
         )
     }
 
+    /// The values of `data/lighting.ron`, the history of still pixels
+    /// `still_history_spread` wide.
+    fn settings(still_history_spread: f32) -> TemporalAaSettings {
+        TemporalAaSettings {
+            current_frame_weight: 0.1,
+            sharpening: 0.25,
+            history_spread: 1.0,
+            still_history_spread,
+            still_frame_weight: 0.04,
+        }
+    }
+
     /// The luma of the history of a still pixel after each of `frames`,
     /// each the luma of the pixel and of the eight around it, mixed and
-    /// clipped as the resolve does with the values of `data/lighting.ron`
-    /// and the history of still pixels `still_history_spread` wide.
-    fn resolved(frames: &[(f32, f32)], still_history_spread: f32) -> Vec<f32> {
-        const CURRENT_FRAME_WEIGHT: f32 = 0.1;
-        const HISTORY_SPREAD: f32 = 1.0;
+    /// clipped as the resolve does with `settings`.
+    fn resolved(frames: &[(f32, f32)], settings: &TemporalAaSettings) -> Vec<f32> {
+        let still: Vec<(f32, f32, f32)> = frames
+            .iter()
+            .map(|(luma, around)| (*luma, *around, 0.0))
+            .collect();
+        resolved_moving(&still, settings)
+    }
+
+    /// The luma of the history of a pixel after each of `frames`, each the
+    /// luma of the pixel, of the eight around it and the motion in pixels
+    /// of the nearest of them, mixed and clipped as the resolve does with
+    /// `settings`, the history always kept.
+    fn resolved_moving(frames: &[(f32, f32, f32)], settings: &TemporalAaSettings) -> Vec<f32> {
         let mut history = Vec3::new(frames[0].0, 0.0, 0.0);
         let mut variance = 0.0;
+        let mut still_frames = 0.0;
         frames
             .iter()
-            .map(|(luma, around)| {
+            .map(|(luma, around, motion)| {
+                let still = stillness(*motion);
                 let current = Vec3::new(*luma, 0.0, 0.0);
                 let (mean, deviation) = neighbourhood(*luma, *around);
                 let spread = widened_spread(
-                    (deviation, HISTORY_SPREAD),
-                    (f32::sqrt(variance), still_history_spread),
-                    stillness(0.0),
+                    (deviation, settings.history_spread),
+                    (f32::sqrt(variance), settings.still_history_spread),
+                    still,
                 );
-                variance = next_variance(variance, (history.x, *luma), CURRENT_FRAME_WEIGHT);
-                history = clipped(history, mean, spread).lerp(current, CURRENT_FRAME_WEIGHT);
+                let inside = clipped(history, mean, spread);
+                still_frames = next_still_frames(still_frames, still, inside == history);
+                let weight = frame_weight(settings, still_frames);
+                variance = next_variance(variance, (history.x, *luma), weight, still);
+                history = inside.lerp(current, weight);
                 history.x
             })
             .collect()
@@ -1263,7 +1336,7 @@ mod tests {
             .take(SETTLING * turn.len())
             .collect();
         let average = (WIRE + 2.0 * SKY) / 3.0;
-        let kept = resolved(&frames, STILL_HISTORY_SPREAD);
+        let kept = resolved(&frames, &settings(STILL_HISTORY_SPREAD));
         // The wire shows in every frame of the last turn, near its share.
         let last = &kept[kept.len() - turn.len()..];
         assert!(
@@ -1272,7 +1345,7 @@ mod tests {
             "{last:?}"
         );
         // Held to its neighbourhood, the history forgets it between hits.
-        let held = resolved(&frames, 0.0);
+        let held = resolved(&frames, &settings(0.0));
         let last = &held[held.len() - turn.len()..];
         assert!(
             last.iter().any(|luma| (luma - SKY).abs() < TOLERANCE),
@@ -1294,7 +1367,7 @@ mod tests {
             .map(|luma| (*luma, *luma))
             .collect();
         frames.push((AFTER, AFTER));
-        let kept = resolved(&frames, STILL_HISTORY_SPREAD);
+        let kept = resolved(&frames, &settings(STILL_HISTORY_SPREAD));
         // Mixed into the first frame of the new light, the history kept no
         // more of the change than as many times the shimmer as it may
         // stray.
@@ -1302,6 +1375,103 @@ mod tests {
         assert!(
             (changed - AFTER).abs() < STILL_HISTORY_SPREAD * NOISE,
             "{changed}"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::float_cmp, reason = "the ends of the ramp are exact")]
+    fn the_share_of_the_new_frame_comes_down_as_a_pixel_stands_still_and_back_at_once() {
+        let settings = settings(STILL_HISTORY_SPREAD);
+        // A pixel that starts to stand still mixes its frames as a moving
+        // one, then less and less over the ramp, and no less after it.
+        let mut still_frames = 0.0;
+        let mut weights = vec![frame_weight(&settings, still_frames)];
+        for _ in 0..2 * TEMPORAL_CYCLE {
+            still_frames = next_still_frames(still_frames, stillness(0.0), true);
+            weights.push(frame_weight(&settings, still_frames));
+        }
+        assert_eq!(weights[0], settings.current_frame_weight);
+        assert!(
+            weights.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{weights:?}"
+        );
+        let ramp = TEMPORAL_CYCLE as usize;
+        assert!(
+            weights[ramp - 1] > settings.still_frame_weight,
+            "{weights:?}"
+        );
+        assert!(
+            weights[ramp..]
+                .iter()
+                .all(|weight| (weight - settings.still_frame_weight).abs() < TOLERANCE),
+            "{weights:?}"
+        );
+        assert_eq!(still_frames, STILL_RAMP_FRAMES);
+        // It goes back at once when the pixel moves, or when its history is
+        // thrown out or pulled into the box.
+        let moving = next_still_frames(still_frames, stillness(MOVING_MOTION_PIXELS), true);
+        let rejected = next_still_frames(still_frames, stillness(0.0), false);
+        for frames in [moving, rejected] {
+            assert_eq!(
+                frame_weight(&settings, frames),
+                settings.current_frame_weight
+            );
+        }
+        // Halfway between still and moving, it starts again from less.
+        let halfway = f32::midpoint(STILL_MOTION_PIXELS, MOVING_MOTION_PIXELS);
+        let slowed = next_still_frames(still_frames, stillness(halfway), true);
+        assert!(slowed < still_frames, "{slowed}");
+    }
+
+    #[test]
+    fn a_still_pixel_that_flickers_settles_closer_to_its_share_with_the_lower_weight() {
+        const LIT: f32 = 0.6;
+        const SHADOWED: f32 = 0.2;
+        // A pixel the edge of a shadow crosses in half the turns of the
+        // filter, its neighbours alike.
+        let frames: Vec<(f32, f32)> = [LIT, SHADOWED]
+            .iter()
+            .cycle()
+            .take(SETTLING * 2)
+            .map(|luma| (*luma, *luma))
+            .collect();
+        let swing = |kept: &[f32]| {
+            let last = &kept[kept.len() - 2..];
+            (last[0] - last[1]).abs()
+        };
+        let lowered = settings(STILL_HISTORY_SPREAD);
+        let mut unchanged = lowered;
+        unchanged.still_frame_weight = unchanged.current_frame_weight;
+        let (lower, same) = (
+            swing(&resolved(&frames, &lowered)),
+            swing(&resolved(&frames, &unchanged)),
+        );
+        // The swing left is about half the share of the new frame times the
+        // full swing: with 4 % instead of 10 %, well under half as much.
+        assert!(
+            lower < (LIT - SHADOWED) * lowered.still_frame_weight,
+            "{lower}"
+        );
+        assert!(lower < same * 0.5, "{lower} against {same}");
+    }
+
+    #[test]
+    fn what_passes_over_a_still_pixel_leaves_no_trail() {
+        const SKY: f32 = 0.6;
+        const PASSING: f32 = 0.9;
+        const PASSING_FRAMES: usize = 4;
+        // The sky behind something near the camera that passes across it as
+        // the camera steps aside: the sky stands still, what passes moves.
+        let mut frames: Vec<(f32, f32, f32)> = vec![(SKY, SKY, 0.0); SETTLING];
+        frames
+            .extend([(PASSING, f32::midpoint(SKY, PASSING), MOVING_MOTION_PIXELS); PASSING_FRAMES]);
+        frames.extend([(SKY, SKY, 0.0); PASSING_FRAMES]);
+        let kept = resolved_moving(&frames, &settings(STILL_HISTORY_SPREAD));
+        // Once it has gone, the sky shows again from the first frame.
+        let after = &kept[kept.len() - PASSING_FRAMES..];
+        assert!(
+            after.iter().all(|luma| (luma - SKY).abs() < TOLERANCE),
+            "{after:?}"
         );
     }
 
@@ -1376,15 +1546,11 @@ mod tests {
     #[test]
     #[expect(clippy::float_cmp, reason = "the values are copied unchanged")]
     fn a_frame_that_restarts_says_so_to_the_passes() {
-        let settings = TemporalAaSettings {
-            current_frame_weight: 0.1,
-            sharpening: 0.25,
-            history_spread: 1.0,
-            still_history_spread: 3.0,
-        };
+        let settings = settings(STILL_HISTORY_SPREAD);
         let kept = constants(&settings, 2.0, Vec3::X, true);
         assert_eq!(kept.flags, 0);
         assert_eq!(kept.mixing, [0.1, 0.25, 1.0, 2.0]);
+        assert_eq!(kept.still_mixing, [0.04, STILL_RAMP_FRAMES, 0.0, 0.0]);
         assert_eq!(kept.camera_motion, [1.0, 0.0, 0.0, DISOCCLUSION_TOLERANCE]);
         let restarted = constants(&settings, 1.0, Vec3::ZERO, false);
         assert_eq!(restarted.flags, TEMPORAL_RESTARTS);

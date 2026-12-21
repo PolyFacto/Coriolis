@@ -19,6 +19,16 @@
 //! The blur stays under the temporal anti-aliasing, as Unreal's denoisers
 //! do.
 //!
+//! Before the blur, each traced pixel gathers its rays over the frames, as
+//! Unreal's Distance Field Ambient Occlusion keeps a history of its own:
+//! it finds where its surface was in the previous frame by the motion of
+//! the picture, keeps what was gathered there where the surface is the
+//! same, by the thresholds of the blur, and weighs the rays of this frame
+//! one over the frames gathered, up to a number of frames; a surface just
+//! uncovered starts afresh. The history is kept only while the temporal
+//! anti-aliasing is on and follows on from the previous frame: without it
+//! the rays stand still and there would be nothing to gather.
+//!
 //! The graphics card applies these rules in `shaders/sky_occlusion.slang`.
 //! They are written here too, in the same terms, so that they are tested
 //! without a graphics card. A change to one side is a change to the other.
@@ -34,13 +44,15 @@ use crate::cluster_pipeline::ClusterPipeline;
 use crate::error::RenderError;
 use crate::gpu::Gpu;
 use crate::interface::{
-    FRAME_SET, GEOMETRY_SET, SKY_BLUR_DOWN, SKY_OCCLUSION_BLURRED_BINDING,
+    FRAME_SET, GEOMETRY_SET, SKY_BLUR_DOWN, SKY_HISTORY_RESTARTS, SKY_OCCLUSION_BLURRED_BINDING,
     SKY_OCCLUSION_CORNERS_BINDING, SKY_OCCLUSION_CUTOUTS_BINDING, SKY_OCCLUSION_GROUP_SIDE,
-    SKY_OCCLUSION_GUIDE_BINDING, SKY_OCCLUSION_RESOLUTION_SHIFT, SKY_OCCLUSION_SCENE_BINDING,
-    SKY_OCCLUSION_SET, SKY_OCCLUSION_TRACED_BINDING, SKY_OCCLUSION_VISIBILITY_BINDING,
-    SKY_RAY_TILE_SIDE, SkyOcclusionConstants,
+    SKY_OCCLUSION_GUIDE_BINDING, SKY_OCCLUSION_HISTORY_BINDING,
+    SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING, SKY_OCCLUSION_RESOLUTION_SHIFT,
+    SKY_OCCLUSION_SCENE_BINDING, SKY_OCCLUSION_SET, SKY_OCCLUSION_TRACED_BINDING,
+    SKY_OCCLUSION_VISIBILITY_BINDING, SKY_RAY_TILE_SIDE, SkyOcclusionConstants,
 };
 use crate::pipeline::{create_compute_pipeline, size_as_u32};
+use crate::projection::pixels_as_f32;
 use crate::renderer::FRAMES_IN_FLIGHT;
 use crate::shading::hammersley;
 use crate::temporal::TEMPORAL_CYCLE;
@@ -57,9 +69,14 @@ const UPSAMPLE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sky_ups
 /// from the camera, in half floats.
 pub(crate) const GUIDE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
-/// Format of how much of the sky a traced pixel sees, as traced and as
-/// blurred: a half float.
-pub(crate) const TRACED_FORMAT: vk::Format = vk::Format::R16_SFLOAT;
+/// Format of how much of the sky a traced pixel sees, gathered over the
+/// frames, then over how many (unused once blurred): two half floats, which
+/// hold every count of frames exactly.
+pub(crate) const TRACED_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
+
+/// Format of how much of the sky a traced pixel sees once blurred across:
+/// a half float.
+pub(crate) const BLURRED_FORMAT: vk::Format = vk::Format::R16_SFLOAT;
 
 /// Format of how much of the sky each pixel of the picture sees, which the
 /// lighting pass reads: eight bits are more than its smooth gradients need.
@@ -110,6 +127,9 @@ pub const BLUR_DEVIATION_PER_RADIUS: f32 = 0.5;
 /// none of them stands on its surface, as a pole thinner than two pixels.
 pub const UPSAMPLE_MIN_WEIGHT: f32 = 1e-3;
 
+/// Where the centre of a pixel is, from its corner, in pixels.
+const PIXEL_CENTRE: f32 = 0.5;
+
 /// Stages that read the images of sky occlusion: its own passes and the
 /// lighting pass.
 const READERS: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
@@ -117,7 +137,7 @@ const READERS: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
         | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw(),
 );
 
-/// Images just created, about to be written by the passes or cleared.
+/// Images just created, about to be written by the passes.
 const CREATED: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
     new_layout: SKY_OCCLUSION_LAYOUT,
@@ -125,6 +145,13 @@ const CREATED: LayoutChange = LayoutChange {
     destination_access: vk::AccessFlags::SHADER_WRITE,
     source_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
     destination_stage: vk::PipelineStageFlags::COMPUTE_SHADER,
+};
+
+/// Images of the history just created, about to be cleared.
+const CREATED_FOR_CLEARING: LayoutChange = LayoutChange {
+    destination_access: vk::AccessFlags::TRANSFER_WRITE,
+    destination_stage: vk::PipelineStageFlags::TRANSFER,
+    ..CREATED
 };
 
 /// Number of descriptor sets of the layout of the passes: the frame set,
@@ -149,6 +176,8 @@ pub struct SkyOcclusionSettings {
     /// The widest angle between the normals of two pixels the blur mixes,
     /// in degrees.
     pub normal_threshold_degrees: f32,
+    /// Most frames the history of a traced pixel gathers; 1 keeps none.
+    pub history_frames: u32,
 }
 
 /// The place of a traced pixel in the square of pixels the directions of
@@ -173,7 +202,7 @@ pub fn mixed_bits(value: u32) -> u32 {
 
 /// A share from 0 to 1 the high bits of `bits` stand for, exactly as a
 /// float holds it.
-fn unit_share(bits: u32) -> f32 {
+pub(crate) fn unit_share(bits: u32) -> f32 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "24 bits, which a float holds exactly"
@@ -289,6 +318,91 @@ pub fn edge_weight(
     depth * turn
 }
 
+/// Where the traced pixel at `traced_pixel` stood in the traced images of
+/// the previous frame, in traced pixels, the centre of the first at 0: the
+/// pixel of a picture of `extent` it stands on moved by `motion`, in
+/// shares of the picture. The rule of `previous_place` in
+/// `shaders/sky_occlusion.slang`.
+#[must_use]
+pub fn previous_place(traced_pixel: [u32; 2], motion: Vec2, extent: vk::Extent2D) -> Vec2 {
+    let size = Vec2::new(pixels_as_f32(extent.width), pixels_as_f32(extent.height));
+    let pixel = Vec2::new(
+        pixels_as_f32((traced_pixel[0] << SKY_OCCLUSION_RESOLUTION_SHIFT).min(extent.width - 1)),
+        pixels_as_f32((traced_pixel[1] << SKY_OCCLUSION_RESOLUTION_SHIFT).min(extent.height - 1)),
+    );
+    let previous = ((pixel + PIXEL_CENTRE) / size + motion) * size - PIXEL_CENTRE;
+    previous / pixels_as_f32(1 << SKY_OCCLUSION_RESOLUTION_SHIFT)
+}
+
+/// The four traced pixels around `place`, in traced pixels, and their
+/// bilinear weights, which add up to one. The rule of the loop of
+/// `kept_history` in `shaders/sky_occlusion.slang`.
+#[must_use]
+pub fn history_corners(place: Vec2) -> [([i32; 2], f32); 4] {
+    let first = place.floor();
+    let share = place - first;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a place within the traced images, far inside an i32"
+    )]
+    let [x, y] = [first.x as i32, first.y as i32];
+    [
+        ([x, y], (1.0 - share.x) * (1.0 - share.y)),
+        ([x + 1, y], share.x * (1.0 - share.y)),
+        ([x, y + 1], (1.0 - share.x) * share.y),
+        ([x + 1, y + 1], share.x * share.y),
+    ]
+}
+
+/// What a traced pixel stood on in the previous frame, as the guide kept it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeptGuide {
+    /// The unit normal of its surface.
+    pub normal: Vec3,
+    /// Its distance from the camera of that frame, in metres; 0 where the
+    /// sky showed.
+    pub distance: f32,
+}
+
+/// Whether a traced pixel that stands at `position` relative to the camera
+/// on a surface of unit `normal`, the camera having moved `camera_motion`
+/// since the previous frame, shows the surface `kept` stood on then: it
+/// stands off the plane of the point, along the line of sight of that
+/// frame, by no more than the depth threshold of the blur, and turns from
+/// it by no more than its normal threshold. The rule of `is_same_surface`
+/// in `shaders/sky_occlusion.slang`.
+#[must_use]
+pub fn is_same_surface(
+    kept: &KeptGuide,
+    (position, normal): (Vec3, Vec3),
+    camera_motion: Vec3,
+    settings: &SkyOcclusionSettings,
+) -> bool {
+    let before = position + camera_motion;
+    let distance = before.length();
+    let facing = normal.dot(before / distance).abs();
+    let off_plane = (kept.distance - distance).abs() * facing;
+    kept.distance > 0.0
+        && off_plane <= settings.depth_threshold * distance
+        && kept.normal.dot(normal) >= settings.normal_threshold_degrees.to_radians().cos()
+}
+
+/// How much of the sky a traced pixel sees once the share of its rays that
+/// met nothing in this frame, `traced`, is gathered with what it kept,
+/// `kept`, over `kept_frames` frames (none where its surface was just
+/// uncovered): the rays of this frame weigh one over the frames gathered,
+/// up to `history_frames`. Then the frames gathered. The rule of
+/// `gathered` in `shaders/sky_occlusion.slang`.
+#[must_use]
+pub fn gathered(traced: f32, (kept, kept_frames): (f32, f32), history_frames: u32) -> (f32, f32) {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a few hundred frames at most, which a float holds exactly"
+    )]
+    let frames = (kept_frames + 1.0).min(history_frames as f32);
+    (kept + (traced - kept) / frames, frames)
+}
+
 /// The standard deviation of a blur of `radius` traced pixels.
 #[must_use]
 pub fn blur_deviation(radius: u32) -> f32 {
@@ -339,13 +453,19 @@ pub fn blur_weights(row: &[GuidePoint], settings: &SkyOcclusionSettings) -> Vec<
 
 /// The values the passes are given, for traced images of `traced` and
 /// the pass of `flags`, the camera at `camera_offset` from the anchor of
-/// the top-level structure.
+/// the top-level structure, and `history` the motion of the camera since
+/// the previous frame when the frame keeps the history it left.
 pub(crate) fn constants(
     settings: &SkyOcclusionSettings,
     traced: vk::Extent2D,
     flags: u32,
-    camera_offset: Vec3,
+    (camera_offset, history): (Vec3, Option<Vec3>),
 ) -> SkyOcclusionConstants {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a few hundred frames at most, which a float holds exactly"
+    )]
+    let history_frames = settings.history_frames as f32;
     SkyOcclusionConstants {
         tracing: [
             settings.max_distance,
@@ -360,9 +480,17 @@ pub(crate) fn constants(
             0.0,
         ],
         camera_offset: camera_offset.extend(0.0).to_array(),
+        history: history
+            .unwrap_or(Vec3::ZERO)
+            .extend(history_frames)
+            .to_array(),
         rays_per_pixel: settings.rays_per_pixel,
         blur_radius: settings.blur_radius,
-        flags,
+        flags: if history.is_some() {
+            flags
+        } else {
+            flags | SKY_HISTORY_RESTARTS
+        },
         traced_width: traced.width,
         traced_height: traced.height,
         padding_0: 0,
@@ -387,7 +515,12 @@ struct Images {
     traced: GpuImage,
     blurred: GpuImage,
     visibility: GpuImage,
-    /// Size of the first three.
+    /// The guide of the previous frame.
+    previous_guide: GpuImage,
+    /// What the traced pixels gathered in the previous frame, before the
+    /// blur.
+    history: GpuImage,
+    /// Size of all but the visibility.
     traced_extent: vk::Extent2D,
     /// Size of the last, the picture's.
     extent: vk::Extent2D,
@@ -478,6 +611,8 @@ impl SkyOcclusion {
             binding(SKY_OCCLUSION_TRACED_BINDING, storage),
             binding(SKY_OCCLUSION_BLURRED_BINDING, storage),
             binding(SKY_OCCLUSION_VISIBILITY_BINDING, storage),
+            binding(SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING, storage),
+            binding(SKY_OCCLUSION_HISTORY_BINDING, storage),
         ];
         let set_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let push_constants = [vk::PushConstantRange::default()
@@ -505,9 +640,9 @@ impl SkyOcclusion {
     }
 
     fn create_sets(&mut self, frame_count: usize) -> Result<(), RenderError> {
-        /// Storage images of a set: the guide, the traced, the blurred and
-        /// the visibility.
-        const IMAGES_PER_SET: u32 = 4;
+        /// Storage images of a set: the guide, the traced, the blurred, the
+        /// visibility, the previous guide and the history.
+        const IMAGES_PER_SET: u32 = 6;
         /// Storage buffers of a set: the cutouts and the corners.
         const BUFFERS_PER_SET: u32 = 2;
         let set_count = u32::try_from(frame_count).map_err(|_| RenderError::ResourceTooLarge)?;
@@ -590,11 +725,8 @@ impl SkyOcclusion {
     ) -> Result<vk::ImageView, RenderError> {
         self.images = None;
         let traced_extent = traced_extent(extent);
-        let image = |name, format, extent, transferred: bool| {
-            let mut usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-            if transferred {
-                usage |= vk::ImageUsageFlags::TRANSFER_DST;
-            }
+        let image = |name, format, extent, transfers: vk::ImageUsageFlags| {
+            let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | transfers;
             GpuImage::new(
                 &self.gpu,
                 &ImageDescription {
@@ -608,31 +740,37 @@ impl SkyOcclusion {
                 },
             )
         };
+        let (copied, cleared) = (
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        );
         let images = Images {
-            guide: image("sky occlusion guide", GUIDE_FORMAT, traced_extent, false)?,
-            traced: image("sky occlusion traced", TRACED_FORMAT, traced_extent, false)?,
-            blurred: image("sky occlusion blurred", TRACED_FORMAT, traced_extent, false)?,
-            visibility: image("sky visibility", VISIBILITY_FORMAT, extent, true)?,
+            guide: image("sky occlusion guide", GUIDE_FORMAT, traced_extent, copied)?,
+            traced: image("sky occlusion traced", TRACED_FORMAT, traced_extent, copied)?,
+            blurred: image(
+                "sky occlusion blurred",
+                BLURRED_FORMAT,
+                traced_extent,
+                vk::ImageUsageFlags::empty(),
+            )?,
+            visibility: image("sky visibility", VISIBILITY_FORMAT, extent, cleared)?,
+            previous_guide: image(
+                "sky occlusion previous guide",
+                GUIDE_FORMAT,
+                traced_extent,
+                cleared,
+            )?,
+            history: image(
+                "sky occlusion history",
+                TRACED_FORMAT,
+                traced_extent,
+                cleared,
+            )?,
             traced_extent,
             extent,
         };
+        self.prepare(upload_pool, &images)?;
         let device = &self.gpu.device;
-        self.gpu.run_commands(upload_pool, |commands| {
-            for image in [
-                &images.guide,
-                &images.traced,
-                &images.blurred,
-                &images.visibility,
-            ] {
-                change_layout(
-                    device,
-                    commands,
-                    image.handle(),
-                    subresource_range(vk::ImageAspectFlags::COLOR, 0, 1),
-                    CREATED,
-                );
-            }
-        })?;
         let target = |view| {
             [vk::DescriptorImageInfo::default()
                 .image_view(view)
@@ -646,6 +784,11 @@ impl SkyOcclusion {
                 SKY_OCCLUSION_VISIBILITY_BINDING,
                 target(images.visibility.view()),
             ),
+            (
+                SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING,
+                target(images.previous_guide.view()),
+            ),
+            (SKY_OCCLUSION_HISTORY_BINDING, target(images.history.view())),
         ];
         let writes: Vec<vk::WriteDescriptorSet> = self
             .sets
@@ -669,20 +812,67 @@ impl SkyOcclusion {
         Ok(view)
     }
 
+    /// Puts `images`, just created, in the layout they stay in, the history
+    /// empty: no frames gathered, and the sky everywhere in the guide of the
+    /// previous frame. Blocks until they are ready.
+    fn prepare(&self, upload_pool: vk::CommandPool, images: &Images) -> Result<(), RenderError> {
+        let device = &self.gpu.device;
+        let whole = [subresource_range(vk::ImageAspectFlags::COLOR, 0, 1)];
+        self.gpu.run_commands(upload_pool, |commands| {
+            for image in [
+                &images.guide,
+                &images.traced,
+                &images.blurred,
+                &images.visibility,
+            ] {
+                change_layout(device, commands, image.handle(), whole[0], CREATED);
+            }
+            let nothing = vk::ClearColorValue { float32: [0.0; 4] };
+            for image in [&images.previous_guide, &images.history] {
+                change_layout(
+                    device,
+                    commands,
+                    image.handle(),
+                    whole[0],
+                    CREATED_FOR_CLEARING,
+                );
+                // SAFETY: the command buffer is being recorded outside a
+                // rendering scope, and the image was created for transfers
+                // and was just put in the general layout.
+                unsafe {
+                    device.cmd_clear_color_image(
+                        commands,
+                        image.handle(),
+                        SKY_OCCLUSION_LAYOUT,
+                        &nothing,
+                        &whole,
+                    );
+                }
+            }
+            self.barrier(
+                commands,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+        })
+    }
+
     /// Records the passes for the frame of `slot`, outside a rendering
     /// scope, once the geometry passes are done and the normals and the
     /// depth buffer are readable by compute shaders, and the top-level
     /// structure of the frame is built, the camera at `camera_offset` from
-    /// its anchor: they leave how much of the sky each pixel sees for the
-    /// lighting pass. Without `geometry_set`, before any mesh exists, every
-    /// pixel sees the whole sky.
+    /// its anchor, and `history` the motion of the camera since the
+    /// previous frame when the frame keeps what that frame gathered: they
+    /// leave how much of the sky each pixel sees for the lighting pass.
+    /// Without `geometry_set`, before any mesh exists, every pixel sees the
+    /// whole sky.
     pub(crate) fn record(
         &self,
         commands: vk::CommandBuffer,
         slot: usize,
         (frame_set, geometry_set): (vk::DescriptorSet, Option<vk::DescriptorSet>),
         settings: &SkyOcclusionSettings,
-        camera_offset: Vec3,
+        (camera_offset, history): (Vec3, Option<Vec3>),
     ) -> Result<(), RenderError> {
         let Some(images) = &self.images else {
             return Ok(());
@@ -738,18 +928,31 @@ impl SkyOcclusion {
             );
         }
         let traced_groups = groups(images.traced_extent);
+        let camera = (camera_offset, history);
         self.dispatch(
             commands,
             self.pipelines.trace,
-            &constants(settings, images.traced_extent, 0, camera_offset),
+            &constants(settings, images.traced_extent, 0, camera),
             traced_groups,
         );
-        self.after_writing(commands, vk::PipelineStageFlags::COMPUTE_SHADER);
+        // What the rays gathered becomes the history of the next frame
+        // before the blur writes over it.
+        self.barrier(
+            commands,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+        );
+        self.record_history_copy(commands, images);
+        self.barrier(
+            commands,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+        );
         for flags in [0, SKY_BLUR_DOWN] {
             self.dispatch(
                 commands,
                 self.pipelines.blur,
-                &constants(settings, images.traced_extent, flags, camera_offset),
+                &constants(settings, images.traced_extent, flags, camera),
                 traced_groups,
             );
             self.after_writing(commands, vk::PipelineStageFlags::COMPUTE_SHADER);
@@ -757,15 +960,50 @@ impl SkyOcclusion {
         self.dispatch(
             commands,
             self.pipelines.upsample,
-            &constants(settings, images.traced_extent, 0, camera_offset),
+            &constants(settings, images.traced_extent, 0, camera),
             groups(images.extent),
         );
         self.after_writing(commands, vk::PipelineStageFlags::FRAGMENT_SHADER);
         Ok(())
     }
 
+    /// Records the copy of the guide and of what the rays gathered into the
+    /// images the next frame reads them from.
+    fn record_history_copy(&self, commands: vk::CommandBuffer, images: &Images) {
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        let regions = [vk::ImageCopy::default()
+            .src_subresource(layers)
+            .dst_subresource(layers)
+            .extent(vk::Extent3D {
+                width: images.traced_extent.width,
+                height: images.traced_extent.height,
+                depth: 1,
+            })];
+        for (source, destination) in [
+            (&images.guide, &images.previous_guide),
+            (&images.traced, &images.history),
+        ] {
+            // SAFETY: the command buffer is being recorded outside a
+            // rendering scope, both images have the same format and size,
+            // were created for these transfers and stay in the general
+            // layout.
+            unsafe {
+                self.gpu.device.cmd_copy_image(
+                    commands,
+                    source.handle(),
+                    SKY_OCCLUSION_LAYOUT,
+                    destination.handle(),
+                    SKY_OCCLUSION_LAYOUT,
+                    &regions,
+                );
+            }
+        }
+    }
+
     /// Records that the passes wait for `stages` to be done with what they
-    /// did, `access`, before writing.
+    /// did, `access`, before reading or writing.
     fn barrier(
         &self,
         commands: vk::CommandBuffer,
@@ -785,6 +1023,7 @@ impl SkyOcclusion {
                     .dst_access_mask(
                         vk::AccessFlags::SHADER_READ
                             | vk::AccessFlags::SHADER_WRITE
+                            | vk::AccessFlags::TRANSFER_READ
                             | vk::AccessFlags::TRANSFER_WRITE,
                     )],
                 &[],
@@ -881,6 +1120,7 @@ mod tests {
             blur_radius: 4,
             depth_threshold: 0.03,
             normal_threshold_degrees: 30.0,
+            history_frames: 16,
         }
     }
 
@@ -1213,10 +1453,11 @@ mod tests {
                 height: 540,
             },
             SKY_BLUR_DOWN,
-            Vec3::new(1.0, -2.0, 3.0),
+            (Vec3::new(1.0, -2.0, 3.0), Some(Vec3::new(0.5, 0.0, -0.25))),
         );
         assert_eq!(values.tracing[0], 10.0);
         assert_eq!(values.camera_offset, [1.0, -2.0, 3.0, 0.0]);
+        assert_eq!(values.history, [0.5, 0.0, -0.25, 16.0]);
         assert!((values.tracing[3] - 30.0_f32.to_radians().cos()).abs() < TOLERANCE);
         assert_eq!(values.blur[0], 0.03);
         assert_eq!(values.blur[1], 2.0);
@@ -1224,5 +1465,144 @@ mod tests {
         assert_eq!(values.blur_radius, 4);
         assert_eq!(values.flags, SKY_BLUR_DOWN);
         assert_eq!((values.traced_width, values.traced_height), (960, 540));
+        let restarted = constants(
+            &settings(),
+            vk::Extent2D {
+                width: 960,
+                height: 540,
+            },
+            0,
+            (Vec3::ZERO, None),
+        );
+        assert_eq!(restarted.flags, SKY_HISTORY_RESTARTS);
+        assert_eq!(restarted.history, [0.0, 0.0, 0.0, 16.0]);
+    }
+
+    #[test]
+    fn the_history_gathers_the_rays_of_the_cycle_then_follows_them_by_a_sixteenth() {
+        let settings = settings();
+        // A pixel whose rays meet nothing in a share that changes from
+        // frame to frame of the cycle, as the pattern turns.
+        let shares: Vec<f32> = (0..TEMPORAL_CYCLE)
+            .map(|index| if index % 4 == 0 { 1.0 } else { 0.25 })
+            .collect();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a cycle of sixteen frames, which a float holds exactly"
+        )]
+        let mean = shares.iter().sum::<f32>() / shares.len() as f32;
+        // A surface just uncovered takes its rays alone.
+        let mut kept = gathered(shares[0], (0.0, 0.0), settings.history_frames);
+        assert_eq!(kept, (shares[0], 1.0));
+        for share in &shares[1..] {
+            kept = gathered(*share, kept, settings.history_frames);
+        }
+        // Over the cycle it is the mean of its frames.
+        assert!((kept.0 - mean).abs() < TOLERANCE, "{kept:?} {mean}");
+        assert!((kept.1 - 16.0).abs() < TOLERANCE, "{kept:?}");
+        // Then each frame weighs a sixteenth: it stays near the mean,
+        // moving by a sixteenth of each frame's difference from it.
+        for share in shares.iter().cycle().take(4 * shares.len()) {
+            let before = kept.0;
+            kept = gathered(*share, kept, settings.history_frames);
+            assert!(((kept.0 - before) - (share - before) / 16.0).abs() < TOLERANCE);
+            assert!((kept.0 - mean).abs() < 0.1, "{kept:?} {mean}");
+        }
+        assert!((kept.1 - 16.0).abs() < TOLERANCE, "{kept:?}");
+        // One frame of history keeps none.
+        assert_eq!(gathered(0.25, (1.0, 16.0), 1), (0.25, 1.0));
+    }
+
+    #[test]
+    fn a_traced_pixel_finds_where_it_was_by_the_motion_of_its_picture_pixel() {
+        let extent = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        let still = previous_place([100, 50], Vec2::ZERO, extent);
+        assert!(
+            (still - Vec2::new(100.0, 50.0)).length() < TOLERANCE,
+            "{still}"
+        );
+        // Two pixels of the picture to the left and one up are one traced
+        // pixel and a half.
+        let moved = previous_place([100, 50], Vec2::new(-2.0 / 1920.0, -1.0 / 1080.0), extent);
+        assert!(
+            (moved - Vec2::new(99.0, 49.5)).length() < TOLERANCE,
+            "{moved}"
+        );
+        // Its four neighbours there weigh as much as one, the nearest most.
+        let corners = history_corners(moved);
+        let total: f32 = corners.iter().map(|(_, weight)| weight).sum();
+        assert!((total - 1.0).abs() < TOLERANCE);
+        assert_eq!(corners[0].0, [99, 49]);
+        assert!((corners[0].1 - 0.5).abs() < TOLERANCE && (corners[2].1 - 0.5).abs() < TOLERANCE);
+        assert!(corners[1].1.abs() < TOLERANCE && corners[3].1.abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn the_history_is_kept_on_the_same_surface_and_dropped_on_another() {
+        let settings = settings();
+        // A wall 5 m ahead, the camera stepped 10 cm towards it since the
+        // previous frame: it stood 5.1 m from that camera.
+        let (position, normal) = (Vec3::new(0.0, 5.0, 0.0), -Vec3::Y);
+        let forward = Vec3::new(0.0, 0.1, 0.0);
+        let wall = KeptGuide {
+            normal,
+            distance: 5.1,
+        };
+        assert!(is_same_surface(
+            &wall,
+            (position, normal),
+            forward,
+            &settings
+        ));
+        // A crate 1 m before the wall stood there, now moved away.
+        let crate_face = KeptGuide {
+            normal,
+            distance: 4.1,
+        };
+        assert!(!is_same_surface(
+            &crate_face,
+            (position, normal),
+            forward,
+            &settings
+        ));
+        // The floor that met the wall there, turned a quarter.
+        let floor = KeptGuide {
+            normal: Vec3::Z,
+            distance: 5.1,
+        };
+        assert!(!is_same_surface(
+            &floor,
+            (position, normal),
+            forward,
+            &settings
+        ));
+        // The sky showed there.
+        let sky = KeptGuide {
+            normal,
+            distance: 0.0,
+        };
+        assert!(!is_same_surface(
+            &sky,
+            (position, normal),
+            forward,
+            &settings
+        ));
+        // A floor seen at a grazing angle 20 m away: a step of a traced
+        // pixel along it changes the distance more than the threshold, but
+        // stays in its plane.
+        let grazing = Vec3::new(0.0, 20.0, -0.5);
+        let ground = KeptGuide {
+            normal: Vec3::Z,
+            distance: grazing.length() * 1.05,
+        };
+        assert!(is_same_surface(
+            &ground,
+            (grazing, Vec3::Z),
+            Vec3::ZERO,
+            &settings
+        ));
     }
 }
