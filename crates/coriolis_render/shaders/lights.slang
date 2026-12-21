@@ -5,9 +5,11 @@
 // moon, as lights of no size. A pixel reads only the lights its cell of the
 // light grid lists, which `light_culling.slang` filled; a frame without
 // lights reads nothing. The rules of their light are those of `shading.rs`
-// and `lights.rs`, where they are tested.
+// and `lights.rs`, where they are tested. A light that casts a shadow in
+// the frame is darkened by it, as `light_shadows.slang` reads it.
 
 #include "light_grid.slang"
+#include "light_shadows.slang"
 
 [[vk::binding(LIGHTS_BINDING, FRAME_SET)]] StructuredBuffer<LightRecord> lights;
 [[vk::binding(LIGHT_GRID_BINDING, FRAME_SET)]] StructuredBuffer<uint> light_grid;
@@ -94,6 +96,7 @@ float3 point_lights(Surface surface, float3 to_viewer, float3 relative, float2 p
         {
             continue;
         }
+        illuminance *= light_shadow(light, relative, surface.normal, pixel);
         float3 received = direct_light(surface, to_viewer, to_light, illuminance, POINT_SOURCE_SIN_RADIUS);
         if (is_leaf)
         {

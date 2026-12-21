@@ -37,7 +37,7 @@ use crate::interface::{
     LIGHT_CELL_WORDS, LIGHT_GRID_GROUP_SIZE, LIGHT_GRID_SLICES, LIGHT_IS_SPOT, LIGHT_TILE_PIXELS,
     LightRecord, MAX_VISIBLE_LIGHTS,
 };
-use crate::lights::{Light, LightFigures, LightKey, frame_lights, validate_lights};
+use crate::lights::{FrameLights, Light, LightKey, frame_lights, validate_lights};
 use crate::pipeline::create_compute_pipeline;
 use crate::projection::pixels_as_f32;
 
@@ -430,25 +430,26 @@ impl LightGrid {
         validate_lights(moving, &self.immobile_keys).map(drop)
     }
 
-    /// Writes the lights of the frame of `slot`, the immobile ones and
-    /// `moving`, that `frustum` sees from a camera at `camera`, and says
-    /// how many they are, with the figures of the frame's lights. The GPU
-    /// must be done with the slot's last frame.
-    pub(crate) fn prepare(
+    /// The lights of a frame, the immobile ones and `moving`, that
+    /// `frustum` sees from a camera at `camera`, nearest first, with the
+    /// figures of the frame's lights.
+    pub(crate) fn seen(&self, moving: &[Light], camera: Vec3, frustum: &Frustum) -> FrameLights {
+        frame_lights(&self.immobile, moving, camera, frustum)
+    }
+
+    /// Writes `records`, the lights of the frame of `slot`, and says how
+    /// many they are. The GPU must be done with the slot's last frame.
+    pub(crate) fn write(
         &mut self,
         slot: usize,
-        moving: &[Light],
-        camera: Vec3,
-        frustum: &Frustum,
-    ) -> Result<(u32, LightFigures), RenderError> {
-        let lights = frame_lights(&self.immobile, moving, camera, frustum);
-        let count =
-            u32::try_from(lights.records.len()).map_err(|_| RenderError::ResourceTooLarge)?;
+        records: &[LightRecord],
+    ) -> Result<u32, RenderError> {
+        let count = u32::try_from(records.len()).map_err(|_| RenderError::ResourceTooLarge)?;
         self.lights
             .get_mut(slot)
             .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?
-            .write(bytemuck::cast_slice(&lights.records))?;
-        Ok((count, lights.figures))
+            .write(bytemuck::cast_slice(records))?;
+        Ok(count)
     }
 
     /// Records the pass that fills the grid of the frame whose set is

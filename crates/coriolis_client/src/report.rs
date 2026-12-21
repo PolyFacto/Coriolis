@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
 use coriolis_render::{
-    CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, LightFigures, LightGridFigures, PassTimes,
-    SurfaceSize,
+    CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, LightFigures, LightGridFigures,
+    LightShadowFigures, PassTimes, SurfaceSize,
 };
 use coriolis_samples::SampleScene;
 
@@ -137,6 +137,27 @@ pub(crate) struct LightCounts {
     /// What the graphics card counted of the light grid; nothing when it
     /// counted no frame.
     pub(crate) grid: Option<LightGridCounts>,
+    /// Which lights cast a shadow, and what their shadow maps took.
+    pub(crate) shadows: LightShadowCounts,
+}
+
+/// The shadows of the point and spot lights of the frames of a flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightShadowCounts {
+    /// Priority lights in view.
+    pub(crate) priority_in_view: Count,
+    /// Of which those that cast a shadow.
+    pub(crate) priority_shadowed: Count,
+    /// Other lights in view that cast a shadow.
+    pub(crate) others_in_view: Count,
+    /// Of which those that cast it, the nearest.
+    pub(crate) others_shadowed: Count,
+    /// Of which those left without, beyond their reserve.
+    pub(crate) others_unshadowed: Count,
+    /// Immobile lights whose kept shadow a frame read as it was.
+    pub(crate) kept_reused: Count,
+    /// Immobile lights whose kept shadow a frame drew again.
+    pub(crate) kept_redrawn: Count,
 }
 
 /// What the graphics card counted of the light grid, over the frames of a
@@ -166,6 +187,29 @@ impl LightCounts {
                 most_in_cell: grid_count(|grid| grid.most_in_cell),
                 left_out_of_cells: grid_count(|grid| grid.left_out_of_cells),
             }),
+            shadows: LightShadowCounts::of(frames),
+        }
+    }
+}
+
+impl LightShadowCounts {
+    /// Works the counts out from the frames of a flight.
+    fn of(frames: &[MeasuredFrame]) -> Self {
+        let count = |read: fn(LightShadowFigures) -> u64| {
+            Count::of(
+                frames
+                    .iter()
+                    .map(move |frame| read(frame.figures.lights.shadows)),
+            )
+        };
+        Self {
+            priority_in_view: count(|shadows| shadows.priority_in_view),
+            priority_shadowed: count(|shadows| shadows.priority_shadowed),
+            others_in_view: count(|shadows| shadows.others_in_view),
+            others_shadowed: count(|shadows| shadows.others_shadowed),
+            others_unshadowed: count(|shadows| shadows.others_unshadowed),
+            kept_reused: count(|shadows| shadows.kept_reused),
+            kept_redrawn: count(|shadows| shadows.kept_redrawn),
         }
     }
 }
@@ -358,16 +402,31 @@ fn lights_text(lights: &LightCounts) -> String {
             )
         },
     );
+    let shadows = &lights.shadows;
     format!(
         "Point and spot lights in the scene, immobile: {}\n\
          Point and spot lights in the scene, moving: {}\n\
          Point and spot lights in view: {}\n\
          Point and spot lights in view left out of a full frame: {}\n\
-         {grid}",
+         {grid}\
+         Priority lights in view: {}\n\
+         Priority lights in view with a shadow: {}\n\
+         Other lights in view that cast a shadow: {}\n\
+         Other lights in view with a shadow: {}\n\
+         Other lights in view left without a shadow: {}\n\
+         Kept shadows of immobile lights reused: {}\n\
+         Kept shadows of immobile lights drawn again: {}\n",
         lights.immobile.text(),
         lights.moving.text(),
         lights.visible.text(),
         lights.left_out.text(),
+        shadows.priority_in_view.text(),
+        shadows.priority_shadowed.text(),
+        shadows.others_in_view.text(),
+        shadows.others_shadowed.text(),
+        shadows.others_unshadowed.text(),
+        shadows.kept_reused.text(),
+        shadows.kept_redrawn.text(),
     )
 }
 
@@ -380,10 +439,16 @@ fn passes_text(times: Option<&PassTimes>) -> String {
     format!(
         "Shadows of the sun and the moon on the graphics card, mean: {:.3} ms \
          (of which the far cascade {:.3} ms)\n\
+         Shadows of point and spot lights on the graphics card, mean: {:.3} ms\n\
          Sky occlusion on the graphics card, mean: {:.3} ms\n\
          Top-level acceleration structure on the graphics card, mean: {:.3} ms\n\
          Light grid on the graphics card, mean: {:.3} ms\n",
-        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level, times.light_grid,
+        times.shadows,
+        times.far_cascade,
+        times.light_shadows,
+        times.sky_occlusion,
+        times.top_level,
+        times.light_grid,
     )
 }
 
@@ -445,6 +510,7 @@ mod tests {
                         sky_occlusion: 0.3,
                         top_level: if number % 2 == 0 { 0.2 } else { 0.0 },
                         light_grid: 0.04,
+                        light_shadows: 0.25,
                     }),
                     lights: LightFigures {
                         immobile: 12,
@@ -455,6 +521,15 @@ mod tests {
                             most_in_cell: u64::from(number % 5),
                             left_out_of_cells: 0,
                         }),
+                        shadows: LightShadowFigures {
+                            priority_in_view: 1,
+                            priority_shadowed: 1,
+                            others_in_view: 5,
+                            others_shadowed: 4,
+                            others_unshadowed: 1,
+                            kept_reused: 3 + u64::from(number % 2),
+                            kept_redrawn: 1 - u64::from(number % 2),
+                        },
                     },
                 },
                 memory: u64::from(number) * 1_048_576,
@@ -584,12 +659,20 @@ mod tests {
             "Sky occlusion on the graphics card, mean: 0.300 ms",
             "Top-level acceleration structure on the graphics card, mean: 0.100 ms",
             "Light grid on the graphics card, mean: 0.040 ms",
+            "Shadows of point and spot lights on the graphics card, mean: 0.250 ms",
             "Point and spot lights in the scene, immobile: mean 12, peak 12",
             "Point and spot lights in the scene, moving: mean 0, peak 1",
             "Point and spot lights in view: mean 6, peak 6",
             "Point and spot lights in view left out of a full frame: mean 0, peak 0",
             "Most lights touching one cell of the light grid: mean 2, peak 4",
             "Lights left out of full cells of the light grid: mean 0, peak 0",
+            "Priority lights in view: mean 1, peak 1",
+            "Priority lights in view with a shadow: mean 1, peak 1",
+            "Other lights in view that cast a shadow: mean 5, peak 5",
+            "Other lights in view with a shadow: mean 4, peak 4",
+            "Other lights in view left without a shadow: mean 1, peak 1",
+            "Kept shadows of immobile lights reused: mean 4, peak 4",
+            "Kept shadows of immobile lights drawn again: mean 0, peak 1",
         ] {
             assert!(
                 text.lines().any(|found| found.starts_with(line)),

@@ -14,7 +14,9 @@ use coriolis_core::math::Vec3;
 use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
-use coriolis_render::{DebugView, ExposureFigures, FrameFigures, LightFigures, PassTimes};
+use coriolis_render::{
+    DebugView, ExposureFigures, FrameFigures, LightFigures, LightShadowFigures, PassTimes,
+};
 use coriolis_samples::SampleScene;
 use coriolis_sim::LightSwitches;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
@@ -799,8 +801,14 @@ fn exposure_text(exposure: &ExposureFigures) -> String {
 fn passes_text(times: &PassTimes) -> String {
     format!(
         "Graphics card over the last second: shadows {:.2} ms (far cascade {:.2} ms), \
-         sky occlusion {:.2} ms, top-level structure {:.2} ms, light grid {:.2} ms",
-        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level, times.light_grid
+         shadows of lights {:.2} ms, sky occlusion {:.2} ms, top-level structure {:.2} ms, \
+         light grid {:.2} ms",
+        times.shadows,
+        times.far_cascade,
+        times.light_shadows,
+        times.sky_occlusion,
+        times.top_level,
+        times.light_grid
     )
 }
 
@@ -818,6 +826,23 @@ fn lights_text(lights: &LightFigures) -> String {
     format!(
         "Lights: {} immobile, {} moving, {} in view, {} left out of the frame{grid}",
         lights.immobile, lights.moving, lights.visible, lights.left_out
+    )
+}
+
+/// What the panel says of the shadows of point and spot lights: how many
+/// lights in view of each reserve cast one, and how many kept shadows the
+/// frame read as they were or drew again.
+fn light_shadows_text(shadows: &LightShadowFigures) -> String {
+    format!(
+        "Shadows of lights: {} of {} priority lights in view, {} of {} other lights that cast \
+         ({} without), kept shadows {} reused, {} drawn again",
+        shadows.priority_shadowed,
+        shadows.priority_in_view,
+        shadows.others_shadowed,
+        shadows.others_in_view,
+        shadows.others_unshadowed,
+        shadows.kept_reused,
+        shadows.kept_redrawn
     )
 }
 
@@ -859,6 +884,7 @@ fn show_rendering(
         ui.label(line);
     }
     ui.label(lights_text(&figures.frame.lights));
+    ui.label(light_shadows_text(&figures.frame.lights.shadows));
     if let Some(times) = &pass_times {
         ui.label(passes_text(times));
     }
@@ -1012,6 +1038,7 @@ mod tests {
             sky_occlusion: 0.3,
             top_level: 0.0,
             light_grid: 0.05,
+            light_shadows: 0.4,
         };
         stats.record(Duration::from_millis(900));
         stats.note_passes(Some(times(4.0)));
@@ -1033,7 +1060,8 @@ mod tests {
         assert_eq!(
             passes_text(&mean),
             "Graphics card over the last second: shadows 2.00 ms (far cascade 0.50 ms), \
-             sky occlusion 0.30 ms, top-level structure 0.00 ms, light grid 0.05 ms"
+             shadows of lights 0.40 ms, sky occlusion 0.30 ms, top-level structure 0.00 ms, \
+             light grid 0.05 ms"
         );
     }
 
@@ -1116,6 +1144,7 @@ mod tests {
             visible: 12,
             left_out: 0,
             grid: None,
+            shadows: LightShadowFigures::default(),
         };
         assert_eq!(
             lights_text(&frame.lights),
@@ -1129,6 +1158,20 @@ mod tests {
             lights_text(&frame.lights),
             "Lights: 40 immobile, 2 moving, 12 in view, 0 left out of the frame, \
              at most 5 in one cell, 0 left out of full cells"
+        );
+        frame.lights.shadows = LightShadowFigures {
+            priority_in_view: 1,
+            priority_shadowed: 1,
+            others_in_view: 11,
+            others_shadowed: 8,
+            others_unshadowed: 3,
+            kept_reused: 7,
+            kept_redrawn: 1,
+        };
+        assert_eq!(
+            light_shadows_text(&frame.lights.shadows),
+            "Shadows of lights: 1 of 1 priority lights in view, 8 of 11 other lights that cast \
+             (3 without), kept shadows 7 reused, 1 drawn again"
         );
         let memory = memory_text(&DrawnFigures {
             frame,

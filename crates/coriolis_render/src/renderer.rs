@@ -18,7 +18,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::acceleration::Acceleration;
 use crate::atmosphere::SkyLights;
 use crate::buffer::Buffer;
-use crate::cascades::{ShadowResolutions, ShadowSettings};
+use crate::cascades::{DEFAULT_SHADOW_RESOLUTIONS, ShadowResolutions, ShadowSettings};
 use crate::celestial::{CelestialSphere, CelestialUniforms, Star, StarVertex};
 use crate::cluster_pipeline::{
     ClusterPipeline, DRAW_CONSTANT_STAGES, FrameImages, GeometryTables, Remembered,
@@ -38,13 +38,15 @@ use crate::interface::{
     COUNTER_MOST_LIGHTS_IN_CELL, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
     DRAW_KEEPS_LEVELS, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
-    InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
-    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY,
+    InstanceRecord, LightRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord,
+    RunRecord, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY,
     VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
     VIEW_OVERDRAW, VIEW_ROUGHNESS, VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY,
     VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::light_grid::{FIRST_SLICE_END, LightGrid, slices_per_log};
+use crate::light_shadow_maps::{Casters, LightShadowFrame, LightShadowMaps};
+use crate::light_shadows::LightShadowSettings;
 use crate::lights::{Light, LightFigures, LightGridFigures};
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
@@ -660,6 +662,9 @@ pub struct Frame<'a> {
     pub detail: DetailSettings,
     /// How the sun and the moon cast shadows, as the server says.
     pub shadows: ShadowSettings,
+    /// How many point and spot lights cast shadows and how those are read,
+    /// as the server says.
+    pub light_shadows: LightShadowSettings,
     /// Whether the graphics card counts what it leaves out and draws.
     /// Counting has a cost: it is asked for while the figures are looked
     /// at, not in normal play.
@@ -1310,6 +1315,8 @@ pub struct Renderer {
     /// The point and spot lights, those of each frame and the grid that
     /// lists them by cell.
     light_grid: LightGrid,
+    /// The shadow maps of point and spot lights.
+    light_shadows: LightShadowMaps,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
@@ -1409,6 +1416,13 @@ impl Renderer {
         let acceleration = Acceleration::new(&gpu, upload_pool.handle)?;
         let sky_occlusion = SkyOcclusion::new(&gpu, &pipeline, &acceleration)?;
         let shadows = ShadowMaps::new(&gpu, &pipeline, &frame_sets(&frames))?;
+        let light_shadows = LightShadowMaps::new(
+            &gpu,
+            shadows.caster_passes(),
+            &pipeline,
+            &frame_sets(&frames),
+            DEFAULT_SHADOW_RESOLUTIONS,
+        )?;
         let light_grid = LightGrid::new(&gpu, &pipeline, &frame_sets(&frames))?;
         let overlay = create_overlay(&gpu, color_format)?;
 
@@ -1442,6 +1456,7 @@ impl Renderer {
             sky_occlusion,
             shadows,
             light_grid,
+            light_shadows,
             pipeline,
             line_pipeline,
             pyramid: None,
@@ -1721,9 +1736,10 @@ impl Renderer {
         self.texel_density_target = texels_per_metre;
     }
 
-    /// Makes the shadow maps of the sun and the moon `resolutions` texels
-    /// wide, from the next frame on. Waits for every frame to be drawn when
-    /// they change; does nothing otherwise.
+    /// Makes the shadow maps of the sun and the moon, and those of point
+    /// and spot lights, as wide as `resolutions` says, from the next frame
+    /// on. Waits for every frame to be drawn when they change; does nothing
+    /// otherwise.
     ///
     /// # Errors
     ///
@@ -1733,8 +1749,11 @@ impl Renderer {
         &mut self,
         resolutions: ShadowResolutions,
     ) -> Result<(), RenderError> {
+        let sets = frame_sets(&self.frames);
         self.shadows
-            .set_resolutions(resolutions, &self.pipeline, &frame_sets(&self.frames))
+            .set_resolutions(resolutions, &self.pipeline, &sets)?;
+        self.light_shadows
+            .set_resolutions(resolutions, &self.pipeline, &sets)
     }
 
     /// Draws the moon's disc with `map`, an equirectangular colour map of
@@ -1821,6 +1840,8 @@ impl Renderer {
             materials.records(),
         )?;
         self.sky_occlusion.trace_through(&self.acceleration);
+        self.light_shadows
+            .set_scene(Casters::of(&batch, &materials));
         self.scene_materials = materials;
         // A scene whose runs are those of the last one, as when only the
         // tint or the emissive light of instances changed, keeps what they
@@ -2175,12 +2196,7 @@ impl Renderer {
                 transparent_draws(self.scene_set, 0, &scene.transparent, !content.is_frozen)
             })
             .collect();
-        let (light_count, light_figures) = self.light_grid.prepare(
-            index,
-            frame.moving_lights,
-            frame.camera.position,
-            &Frustum::new(content.clip_from_camera_relative),
-        )?;
+        let (light_count, light_figures) = self.prepare_lights(index, frame, content)?;
         let uniforms = self.prepare_uniforms(index, frame, content, light_count)?;
         let shadows = self.prepare_shadows(index, frame, content)?;
         let materials: Vec<MaterialRecord> = self
@@ -2248,6 +2264,50 @@ impl Renderer {
         };
         slot.awaited = frame.counts_culling.then_some(figures);
         Ok((resources, figures, transparent))
+    }
+
+    /// Writes the point and spot lights of a frame drawn into slot `index`
+    /// and lists what casts into the shadow maps of those that cast one,
+    /// and says how many lights it draws, with their figures.
+    fn prepare_lights(
+        &mut self,
+        index: usize,
+        frame: &Frame<'_>,
+        content: &FrameContent,
+    ) -> Result<(u32, LightFigures), RenderError> {
+        let lights = self.light_grid.seen(
+            frame.moving_lights,
+            frame.camera.position,
+            &Frustum::new(content.clip_from_camera_relative),
+        );
+        let (shadow_places, shadow_figures) = self.light_shadows.prepare(
+            index,
+            &LightShadowFrame {
+                seen: &lights.seen,
+                settings: &frame.light_shadows,
+                camera: frame.camera.position,
+                moving: &Casters::of(&content.moving, &content.moving_materials),
+            },
+            &self.pipeline,
+            &frame_sets(&self.frames),
+        )?;
+        let records: Vec<LightRecord> = lights
+            .records
+            .iter()
+            .zip(&shadow_places)
+            .map(|(record, shadow)| LightRecord {
+                shadow: *shadow,
+                ..*record
+            })
+            .collect();
+        let light_count = self.light_grid.write(index, &records)?;
+        Ok((
+            light_count,
+            LightFigures {
+                shadows: shadow_figures,
+                ..lights.figures
+            },
+        ))
     }
 
     /// Places the cascades of the shadows of a frame drawn into slot
@@ -3236,6 +3296,14 @@ impl Renderer {
             &batches,
             &|mark| self.mark(commands, resources, mark),
         );
+        self.mark(commands, resources, Mark::LightShadowsStart);
+        self.light_shadows.record(
+            commands,
+            resources.slot,
+            (resources.frame_set, self.geometry_set),
+            &batches,
+        );
+        self.mark(commands, resources, Mark::LightShadowsEnd);
     }
 
     /// Records the timestamp of `mark` in a frame that times its passes,
@@ -3533,6 +3601,12 @@ fn frame_uniforms(
             .to_array(),
         light_grid: [FIRST_SLICE_END, slices_per_log(), LIGHT_DISTANCE_BIAS, 0.0],
         light_complexity_ramp: LIGHT_COMPLEXITY_RAMP.map(|colour| colour.extend(1.0).to_array()),
+        light_shadow_biases: [
+            frame.light_shadows.depth_bias,
+            frame.light_shadows.normal_bias,
+            frame.light_shadows.filter_radius,
+            0.0,
+        ],
     }
 }
 
@@ -3627,6 +3701,13 @@ mod tests {
                 normal_bias: 1.5,
                 filter_radius: 2.0,
                 contact_length: 0.25,
+            },
+            light_shadows: LightShadowSettings {
+                priority_shadows: 16,
+                nearest_shadows: 8,
+                depth_bias: 1.0,
+                normal_bias: 1.5,
+                filter_radius: 2.0,
             },
             counts_culling: true,
             freezes_culling: false,
@@ -4087,5 +4168,117 @@ mod tests {
         );
         assert!(near_lit > far_lit + 30, "{near_lit} near, {far_lit} far");
         assert!(near_lit > brightness_at(&dark, clip, near) + 30);
+    }
+
+    /// Adds to `renderer` a mesh of a box between `min` and `max`, and says
+    /// how to place a grey instance of it.
+    fn grey_box(renderer: &mut Renderer, min: Vec3, max: Vec3) -> Instance {
+        let solid = Mesh::from_solids([Solid::Box(Aabb::from_corners(min, max))]).unwrap();
+        let clustered = ClusteredMesh::build(&solid).unwrap();
+        let mesh = renderer
+            .add_mesh(
+                &DetailedMesh::from_parts(
+                    vec![clustered.clone()],
+                    vec![0.0],
+                    clustered.bounds(),
+                    max - min,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        Instance {
+            mesh,
+            material: Material::plain(Vec3::splat(0.5)).into(),
+            tint: Vec3::ONE,
+            emissive: 1.0,
+            world_from_local: Mat4::IDENTITY,
+            levels: LevelSettings::default(),
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_wall_casts_the_shadow_of_a_point_light_and_a_slab_that_of_a_spot() {
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        // A wall on the side of a low bulb, which shadows the ground beyond
+        // it through a side of the cube, and a slab under a high spot.
+        let wall = grey_box(
+            &mut renderer,
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(1.2, 1.0, 2.0),
+        );
+        let slab = grey_box(
+            &mut renderer,
+            Vec3::new(-1.5, 3.5, 1.5),
+            Vec3::new(-0.5, 4.5, 1.6),
+        );
+        renderer.set_scene(&[ground, wall, slab]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -8.0, 7.0),
+            forward: Vec3::new(0.0, 9.0, -7.0).normalize(),
+            vertical_fov: 1.2,
+        };
+        let night = || {
+            let below = Vec3::new(0.0, 0.2, -1.0);
+            let mut night = frame(camera);
+            night.sky.sun.direction = below;
+            night.sky.moon.direction = below;
+            night.view = DebugView::Lit;
+            night.picture.illuminance_lux = 20.0;
+            night
+        };
+        let bulb = Light {
+            shape: LightShape::Point,
+            position: Vec3::new(0.0, 0.0, 1.0),
+            direction: Vec3::NEG_Z,
+            colour: Vec3::ONE,
+            intensity: 400.0,
+            attenuation_radius: 8.0,
+            shadow: LightShadow::Cast,
+            key: LightKey(1),
+        };
+        let spot = Light {
+            shape: LightShape::Spot {
+                inner_angle: 0.9,
+                outer_angle: 1.1,
+            },
+            position: Vec3::new(0.0, 4.0, 3.0),
+            key: LightKey(2),
+            ..bulb
+        };
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        for (light, (shadowed, lit)) in [
+            (bulb, (Vec3::new(2.5, 0.0, 0.0), Vec3::new(-2.5, 0.0, 0.0))),
+            (spot, (Vec3::new(-2.0, 4.0, 0.0), Vec3::new(2.0, 4.0, 0.0))),
+        ] {
+            renderer.set_lights(&[light]).unwrap();
+            for _ in 0..=FRAMES_IN_FLIGHT {
+                renderer.draw(night()).unwrap();
+            }
+            let picture = renderer.picture().unwrap();
+            let (dark, bright) = (
+                brightness_at(&picture, clip, shadowed - camera.position),
+                brightness_at(&picture, clip, lit - camera.position),
+            );
+            assert!(
+                dark + 30 < bright,
+                "{light:?}: {dark} shadowed, {bright} lit"
+            );
+        }
     }
 }

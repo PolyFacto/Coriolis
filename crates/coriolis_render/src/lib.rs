@@ -35,6 +35,8 @@ mod gpu;
 mod image_target;
 mod interface;
 pub mod light_grid;
+mod light_shadow_maps;
+pub mod light_shadows;
 pub mod lights;
 mod line_pipeline;
 mod material;
@@ -62,6 +64,7 @@ pub use exposure::{
     BloomBlur, BloomSettings, ExposureFigures, ExposureSettings, MAX_BLOOM_BLURS, Picture,
 };
 pub use gpu::DeviceInfo;
+pub use light_shadows::{LightShadowFigures, LightShadowSettings};
 pub use lights::{
     Light, LightFigures, LightGridFigures, LightKey, LightPlacement, LightShadow, LightShape,
 };

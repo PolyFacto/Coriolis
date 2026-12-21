@@ -423,6 +423,13 @@ impl MaterialTable {
         &self.records
     }
 
+    /// The material at `place` among the materials of the frame, when it is
+    /// one of this table's.
+    pub(crate) fn record(&self, place: u32) -> Option<&MaterialRecord> {
+        let offset = usize::try_from(place.checked_sub(self.first)?).ok()?;
+        self.records.get(offset)
+    }
+
     /// The place after its last material: where a table that follows it
     /// starts.
     pub(crate) fn end(&self) -> Result<u32, RenderError> {

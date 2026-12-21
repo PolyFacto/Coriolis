@@ -202,9 +202,15 @@ shader_interface! {
         /// without a fragment shader: the runs of its list are neither cut
         /// out nor fading.
         DRAW_DEPTH_ONLY = 8;
-        /// Number of bits the cascade a shadow draw call draws into is
-        /// shifted by in its flags.
+        /// Number of bits the cascade a shadow draw call draws into, or the
+        /// view of a light among the views of the frame, is shifted by in
+        /// its flags.
         DRAW_CASCADE_SHIFT = 8;
+        /// Flag of a shadow draw call into the view of a point or spot
+        /// light: its runs are those the CPU listed for the view, every
+        /// level of detail of each instance, and the task shader keeps
+        /// those the camera's passes chose.
+        DRAW_LIGHT_VIEW = 16;
 
         /// Number of fine cascades of the shadows of the sun and the moon.
         FINE_CASCADE_COUNT = 4;
@@ -342,6 +348,18 @@ shader_interface! {
         /// `LIGHT_CELL_WORDS` words per cell, the cells row by row, then
         /// slice by slice.
         LIGHT_GRID_BINDING = 24;
+        /// Binding of the shadow maps of spot lights, an array of depths
+        /// sampled with a comparison, one layer per map.
+        SPOT_SHADOWS_BINDING = 25;
+        /// Binding of the shadow maps of point lights, an array of cubes of
+        /// depths sampled with a comparison, one cube per map.
+        POINT_SHADOWS_BINDING = 26;
+        /// Binding of the shadows of the lights of the frame that cast one,
+        /// in the order their lights name them.
+        LIGHT_SHADOWS_BINDING = 27;
+        /// Binding of the views of the shadow maps of lights of the frame:
+        /// one for a spot, six for a point light.
+        LIGHT_VIEWS_BINDING = 28;
 
         /// Side of the square of pixels of one tile of the light grid, as
         /// Unreal's light grid.
@@ -362,6 +380,24 @@ shader_interface! {
         LIGHT_GRID_GROUP_SIZE = 64;
         /// Flag of a spot light: its light is held to a cone.
         LIGHT_IS_SPOT = 1;
+        /// Most point and spot lights that cast a shadow in one frame, both
+        /// reserves together.
+        MAX_LIGHT_SHADOWS = 64;
+        /// Place of the shadow of a light that casts none in a frame: the
+        /// first place beyond the shadows of a frame.
+        NO_LIGHT_SHADOW = 64;
+        /// Number of views of the shadow map of a point light: the faces of
+        /// a cube, in Vulkan's order.
+        CUBE_FACE_COUNT = 6;
+        /// Most views of the shadow maps of lights one frame holds: six for
+        /// each light that casts a shadow.
+        MAX_LIGHT_VIEWS = 384;
+        /// Number of planes that bound the view of a shadow map of a light:
+        /// its four sides, its near plane and the attenuation radius.
+        LIGHT_VIEW_PLANE_COUNT = 6;
+        /// Flag of the shadow of a point light: its maps are the six faces
+        /// of a cube of the array of cubes.
+        LIGHT_SHADOW_IS_POINT = 1;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -694,6 +730,10 @@ shader_interface! {
         /// many lights as its place, the last for that many or more, in the
         /// colours of the screen: the ramp of `shading.rs`.
         light_complexity_ramp: [float4; 11],
+        /// How the shadows of point and spot lights are read: the depth
+        /// bias and the normal bias, in texels of each light's map, the
+        /// radius of the shadow filter in those texels, and an unused value.
+        light_shadow_biases: float4,
     }
 
     /// One point or spot light of a frame, as the light grid and the
@@ -713,10 +753,48 @@ shader_interface! {
         cone_scale: float,
         /// Flags of the light.
         flags: uint,
+        /// Place of its shadow among the shadows of the lights of the
+        /// frame, or `NO_LIGHT_SHADOW` when it casts none.
+        shadow: uint,
+        /// Unused.
+        padding_1: uint,
+    }
+
+    /// The shadow of one point or spot light of a frame, as the passes that
+    /// light surfaces read it: the rules of `light_shadows.rs`.
+    struct LightShadowRecord {
+        /// For a spot, takes a position relative to the camera, in the axes
+        /// of the world, to the clip space of its map: across and down from
+        /// -1 to 1, the distance of the near plane as depth and the depth
+        /// ahead of the light as w. Unused for a point light.
+        clip_from_camera_relative: float4x4,
+        /// The distance of the near plane of its maps, in metres; the size
+        /// of one of their texels per metre of depth ahead of the light;
+        /// their texels along each side; an unused value.
+        projection: float4,
+        /// The layer of its map among the maps of spots, or of its cube
+        /// among the cubes of point lights.
+        layer: uint,
+        /// Flags of the shadow.
+        flags: uint,
         /// Unused.
         padding_0: uint,
         /// Unused.
         padding_1: uint,
+    }
+
+    /// One view of a shadow map of a light, as the passes that draw it
+    /// read it: the rules of `light_shadows.rs`.
+    struct LightViewRecord {
+        /// Takes a position relative to the camera, in the axes of the
+        /// world, to the clip space of the view, as
+        /// `LightShadowRecord::clip_from_camera_relative`.
+        clip_from_camera_relative: float4x4,
+        /// The planes that bound what the view sees, each a unit vector
+        /// that points inside, then the distance of the camera from it:
+        /// its four sides, its near plane, and its far plane at the
+        /// attenuation radius.
+        planes: [float4; 6],
     }
 
     /// What the passes that draw the shadows of the sun and the moon and
