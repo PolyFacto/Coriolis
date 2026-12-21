@@ -44,7 +44,7 @@ float light_shadow(LightRecord light, float3 relative, float3 normal, float2 pix
     // The side of the surface the light reaches: a two-sided leaf lit from
     // behind is pushed out of its back.
     float3 outwards = dot(normal, from_light) > 0.0 ? -normal : normal;
-    float rotation = gradient_noise(pixel) * FULL_TURN;
+    float rotation = temporal_noise(pixel, frame.temporal_index) * FULL_TURN;
     float radius_texels = frame.light_shadow_biases.z;
     float lit = 0.0;
     if ((shadow.flags & LIGHT_SHADOW_IS_POINT) != 0)

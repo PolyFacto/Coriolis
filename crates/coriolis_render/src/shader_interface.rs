@@ -567,7 +567,8 @@ shader_interface! {
         /// Number of pixels along each side of the square over which the
         /// directions of the rays of sky occlusion are shared out: each of
         /// its pixels casts its own share, each square turns the pattern its
-        /// own way, the same in every frame, and the blur gathers them.
+        /// own way, each frame of the cycle of the temporal anti-aliasing
+        /// moves it on, and the blur gathers them.
         SKY_RAY_TILE_SIDE = 4;
         /// Number of halvings between the picture and the images the rays
         /// of sky occlusion are traced into: one, half its width and height.

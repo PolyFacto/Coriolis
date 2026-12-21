@@ -33,6 +33,7 @@ use crate::interface::{
     FINE_CASCADE_COUNT, SHADOW_FILTER_SAMPLES, SHADOWED_LIGHT_MOON, SHADOWED_LIGHT_SUN,
     SLICE_PLANE_COUNT,
 };
+use crate::temporal::temporal_share;
 
 /// Number of fine cascades, as a length of arrays.
 pub const FINE_CASCADES: usize = FINE_CASCADE_COUNT as usize;
@@ -69,8 +70,29 @@ pub const GOLDEN_ANGLE: f32 = 2.399_963;
 
 /// The weights of interleaved gradient noise (Jimenez 2014): a value from 0
 /// to 1 that changes from pixel to pixel without a visible pattern. The
-/// shaders use the same.
+/// shaders use the same (`shaders/sampling.slang`).
 const GRADIENT_NOISE: [f32; 3] = [0.067_110_56, 0.005_837_15, 52.982_918];
+
+/// Interleaved gradient noise of the pixel whose centre is `pixel`.
+fn gradient_noise(pixel: Vec2) -> f32 {
+    let [across, down, scale] = GRADIENT_NOISE;
+    (scale * pixel.dot(Vec2::new(across, down)).fract()).fract()
+}
+
+/// The interleaved gradient noise of the pixel whose centre is `pixel`,
+/// moved by the share of frame `temporal_index` of the cycle of the
+/// temporal anti-aliasing ([`temporal_share`]) and wrapped from 0 to 1, as
+/// `temporal_noise` of `shaders/sampling.slang`, which also starts the
+/// march of contact shadows by it. Over the cycle each pixel takes every
+/// sixteenth of the range once, so that the frames of a cycle bring every
+/// pixel to the same mean, whatever its noise: the pattern of the noise,
+/// diagonal stripes among it, is gone from what the anti-aliasing gathers.
+/// In the first frame, the only one drawn while the anti-aliasing is off,
+/// it is the noise of the pixel itself.
+#[must_use]
+pub fn temporal_noise(pixel: Vec2, temporal_index: u32) -> f32 {
+    (gradient_noise(pixel) + temporal_share(temporal_index)).fract()
+}
 
 /// Where comparison `index` of the shadow filter reads, as a share of its
 /// radius, for a pixel whose pattern is turned by `rotation` radians: the
@@ -90,14 +112,15 @@ pub fn filter_sample(index: u32, rotation: f32) -> Vec2 {
 }
 
 /// The angle, in radians, by which the pattern of the shadow filter is
-/// turned at the pixel whose centre is `pixel`: interleaved gradient noise
-/// over a full turn, the same from frame to frame so that the grain it
-/// leaves does not crawl, different from a pixel to its neighbours so that
-/// the steps of the shadow maps become a fine grain.
+/// turned at the pixel whose centre is `pixel` in frame `temporal_index`
+/// of the cycle of the temporal anti-aliasing: [`temporal_noise`] over a
+/// full turn, different from a pixel to its neighbours so that the steps of
+/// the shadow maps become a fine grain, and from a frame to the next, a
+/// sixteenth of a turn apart or more, so that the anti-aliasing smooths the
+/// grain away. The same for the sun, the moon, and point and spot lights.
 #[must_use]
-pub fn filter_rotation(pixel: Vec2) -> f32 {
-    let [across, down, scale] = GRADIENT_NOISE;
-    (scale * pixel.dot(Vec2::new(across, down)).fract()).fract() * std::f32::consts::TAU
+pub fn filter_rotation(pixel: Vec2, temporal_index: u32) -> f32 {
+    temporal_noise(pixel, temporal_index) * std::f32::consts::TAU
 }
 
 /// Texels around a point the shadow filter of `settings` reads.
@@ -706,6 +729,7 @@ mod tests {
 
     use super::*;
     use crate::atmosphere::AtmosphereLight;
+    use crate::temporal::TEMPORAL_CYCLE;
 
     const SETTINGS: ShadowSettings = ShadowSettings {
         cascade_ends: [4.0, 15.0, 50.0, 150.0],
@@ -1205,13 +1229,63 @@ mod tests {
     }
 
     #[test]
-    fn each_pixel_turns_the_filter_by_the_same_angle_every_frame_and_its_neighbours_otherwise() {
+    fn each_pixel_turns_the_filter_otherwise_than_its_neighbours() {
         let pixel = Vec2::new(640.5, 360.5);
-        let angle = filter_rotation(pixel);
-        assert!((0.0..std::f32::consts::TAU).contains(&angle));
-        assert_eq!(angle.to_bits(), filter_rotation(pixel).to_bits());
-        for neighbour in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
-            assert!((filter_rotation(pixel + neighbour) - angle).abs() > 0.1);
+        for index in 0..TEMPORAL_CYCLE {
+            let angle = filter_rotation(pixel, index);
+            assert!((0.0..std::f32::consts::TAU).contains(&angle));
+            assert_eq!(angle.to_bits(), filter_rotation(pixel, index).to_bits());
+            for neighbour in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
+                let other = filter_rotation(pixel + neighbour, index);
+                assert!((other - angle).abs() > 0.1, "{index} {neighbour}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_frame_turns_the_filter_by_the_noise_of_the_pixel_alone() {
+        for pixel in [
+            Vec2::new(0.5, 0.5),
+            Vec2::new(640.5, 360.5),
+            Vec2::new(1919.5, 1079.5),
+        ] {
+            let [across, down, scale] = GRADIENT_NOISE;
+            let noise = (scale * pixel.dot(Vec2::new(across, down)).fract()).fract();
+            let plain = noise * std::f32::consts::TAU;
+            assert_eq!(
+                filter_rotation(pixel, 0).to_bits(),
+                plain.to_bits(),
+                "{pixel}"
+            );
+        }
+    }
+
+    #[test]
+    fn over_the_cycle_each_pixel_turns_the_filter_evenly_around() {
+        #[expect(clippy::cast_precision_loss, reason = "a short cycle")]
+        let sixteenth = std::f32::consts::TAU / TEMPORAL_CYCLE as f32;
+        for y in 0..8 {
+            for x in 0..8 {
+                #[expect(clippy::cast_precision_loss, reason = "a few pixels")]
+                let pixel = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * 37.0;
+                let mut angles: Vec<f32> = (0..TEMPORAL_CYCLE)
+                    .map(|index| filter_rotation(pixel, index))
+                    .collect();
+                // From a frame to the next the filter turns by a sixteenth of
+                // a turn or more.
+                for pair in angles.windows(2) {
+                    let turn = (pair[1] - pair[0]).abs();
+                    let turn = turn.min(std::f32::consts::TAU - turn);
+                    assert!(turn > sixteenth - 1e-3, "{pixel} {turn}");
+                }
+                // Over the cycle the angles are a sixteenth of a turn apart.
+                angles.sort_unstable_by(f32::total_cmp);
+                for pair in angles.windows(2) {
+                    assert!((pair[1] - pair[0] - sixteenth).abs() < 1e-3, "{pixel}");
+                }
+                let around = angles[0] + std::f32::consts::TAU - angles[angles.len() - 1];
+                assert!((around - sixteenth).abs() < 1e-3, "{pixel}");
+            }
         }
     }
 

@@ -8,13 +8,16 @@
 //! by hardware ray tracing over the hemisphere of its surface, spread as
 //! the cosine, and counts those that meet nothing within a distance: the
 //! share of the sky it sees. The directions of a pixel are its share of a
-//! pattern spread over a square of pixels, the same in every frame, so
-//! that a still picture does not crawl and two drawings of it are
-//! identical. A blur that the depth and the normal stop then gathers the
-//! rays of neighbouring pixels without mixing a wall with the floor, and
-//! each pixel of the picture takes the traced pixels around it that stand
-//! on its surface. The blur stays under the temporal anti-aliasing later,
-//! as Unreal's denoisers do.
+//! pattern spread over a square of pixels, shifted from each frame of the
+//! cycle of the temporal anti-aliasing to the next, so that over the cycle
+//! a pixel casts as many times more directions as the cycle has frames and
+//! the anti-aliasing gathers them; with the anti-aliasing off, every frame
+//! is the first of the cycle and the pattern stands still. A blur that the
+//! depth and the normal stop gathers the rays of neighbouring pixels in
+//! each frame without mixing a wall with the floor, and each pixel of the
+//! picture takes the traced pixels around it that stand on its surface.
+//! The blur stays under the temporal anti-aliasing, as Unreal's denoisers
+//! do.
 //!
 //! The graphics card applies these rules in `shaders/sky_occlusion.slang`.
 //! They are written here too, in the same terms, so that they are tested
@@ -40,6 +43,7 @@ use crate::interface::{
 use crate::pipeline::{create_compute_pipeline, size_as_u32};
 use crate::renderer::FRAMES_IN_FLIGHT;
 use crate::shading::hammersley;
+use crate::temporal::TEMPORAL_CYCLE;
 use crate::texture::{
     GpuImage, ImageDescription, ImageKind, LayoutChange, change_layout, subresource_range,
 };
@@ -182,12 +186,36 @@ fn unit_share(bits: u32) -> f32 {
 /// around the unit square, with wrapping: unrelated from one square to the
 /// next, so that their rays point other ways and the edges of what hides
 /// the sky blur into a gradient instead of showing as fans of bands, one
-/// per direction. The same in every frame.
+/// per direction. The same in every frame; [`frame_shift`] moves it on.
 #[must_use]
 pub fn tile_rotation(traced_pixel: [u32; 2]) -> Vec2 {
     let [x, y] = traced_pixel.map(|side| side / SKY_RAY_TILE_SIDE);
     let first = mixed_bits(x.wrapping_add(mixed_bits(y)));
     Vec2::new(unit_share(first), unit_share(mixed_bits(first)))
+}
+
+/// How far the pattern of rays is moved around the unit square, with
+/// wrapping, from a frame of the cycle of the temporal anti-aliasing to the
+/// next, along each axis: the steps of Roberts's R2 sequence, the inverses
+/// of the plastic number and of its square, whose multiples fill the square
+/// evenly, any run of frames in a row as well as the whole cycle.
+const FRAME_SHIFT_STEP: Vec2 = Vec2::new(0.754_877_7, 0.569_840_3);
+
+/// How the pattern of rays of every square of pixels is moved around the
+/// unit square, with wrapping, in frame `temporal_index` of the cycle of
+/// the temporal anti-aliasing: nothing in the first frame, the only one
+/// drawn while the anti-aliasing is off, then a point of the R2 sequence,
+/// so that over the cycle each ray of a pixel takes as many distinct
+/// directions as the cycle has frames, spread over its hemisphere.
+#[must_use]
+pub fn frame_shift(temporal_index: u32) -> Vec2 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a frame of a short cycle, which a float holds exactly"
+    )]
+    let frame = (temporal_index % TEMPORAL_CYCLE) as f32;
+    let shift = FRAME_SHIFT_STEP * frame;
+    shift - shift.floor()
 }
 
 /// The point of the unit sphere a point of the unit square stands for,
@@ -201,18 +229,28 @@ pub fn sphere_point(square: Vec2) -> Vec3 {
 }
 
 /// The direction of ray `ray` of the `rays_per_pixel` a traced pixel casts
-/// from a surface of unit `normal`: the pixel's share of a Hammersley set
-/// spread over the square of pixels of [`SKY_RAY_TILE_SIDE`], each point
-/// taken to the sphere and added to the normal, which spreads the rays over
-/// the hemisphere of the normal as its cosine. It depends on the pixel and
-/// nothing else, so it is the same in every frame; and as it needs no
-/// tangent frame, a normal that wavers a little moves the rays a little,
-/// never the whole pattern.
+/// from a surface of unit `normal` in frame `temporal_index` of the cycle
+/// of the temporal anti-aliasing: the pixel's share of a Hammersley set
+/// spread over the square of pixels of [`SKY_RAY_TILE_SIDE`], turned by the
+/// square's [`tile_rotation`] and moved by the frame's [`frame_shift`],
+/// each point taken to the sphere and added to the normal, which spreads
+/// the rays over the hemisphere of the normal as its cosine. It depends on
+/// the pixel and the frame and nothing else, so two drawings of a still
+/// picture with the same frames are identical; and as it needs no tangent
+/// frame, a normal that wavers a little moves the rays a little, never the
+/// whole pattern.
 #[must_use]
-pub fn ray_direction(normal: Vec3, traced_pixel: [u32; 2], ray: u32, rays_per_pixel: u32) -> Vec3 {
+pub fn ray_direction(
+    normal: Vec3,
+    traced_pixel: [u32; 2],
+    ray: u32,
+    rays_per_pixel: u32,
+    temporal_index: u32,
+) -> Vec3 {
     let tile = SKY_RAY_TILE_SIDE * SKY_RAY_TILE_SIDE;
     let point = hammersley(ray * tile + tile_place(traced_pixel), rays_per_pixel * tile)
-        + tile_rotation(traced_pixel);
+        + tile_rotation(traced_pixel)
+        + frame_shift(temporal_index);
     let direction = normal + sphere_point(point - point.floor());
     let length = direction.length();
     if length > NORMALISABLE_LENGTH {
@@ -872,8 +910,8 @@ mod tests {
             let near = (wall + wavering).normalize();
             for pixel in [[0, 0], [2, 3]] {
                 for ray in 0..4 {
-                    let moved =
-                        ray_direction(near, pixel, ray, 4) - ray_direction(wall, pixel, ray, 4);
+                    let moved = ray_direction(near, pixel, ray, 4, 0)
+                        - ray_direction(wall, pixel, ray, 4, 0);
                     assert!(moved.length() < 1e-2, "{wavering} {pixel:?} {ray}");
                 }
             }
@@ -896,12 +934,18 @@ mod tests {
 
     #[test]
     fn every_ray_is_a_unit_vector_in_the_hemisphere_of_the_normal() {
+        let rays_per_pixel = settings().rays_per_pixel;
         for normal in normals() {
             for pixel in [[0, 0], [1, 2], [3, 3], [17, 41]] {
-                for ray in 0..settings().rays_per_pixel {
-                    let direction = ray_direction(normal, pixel, ray, settings().rays_per_pixel);
-                    assert!((direction.length() - 1.0).abs() < TOLERANCE);
-                    assert!(direction.dot(normal) >= 0.0, "{normal} {pixel:?} {ray}");
+                for ray in 0..rays_per_pixel {
+                    for index in 0..TEMPORAL_CYCLE {
+                        let direction = ray_direction(normal, pixel, ray, rays_per_pixel, index);
+                        assert!((direction.length() - 1.0).abs() < TOLERANCE);
+                        assert!(
+                            direction.dot(normal) >= 0.0,
+                            "{normal} {pixel:?} {ray} {index}"
+                        );
+                    }
                 }
             }
         }
@@ -909,50 +953,146 @@ mod tests {
 
     #[test]
     fn the_rays_of_a_square_of_pixels_are_spread_as_the_cosine() {
-        // Over a square of pixels the rays are a Hammersley set taken to
-        // the hemisphere: the mean of the cosine to the normal is that of
-        // the cosine law, two thirds, and the rays lean no way around it.
+        // In every frame, over a square of pixels the rays are a Hammersley
+        // set taken to the hemisphere: the mean of the cosine to the normal
+        // is that of the cosine law, two thirds, and the rays lean no way
+        // around it.
         let rays_per_pixel = 4;
         let normal = Vec3::new(0.2, 0.4, 0.9).normalize();
-        let mut cosines = 0.0;
-        let mut sum = Vec3::ZERO;
-        let mut count = 0.0;
-        for y in 0..SKY_RAY_TILE_SIDE {
-            for x in 0..SKY_RAY_TILE_SIDE {
-                for ray in 0..rays_per_pixel {
-                    let direction = ray_direction(normal, [x, y], ray, rays_per_pixel);
-                    cosines += direction.dot(normal);
-                    sum += direction;
-                    count += 1.0;
+        for index in 0..TEMPORAL_CYCLE {
+            let mut cosines = 0.0;
+            let mut sum = Vec3::ZERO;
+            let mut count = 0.0;
+            for y in 0..SKY_RAY_TILE_SIDE {
+                for x in 0..SKY_RAY_TILE_SIDE {
+                    for ray in 0..rays_per_pixel {
+                        let direction = ray_direction(normal, [x, y], ray, rays_per_pixel, index);
+                        cosines += direction.dot(normal);
+                        sum += direction;
+                        count += 1.0;
+                    }
                 }
             }
+            let mean_cosine = cosines / count;
+            assert!(
+                (mean_cosine - 2.0 / 3.0).abs() < 0.01,
+                "{index} {mean_cosine}"
+            );
+            let lean = (sum / count).reject_from(normal).length();
+            assert!(lean < 0.05, "{index} {lean}");
         }
-        let mean_cosine = cosines / count;
-        assert!((mean_cosine - 2.0 / 3.0).abs() < 0.01, "{mean_cosine}");
-        let lean = (sum / count).reject_from(normal).length();
-        assert!(lean < 0.05, "{lean}");
     }
 
     #[test]
-    fn a_pixel_casts_the_same_rays_in_every_frame_and_its_neighbours_others() {
+    fn the_first_frame_casts_the_rays_of_the_pattern_of_its_square_alone() {
+        let tile = SKY_RAY_TILE_SIDE * SKY_RAY_TILE_SIDE;
+        assert_eq!(frame_shift(0), Vec2::ZERO);
+        for normal in normals() {
+            for pixel in [[0, 0], [1, 2], [17, 41]] {
+                for ray in 0..2 {
+                    let point =
+                        hammersley(ray * tile + tile_place(pixel), 2 * tile) + tile_rotation(pixel);
+                    let sum = normal + sphere_point(point - point.floor());
+                    let plain = if sum.length() > NORMALISABLE_LENGTH {
+                        sum / sum.length()
+                    } else {
+                        normal
+                    };
+                    let direction = ray_direction(normal, pixel, ray, 2, 0);
+                    assert_eq!(
+                        direction.to_array().map(f32::to_bits),
+                        plain.to_array().map(f32::to_bits),
+                        "{normal} {pixel:?} {ray}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn over_the_cycle_each_ray_of_a_pixel_takes_distinct_directions_spread_over_its_hemisphere() {
+        let rays_per_pixel = 2;
+        for normal in normals() {
+            for pixel in [[0, 0], [5, 9], [17, 41]] {
+                let mut all = Vec::new();
+                for ray in 0..rays_per_pixel {
+                    let directions: Vec<Vec3> = (0..TEMPORAL_CYCLE)
+                        .map(|index| ray_direction(normal, pixel, ray, rays_per_pixel, index))
+                        .collect();
+                    for (first, direction) in directions.iter().enumerate() {
+                        for other in &directions[first + 1..] {
+                            assert!(
+                                direction.distance(*other) > 0.05,
+                                "{normal} {pixel:?} {ray}"
+                            );
+                        }
+                    }
+                    all.extend(directions);
+                }
+                // Together they spread as the cosine: the mean of the cosine
+                // to the normal is near two thirds, and they lean no way
+                // much.
+                #[expect(clippy::cast_precision_loss, reason = "a few rays")]
+                let count = all.len() as f32;
+                let mean_cosine = all.iter().map(|ray| ray.dot(normal)).sum::<f32>() / count;
+                assert!(
+                    (mean_cosine - 2.0 / 3.0).abs() < 0.1,
+                    "{normal} {pixel:?} {mean_cosine}"
+                );
+                let lean = (all.iter().copied().sum::<Vec3>() / count)
+                    .reject_from(normal)
+                    .length();
+                assert!(lean < 0.25, "{normal} {pixel:?} {lean}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shifts_of_the_frames_fill_the_unit_square() {
+        // Over the cycle, every quarter of the square along each axis holds
+        // a shift, and no two shifts are close.
+        let shifts: Vec<Vec2> = (0..TEMPORAL_CYCLE).map(frame_shift).collect();
+        for axis in 0..2 {
+            for quarter in 0..4_u8 {
+                let (low, high) = (f32::from(quarter) / 4.0, f32::from(quarter + 1) / 4.0);
+                assert!(
+                    shifts
+                        .iter()
+                        .any(|shift| (low..high).contains(&shift[axis])),
+                    "{axis} {quarter}"
+                );
+            }
+        }
+        for (first, shift) in shifts.iter().enumerate() {
+            assert!((0.0..1.0).contains(&shift.x) && (0.0..1.0).contains(&shift.y));
+            for other in &shifts[first + 1..] {
+                let apart = (*shift - *other).abs();
+                let around = apart.min(Vec2::ONE - apart);
+                assert!(around.length() > 0.1, "{shift} {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pixel_casts_the_same_rays_in_the_same_frame_and_its_neighbours_others() {
         let normal = Vec3::Z;
         let first: Vec<Vec3> = (0..2)
-            .map(|ray| ray_direction(normal, [5, 9], ray, 2))
+            .map(|ray| ray_direction(normal, [5, 9], ray, 2, 3))
             .collect();
         let again: Vec<Vec3> = (0..2)
-            .map(|ray| ray_direction(normal, [5, 9], ray, 2))
+            .map(|ray| ray_direction(normal, [5, 9], ray, 2, 3))
             .collect();
         assert_eq!(first, again);
         // The pixel at the same place of the next square turns its pattern
         // otherwise; its neighbour casts others.
         let next_square: Vec<Vec3> = (0..2)
-            .map(|ray| ray_direction(normal, [5 + SKY_RAY_TILE_SIDE, 9], ray, 2))
+            .map(|ray| ray_direction(normal, [5 + SKY_RAY_TILE_SIDE, 9], ray, 2, 3))
             .collect();
         assert!((next_square[0] - first[0]).length() > TOLERANCE);
         assert_eq!(tile_rotation([4, 8]), tile_rotation([7, 11]));
         assert_ne!(tile_rotation([4, 8]), tile_rotation([8, 8]));
         assert_ne!(tile_rotation([4, 8]), tile_rotation([4, 12]));
-        let neighbour = ray_direction(normal, [6, 9], 0, 2);
+        let neighbour = ray_direction(normal, [6, 9], 0, 2, 3);
         assert!((neighbour - first[0]).length() > TOLERANCE);
         let places: Vec<u32> = (0..SKY_RAY_TILE_SIDE)
             .flat_map(|y| (0..SKY_RAY_TILE_SIDE).map(move |x| tile_place([x, y])))
