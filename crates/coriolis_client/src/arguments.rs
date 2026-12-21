@@ -25,6 +25,10 @@ const DAY_HOURS: std::ops::Range<f64> = 0.0..24.0;
 /// The argument that draws the reference images and compares them.
 const REFERENCE_IMAGES_ARGUMENT: &str = "--reference-images";
 
+/// The argument that measures how still the picture of some reference views
+/// stays, and how grainy while the camera moves.
+const STABILITY_ARGUMENT: &str = "--stability";
+
 /// The argument that follows `--reference-images` and is followed by the
 /// views to make references of.
 const ACCEPT_ARGUMENT: &str = "--accept";
@@ -35,7 +39,7 @@ const ARGUMENT_START: &str = "--";
 
 /// How to start the client, shown when the command line is not understood.
 pub(crate) const USAGE: &str = "usage: coriolis_client [--connect <address>:<port> | --scene <name> \
-    | --replay <file> [--hour <hour>] | --reference-images [--accept <view> <view>...]]\n\
+    | --replay <file> [--hour <hour>] | --reference-images [--accept <view> <view>...] | --stability]\n\
     Without argument, the client plays alone on a server it runs inside itself, on the scene \
     of data/server.ron.\n\
     --connect joins a dedicated server, on the scene that server simulates.\n\
@@ -47,7 +51,10 @@ pub(crate) const USAGE: &str = "usage: coriolis_client [--connect <address>:<por
     --reference-images draws the views of data/reference_views.ron without a window, compares \
     them with the references under docs/reference-images/, writes a page under \
     reports/reference-images/ and closes; it fails when a view differs or is new.\n\
-    --reference-images --accept draws the views named and makes them the references.";
+    --reference-images --accept draws the views named and makes them the references.\n\
+    --stability draws the views named in data/stability.ron without a window, measures how \
+    much their picture changes from frame to frame and how grainy it is while the camera \
+    moves, writes its report under reports/stability/ and closes.";
 
 /// The server a client plays on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +73,9 @@ pub(crate) enum ReferenceOrder {
     Compare,
     /// Drawing the views of these names and making them the references.
     Accept(Vec<String>),
+    /// Measuring how much the picture of some views changes from frame to
+    /// frame, and how grainy it is while the camera moves.
+    Stability,
 }
 
 /// What the command line asks for.
@@ -106,9 +116,9 @@ pub(crate) enum ArgumentError {
     UnknownScene(String),
     /// Two arguments that exclude each other were given.
     #[error(
-        "--connect, --scene, --replay and --reference-images cannot be combined: a dedicated \
-         server chooses its scene, a flight is replayed on the scene it was recorded on, and \
-         each reference image names its scene"
+        "--connect, --scene, --replay, --reference-images and --stability cannot be combined: \
+         a dedicated server chooses its scene, a flight is replayed on the scene it was \
+         recorded on, and each reference image names its scene"
     )]
     Conflict,
     /// Views to accept were given without asking for the reference images.
@@ -143,6 +153,15 @@ pub(crate) fn launch(arguments: impl IntoIterator<Item = String>) -> Result<Laun
         if argument == REFERENCE_IMAGES_ARGUMENT {
             if launch
                 .replace(Launch::ReferenceImages(ReferenceOrder::Compare))
+                .is_some()
+            {
+                return Err(ArgumentError::Conflict);
+            }
+            continue;
+        }
+        if argument == STABILITY_ARGUMENT {
+            if launch
+                .replace(Launch::ReferenceImages(ReferenceOrder::Stability))
                 .is_some()
             {
                 return Err(ArgumentError::Conflict);
@@ -325,6 +344,26 @@ mod tests {
                 "--accept",
                 "room"
             ]),
+            Err(ArgumentError::AcceptAlone)
+        );
+    }
+
+    #[test]
+    fn the_measure_of_stability_stands_alone() {
+        assert_eq!(
+            asked(&["--stability"]),
+            Ok(Launch::ReferenceImages(ReferenceOrder::Stability))
+        );
+        for arguments in [
+            &["--stability", "--reference-images"][..],
+            &["--reference-images", "--stability"],
+            &["--stability", "--scene", "district"],
+            &["--replay", "flight.ron", "--stability"],
+        ] {
+            assert_eq!(asked(arguments), Err(ArgumentError::Conflict));
+        }
+        assert_eq!(
+            asked(&["--stability", "--accept", "avenue"]),
             Err(ArgumentError::AcceptAlone)
         );
     }

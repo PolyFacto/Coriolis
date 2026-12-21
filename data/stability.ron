@@ -1,0 +1,42 @@
+// The measure of stability of the picture.
+// `cargo run --release -p coriolis_client -- --stability` draws some views
+// of data/reference_views.ron without a window, settled as the reference
+// images draw them, and measures, with the temporal anti-aliasing on and
+// off, how much the picture changes from one frame to the next under a
+// still camera (flicker), and how grainy flat surfaces are while the
+// camera moves slowly. It writes its report under reports/stability/ and
+// fails nothing: its figures compare a change before and after.
+// Read once, when the command starts.
+(
+    // How many frames are measured after a still view has settled: a
+    // multiple of the cycle of 16 frames of the temporal anti-aliasing, so
+    // that the last frame and the settled one are drawn at the same point
+    // of it, and what differs between them (drift) is a picture still
+    // settling rather than flicker.
+    still_frames: 64,
+    // How much a channel of a pixel, from 0 to 255, must change from one
+    // frame to the next for the pixel to count as changed. Each level is
+    // counted apart: 2 catches a faint flicker, 8 one that shows plainly.
+    change_levels: [2, 8],
+    // The side of the square, in pixels, over which the picture is blurred
+    // to tell grain: the grain of a pixel is how far its brightness is from
+    // that blur, in levels of 255. 17 is wider than the blotches of sky
+    // occlusion's grain at the size of the reference images.
+    grain_window: 17,
+    // How far from its blur a pixel's brightness may be before it counts
+    // as an edge of the picture rather than grain, and is left out.
+    edge_levels: 8,
+    // The views measured under a still camera: the shadows of a low sun,
+    // the long shadows of dawn, a room by day and the wire fence.
+    still_views: ["low_sun_ground", "low_sun_stairs", "dawn", "room_by_day", "fence"],
+    // The slow moves of the camera, each from a settled view: how far the
+    // camera travels, in metres (X east, Y north, Z up), how far it turns,
+    // in radians (above 0 towards the west), and in how many frames. At 60
+    // frames a second, 120 frames last two seconds.
+    moves: [
+        // Through the room of room_by_day, sideways and turning a little.
+        (view: "room_by_day", travel: (0.5, 0.0, 0.0), turn: 0.2, frames: 120),
+        // Over the ground of low_sun_ground, walking forward.
+        (view: "low_sun_ground", travel: (0.0, 2.0, 0.0), turn: 0.0, frames: 120),
+    ],
+)

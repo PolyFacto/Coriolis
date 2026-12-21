@@ -34,7 +34,7 @@ use std::cmp::Ordering;
 
 use coriolis_core::math::{Mat4, Vec3, Vec4};
 
-use crate::cascades::LightBasis;
+use crate::cascades::{LightBasis, MAX_RECEIVER_SLOPE};
 use crate::interface::{
     CUBE_FACE_COUNT, LIGHT_VIEW_PLANE_COUNT, LightViewRecord, MAX_LIGHT_SHADOWS,
 };
@@ -524,6 +524,25 @@ pub fn light_views(light: &Light) -> Vec<LightView> {
     }
 }
 
+/// How far ahead of a light, along the axis its map measures depth on, the
+/// plane of a surface of unit normal `outwards` through `point` lies on the
+/// ray from the light through `tap`; `point` and `tap` relative to the
+/// light and both `ahead` metres ahead of it. Held within
+/// [`MAX_RECEIVER_SLOPE`] of `ahead` per metre from `point` to `tap`; a ray
+/// that does not meet the plane ahead of the light passes beyond it. Each
+/// comparison of the filter of a light's shadow is made against this
+/// depth, as `plane_ahead` of `shaders/light_shadows.slang`.
+#[must_use]
+pub fn plane_ahead(point: Vec3, tap: Vec3, outwards: Vec3, ahead: f32) -> f32 {
+    let limit = MAX_RECEIVER_SLOPE * tap.distance(point);
+    let along = outwards.dot(tap);
+    let from_point = outwards.dot(point);
+    if along * from_point <= 0.0 {
+        return ahead + limit;
+    }
+    (from_point / along * ahead).clamp(ahead - limit, ahead + limit)
+}
+
 /// The size of a texel of a shadow map of `light` `resolution` texels
 /// wide, per metre of depth ahead of the light.
 #[must_use]
@@ -859,6 +878,35 @@ mod tests {
             let expected = original.truncate().dot(point - light) + original.w;
             assert!((distance - expected).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn a_comparison_of_a_lights_filter_reads_the_plane_of_its_surface() {
+        // A floor 2 m under a point light, read 3 m away along the face of
+        // its cube that looks east.
+        let point = Vec3::new(3.0, 0.0, -2.0);
+        let up = Vec3::Z;
+        let ahead = 3.0;
+        assert!((plane_ahead(point, point, up, ahead) - ahead).abs() < 1e-6);
+        // A comparison a little higher on the face meets the floor farther
+        // away, where the ray through it comes down to it.
+        let tap = point + Vec3::new(0.0, 0.05, 0.02);
+        let reached = plane_ahead(point, tap, up, ahead);
+        let expected = ahead * point.z / tap.z;
+        assert!((reached - expected).abs() < 1e-5, "{reached} {expected}");
+        // A comparison whose ray runs along the floor or above it never
+        // meets it: as far as the steepest slope allows.
+        let level = Vec3::new(3.0, 0.0, 0.0);
+        let limit = MAX_RECEIVER_SLOPE * level.distance(point);
+        assert!((plane_ahead(point, level, up, ahead) - (ahead + limit)).abs() < 1e-5);
+        // A surface the light grazes is held to the steepest slope.
+        let grazed = Vec3::new(1.0, 0.0, 0.001).normalize();
+        let near_tap = point + Vec3::new(0.0, 0.0, 0.01);
+        let held = plane_ahead(point, near_tap, grazed, ahead);
+        assert!(
+            (held - ahead).abs() <= MAX_RECEIVER_SLOPE * 0.01 + 1e-5,
+            "{held}"
+        );
     }
 
     #[test]

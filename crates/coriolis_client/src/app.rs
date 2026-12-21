@@ -298,8 +298,10 @@ enum Flow {
 
 /// Whether the temporal anti-aliasing is on: F7 turns it off to compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Smoothing {
+pub(crate) enum Smoothing {
+    /// The picture is smoothed over time, as in game.
     On,
+    /// Each frame is shown as drawn.
     Off,
 }
 

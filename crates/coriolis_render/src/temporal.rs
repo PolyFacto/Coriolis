@@ -60,7 +60,22 @@ pub struct TemporalAaSettings {
     /// colours around it, in standard deviations of that pixel from frame
     /// to frame, when that is wider: what flickers by nature settles.
     pub still_history_spread: f32,
+    /// Share of each new frame in the picture where a pixel has stood
+    /// still for [`STILL_RAMP_FRAMES`]: from [`Self::current_frame_weight`]
+    /// down to this as it stands still, back at once when it moves or its
+    /// history is thrown out or held to the colours around it.
+    pub still_frame_weight: f32,
 }
+
+/// Number of frames over which the share of each new frame in a pixel that
+/// stands still comes down from the share of a moving one to its own: a
+/// cycle of [`TEMPORAL_CYCLE`], so that the history has gathered every shift
+/// of the camera before it settles.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a short cycle, which a float holds exactly"
+)]
+pub const STILL_RAMP_FRAMES: f32 = TEMPORAL_CYCLE as f32;
 
 /// Which frame of [`TEMPORAL_CYCLE`] comes after `index`.
 #[must_use]

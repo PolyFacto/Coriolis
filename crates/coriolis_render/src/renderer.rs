@@ -1148,6 +1148,9 @@ struct FrameResources {
     shows_overdraw: bool,
     /// How much of the sky each pixel sees is traced and smoothed.
     sky_occlusion: SkyOcclusionSettings,
+    /// How far the camera moved since the previous frame, when sky
+    /// occlusion keeps the history that frame left.
+    sky_history: Option<Vec3>,
     /// What it draws into the shadow maps.
     shadows: ShadowPass,
     /// Number of the point and spot lights it draws.
@@ -2333,6 +2336,7 @@ impl Renderer {
             is_frozen: content.is_frozen,
             shows_overdraw: frame.view == DebugView::Overdraw,
             sky_occlusion: frame.sky_occlusion,
+            sky_history: content.motion.kept_camera_motion(),
             shadows,
             light_count,
             slot: index,
@@ -2839,7 +2843,10 @@ impl Renderer {
                 self.geometry_buffers.as_ref().map(|_| self.geometry_set),
             ),
             &resources.sky_occlusion,
-            self.acceleration.camera_offset(resources.slot),
+            (
+                self.acceleration.camera_offset(resources.slot),
+                resources.sky_history,
+            ),
         )?;
         self.mark(commands, resources, Mark::SkyOcclusionEnd);
         self.record_fullscreen(
@@ -3828,6 +3835,7 @@ mod tests {
                 blur_radius: 4,
                 depth_threshold: 0.03,
                 normal_threshold_degrees: 30.0,
+                history_frames: 16,
             },
             temporal_aa: None,
         }
@@ -4412,6 +4420,7 @@ mod tests {
             sharpening: 0.25,
             history_spread: 1.0,
             still_history_spread,
+            still_frame_weight: 0.04,
         }
     }
 

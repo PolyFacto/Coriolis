@@ -6,7 +6,10 @@
 //! `--replay <file>` it replays a recorded camera flight, writes the report
 //! of what drawing it took and closes. Started with `--reference-images`
 //! it draws the reference images without a window, compares them with
-//! those the owner validated, writes a page and closes.
+//! those the owner validated, writes a page and closes. Started with
+//! `--stability` it measures how much the picture of some of those views
+//! changes from frame to frame and how grainy it is while the camera moves,
+//! writes a report and closes.
 
 mod app;
 mod arguments;

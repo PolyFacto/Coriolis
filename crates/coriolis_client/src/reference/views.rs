@@ -221,6 +221,12 @@ impl ReferenceViews {
         coriolis_core::data::load_record(std::path::Path::new(VIEWS_FILE)).map(Self::from_record)
     }
 
+    /// Reads and checks the text of a file of views.
+    #[cfg(test)]
+    pub(crate) fn parse(text: &str) -> Result<Self, coriolis_core::data::DataError> {
+        coriolis_core::data::parse_record(text).map(Self::from_record)
+    }
+
     /// The views named `names`, in the order of the file, or the first
     /// name that is not a view.
     pub(crate) fn named<'a>(
@@ -273,9 +279,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_twenty_one_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_twenty_three_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 21);
+        assert_eq!(views.views.len(), 23);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -332,6 +338,8 @@ mod tests {
             "street_night",
             "avenue_night",
             "room_night",
+            "low_sun_ground",
+            "low_sun_stairs",
         ];
         for view in &views.views {
             if !other_hours.contains(&view.name.as_str()) {
@@ -389,6 +397,13 @@ mod tests {
                 || district_dark.moon_illuminated_fraction < 0.05,
             "{district_dark:?}"
         );
+        // The low sun of the test ground grazes it at about 8 degrees.
+        for name in ["low_sun_ground", "low_sun_stairs"] {
+            let low = view(&views, name);
+            assert_eq!(low.scene, SampleScene::TestGround, "{name}");
+            let sky = sky_bodies(low.time.date, low.time.hour, &test_ground);
+            assert!((7.0..9.0).contains(&height(sky.direction_to_sun)), "{name}");
+        }
     }
 
     #[test]

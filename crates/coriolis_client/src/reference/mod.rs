@@ -7,6 +7,7 @@ mod compare;
 mod drawing;
 mod page;
 mod record;
+mod stability;
 mod views;
 
 use std::fs;
@@ -24,6 +25,7 @@ use self::compare::Comparison;
 use self::drawing::{LOADING_PATIENCE, draw_views};
 use self::page::{PAGE_FILE, PageContent, Picture, Tally, Verdict, page_text};
 use self::record::{RECORD_FILE, RecordError, References, today};
+use self::stability::STABILITY_FILE;
 use self::views::{ReferenceView, ReferenceViews, Thresholds, VIEWS_FILE};
 use crate::app::ClientError;
 use crate::arguments::ReferenceOrder;
@@ -48,6 +50,19 @@ pub(crate) enum ReferenceError {
     /// A view to accept is not in the file of the views.
     #[error("{name} is not a view of {VIEWS_FILE}, whose views are {known}; nothing was replaced")]
     UnknownView {
+        /// The name given.
+        name: String,
+        /// The names of the views.
+        known: String,
+    },
+    /// The settings of the measure of stability cannot be used.
+    #[error("{STABILITY_FILE} cannot be used: {0}")]
+    Stability(DataError),
+    /// A view to measure is not in the file of the views.
+    #[error(
+        "{name}, named in {STABILITY_FILE}, is not a view of {VIEWS_FILE}, whose views are {known}"
+    )]
+    UnmeasuredView {
         /// The name given.
         name: String,
         /// The names of the views.
@@ -174,8 +189,8 @@ fn compare(views: &ReferenceViews) -> Result<bool, ReferenceError> {
     let drawn = draw_views(&all, (&views.target_points, views.searchlight_point))?;
     let page_folder = Path::new(PAGE_FOLDER);
     fresh_folder(page_folder)?;
-    let mut verdicts = Vec::with_capacity(drawn.pictures.len());
-    for (name, picture) in &drawn.pictures {
+    let mut verdicts = Vec::with_capacity(drawn.views.len());
+    for (name, picture) in &drawn.views {
         let stored = read_reference(&reference_file(folder, name));
         let (verdict, difference) = judge(&stored, picture, views.thresholds);
         // The page keeps a copy of the reference: it stays right after the
@@ -251,7 +266,7 @@ fn accept(views: &ReferenceViews, names: &[String]) -> Result<(), ReferenceError
         error,
     })?;
     let day = today();
-    for (name, picture) in &drawn.pictures {
+    for (name, picture) in &drawn.views {
         write_png(&reference_file(folder, name), picture)?;
         references.accept(name, &drawn.device, &day);
     }
@@ -261,11 +276,7 @@ fn accept(views: &ReferenceViews, names: &[String]) -> Result<(), ReferenceError
         error,
     })?;
     write_file(&record, text)?;
-    let replaced: Vec<&str> = drawn
-        .pictures
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let replaced: Vec<&str> = drawn.views.iter().map(|(name, _)| name.as_str()).collect();
     tracing::info!(
         "references replaced: {}, drawn by {}, driver {}",
         replaced.join(", "),
@@ -282,6 +293,7 @@ pub(crate) fn run(order: &ReferenceOrder) -> Result<bool, ReferenceError> {
     match order {
         ReferenceOrder::Compare => compare(&views),
         ReferenceOrder::Accept(names) => accept(&views, names).map(|()| true),
+        ReferenceOrder::Stability => stability::measure(&views).map(|()| true),
     }
 }
 

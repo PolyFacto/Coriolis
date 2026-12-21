@@ -33,6 +33,7 @@ use crate::interface::{
     FINE_CASCADE_COUNT, SHADOW_FILTER_SAMPLES, SHADOWED_LIGHT_MOON, SHADOWED_LIGHT_SUN,
     SLICE_PLANE_COUNT,
 };
+use crate::sky_occlusion::{mixed_bits, unit_share};
 use crate::temporal::temporal_share;
 
 /// Number of fine cascades, as a length of arrays.
@@ -79,6 +80,13 @@ fn gradient_noise(pixel: Vec2) -> f32 {
     (scale * pixel.dot(Vec2::new(across, down)).fract()).fract()
 }
 
+/// `noise`, from 0 to 1, moved by the share of frame `temporal_index` of
+/// the cycle of the temporal anti-aliasing ([`temporal_share`]) and
+/// wrapped from 0 to 1, as `cycled_noise` of `shaders/sampling.slang`.
+fn cycled_noise(noise: f32, temporal_index: u32) -> f32 {
+    (noise + temporal_share(temporal_index)).fract()
+}
+
 /// The interleaved gradient noise of the pixel whose centre is `pixel`,
 /// moved by the share of frame `temporal_index` of the cycle of the
 /// temporal anti-aliasing ([`temporal_share`]) and wrapped from 0 to 1, as
@@ -91,7 +99,33 @@ fn gradient_noise(pixel: Vec2) -> f32 {
 /// it is the noise of the pixel itself.
 #[must_use]
 pub fn temporal_noise(pixel: Vec2, temporal_index: u32) -> f32 {
-    (gradient_noise(pixel) + temporal_share(temporal_index)).fract()
+    cycled_noise(gradient_noise(pixel), temporal_index)
+}
+
+/// A value from 0 to 1 that changes from pixel to pixel without a pattern:
+/// the bits of the coordinates of the pixel whose centre is `pixel` mixed,
+/// as `pixel_noise` of `shaders/sampling.slang`. Unlike interleaved
+/// gradient noise, it has no diagonal stripes, which the disc of the shadow
+/// filter drew on surfaces the light grazes.
+#[must_use]
+pub fn pixel_noise(pixel: Vec2) -> f32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the centre of a pixel of the screen, whose whole part is its place"
+    )]
+    let (x, y) = (pixel.x as u32, pixel.y as u32);
+    unit_share(mixed_bits(x.wrapping_add(mixed_bits(y))))
+}
+
+/// The noise the disc of the shadow filter turns by at the pixel whose
+/// centre is `pixel` in frame `temporal_index` of the cycle of the temporal
+/// anti-aliasing, as `disc_noise` of `shaders/sampling.slang`: its
+/// [`pixel_noise`], moved by the share of the frame, so that over the cycle
+/// each pixel takes every sixteenth of the range once.
+#[must_use]
+pub fn disc_noise(pixel: Vec2, temporal_index: u32) -> f32 {
+    cycled_noise(pixel_noise(pixel), temporal_index)
 }
 
 /// Where comparison `index` of the shadow filter reads, as a share of its
@@ -113,14 +147,105 @@ pub fn filter_sample(index: u32, rotation: f32) -> Vec2 {
 
 /// The angle, in radians, by which the pattern of the shadow filter is
 /// turned at the pixel whose centre is `pixel` in frame `temporal_index`
-/// of the cycle of the temporal anti-aliasing: [`temporal_noise`] over a
-/// full turn, different from a pixel to its neighbours so that the steps of
-/// the shadow maps become a fine grain, and from a frame to the next, a
+/// of the cycle of the temporal anti-aliasing: [`disc_noise`] over a full
+/// turn, different from a pixel to its neighbours so that the steps of the
+/// shadow maps become a fine grain, and from a frame to the next, a
 /// sixteenth of a turn apart or more, so that the anti-aliasing smooths the
 /// grain away. The same for the sun, the moon, and point and spot lights.
 #[must_use]
 pub fn filter_rotation(pixel: Vec2, temporal_index: u32) -> f32 {
-    temporal_noise(pixel, temporal_index) * std::f32::consts::TAU
+    disc_noise(pixel, temporal_index) * std::f32::consts::TAU
+}
+
+/// The steepest a surface is taken to be as a light sees it: how far its
+/// depth towards the light changes over a metre across the light. A
+/// surface that faces the light at more than about 84 degrees is taken as
+/// this steep: it gets almost no light, and its depth would change too fast
+/// for any bias. The shaders use the same (`shaders/shadow.slang`).
+pub const MAX_RECEIVER_SLOPE: f32 = 10.0;
+
+/// The sine of the angle between the unit normal `outwards` of a surface,
+/// on the side the light reaches, and `to_light`, a unit vector: 0 facing
+/// the light, 1 grazed. The normal bias grows with it, as Unreal's Shadow
+/// Slope Bias; the depth bias does not, each comparison being made against
+/// the plane of the surface ([`receiver_slope`]).
+#[must_use]
+pub fn grazing_sine(outwards: Vec3, to_light: Vec3) -> f32 {
+    let facing = outwards.dot(to_light).clamp(0.0, 1.0);
+    facing.mul_add(-facing, 1.0).max(0.0).sqrt()
+}
+
+/// How far the depth towards the light of the plane of a surface of unit
+/// normal `outwards`, on the side the light reaches, changes over a metre
+/// along `across` and `up`, two unit vectors across the light towards
+/// `to_light`; its length held to [`MAX_RECEIVER_SLOPE`]. Each comparison
+/// of the shadow filter is made against this plane where it reads.
+#[must_use]
+pub fn receiver_slope(outwards: Vec3, to_light: Vec3, across: Vec3, up: Vec3) -> Vec2 {
+    let facing = outwards.dot(to_light).clamp(0.0, 1.0);
+    let tangent = Vec2::new(outwards.dot(across), outwards.dot(up));
+    let length = tangent.length();
+    if length < MAX_RECEIVER_SLOPE * facing {
+        -tangent / facing
+    } else if length > 0.0 {
+        -tangent * (MAX_RECEIVER_SLOPE / length)
+    } else {
+        Vec2::ZERO
+    }
+}
+
+/// One comparison of the shadow filter: where it reads the map, from 0 to 1
+/// across and up, and the depth it compares with, lit when that is at
+/// least what the map holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilterTap {
+    /// Where it reads, from 0 to 1 across and up the map.
+    pub place: Vec2,
+    /// The depth it compares with.
+    pub reference: f32,
+}
+
+/// The comparisons of the shadow filter of `cascade` for the point `point`
+/// of the world, on a surface of unit normal `normal`, the filter turned by
+/// `rotation` radians, as `cascade_visibility` of `shaders/shadow.slang`
+/// makes them: the point pushed out of its surface by the normal bias,
+/// grown as the light grazes ([`grazing_sine`]), its depth towards the
+/// light by the depth bias, each comparison against the plane of the
+/// surface ([`receiver_slope`]).
+#[must_use]
+pub fn filter_taps(
+    cascade: &Cascade,
+    point: Vec3,
+    normal: Vec3,
+    settings: &ShadowSettings,
+    rotation: f32,
+) -> Vec<FilterTap> {
+    let basis = cascade.basis;
+    let texel = cascade.texel();
+    let outwards = if normal.dot(basis.to_light) < 0.0 {
+        -normal
+    } else {
+        normal
+    };
+    let pushed =
+        point + outwards * (settings.normal_bias * grazing_sine(outwards, basis.to_light) * texel);
+    let clip = cascade.clip_of(pushed);
+    let place = clip.truncate() * 0.5 + Vec2::splat(0.5);
+    let depth_scale = 1.0 / cascade.depth_span();
+    let reference = clip.z + settings.depth_bias * texel * depth_scale;
+    let side = resolution_as_f32(cascade.resolution);
+    let radius = settings.filter_radius / side;
+    let depth_per_place = receiver_slope(outwards, basis.to_light, basis.across, basis.up)
+        * (texel * side * depth_scale);
+    (0..SHADOW_FILTER_SAMPLES)
+        .map(|index| {
+            let offset = filter_sample(index, rotation) * radius;
+            FilterTap {
+                place: place + offset,
+                reference: reference + depth_per_place.dot(offset),
+            }
+        })
+        .collect()
 }
 
 /// Texels around a point the shadow filter of `settings` reads.
@@ -1228,16 +1353,59 @@ mod tests {
         }
     }
 
+    /// The shortest way around a turn, as a share of it, from `first` to
+    /// `second`, two shares of a turn.
+    fn circular_distance(first: f32, second: f32) -> f32 {
+        let distance = (first - second).abs();
+        distance.min(1.0 - distance)
+    }
+
     #[test]
-    fn each_pixel_turns_the_filter_otherwise_than_its_neighbours() {
-        let pixel = Vec2::new(640.5, 360.5);
-        for index in 0..TEMPORAL_CYCLE {
-            let angle = filter_rotation(pixel, index);
-            assert!((0.0..std::f32::consts::TAU).contains(&angle));
-            assert_eq!(angle.to_bits(), filter_rotation(pixel, index).to_bits());
-            for neighbour in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
-                let other = filter_rotation(pixel + neighbour, index);
-                assert!((other - angle).abs() > 0.1, "{index} {neighbour}");
+    fn the_disc_turns_without_the_diagonal_stripes_of_gradient_noise() {
+        // Over a patch of pixels, the turn of a pixel tells nothing of the
+        // turn of its neighbour along a row, a column or a diagonal: the
+        // distance between them spreads from nothing to half a turn, as
+        // between unrelated values, averaging a quarter of a turn.
+        let side = 64_u16;
+        let pixels = (0..side).flat_map(|y| {
+            (0..side).map(move |x| Vec2::new(f32::from(x) + 100.5, f32::from(y) + 100.5))
+        });
+        let pixels: Vec<Vec2> = pixels.collect();
+        // The mean and the standard deviation of the distance between the
+        // noise of each pixel and of its neighbour one `step` away.
+        let distances = |noise: fn(Vec2) -> f32, step: Vec2| {
+            let found: Vec<f32> = pixels
+                .iter()
+                .map(|pixel| circular_distance(noise(*pixel), noise(*pixel + step)))
+                .collect();
+            #[expect(clippy::cast_precision_loss, reason = "a few thousand pixels")]
+            let count = found.len() as f32;
+            let mean = found.iter().sum::<f32>() / count;
+            let variance = found
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f32>()
+                / count;
+            (mean, variance.sqrt())
+        };
+        // Unrelated shares of a turn are half a turn apart at most, evenly:
+        // a quarter of a turn on average, spread by half a turn over the
+        // root of 12.
+        let unrelated_spread = 0.5 / 12.0_f32.sqrt();
+        for step in [Vec2::X, Vec2::Y, Vec2::ONE, Vec2::new(1.0, -1.0)] {
+            let (mean, spread) = distances(pixel_noise, step);
+            assert!((0.23..0.27).contains(&mean), "{step} {mean}");
+            assert!((spread - unrelated_spread).abs() < 0.01, "{step} {spread}");
+            // Interleaved gradient noise moves by about the same amount from
+            // each pixel to the next along a line: the stripes.
+            let (_, gradient) = distances(gradient_noise, step);
+            assert!(gradient < unrelated_spread / 2.0, "{step} {gradient}");
+        }
+        for pixel in &pixels {
+            for index in 0..TEMPORAL_CYCLE {
+                let angle = filter_rotation(*pixel, index);
+                assert!((0.0..std::f32::consts::TAU).contains(&angle));
+                assert_eq!(angle.to_bits(), filter_rotation(*pixel, index).to_bits());
             }
         }
     }
@@ -1249,14 +1417,18 @@ mod tests {
             Vec2::new(640.5, 360.5),
             Vec2::new(1919.5, 1079.5),
         ] {
-            let [across, down, scale] = GRADIENT_NOISE;
-            let noise = (scale * pixel.dot(Vec2::new(across, down)).fract()).fract();
-            let plain = noise * std::f32::consts::TAU;
+            let plain = pixel_noise(pixel) * std::f32::consts::TAU;
             assert_eq!(
                 filter_rotation(pixel, 0).to_bits(),
                 plain.to_bits(),
                 "{pixel}"
             );
+            // The coordinates are mixed, not added: a pixel and its mirror
+            // across the diagonal turn otherwise.
+            let mirror = Vec2::new(pixel.y, pixel.x);
+            if mirror != pixel {
+                assert_ne!(pixel_noise(pixel).to_bits(), pixel_noise(mirror).to_bits());
+            }
         }
     }
 
@@ -1285,6 +1457,194 @@ mod tests {
                 }
                 let around = angles[0] + std::f32::consts::TAU - angles[angles.len() - 1];
                 assert!((around - sixteenth).abs() < 1e-3, "{pixel}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_normal_bias_grows_as_the_light_grazes_and_nothing_facing_it() {
+        let to_light = Vec3::Z;
+        assert!(grazing_sine(Vec3::Z, to_light).abs() < 1e-6);
+        let mut previous = 0.0;
+        for degrees in (5_u16..=90).step_by(5) {
+            let angle = f32::from(degrees).to_radians();
+            let normal = Vec3::new(angle.sin(), 0.0, angle.cos());
+            let sine = grazing_sine(normal, to_light);
+            assert!(sine > previous, "{degrees}");
+            assert!((sine - angle.sin()).abs() < 1e-5, "{degrees}");
+            previous = sine;
+        }
+        // Grazed, the point is pushed out by the whole normal bias.
+        assert!((previous - 1.0).abs() < 1e-5);
+        // The side the light reaches is what counts, not the way the normal
+        // points: a surface turned away is taken as grazed.
+        assert!((grazing_sine(-Vec3::Z, to_light) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_depth_bias_is_the_same_whatever_the_angle_of_the_surface() {
+        let to_light = light_at(8.0);
+        let basis = LightBasis::towards(to_light);
+        let cascade = Cascade::around(
+            basis,
+            Vec3::ZERO,
+            15.0,
+            50.0,
+            RESOLUTIONS.cascades,
+            &SETTINGS,
+        );
+        let unfiltered = ShadowSettings {
+            filter_radius: 0.0,
+            normal_bias: 0.0,
+            ..SETTINGS
+        };
+        let point = Vec3::new(1.0, 0.5, 0.0);
+        let unbiased = cascade.clip_of(point).z;
+        let expected = SETTINGS.depth_bias * cascade.texel() / cascade.depth_span();
+        for normal in receivers(to_light) {
+            for tap in filter_taps(&cascade, point, normal, &unfiltered, 0.0) {
+                assert!(
+                    (tap.reference - unbiased - expected).abs() < 1e-6,
+                    "{normal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_plane_of_a_surface_slopes_away_from_the_light_along_its_normal() {
+        let basis = LightBasis::towards(Vec3::new(1.0, 0.5, 0.3).normalize());
+        for normal in [
+            Vec3::Z,
+            Vec3::new(0.3, 0.2, 0.9).normalize(),
+            Vec3::new(0.9, -0.3, 0.1).normalize(),
+        ] {
+            let slope = receiver_slope(normal, basis.to_light, basis.across, basis.up);
+            // A step across the light along the plane changes its depth
+            // towards the light by the slope.
+            for step in [Vec2::X, Vec2::Y, Vec2::new(0.6, -0.8)] {
+                let across = basis.across * step.x + basis.up * step.y;
+                let depth = -normal.dot(across) / normal.dot(basis.to_light);
+                let on_plane = across + basis.to_light * depth;
+                assert!(normal.dot(on_plane).abs() < 1e-4, "{normal} {step}");
+                if slope.length() < MAX_RECEIVER_SLOPE - 1e-3 {
+                    assert!((slope.dot(step) - depth).abs() < 1e-4, "{normal} {step}");
+                }
+            }
+            assert!(slope.length() <= MAX_RECEIVER_SLOPE + 1e-4);
+        }
+    }
+
+    /// The depth the map of `cascade` holds at the centre of texel `texel`
+    /// when only the plane through `on_plane` of unit normal `normal` casts
+    /// into it.
+    fn plane_depth(cascade: &Cascade, texel: Vec2, on_plane: Vec3, normal: Vec3) -> f32 {
+        let side = resolution_as_f32(cascade.resolution);
+        let clip = (texel + Vec2::splat(0.5)) / side * 2.0 - Vec2::ONE;
+        let basis = cascade.basis;
+        let across = clip * cascade.half_size + cascade.centre.truncate();
+        let on_ray = basis.across * across.x + basis.up * across.y;
+        let towards = normal.dot(on_plane - on_ray) / normal.dot(basis.to_light);
+        (towards - cascade.centre.z + cascade.depth_reach.0) / cascade.depth_span()
+    }
+
+    /// The four texels the bilinear filter of a comparison at `place` of a
+    /// map `side` texels wide reads.
+    fn bilinear_texels(place: Vec2, side: f32) -> [Vec2; 4] {
+        let corner = (place * side - Vec2::splat(0.5)).floor();
+        [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE].map(|step| corner + step)
+    }
+
+    /// Light coming down at `elevation` degrees, from a side that is neither
+    /// along the axes of the map nor of the world.
+    fn light_at(elevation: f32) -> Vec3 {
+        let (rise, flat) = elevation.to_radians().sin_cos();
+        Vec3::new(-0.8 * flat, 0.6 * flat, rise)
+    }
+
+    /// Surfaces facing `to_light` at angles up to that of the steepest
+    /// slope, among them the ground.
+    fn receivers(to_light: Vec3) -> Vec<Vec3> {
+        [
+            Vec3::Z,
+            Vec3::new(0.2, -0.1, 1.0).normalize(),
+            Vec3::new(-0.9, 0.2, 0.4).normalize(),
+            Vec3::new(0.1, 1.0, 0.3).normalize(),
+        ]
+        .into_iter()
+        .filter(|normal| normal.dot(to_light) > 1.0 / MAX_RECEIVER_SLOPE.hypot(1.0))
+        .collect()
+    }
+
+    #[test]
+    fn a_surface_the_light_grazes_never_shadows_itself_within_the_disc() {
+        let side = resolution_as_f32(RESOLUTIONS.cascades);
+        for elevation in [6.0_f32, 8.0, 10.0, 20.0, 45.0, 89.0] {
+            let to_light = light_at(elevation);
+            let basis = LightBasis::towards(to_light);
+            let cascade = Cascade::around(
+                basis,
+                Vec3::new(3.0, -2.0, 0.0),
+                15.0,
+                50.0,
+                RESOLUTIONS.cascades,
+                &SETTINGS,
+            );
+            for normal in receivers(to_light) {
+                for step in 0..STEPS {
+                    let along = step_share(step, STEPS) * cascade.texel() * 3.0;
+                    let point = Vec3::new(2.0 + along, -1.5 + 0.37 * along, 0.0);
+                    for turn in 0..TEMPORAL_CYCLE {
+                        #[expect(clippy::cast_precision_loss, reason = "a short cycle")]
+                        let rotation =
+                            (turn as f32 + 0.3) * std::f32::consts::TAU / TEMPORAL_CYCLE as f32;
+                        for tap in filter_taps(&cascade, point, normal, &SETTINGS, rotation) {
+                            for texel in bilinear_texels(tap.place, side) {
+                                let held = plane_depth(&cascade, texel, point, normal);
+                                assert!(
+                                    tap.reference >= held,
+                                    "{elevation} {normal} {point} {turn}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_surface_keeps_the_shadow_of_what_stands_beyond_the_reach_of_its_biases() {
+        let side = resolution_as_f32(RESOLUTIONS.cascades);
+        for elevation in [8.0_f32, 45.0, 89.0] {
+            let to_light = light_at(elevation);
+            let basis = LightBasis::towards(to_light);
+            let cascade = Cascade::around(
+                basis,
+                Vec3::ZERO,
+                15.0,
+                50.0,
+                RESOLUTIONS.cascades,
+                &SETTINGS,
+            );
+            for normal in receivers(to_light) {
+                // What the biases may lift a comparison by, in texels towards
+                // the light: the depth bias, the push out of the surface seen
+                // along the light, and the slope over the texels a bilinear
+                // filter reads around a comparison.
+                let facing = normal.dot(to_light);
+                let slope = receiver_slope(normal, to_light, basis.across, basis.up).length();
+                let reach = SETTINGS.depth_bias
+                    + SETTINGS.normal_bias * grazing_sine(normal, to_light) / facing
+                    + std::f32::consts::SQRT_2 * slope;
+                let point = Vec3::new(1.0, 0.5, 0.0);
+                let caster = point + to_light * ((reach + 1.0) * cascade.texel());
+                for tap in filter_taps(&cascade, point, normal, &SETTINGS, 0.7) {
+                    for texel in bilinear_texels(tap.place, side) {
+                        let held = plane_depth(&cascade, texel, caster, normal);
+                        assert!(tap.reference < held, "{elevation} {normal}");
+                    }
+                }
             }
         }
     }

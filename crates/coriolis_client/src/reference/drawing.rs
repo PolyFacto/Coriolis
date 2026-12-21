@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::image::Image;
-use coriolis_core::math::Mat4;
+use coriolis_core::math::{Mat4, Vec3, ViewAngles};
 use coriolis_import::TexturePace;
 use coriolis_render::{
     DebugView, DetailSettings, DeviceInfo, Eye, Frame, Instance, Picture, Renderer,
@@ -17,7 +17,7 @@ use coriolis_sim::character::MovementIntent;
 
 use super::ReferenceError;
 use super::views::ReferenceView;
-use crate::app::{ClientError, frame_of, replay_size};
+use crate::app::{ClientError, Smoothing, frame_of, replay_size};
 use crate::arguments::ServerChoice;
 use crate::flight::WARM_UP_FRAMES;
 use crate::stage::Stage;
@@ -41,10 +41,12 @@ const HELD_PLACEMENT_GRID: f32 = 1e-4;
 /// targets land where they are held, and the client shows them there.
 const SETTLING_TIME: Duration = Duration::from_secs(2);
 
-/// The pictures of the views and the card and driver that drew them.
-pub(crate) struct Drawn {
-    /// Each view's name and picture, in the order the views were given.
-    pub(crate) pictures: Vec<(String, Image)>,
+/// What was made of each view, such as its picture, and the card and
+/// driver that drew them.
+pub(crate) struct Drawn<T> {
+    /// Each view's name and what was made of it, in the order the views
+    /// were given.
+    pub(crate) views: Vec<(String, T)>,
     /// The card and driver that drew them.
     pub(crate) device: DeviceInfo,
 }
@@ -105,31 +107,53 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
     }
 }
 
-/// Draws one view after the warm-up of a replay, and gives its picture.
-/// Objects change level at once and the eye settles at once where it comes
-/// to rest on the view: a fade or an adaptation at its speeds would still be
-/// under way after warm-up frames drawn without waiting for the display, and
-/// two drawings of the same view would differ. Settled, the eye shows what a
-/// player sees once used to the place. The temporal anti-aliasing starts
-/// afresh on each view, so that its history and the shift of the camera are
-/// the same at the last frame of every drawing, and the other characters
-/// stay where the first frame placed them, on [`HELD_PLACEMENT_GRID`].
-fn draw(
-    stage: &mut Stage,
-    clock: &mut Clock,
-    (view, searchlight_point): (&ReferenceView, f32),
-) -> Result<Image, ReferenceError> {
-    stage.hold_lights(view.time, searchlight_point);
-    stage.renderer.restart_history();
-    let mut held: Option<Vec<Instance>> = None;
-    for _ in 0..=WARM_UP_FRAMES {
-        clock.step(stage, view.mode)?;
-        let placed = held.get_or_insert_with(|| stage.moving.iter().map(on_held_grid).collect());
+/// One scene loaded on a server of its own, through which its views are
+/// drawn frame by frame.
+pub(crate) struct Drawer {
+    stage: Stage,
+    clock: Clock,
+    /// Where the searchlight of the firing lane is held, as a share of its
+    /// rail.
+    searchlight_point: f32,
+    /// Where the other characters are held since the view started, once
+    /// its first frame placed them.
+    held: Option<Vec<Instance>>,
+}
+
+impl Drawer {
+    /// Starts drawing `view` afresh: the lights held at its moment, the
+    /// temporal anti-aliasing without history and at the first frame of its
+    /// cycle, the other characters to be held where the next frame places
+    /// them, on [`HELD_PLACEMENT_GRID`].
+    pub(crate) fn start(&mut self, view: &ReferenceView) {
+        self.stage.hold_lights(view.time, self.searchlight_point);
+        self.stage.renderer.restart_history();
+        self.held = None;
+    }
+
+    /// Draws one frame of `view` from `position`, looking along `angles`,
+    /// smoothed over time or not. Objects change level at once and the eye
+    /// settles at once where it comes to rest: a fade or an adaptation at
+    /// its speeds would still be under way after frames drawn without
+    /// waiting for the display, and two drawings of the same view would
+    /// differ. Settled, the eye shows what a player sees once used to the
+    /// place.
+    pub(crate) fn frame(
+        &mut self,
+        view: &ReferenceView,
+        (position, angles): (Vec3, ViewAngles),
+        smoothing: Smoothing,
+    ) -> Result<(), ReferenceError> {
+        let stage = &mut self.stage;
+        self.clock.step(stage, view.mode)?;
+        let placed = self
+            .held
+            .get_or_insert_with(|| stage.moving.iter().map(on_held_grid).collect());
         stage.moving.clone_from(placed);
         let frame = frame_of(
             (&stage.moving, &stage.moving_lights),
-            view.position,
-            view.angles,
+            position,
+            angles,
             &[],
             None,
             DetailSettings {
@@ -144,10 +168,31 @@ fn draw(
                 eye: Eye::Settles,
                 ..frame.picture
             },
+            temporal_aa: frame.temporal_aa.filter(|_| smoothing == Smoothing::On),
             ..frame
         })?;
+        Ok(())
     }
-    Ok(stage.renderer.picture()?)
+
+    /// Draws `view` from its start through the warm-up of a replay, from
+    /// its own place: the picture is then that of the reference images,
+    /// the same at every drawing.
+    pub(crate) fn settle(
+        &mut self,
+        view: &ReferenceView,
+        smoothing: Smoothing,
+    ) -> Result<(), ReferenceError> {
+        self.start(view);
+        for _ in 0..=WARM_UP_FRAMES {
+            self.frame(view, (view.position, view.angles), smoothing)?;
+        }
+        Ok(())
+    }
+
+    /// The picture of the latest frame.
+    pub(crate) fn picture(&self) -> Result<Image, ReferenceError> {
+        Ok(self.stage.renderer.picture()?)
+    }
 }
 
 /// `instance` moved onto [`HELD_PLACEMENT_GRID`].
@@ -168,13 +213,15 @@ fn placed_on_grid(placement: Mat4) -> Mat4 {
     }
 }
 
-/// Draws `views` without a window, each scene loaded once on a server
-/// of its own whose targets stand at `target_points`, the searchlight of
-/// the firing lane at `searchlight_point` of its rail.
-pub(crate) fn draw_views(
+/// Goes through `views` without a window, each scene loaded once on a
+/// server of its own whose targets stand at `target_points`, the
+/// searchlight of the firing lane at `searchlight_point` of its rail, and
+/// gives what `visit` made of each view, in the order of `views`.
+pub(crate) fn visit_views<T>(
     views: &[&ReferenceView],
     (target_points, searchlight_point): (&[f32], f32),
-) -> Result<Drawn, ReferenceError> {
+    mut visit: impl FnMut(&mut Drawer, &ReferenceView) -> Result<T, ReferenceError>,
+) -> Result<Drawn<T>, ReferenceError> {
     let mut scenes: Vec<SampleScene> = Vec::new();
     for view in views {
         if !scenes.contains(&view.scene) {
@@ -182,22 +229,27 @@ pub(crate) fn draw_views(
         }
     }
     let mut device = None;
-    let mut pictures = Vec::with_capacity(views.len());
+    let mut visited = Vec::with_capacity(views.len());
     for scene in scenes {
         let renderer = Renderer::without_window(replay_size())?;
         device.get_or_insert_with(|| renderer.device_info().clone());
-        let mut stage = Stage::open(
+        let stage = Stage::open(
             renderer,
             ServerChoice::Internal(Some(scene)),
             &TargetMotion::Held(target_points.to_vec()),
             // Fast compressions would make two drawings of a view differ.
             Some(TexturePace::HighAtOnce),
         )?;
-        let mut clock = Clock {
-            last_frame: Instant::now(),
+        let mut drawer = Drawer {
+            stage,
+            clock: Clock {
+                last_frame: Instant::now(),
+            },
+            searchlight_point,
+            held: None,
         };
         let started = Instant::now();
-        load(&mut stage, &mut clock, scene)?;
+        load(&mut drawer.stage, &mut drawer.clock, scene)?;
         tracing::info!(
             "{scene} loaded and settled in {:.1} s",
             started.elapsed().as_secs_f64()
@@ -207,20 +259,28 @@ pub(crate) fn draw_views(
             .enumerate()
             .filter(|(_, view)| view.scene == scene)
         {
-            pictures.push((
-                place,
-                view.name.clone(),
-                draw(&mut stage, &mut clock, (view, searchlight_point))?,
-            ));
+            visited.push((place, view.name.clone(), visit(&mut drawer, view)?));
         }
     }
-    pictures.sort_by_key(|(place, _, _)| *place);
+    visited.sort_by_key(|(place, _, _)| *place);
     Ok(Drawn {
-        pictures: pictures
+        views: visited
             .into_iter()
-            .map(|(_, name, picture)| (name, picture))
+            .map(|(_, name, made)| (name, made))
             .collect(),
         device: device.ok_or(ReferenceError::NoView)?,
+    })
+}
+
+/// Draws `views` as the reference images show them: each settled through
+/// the warm-up of a replay, the temporal anti-aliasing on.
+pub(crate) fn draw_views(
+    views: &[&ReferenceView],
+    points: (&[f32], f32),
+) -> Result<Drawn<Image>, ReferenceError> {
+    visit_views(views, points, |drawer, view| {
+        drawer.settle(view, Smoothing::On)?;
+        drawer.picture()
     })
 }
 

@@ -9,12 +9,16 @@
 // shadows fade out at its edge, and beyond that nothing shadows it. The
 // point is first pushed out of its surface, towards the light, by the
 // normal bias, and its depth towards the light by the depth bias, both in
-// texels of the cascade read. Each reading is a disc of comparisons, the
-// points of a spiral by the golden angle turned by an angle of its own at
-// each pixel and at each frame of the cycle of the temporal anti-aliasing,
-// each filtered bilinearly by the sampler: the steps of the shadow maps
-// become a fine grain, which the anti-aliasing smooths, and the softness
-// does not change with the distance to what casts. A short march towards
+// texels of the cascade read; the normal bias grows with the sine of the
+// angle between the normal and the light, as Unreal's. Each reading is a disc of comparisons, the points of a
+// spiral by the golden angle turned by an angle of its own at each pixel
+// and at each frame of the cycle of the temporal anti-aliasing, each
+// filtered bilinearly by the sampler: the steps of the shadow maps become a
+// fine grain, which the anti-aliasing smooths, and the softness does not
+// change with the distance to what casts. Each comparison is made against
+// the plane of the surface where it reads (receiver plane depth bias), not
+// against the depth of the point itself, so that the far ones do not fall
+// under a surface the light grazes. A short march towards
 // the light in the depth buffer adds the contact shadows of what the
 // cascades are too coarse for. The rules of where cascades lie are those of
 // `cascades.rs`, where they are tested.
@@ -51,6 +55,38 @@ float2 filter_sample(uint index, float rotation)
     float radius = sqrt((float(index) + 0.5) / float(SHADOW_FILTER_SAMPLES));
     float angle = float(index) * GOLDEN_ANGLE + rotation;
     return radius * float2(cos(angle), sin(angle));
+}
+
+// The steepest a surface is taken to be as a light sees it: how far its
+// depth towards the light changes over a metre across the light, as
+// `cascades::MAX_RECEIVER_SLOPE`. A surface that faces the light at more
+// than about 84 degrees is taken as this steep: it gets almost no light, and
+// its depth would change too fast for any bias.
+static const float MAX_RECEIVER_SLOPE = 10.0;
+
+// The sine of the angle between the unit normal `outwards` of a surface,
+// on the side the light reaches, and `to_light`: 0 facing the light, 1
+// grazed. As `cascades::grazing_sine`.
+float grazing_sine(float3 outwards, float3 to_light)
+{
+    float facing = saturate(dot(outwards, to_light));
+    return sqrt(saturate(1.0 - facing * facing));
+}
+
+// How far the depth towards the light of the plane of a surface of unit
+// normal `outwards` changes over a metre along `across` and `up`, two unit
+// vectors across the light towards `to_light`, held to MAX_RECEIVER_SLOPE,
+// as `cascades::receiver_slope`.
+float2 receiver_slope(float3 outwards, float3 to_light, float3 across, float3 up)
+{
+    float facing = saturate(dot(outwards, to_light));
+    float2 tangent = float2(dot(outwards, across), dot(outwards, up));
+    float tangent_length = length(tangent);
+    if (tangent_length < MAX_RECEIVER_SLOPE * facing)
+    {
+        return -tangent / facing;
+    }
+    return tangent_length > 0.0 ? -tangent * (MAX_RECEIVER_SLOPE / tangent_length) : float2(0.0);
 }
 
 // Which cascades a point reads, and how.
@@ -104,21 +140,21 @@ CascadeChoice choose_cascade(float3 relative)
 
 // How much of the light a position relative to the camera, on a surface of
 // unit `normal`, receives through cascade `cascade`, its filter turned by
-// `rotation` radians: 0 in shadow, 1 lit.
+// `rotation` radians: 0 in shadow, 1 lit. As `cascades::filter_taps`.
 float cascade_visibility(uint cascade, float3 relative, float3 normal, float rotation)
 {
     float3 to_light = shadows.to_light.xyz;
     float4 texels = shadows.cascade_texels[cascade];
+    float texel = texels.x;
     // The side of the surface the light reaches: a two-sided leaf lit from
     // behind is pushed out of its back.
     float3 outwards = dot(normal, to_light) < 0.0 ? -normal : normal;
-    float3 pushed = relative + outwards * (shadows.biases.y * texels.x);
+    float3 pushed = relative + outwards * (shadows.biases.y * grazing_sine(outwards, to_light) * texel);
     float3 clip = cascade_clip(cascade, pushed);
     float2 uv = clip.xy * CLIP_TO_TEXTURE.x + CLIP_TO_TEXTURE.y;
-    float reference = clip.z + shadows.biases.x * texels.x * texels.y;
+    float reference = clip.z + shadows.biases.x * texel * texels.y;
     float2 size;
     float layers;
-    float texel_uv;
     if (cascade == FAR_CASCADE)
     {
         far_cascade_maps.GetDimensions(size.x, size.y, layers);
@@ -127,15 +163,22 @@ float cascade_visibility(uint cascade, float3 relative, float3 normal, float rot
     {
         cascade_maps.GetDimensions(size.x, size.y, layers);
     }
-    texel_uv = 1.0 / size.x;
-    float radius_uv = shadows.biases.w * texel_uv;
+    float radius_uv = shadows.biases.w / size.x;
+    // How much the depth of the plane of the surface changes, in the depth
+    // of the cascade, over the side of the map: across, then up.
+    uint row = cascade * 3;
+    float3 across = normalize(shadows.cascade_rows[row].xyz);
+    float3 up = normalize(shadows.cascade_rows[row + 1].xyz);
+    float2 depth_per_uv = receiver_slope(outwards, to_light, across, up) * (texel * size.x * texels.y);
     float lit = 0.0;
     for (uint index = 0; index < SHADOW_FILTER_SAMPLES; index++)
     {
-        float2 tap = uv + filter_sample(index, rotation) * radius_uv;
+        float2 offset = filter_sample(index, rotation) * radius_uv;
+        float2 tap = uv + offset;
+        float tap_reference = reference + dot(depth_per_uv, offset);
         lit += cascade == FAR_CASCADE
-            ? far_cascade_maps.SampleCmpLevelZero(float3(tap, float(shadows.far_layer)), reference)
-            : cascade_maps.SampleCmpLevelZero(float3(tap, float(cascade)), reference);
+            ? far_cascade_maps.SampleCmpLevelZero(float3(tap, float(shadows.far_layer)), tap_reference)
+            : cascade_maps.SampleCmpLevelZero(float3(tap, float(cascade)), tap_reference);
     }
     return lit / float(SHADOW_FILTER_SAMPLES);
 }
@@ -150,7 +193,7 @@ float cascade_shadow(float3 relative, float3 normal, float2 pixel)
     {
         return 1.0;
     }
-    float rotation = temporal_noise(pixel, frame.temporal_index) * FULL_TURN;
+    float rotation = disc_noise(pixel, frame.temporal_index) * FULL_TURN;
     float visibility = cascade_visibility(choice.cascade, relative, normal, rotation);
     if (choice.cascade == FAR_CASCADE)
     {
