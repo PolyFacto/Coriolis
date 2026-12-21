@@ -19,11 +19,19 @@
 //! at several angles, each with a wall behind to catch what bounces. Far
 //! down the lane stands one more concrete panel, the same as one of the
 //! near ones, to see that distance counts.
+//!
+//! West of the open ground that lies west of the room, a fence of welded
+//! wire mesh runs south, and south of it an overhead line of three cables
+//! runs west to east between two tall poles: thin things, seen against the
+//! ground and the sky, that anti-aliasing is judged on.
 
 use coriolis_core::content::{LightColour, LightSettings, LightShape, Mobility, PlacedLight};
 use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec3, ViewAngles};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
 use coriolis_core::solid::{Heading, Solid, SurfacedSolid, Wedge};
+
+use crate::fittings::{Fitting, OverheadLine, WireFence};
+use crate::materials::GeneratedMaterial;
 
 /// Half the side of the room, inside the walls.
 const ROOM_HALF_SIZE: f32 = 5.0;
@@ -337,6 +345,26 @@ const GENTLE_RAMP_SLOPE: f32 = 20.0_f32.to_radians();
 /// Slope of the ramp that is too steep to stand on, in radians.
 const STEEP_RAMP_SLOPE: f32 = 55.0_f32.to_radians();
 
+/// Where the first post of the wire fence stands, at its north end, along
+/// X and Y: west of the open ground west of the room, where characters
+/// walk, sprint and shoot to and fro, and south of where they shoot
+/// westwards over the edge of the ground. Out of sight of the views of the
+/// firing lane, the LOD alley and the sample models, and so is its shadow.
+const FENCE_NORTH_END: (f32, f32) = (-22.0, -3.0);
+
+/// Spans of the wire fence, between its posts: 20 m of fence, running
+/// south from its first post.
+const FENCE_SPANS: u16 = 8;
+
+/// The feet of the two poles of the overhead line, along X and Y: 32 m
+/// apart, south of the fence and of the open ground. Its cables run west
+/// to east, so that seen along the fence they cross the sky.
+const LINE_POLES: [(f32, f32); 2] = [(-34.0, -30.0), (-2.0, -30.0)];
+
+/// The surface type of the mesh of the wire fence: a round goes through
+/// it, losing on average what the wires it may meet cost.
+const WIRE_MESH_SURFACE: &str = "wire_mesh";
+
 /// What a block of the test ground stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
@@ -509,17 +537,26 @@ pub struct TestGround {
     panels: Vec<TestPanel>,
     far_panel: Option<TestPanel>,
     plates: Vec<TestPlate>,
+    fence: WireFence,
+    line: OverheadLine,
 }
 
 impl TestGround {
     /// Builds the test ground.
     #[must_use]
     pub fn generate() -> Self {
+        let [first_pole, second_pole] = LINE_POLES.map(|(x, y)| Vec3::new(x, y, 0.0));
         let mut ground = Self {
             blocks: Vec::new(),
             panels: Vec::new(),
             far_panel: None,
             plates: Vec::new(),
+            fence: WireFence::new(
+                Vec3::new(FENCE_NORTH_END.0, FENCE_NORTH_END.1, 0.0),
+                Heading::South,
+                FENCE_SPANS,
+            ),
+            line: OverheadLine::new(first_pole, second_pole),
         };
         ground.add_ground();
         ground.add_room();
@@ -542,12 +579,73 @@ impl TestGround {
         &self.blocks
     }
 
-    /// Every volume to collide against, with the surface type it names.
+    /// Every volume to collide against, with the surface type it names:
+    /// the blocks, the posts of the wire fence and the poles of the
+    /// overhead line, and the mesh of the fence as one thin box, which
+    /// rounds go through. The cables collide with nothing.
     pub fn solids(&self) -> impl Iterator<Item = SurfacedSolid> {
-        self.blocks.iter().map(|block| SurfacedSolid {
+        let blocks = self.blocks.iter().map(|block| SurfacedSolid {
             solid: block.solid,
             surface: block.surface,
-        })
+        });
+        let posts = self
+            .fence
+            .post_bounds()
+            .into_iter()
+            .chain(self.line.pole_bounds())
+            .map(|bounds| SurfacedSolid::from(Solid::Box(bounds)));
+        let panel = SurfacedSolid {
+            solid: Solid::Box(self.fence.panel()),
+            surface: Some(WIRE_MESH_SURFACE),
+        };
+        blocks.chain(posts).chain([panel])
+    }
+
+    /// The fence of welded wire mesh west of the open ground.
+    #[must_use]
+    pub fn wire_fence(&self) -> WireFence {
+        self.fence
+    }
+
+    /// The overhead line south of the fence.
+    #[must_use]
+    pub fn overhead_line(&self) -> OverheadLine {
+        self.line
+    }
+
+    /// What is drawn from meshes of its own rather than from the blocks:
+    /// the wires of the fence, which show the surface type of the mesh;
+    /// its posts; the poles of the line with their cross-arms, all of
+    /// galvanised metal; and the cables, of rubber. The wires and the
+    /// cables are drawn whole; the posts and the poles have lighter levels
+    /// of detail as the rest of the scenery.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a part needs more vertices than a mesh can index.
+    pub fn fittings(&self) -> Result<Vec<Fitting>, MeshTooLarge> {
+        let steel = |mesh| Fitting {
+            mesh,
+            material: GeneratedMaterial::GalvanisedMetal,
+            surface: None,
+            whole: false,
+        };
+        Ok(vec![
+            Fitting {
+                mesh: self.fence.wire_mesh()?,
+                material: GeneratedMaterial::GalvanisedMetal,
+                surface: Some(WIRE_MESH_SURFACE),
+                whole: true,
+            },
+            steel(self.fence.post_mesh()?),
+            steel(self.line.pole_mesh()?),
+            Fitting {
+                mesh: self.line.cable_mesh()?,
+                material: GeneratedMaterial::Rubber,
+                surface: None,
+                whole: true,
+            },
+        ])
     }
 
     /// The test panels near the firing line, row after row: the rows west
@@ -1576,5 +1674,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The box around every vertex of a mesh.
+    fn bounds_of(mesh: &Mesh) -> Aabb {
+        let points = mesh
+            .vertices()
+            .iter()
+            .map(|vertex| Vec3::from_array(vertex.position));
+        let low = points.clone().fold(Vec3::INFINITY, Vec3::min);
+        let high = points.fold(Vec3::NEG_INFINITY, Vec3::max);
+        Aabb::from_corners(low, high)
+    }
+
+    #[test]
+    fn the_wires_of_the_fence_keep_their_thickness_and_spacing() {
+        const WIRE: f32 = 0.003;
+        const SPACING: f32 = 0.05;
+        let (level, upright): (Vec<Aabb>, Vec<Aabb>) = TestGround::generate()
+            .wire_fence()
+            .wires()
+            .into_iter()
+            .partition(|wire| wire.size().y > wire.size().z);
+        // Squares of 5 cm over 20 m and nearly 2 m.
+        assert_eq!(level.len(), 40);
+        assert_eq!(upright.len(), 401);
+        for wire in &level {
+            let size = wire.size();
+            assert!((size.x - WIRE).abs() < TOLERANCE && (size.z - WIRE).abs() < TOLERANCE);
+            assert!(size.y > 20.0, "{wire:?}");
+        }
+        for wire in &upright {
+            let size = wire.size();
+            assert!((size.x - WIRE).abs() < TOLERANCE && (size.y - WIRE).abs() < TOLERANCE);
+            assert!(size.z > 1.9, "{wire:?}");
+        }
+        for pair in level.windows(2) {
+            assert!((pair[1].center().z - pair[0].center().z - SPACING).abs() < TOLERANCE);
+        }
+        // The fence runs south from its first post.
+        for pair in upright.windows(2) {
+            assert!((pair[0].center().y - pair[1].center().y - SPACING).abs() < TOLERANCE);
+        }
+        // The upright wires lie against the level ones, as the two layers
+        // of a welded panel, without sharing volume.
+        for wire in &level {
+            assert!(upright.iter().all(|other| !wire.overlaps(*other)));
+            assert!((wire.max().x - upright[0].min().x).abs() < TOLERANCE);
+        }
+    }
+
+    #[test]
+    fn the_fence_spans_its_length_and_height_with_a_post_every_two_metres_and_a_half() {
+        let ground = TestGround::generate();
+        let fence = ground.wire_fence();
+        let posts = fence.post_bounds();
+        assert_eq!(posts.len(), 9);
+        for post in &posts {
+            let size = post.size();
+            assert!((size.x - 0.06).abs() < TOLERANCE && (size.y - 0.06).abs() < TOLERANCE);
+            assert!((size.z - 2.0).abs() < TOLERANCE && post.min().z.abs() < TOLERANCE);
+        }
+        for pair in posts.windows(2) {
+            assert!((pair[0].center().y - pair[1].center().y - 2.5).abs() < TOLERANCE);
+            assert!((pair[0].center().x - pair[1].center().x).abs() < TOLERANCE);
+        }
+        let panel = fence.panel();
+        assert!((panel.size().y - 20.0).abs() < 0.01, "{panel:?}");
+        assert!(panel.min().z < 0.1 && panel.max().z > 1.99, "{panel:?}");
+        assert!(panel.size().x < 0.01, "{panel:?}");
+        // Characters collide with the posts, the poles and the panel;
+        // rounds go through the panel.
+        let solids: Vec<SurfacedSolid> = ground.solids().collect();
+        let poles = ground.overhead_line().pole_bounds();
+        for post in posts.iter().chain(&poles) {
+            assert!(solids.contains(&SurfacedSolid::from(Solid::Box(*post))));
+        }
+        assert!(solids.contains(&SurfacedSolid {
+            solid: Solid::Box(panel),
+            surface: Some("wire_mesh"),
+        }));
+        assert_eq!(
+            solids.len(),
+            ground.blocks().len() + posts.len() + poles.len() + 1
+        );
+    }
+
+    #[test]
+    fn the_cables_hang_between_their_poles_and_sag_within_bounds() {
+        let line = TestGround::generate().overhead_line();
+        let [first, second] = line.poles();
+        let span = first.distance(second);
+        assert!((30.0..=40.0).contains(&span), "{span}");
+        for pole in line.pole_bounds() {
+            assert!((pole.size().z - 8.0).abs() < TOLERANCE);
+        }
+        let cables = line.cables();
+        assert_eq!(cables.len(), 3);
+        for cable in &cables {
+            let (start, end) = (cable[0], cable[cable.len() - 1]);
+            // Each end rests near the top of a pole.
+            for (end, pole) in [(start, first), (end, second)] {
+                assert!((end - pole).truncate().length() < 1.0, "{end}");
+                assert!((7.0..8.0).contains(&end.z), "{end}");
+            }
+            let lowest = cable
+                .iter()
+                .map(|point| point.z)
+                .fold(f32::INFINITY, f32::min);
+            let sag = start.z - lowest;
+            assert!((0.3..=1.5).contains(&sag), "{sag}");
+            // Lowest at its middle, out of anyone's reach.
+            let middle = cable.len() / 2;
+            assert!((cable[middle].z - lowest).abs() < TOLERANCE);
+            assert!(
+                cable[..=middle]
+                    .windows(2)
+                    .all(|pair| pair[1].z <= pair[0].z)
+            );
+            assert!(
+                cable[middle..]
+                    .windows(2)
+                    .all(|pair| pair[1].z >= pair[0].z)
+            );
+            assert!(lowest > 6.0, "{lowest}");
+        }
+        for pair in cables.windows(2) {
+            assert!(pair[0][0].distance(pair[1][0]) > 0.4);
+        }
+        // The line runs east: its cables, 1.5 cm thick, lie 50 cm apart
+        // across it.
+        let across = bounds_of(&line.cable_mesh().unwrap()).size().y;
+        assert!((across - 1.0 - 0.015).abs() < 1e-3, "{across}");
+    }
+
+    #[test]
+    fn the_fence_and_the_line_keep_clear_of_the_lane_the_searchlight_and_the_ways() {
+        let ground = TestGround::generate();
+        let lane_side = LANE_HALF_WIDTH + WALL_THICKNESS;
+        let in_front_of_the_firing_line = lane_start() - FIRING_LINE_SIZE;
+        let rail = ground.spot_rail();
+        for end in [rail.from, rail.to] {
+            assert!(end.y > in_front_of_the_firing_line && end.x.abs() < lane_side);
+        }
+        let (fence, line) = (ground.wire_fence(), ground.overhead_line());
+        let parts = [
+            fence.wire_mesh(),
+            fence.post_mesh(),
+            line.pole_mesh(),
+            line.cable_mesh(),
+        ];
+        for part in parts {
+            let bounds = bounds_of(&part.unwrap());
+            // Behind the firing line or beside the lane, never over the
+            // lane, which the searchlight's rail runs above.
+            assert!(
+                bounds.max().y < in_front_of_the_firing_line
+                    || bounds.max().x < -lane_side
+                    || bounds.min().x > lane_side,
+                "{bounds:?}"
+            );
+            for block in ground.blocks() {
+                if block.kind != BlockKind::Ground {
+                    assert!(!block.solid.bounds().overlaps(bounds), "{block:?}");
+                }
+            }
+        }
+        // The open ground west of the room, where the tests of the client
+        // walk, sprint and shoot, holds nothing but the ground, nor does
+        // the way of their rounds westwards over the edge of the ground.
+        let open_ground = [((-18.0, -26.0), (-8.5, 30.0)), ((-40.0, -1.0), (-8.5, 1.0))];
+        for ((west, south), (east, north)) in open_ground {
+            let open = Aabb::from_corners(Vec3::new(west, south, 0.0), Vec3::new(east, north, 3.0));
+            for solid in ground.solids() {
+                let bounds = solid.solid.bounds();
+                assert!(bounds.max().z <= 0.0 || !bounds.overlaps(open), "{solid:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fittings_are_drawn_in_few_triangles() {
+        let fittings = TestGround::generate().fittings().unwrap();
+        let triangles: usize = fittings
+            .iter()
+            .map(|fitting| fitting.mesh.triangle_count())
+            .sum();
+        assert!(triangles < 10_000, "{triangles}");
+        assert_eq!(fittings[0].surface, Some("wire_mesh"));
+        assert!(
+            fittings[1..]
+                .iter()
+                .all(|fitting| fitting.surface.is_none())
+        );
+        // The wires and the cables are drawn whole, the posts and the
+        // poles at their levels of detail.
+        let whole: Vec<bool> = fittings.iter().map(|fitting| fitting.whole).collect();
+        assert_eq!(whole, [true, false, false, true]);
     }
 }

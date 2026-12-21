@@ -5,6 +5,7 @@
 //! the client draws them and the dedicated server will collide against them.
 
 mod district;
+mod fittings;
 mod materials;
 mod prototype_texture;
 mod scene;
@@ -15,6 +16,7 @@ pub use district::{
     PlacedObject, STREET_LAMP_GLOW, STREET_LAMP_SWITCH, STREET_LAMPS_SUN_ALTITUDE,
     street_lamp_glow_nits, street_lamps_lit,
 };
+pub use fittings::{Fitting, OverheadLine, WireFence};
 pub use materials::{
     GeneratedMaterial, GeneratedTextures, TEXTURE_SIZE, layered_wall_textures, sample_textures,
     window_glass_textures,

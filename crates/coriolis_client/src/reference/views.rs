@@ -273,9 +273,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_twenty_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_twenty_one_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 20);
+        assert_eq!(views.views.len(), 21);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -299,6 +299,13 @@ mod tests {
                 .views
                 .iter()
                 .any(|view| view.name == "foliage_and_glass")
+        );
+        // The wire fence of the test ground is watched for anti-aliasing.
+        assert!(
+            views
+                .views
+                .iter()
+                .any(|view| view.name == "fence" && view.scene == SampleScene::TestGround)
         );
         let overview = views
             .views
