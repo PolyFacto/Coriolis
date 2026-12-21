@@ -20,7 +20,8 @@
 //! down the lane stands one more concrete panel, the same as one of the
 //! near ones, to see that distance counts.
 
-use coriolis_core::math::{Aabb, StartPoint, Vec3, ViewAngles};
+use coriolis_core::content::{LightColour, LightSettings, LightShape, Mobility, PlacedLight};
+use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec3, ViewAngles};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
 use coriolis_core::solid::{Heading, Solid, SurfacedSolid, Wedge};
 
@@ -134,6 +135,37 @@ const LANE_TARGETS: [(f32, (f32, f32), TargetPace); 3] = [
     (50.0, (-4.0, 6.0), TargetPace::Walking),
     (100.0, (-4.0, 6.0), TargetPace::Sprinting),
 ];
+
+/// Height of the rail the searchlight of the lane runs along, above the
+/// ground: well above a character, so that the shadows it casts stretch
+/// and turn as the light passes.
+const SPOT_RAIL_HEIGHT: f32 = 6.0;
+
+/// Distances from the firing line between which the searchlight runs, to
+/// and fro, down the middle of the lane: over the test panels and the
+/// three targets.
+const SPOT_RAIL_ENDS: (f32, f32) = (5.0, 105.0);
+
+/// How fast the searchlight runs along its rail, in metres per second.
+const SPOT_RAIL_SPEED: f32 = 4.0;
+
+/// How far the searchlight is turned from pointing straight down towards
+/// the far end of the lane, in degrees.
+const SPOT_TILT: f32 = 45.0;
+
+/// The light of the searchlight, in lumens: a strong projector.
+const SPOT_LUMENS: f32 = 20_000.0;
+
+/// The colour of the searchlight, in kelvins: a cold white.
+const SPOT_TEMPERATURE: f32 = 5_600.0;
+
+/// Half angles of the searchlight's cone in full light and whole, in
+/// degrees: a narrow beam with a soft edge.
+const SPOT_CONE: (f32, f32) = (12.0, 20.0);
+
+/// How far the searchlight reaches, in metres: well beyond where its beam
+/// meets the ground ahead.
+const SPOT_REACH: f32 = 60.0;
 
 /// Distance from the firing line to the near face of the test panels.
 const PANEL_DISTANCE: f32 = 10.0;
@@ -382,6 +414,53 @@ impl TargetTrack {
     }
 }
 
+/// The searchlight of the firing lane: a mobile spot light marked as
+/// priority that runs to and fro along a rail above the middle of the
+/// lane, so that its shadows move. A test of lights that move, not of a
+/// rule of the game.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpotRail {
+    /// The light, in its own space: a spot pointing down and towards the
+    /// far end of the lane.
+    pub light: LightSettings,
+    /// Where it starts, nearest the firing line.
+    pub from: Vec3,
+    /// Where it turns back.
+    pub to: Vec3,
+    /// How fast it runs, in metres per second.
+    pub speed: f32,
+}
+
+impl SpotRail {
+    /// How far along its rail it is `seconds` after it started: 0 where it
+    /// starts, 1 where it turns back, going to and fro.
+    #[must_use]
+    pub fn share_at(&self, seconds: f64) -> f32 {
+        let length = f64::from(self.from.distance(self.to));
+        let travelled = (seconds * f64::from(self.speed)).rem_euclid(2.0 * length);
+        let along = if travelled > length {
+            2.0 * length - travelled
+        } else {
+            travelled
+        };
+        // Within the rail, far shorter than what an f32 holds exactly.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a share from 0 to 1 needs no more than an f32"
+        )]
+        let share = (along / length) as f32;
+        share
+    }
+
+    /// The light where it is at `share` of its rail, as
+    /// [`SpotRail::share_at`] gives it.
+    #[must_use]
+    pub fn placed_at(&self, share: f32) -> PlacedLight {
+        self.light
+            .placed(Mat4::from_translation(self.from.lerp(self.to, share)))
+    }
+}
+
 /// One solid piece of the test ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Block {
@@ -555,6 +634,38 @@ impl TestGround {
                 }
             })
             .collect()
+    }
+
+    /// The searchlight of the firing lane and its rail.
+    #[must_use]
+    pub fn spot_rail(&self) -> SpotRail {
+        let (near, far) = SPOT_RAIL_ENDS;
+        let (inner_angle, outer_angle) = SPOT_CONE;
+        SpotRail {
+            light: LightSettings {
+                name: None,
+                shape: LightShape::Spot {
+                    inner_angle,
+                    outer_angle,
+                },
+                position: (0.0, 0.0, 0.0),
+                // Turned around X, the beam leans from straight down
+                // towards +Y, the far end of the lane.
+                rotation: (SPOT_TILT, 0.0, 0.0),
+                lumens: SPOT_LUMENS,
+                colour: LightColour::Temperature(SPOT_TEMPERATURE),
+                attenuation_radius: SPOT_REACH,
+                casts_shadow: true,
+                mobility: Mobility::Mobile,
+                priority: true,
+                switch: None,
+                glow: None,
+                on: true,
+            },
+            from: Vec3::new(0.0, lane_start() + near, SPOT_RAIL_HEIGHT),
+            to: Vec3::new(0.0, lane_start() + far, SPOT_RAIL_HEIGHT),
+            speed: SPOT_RAIL_SPEED,
+        }
     }
 
     /// Height below which whatever fell off the scene is lost and should be
@@ -1120,6 +1231,34 @@ mod tests {
             .map(|block| block.max().y)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(backstop - firing_line > 300.0);
+    }
+
+    #[test]
+    fn the_searchlight_runs_to_and_fro_above_the_lane_lighting_down_its_length() {
+        let ground = TestGround::generate();
+        let rail = ground.spot_rail();
+        let settings = coriolis_core::content::ModelSettings {
+            lights: vec![rail.light.clone()],
+            ..coriolis_core::content::ModelSettings::default()
+        };
+        coriolis_core::data::Record::validate(&settings).unwrap();
+        assert!(rail.light.priority);
+        assert_eq!(rail.light.mobility, Mobility::Mobile);
+        let length = rail.from.distance(rail.to);
+        let lap = f64::from(length / rail.speed);
+        assert!(rail.share_at(0.0).abs() < 1e-6);
+        assert!((rail.share_at(lap / 2.0) - 0.5).abs() < 1e-4);
+        assert!((rail.share_at(lap) - 1.0).abs() < 1e-4);
+        assert!((rail.share_at(1.5 * lap) - 0.5).abs() < 1e-4);
+        assert!(rail.share_at(2.0 * lap).abs() < 1e-4);
+        for share in [0.0, 0.5, 1.0] {
+            let placed = rail.placed_at(share);
+            assert!(placed.position.x.abs() < LANE_HALF_WIDTH);
+            assert!(placed.position.z > SILHOUETTE_HEIGHT);
+            // Down and towards the far end of the lane.
+            assert!(placed.direction.z < 0.0 && placed.direction.y > 0.0);
+            assert!(placed.direction.x.abs() < 1e-6);
+        }
     }
 
     #[test]

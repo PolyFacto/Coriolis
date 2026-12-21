@@ -23,7 +23,10 @@ use coriolis_core::mesh::{Mesh, MeshTooLarge};
 use coriolis_core::solid::{Heading, Solid};
 
 pub use building::{Axis, Building};
-pub use lamps::{STREET_LAMP_SWITCH, STREET_LAMPS_SUN_ALTITUDE, street_lamps_lit};
+pub use lamps::{
+    STREET_LAMP_GLOW, STREET_LAMP_SWITCH, STREET_LAMPS_SUN_ALTITUDE, street_lamp_glow_nits,
+    street_lamps_lit,
+};
 pub use models::{ObjectModel, PlacedObject};
 
 use building::{BUILDING_DEPTH, Site};

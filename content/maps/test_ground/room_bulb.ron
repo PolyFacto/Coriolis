@@ -1,0 +1,26 @@
+// A bare bulb hanging under the ceiling in the middle of the room: a light
+// placed on the map by a file of its own, as Unreal's Point Light actor.
+// The staircase along the west wall casts its shadow on the floor and the
+// walls around it.
+(
+    light: (
+        // A bulb, which shines all around: Point. A lamp pointed somewhere
+        // is a Spot(inner_angle: ..., outer_angle: ...), half angles in
+        // degrees as Unreal's Inner and Outer Cone Angle.
+        shape: Point,
+        // Where it is, in metres: X east, Y north, Z up. The ceiling of the
+        // room is 3 m high.
+        position: (0.0, 0.0, 2.6),
+        // How much light it gives, in lumens: a house bulb of about 60 W.
+        lumens: 800.0,
+        // Its colour, as a temperature in kelvins: a warm house bulb. A
+        // colour is also written Rgb(1.0, 0.9, 0.8), in linear light.
+        colour: Temperature(2700.0),
+        // How far it reaches, in metres, as Unreal's Attenuation Radius:
+        // past it, it lights nothing. The room is 10 m wide.
+        attenuation_radius: 8.0,
+        // Left out, as here: it casts shadows, it does not move
+        // (mobility: Immobile), it is not marked as priority, it follows
+        // no switch and it is on.
+    ),
+)
