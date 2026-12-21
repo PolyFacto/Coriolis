@@ -1,7 +1,6 @@
-// How bright the picture is made, how much the brightest light spreads and
 // How bright the picture is made, how much the brightest light spreads, how
-// far the sun and the moon cast shadows and how dark the sky leaves an
-// interior. What a player can see in the dark, through glare, in the shade of
+// far the sun, the moon and the lights cast shadows and how dark the sky
+// leaves an interior. What a player can see in the dark, through glare, in the shade of
 // a distant building and in a room depends on them, so they are the server's
 // values, sent to its clients: nobody sees better than the others. Saving
 // this file applies it to the running server and its clients.
@@ -105,6 +104,33 @@
         // (a brick, a step, a cup on a table) the shadow the cascades are
         // too coarse for. 0 switches them off.
         contact_length: 0.25,
+    ),
+    // Shadows of the point lights and spot lights, as the shadows of
+    // Unreal's Point Light and Spot Light: each light that casts one gets a
+    // shadow map of its own (a spot light one, a point light six, one per
+    // face of a cube). Every light shines, but only so many cast a shadow at
+    // once, in two reserves. The resolution of these shadow maps is a
+    // quality setting of each player (client.ron); how many lights cast a
+    // shadow is the same for everybody, whatever the quality.
+    lights: (
+        // The first reserve: lights marked as priority (a flashlight, whose
+        // shadow tells where its holder is) always cast their shadow, up to
+        // this many in view at once, the nearest first. From 0 to 32.
+        priority_shadows: 16,
+        // The second reserve: of the other lights, the nearest this many
+        // cast a shadow; the next ones light without one. From 0 to 32.
+        nearest_shadows: 8,
+        // How far the shadow test is pushed towards the light, in texels of
+        // each light's shadow map, as Unreal's Shadow Bias: as for the sun
+        // above.
+        depth_bias: 1.0,
+        // How far the point tested is pushed out of its surface, in texels,
+        // as Unreal's Shadow Slope Bias.
+        normal_bias: 1.5,
+        // Radius of the disc of samples that softens the edge of a shadow,
+        // in texels of each light's shadow map. 0 reads a single texel. At
+        // most 8.
+        filter_radius: 2.0,
     ),
     // Sky occlusion, in the role of Unreal's Distance Field Ambient
     // Occlusion: how much of the sky each pixel sees, which darkens the
