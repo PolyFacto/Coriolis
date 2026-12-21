@@ -6,7 +6,7 @@
 //! changes, moving lights with every frame.
 //!
 //! A frame keeps the lights whose sphere of influence it sees, the nearest
-//! first, up to [`MAX_VISIBLE_LIGHTS`]; the light grid of `light_grid.rs`
+//! first, up to [`MAX_FRAME_LIGHTS`]; the light grid of `light_grid.rs`
 //! then lists, for each cell of the picture, those that reach it.
 
 use std::cmp::Ordering;
@@ -30,8 +30,9 @@ pub const MIN_CONE_GAP: f32 = 0.001;
 /// How far from one the length of the direction of a spot may be.
 const UNIT_TOLERANCE: f32 = 1e-3;
 
-/// Most lights one frame keeps, as a count of the CPU.
-const FRAME_LIGHT_LIMIT: usize = MAX_VISIBLE_LIGHTS as usize;
+/// Most point and spot lights one frame draws: those in view beyond it,
+/// the farthest from the camera, are left out and counted.
+pub const MAX_FRAME_LIGHTS: usize = MAX_VISIBLE_LIGHTS as usize;
 
 /// The stable identity of a light, which the program gives it: what the
 /// shadows of an immobile light, kept in memory, are found again by when
@@ -261,7 +262,7 @@ pub struct LightFigures {
     /// Lights in view the frame draws.
     pub visible: u64,
     /// Lights in view left out because the frame holds no more than
-    /// [`MAX_VISIBLE_LIGHTS`]: the farthest.
+    /// [`MAX_FRAME_LIGHTS`]: the farthest.
     pub left_out: u64,
     /// What the graphics card counted of the light grid, when it was asked
     /// to count.
@@ -290,7 +291,7 @@ pub(crate) struct FrameLights {
 
 /// The lights of `immobile` and `moving` a camera at `camera` sees, whose
 /// view `frustum` bounds relative to it: those whose sphere of influence it
-/// sees, the nearest first, at most [`MAX_VISIBLE_LIGHTS`].
+/// sees, the nearest first, at most [`MAX_FRAME_LIGHTS`].
 pub(crate) fn frame_lights(
     immobile: &[Light],
     moving: &[Light],
@@ -304,8 +305,8 @@ pub(crate) fn frame_lights(
         .map(|light| (light.position.distance_squared(camera), light))
         .collect();
     seen.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let left_out = seen.len().saturating_sub(FRAME_LIGHT_LIMIT);
-    seen.truncate(FRAME_LIGHT_LIMIT);
+    let left_out = seen.len().saturating_sub(MAX_FRAME_LIGHTS);
+    seen.truncate(MAX_FRAME_LIGHTS);
     let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
     FrameLights {
         figures: LightFigures {
@@ -539,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_frame_holds_no_more_lights_than_its_limit_and_counts_the_others() {
-        let lights: Vec<Light> = (0..FRAME_LIGHT_LIMIT + 10)
+        let lights: Vec<Light> = (0..MAX_FRAME_LIGHTS + 10)
             .map(|place| {
                 #[expect(clippy::cast_precision_loss, reason = "a small count")]
                 let distance = 1.0 + place as f32 * 0.1;
@@ -547,12 +548,12 @@ mod tests {
             })
             .collect();
         let frame = frame_lights(&lights, &[], Vec3::ZERO, &frustum());
-        assert_eq!(frame.records.len(), FRAME_LIGHT_LIMIT);
+        assert_eq!(frame.records.len(), MAX_FRAME_LIGHTS);
         assert_eq!(frame.figures.left_out, 10);
         // The farthest are those left out.
         let farthest = frame.records.last().unwrap().position_radius[1];
         #[expect(clippy::cast_precision_loss, reason = "a small count")]
-        let first_left_out = 1.0 + FRAME_LIGHT_LIMIT as f32 * 0.1;
+        let first_left_out = 1.0 + MAX_FRAME_LIGHTS as f32 * 0.1;
         assert!(farthest < first_left_out);
     }
 }
