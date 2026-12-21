@@ -811,13 +811,14 @@ fn passes_text(times: &PassTimes) -> String {
     format!(
         "Graphics card over the last second: shadows {:.2} ms (far cascade {:.2} ms), \
          shadows of lights {:.2} ms, sky occlusion {:.2} ms, top-level structure {:.2} ms, \
-         light grid {:.2} ms",
+         light grid {:.2} ms, temporal anti-aliasing {:.2} ms",
         times.shadows,
         times.far_cascade,
         times.light_shadows,
         times.sky_occlusion,
         times.top_level,
-        times.light_grid
+        times.light_grid,
+        times.temporal_aa
     )
 }
 
@@ -1048,6 +1049,7 @@ mod tests {
             top_level: 0.0,
             light_grid: 0.05,
             light_shadows: 0.4,
+            temporal_aa: 0.15,
         };
         stats.record(Duration::from_millis(900));
         stats.note_passes(Some(times(4.0)));
@@ -1070,7 +1072,7 @@ mod tests {
             passes_text(&mean),
             "Graphics card over the last second: shadows 2.00 ms (far cascade 0.50 ms), \
              shadows of lights 0.40 ms, sky occlusion 0.30 ms, top-level structure 0.00 ms, \
-             light grid 0.05 ms"
+             light grid 0.05 ms, temporal anti-aliasing 0.15 ms"
         );
     }
 

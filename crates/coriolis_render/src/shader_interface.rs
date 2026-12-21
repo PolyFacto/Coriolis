@@ -76,6 +76,10 @@ shader_interface! {
         /// Unreal's Light Complexity: black for none, then up its ramp of
         /// colours to near white for many.
         VIEW_LIGHT_COMPLEXITY = 17;
+        /// View mode: how each pixel moved since the previous frame, as
+        /// Unreal's velocity visualisation: black where it stands still, a
+        /// colour per direction, brighter the farther it moved.
+        VIEW_MOTION_VECTORS = 18;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -211,6 +215,9 @@ shader_interface! {
         /// level of detail of each instance, and the task shader keeps
         /// those the camera's passes chose.
         DRAW_LIGHT_VIEW = 16;
+        /// Flag of a draw call whose instances move: its batch says where
+        /// each of them was in the previous frame.
+        DRAW_MOVES = 32;
 
         /// Number of fine cascades of the shadows of the sun and the moon.
         FINE_CASCADE_COUNT = 4;
@@ -360,6 +367,11 @@ shader_interface! {
         /// Binding of the views of the shadow maps of lights of the frame:
         /// one for a spot, six for a point light.
         LIGHT_VIEWS_BINDING = 28;
+        /// Binding of the motion the geometry passes wrote: for each pixel,
+        /// the offset on screen from where its surface is to where it was
+        /// in the previous frame, in shares of the width and height of the
+        /// picture, the shift of the camera of either frame left out.
+        GBUFFER_MOTION_BINDING = 29;
 
         /// Side of the square of pixels of one tile of the light grid, as
         /// Unreal's light grid.
@@ -428,6 +440,10 @@ shader_interface! {
         /// `LEVEL_STATE_WORDS` each, one read by a frame and the other
         /// written for the next, in turn.
         LEVELS_BINDING = 3;
+        /// Binding of where each instance of a batch that moves was in the
+        /// previous frame, one `MotionRecord` per instance: only the batch
+        /// of what moves has one, and its draw calls say so.
+        MOTIONS_BINDING = 4;
 
         /// Binding of the level a level of the pyramid is built from.
         PYRAMID_SOURCE_BINDING = 0;
@@ -590,6 +606,24 @@ shader_interface! {
         /// of at most as many runs as one draw call may start, as
         /// `VkDrawMeshTasksIndirectCommandEXT` lays them out.
         SHADOW_ARGS_BINDING = 2;
+
+        /// Descriptor set of the passes of the temporal anti-aliasing, after
+        /// the frame set.
+        TEMPORAL_AA_SET = 1;
+        /// Binding of the history the previous frame left, sampled.
+        TEMPORAL_HISTORY_BINDING = 0;
+        /// Binding of the history this frame leaves: written by the
+        /// resolve, read by the sharpening.
+        TEMPORAL_RESOLVED_BINDING = 1;
+        /// Binding of the scene colour, which the sharpening writes the
+        /// picture of the frame into.
+        TEMPORAL_SCENE_COLOUR_BINDING = 2;
+        /// Number of pixels along each side of the square one group of a
+        /// pass of the temporal anti-aliasing writes.
+        TEMPORAL_AA_GROUP_SIDE = 8;
+        /// Flag of a resolve that keeps nothing of the history: the frame is
+        /// drawn as if there were none.
+        TEMPORAL_RESTARTS = 1;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -746,6 +780,18 @@ shader_interface! {
         /// bias and the normal bias, in texels of each light's map, the
         /// radius of the shadow filter in those texels, and an unused value.
         light_shadow_biases: float4,
+        /// Takes a position relative to the camera of this frame to the clip
+        /// space of the previous frame, the shift of its camera left out:
+        /// where a surface that does not move was seen in the previous
+        /// frame. A point at infinity, its fourth value zero, moves by the
+        /// turn of the camera alone. The projection of this frame, without
+        /// its shift, when there is no previous frame.
+        previous_clip_from_camera_relative: float4x4,
+        /// The shift of the camera of this frame for the temporal
+        /// anti-aliasing, in shares of the width and height of the picture,
+        /// towards the right and the bottom; zero while it is off. The last
+        /// two are unused.
+        temporal_jitter: float4,
     }
 
     /// One point or spot light of a frame, as the light grid and the
@@ -1167,5 +1213,44 @@ shader_interface! {
         /// The EV100 the eye is adapted to, the one it measured on the
         /// picture, the base, then the exposure of the adapted EV100.
         ev100: float4,
+    }
+
+    /// Where an instance that moves was in the previous frame: what takes
+    /// a point of the instance as it is now, relative to the camera of this
+    /// frame, to the same point as the instance was then, still relative to
+    /// the camera of this frame. The three columns of its linear part, then
+    /// its offset; the last value of each is unused.
+    struct MotionRecord {
+        /// What the first coordinate of the point is multiplied by.
+        x_axis: float4,
+        /// What the second coordinate is multiplied by.
+        y_axis: float4,
+        /// What the third coordinate is multiplied by.
+        z_axis: float4,
+        /// What is added to the sum.
+        offset: float4,
+    }
+
+    /// Values of the passes of the temporal anti-aliasing: the rules of
+    /// `temporal_aa.rs`.
+    struct TemporalAaConstants {
+        /// The share of the new frame in the picture; how much the picture
+        /// is sharpened; how far the history may stray from the colours
+        /// around a pixel, in standard deviations; what the history is
+        /// multiplied by to be at the pre-exposure of this frame.
+        mixing: float4,
+        /// How far the camera moved since the previous frame, in metres,
+        /// then the share of its distance by which a surface may seem to
+        /// have come nearer or gone farther before the history at its pixel
+        /// is taken for that of another surface.
+        camera_motion: float4,
+        /// Flags of the resolve.
+        flags: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+        /// Unused.
+        padding_2: uint,
     }
 }
