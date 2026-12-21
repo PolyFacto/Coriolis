@@ -6,7 +6,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::ext::{debug_utils, memory_budget, mesh_shader};
-use ash::khr::{surface, swapchain};
+use ash::khr::{acceleration_structure, deferred_host_operations, ray_query, surface, swapchain};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -14,6 +14,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::error::RenderError;
 use crate::gbuffer::{BASE_COLOUR_FORMAT, NORMAL_FORMAT, SCENE_COLOUR_FORMAT, SURFACE_FORMAT};
 use crate::interface::{CLUSTERS_PER_RUN, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES};
+use crate::sky_occlusion::{GUIDE_FORMAT, TRACED_FORMAT, VISIBILITY_FORMAT};
 
 /// Layer that checks every Vulkan call in development builds.
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -57,7 +58,7 @@ pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 /// What the renderer does with each format it draws into or samples
 /// whatever the window, and what the graphics card must allow for it.
-const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 13] = [
+const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 16] = [
     // Shaders read the depth buffer to build the pyramid of depths and to
     // light the scene.
     (
@@ -106,6 +107,26 @@ const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 13] = [
     (NORMAL_FORMAT, G_BUFFER_FEATURES),
     (SURFACE_FORMAT, G_BUFFER_FEATURES),
     (SCENE_COLOUR_FORMAT, SCENE_COLOUR_FEATURES),
+    // The passes of sky occlusion write their images and the lighting pass
+    // reads the last.
+    (GUIDE_FORMAT, SKY_OCCLUSION_FEATURES),
+    (TRACED_FORMAT, SKY_OCCLUSION_FEATURES),
+    (VISIBILITY_FORMAT, SKY_OCCLUSION_FEATURES),
+];
+
+/// What an image of sky occlusion is used for: written by a compute pass,
+/// read by the next.
+const SKY_OCCLUSION_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+    vk::FormatFeatureFlags::STORAGE_IMAGE.as_raw() | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw(),
+);
+
+/// Device extensions hardware ray tracing needs: the acceleration
+/// structures of the scene, the queries that trace rays through them from
+/// any shader, and the deferred operations the first relies on.
+const RAY_TRACING_EXTENSIONS: [&CStr; 3] = [
+    acceleration_structure::NAME,
+    ray_query::NAME,
+    deferred_host_operations::NAME,
 ];
 
 /// What an image of the G-buffer is used for: drawn into, then read.
@@ -183,6 +204,33 @@ struct PhysicalDeviceChoice {
     has_memory_budget: bool,
     /// Whether it presents to a window.
     presents: bool,
+    /// What the address of the scratch memory of a build of an acceleration
+    /// structure must be a multiple of.
+    scratch_alignment: vk::DeviceSize,
+    /// How its queue counts time, when it writes timestamps.
+    timestamp_clock: Option<TimestampClock>,
+}
+
+/// How the queue of a graphics card counts time in the timestamps it
+/// writes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TimestampClock {
+    /// Nanoseconds a tick of its counter lasts.
+    pub(crate) nanoseconds_per_tick: f32,
+    /// Number of low bits of a timestamp that count; the counter wraps past
+    /// them.
+    pub(crate) valid_bits: u32,
+}
+
+impl TimestampClock {
+    /// How a queue of `family` on a card of `limits` counts time; nothing
+    /// when it writes no timestamps.
+    fn of(limits: &vk::PhysicalDeviceLimits, family: &vk::QueueFamilyProperties) -> Option<Self> {
+        (family.timestamp_valid_bits > 0).then_some(Self {
+            nanoseconds_per_tick: limits.timestamp_period,
+            valid_bits: family.timestamp_valid_bits,
+        })
+    }
 }
 
 /// What became of looking at one graphics card.
@@ -191,6 +239,8 @@ enum Evaluation {
     Suitable(PhysicalDeviceChoice),
     /// It could, had it mesh shaders: this is its name.
     LacksMeshShaders(String),
+    /// It could, had it hardware ray tracing: this is its name.
+    LacksRayTracing(String),
     /// It cannot.
     Unsuitable,
 }
@@ -212,12 +262,19 @@ pub(crate) struct Gpu {
     pub(crate) device: ash::Device,
     pub(crate) swapchain_loader: swapchain::Device,
     pub(crate) mesh_shader_loader: mesh_shader::Device,
+    /// The functions that build acceleration structures.
+    pub(crate) acceleration_loader: acceleration_structure::Device,
     pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) queue_family: u32,
     pub(crate) queue: vk::Queue,
     pub(crate) max_sampler_anisotropy: Option<f32>,
     /// Most task shaders one draw call may start.
     pub(crate) max_task_groups: u32,
+    /// What the address of the scratch memory of a build of an acceleration
+    /// structure must be a multiple of.
+    pub(crate) scratch_alignment: vk::DeviceSize,
+    /// How the queue counts time, when it writes timestamps.
+    pub(crate) timestamp_clock: Option<TimestampClock>,
     has_memory_budget: bool,
     /// The surface of the window, when frames are shown in one.
     surface: Option<SurfaceGuard>,
@@ -271,7 +328,8 @@ impl Gpu {
             device: device.clone(),
             physical_device: choice.handle,
             debug_settings: gpu_allocator::AllocatorDebugSettings::default(),
-            buffer_device_address: false,
+            // Acceleration structures are reached through their address.
+            buffer_device_address: true,
             allocation_sizes: gpu_allocator::AllocationSizes::default(),
         }) {
             Ok(allocator) => allocator,
@@ -289,12 +347,15 @@ impl Gpu {
             allocator: ManuallyDrop::new(Arc::new(Mutex::new(allocator))),
             swapchain_loader: swapchain::Device::new(&instance.instance, &device),
             mesh_shader_loader: mesh_shader::Device::new(&instance.instance, &device),
+            acceleration_loader: acceleration_structure::Device::new(&instance.instance, &device),
             device,
             physical_device: choice.handle,
             queue_family: choice.queue_family,
             queue,
             max_sampler_anisotropy: choice.max_sampler_anisotropy,
             max_task_groups: choice.max_task_groups,
+            scratch_alignment: choice.scratch_alignment,
+            timestamp_clock: choice.timestamp_clock,
             has_memory_budget: choice.has_memory_budget,
             surface,
             instance,
@@ -308,6 +369,19 @@ impl Gpu {
         self.surface
             .as_ref()
             .map(|surface| (&surface.loader, surface.handle))
+    }
+
+    /// What the graphics card can do with images of `format` laid out for
+    /// it.
+    pub(crate) fn optimal_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        // SAFETY: the physical device was enumerated from this instance,
+        // which is alive.
+        let properties = unsafe {
+            self.instance
+                .instance
+                .get_physical_device_format_properties(self.physical_device, format)
+        };
+        properties.optimal_tiling_features
     }
 
     /// The memory allocator, shared with the debug overlay.
@@ -522,7 +596,7 @@ fn pick_physical_device(
     // SAFETY: the instance is alive.
     let devices = unsafe { instance.enumerate_physical_devices()? };
     let mut best: Option<PhysicalDeviceChoice> = None;
-    let mut lacks_mesh_shaders = None;
+    let mut evaluations = Vec::new();
     for device in devices {
         match evaluate_physical_device(instance, surface, device)? {
             Evaluation::Suitable(choice) => {
@@ -533,17 +607,34 @@ fn pick_physical_device(
                     best = Some(choice);
                 }
             }
+            refused => evaluations.push(refused),
+        }
+    }
+    best.ok_or_else(|| refusal(evaluations))
+}
+
+/// Why no graphics card was chosen, from what became of looking at each:
+/// what the first card that came closest lacks, mesh shaders before ray
+/// tracing, or that none comes close.
+fn refusal(evaluations: Vec<Evaluation>) -> RenderError {
+    let mut lacks_mesh_shaders = None;
+    let mut lacks_ray_tracing = None;
+    for evaluation in evaluations {
+        match evaluation {
             Evaluation::LacksMeshShaders(card) => {
                 lacks_mesh_shaders.get_or_insert(card);
             }
-            Evaluation::Unsuitable => {}
+            Evaluation::LacksRayTracing(card) => {
+                lacks_ray_tracing.get_or_insert(card);
+            }
+            Evaluation::Suitable(_) | Evaluation::Unsuitable => {}
         }
     }
-    best.ok_or_else(|| {
-        lacks_mesh_shaders.map_or(RenderError::NoSuitableDevice, |card| {
-            RenderError::MeshShadersMissing { card }
-        })
-    })
+    match (lacks_mesh_shaders, lacks_ray_tracing) {
+        (Some(card), _) => RenderError::MeshShadersMissing { card },
+        (None, Some(card)) => RenderError::RayTracingMissing { card },
+        (None, None) => RenderError::NoSuitableDevice,
+    }
 }
 
 /// A name the driver gave, or `fallback` when it is not a readable text.
@@ -551,6 +642,9 @@ fn driver_text(text: Result<&CStr, std::ffi::FromBytesUntilNulError>, fallback: 
     text.map_or(Cow::Borrowed(fallback), CStr::to_string_lossy)
         .into_owned()
 }
+
+/// What a graphics card without a name is called in messages.
+const UNNAMED_CARD: &str = "an unnamed graphics card";
 
 /// How the driver names a graphics card and itself.
 fn describe_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> DeviceInfo {
@@ -560,10 +654,7 @@ fn describe_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Devi
     // Vulkan 1.3 and so this query, and both structures live until the call
     // returns.
     unsafe { instance.get_physical_device_properties2(device, &mut properties) };
-    let name = driver_text(
-        properties.properties.device_name_as_c_str(),
-        "an unnamed graphics card",
-    );
+    let name = driver_text(properties.properties.device_name_as_c_str(), UNNAMED_CARD);
     let driver_name = driver_text(driver.driver_name_as_c_str(), "an unnamed driver");
     let driver_version = driver_text(driver.driver_info_as_c_str(), "");
     DeviceInfo {
@@ -653,11 +744,16 @@ fn evaluate_physical_device(
     let max_task_groups = has_extension(mesh_shader::NAME)
         .then(|| max_task_groups(instance, device))
         .flatten();
+    let card_name = || driver_text(properties.device_name_as_c_str(), UNNAMED_CARD);
     let Some(max_task_groups) = max_task_groups else {
-        return Ok(Evaluation::LacksMeshShaders(driver_text(
-            properties.device_name_as_c_str(),
-            "an unnamed graphics card",
-        )));
+        return Ok(Evaluation::LacksMeshShaders(card_name()));
+    };
+    let scratch_alignment = (features12.buffer_device_address == vk::TRUE
+        && RAY_TRACING_EXTENSIONS.into_iter().all(has_extension))
+    .then(|| scratch_alignment(instance, device))
+    .flatten();
+    let Some(scratch_alignment) = scratch_alignment else {
+        return Ok(Evaluation::LacksRayTracing(card_name()));
     };
 
     for (index, family) in (0u32..).zip(&queue_families) {
@@ -681,10 +777,39 @@ fn evaluate_physical_device(
                 max_task_groups,
                 has_memory_budget: has_extension(memory_budget::NAME),
                 presents: surface.is_some(),
+                scratch_alignment,
+                timestamp_clock: TimestampClock::of(&properties.limits, family),
             }));
         }
     }
     Ok(Evaluation::Unsuitable)
+}
+
+/// What the scratch memory of a build of an acceleration structure must be
+/// aligned to on a card that has the extensions of hardware ray tracing;
+/// nothing when it does not build acceleration structures or trace rays
+/// through them from any shader.
+fn scratch_alignment(
+    instance: &ash::Instance,
+    device: vk::PhysicalDevice,
+) -> Option<vk::DeviceSize> {
+    let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+    let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut acceleration)
+        .push_next(&mut query);
+    let mut limits = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
+    // SAFETY: the device was enumerated from this instance and has both
+    // extensions, so their structures may be queried; they live until the
+    // calls return.
+    unsafe {
+        instance.get_physical_device_features2(device, &mut features);
+        instance.get_physical_device_properties2(device, &mut properties);
+    }
+    (acceleration.acceleration_structure == vk::TRUE && query.ray_query == vk::TRUE).then_some(
+        vk::DeviceSize::from(limits.min_acceleration_structure_scratch_offset_alignment),
+    )
 }
 
 /// Most task shaders one draw call may start on a card that has the mesh
@@ -724,6 +849,7 @@ fn create_device(
         .queue_family_index(choice.queue_family)
         .queue_priorities(&queue_priorities)];
     let mut extensions = vec![mesh_shader::NAME.as_ptr()];
+    extensions.extend(RAY_TRACING_EXTENSIONS.map(CStr::as_ptr));
     if choice.presents {
         extensions.push(swapchain::NAME.as_ptr());
     }
@@ -741,20 +867,76 @@ fn create_device(
         .runtime_descriptor_array(true)
         .shader_sampled_image_array_non_uniform_indexing(true)
         .descriptor_binding_partially_bound(true)
-        .descriptor_binding_sampled_image_update_after_bind(true);
+        .descriptor_binding_sampled_image_update_after_bind(true)
+        .buffer_device_address(true);
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
     let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
         .task_shader(true)
         .mesh_shader(true);
+    let mut acceleration_features =
+        vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+    let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
     let create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions)
         .enabled_features(&features)
         .push_next(&mut features12)
         .push_next(&mut features13)
-        .push_next(&mut mesh_features);
+        .push_next(&mut mesh_features)
+        .push_next(&mut acceleration_features)
+        .push_next(&mut ray_query_features);
     // SAFETY: the physical device comes from this instance, was checked to
     // support every requested feature, and `create_info` only points to data
     // that lives until the call returns.
     Ok(unsafe { instance.create_device(choice.handle, &create_info, None)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_without_ray_tracing_is_refused_by_name_with_what_it_lacks() {
+        let refused = refusal(vec![
+            Evaluation::Unsuitable,
+            Evaluation::LacksRayTracing("GeForce GTX 1080".to_owned()),
+            Evaluation::LacksRayTracing("Another card".to_owned()),
+        ]);
+        let message = refused.to_string();
+        assert!(
+            matches!(refused, RenderError::RayTracingMissing { ref card } if card == "GeForce GTX 1080")
+        );
+        for named in [
+            "GeForce GTX 1080",
+            "VK_KHR_acceleration_structure",
+            "VK_KHR_ray_query",
+            "GeForce RTX 2000",
+        ] {
+            assert!(message.contains(named), "{message} names {named}");
+        }
+    }
+
+    #[test]
+    fn a_card_without_mesh_shaders_is_named_first_and_no_card_at_all_said_so() {
+        let refused = refusal(vec![
+            Evaluation::LacksRayTracing("GeForce GTX 1080".to_owned()),
+            Evaluation::LacksMeshShaders("Radeon RX 5700".to_owned()),
+        ]);
+        assert!(
+            matches!(refused, RenderError::MeshShadersMissing { ref card } if card == "Radeon RX 5700")
+        );
+        assert!(matches!(
+            refusal(vec![Evaluation::Unsuitable]),
+            RenderError::NoSuitableDevice
+        ));
+        assert!(matches!(refusal(Vec::new()), RenderError::NoSuitableDevice));
+    }
+
+    #[test]
+    fn the_renderer_asks_for_every_extension_of_ray_tracing() {
+        let names: Vec<&CStr> = RAY_TRACING_EXTENSIONS.to_vec();
+        assert!(names.contains(&c"VK_KHR_acceleration_structure"));
+        assert!(names.contains(&c"VK_KHR_ray_query"));
+        assert!(names.contains(&c"VK_KHR_deferred_host_operations"));
+    }
 }

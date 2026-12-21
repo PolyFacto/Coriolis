@@ -139,6 +139,15 @@ impl Buffer {
     pub(crate) fn handle(&self) -> vk::Buffer {
         self.handle
     }
+
+    /// Where the buffer starts in the graphics card's address space. The
+    /// buffer must have been created for `SHADER_DEVICE_ADDRESS`.
+    pub(crate) fn device_address(&self) -> vk::DeviceAddress {
+        let info = vk::BufferDeviceAddressInfo::default().buffer(self.handle);
+        // SAFETY: the buffer belongs to this device, whose buffer device
+        // address feature is enabled, and callers created it with that usage.
+        unsafe { self.gpu.device.get_buffer_device_address(&info) }
+    }
 }
 
 impl Drop for Buffer {

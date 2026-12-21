@@ -25,6 +25,10 @@
 // next frame reads, so that no run reads what another run of the same frame
 // wrote.
 //
+// The shadows of the sun and the moon are drawn by the shaders of
+// `shadow_casting.slang`, which share the rules of levels of detail and of
+// small objects written here.
+//
 // A frame draws in two passes. The early pass draws the clusters remembered
 // as visible in the previous frame. A pyramid of depths is built from the
 // depth buffer it leaves. The late pass judges everything against that
@@ -206,10 +210,10 @@ uint state_place(uint instance, uint copy)
     return (instance * LEVEL_STATE_COPIES + copy) * LEVEL_STATE_WORDS;
 }
 
-// What an instance showed in the frame before.
-LevelState read_state(uint instance)
+// What an instance showed, from the copy of its state `parity` names.
+LevelState read_state(uint instance, uint parity)
 {
-    uint place = state_place(instance, frame.level_parity);
+    uint place = state_place(instance, parity);
     uint packed = levels[place];
     LevelState state;
     state.shown = packed & LEVEL_MASK;
@@ -263,8 +267,9 @@ uint chosen_level(InstanceRecord instance, float distance, uint previous)
 // What an instance seen from `distance` shows in this frame. A change of
 // level starts a fade when the instance fades and fades take time; a fade
 // ends once its time is over. While the culling is frozen, an instance
-// keeps what it showed.
-LevelState frame_state(InstanceRecord instance, uint place, float distance)
+// keeps what it showed. A draw call that `casts_shadow` keeps what the
+// passes of the camera chose in the frame.
+LevelState frame_state(InstanceRecord instance, uint place, float distance, bool casts_shadow)
 {
     LevelState next;
     next.shown = 0;
@@ -274,9 +279,9 @@ LevelState frame_state(InstanceRecord instance, uint place, float distance)
     {
         return next;
     }
-    LevelState previous = read_state(place);
+    LevelState previous = read_state(place, casts_shadow ? shadows.level_parity : frame.level_parity);
     bool is_known = previous.shown != LEVEL_UNKNOWN;
-    if (frame.chooses_levels == 0 && is_known)
+    if ((casts_shadow || frame.chooses_levels == 0) && is_known)
     {
         previous.shown = min(previous.shown, instance.level_count - 1);
         return previous;
@@ -349,18 +354,24 @@ uint run_coverage(LevelState state, uint run_level, uint mesh_level_count, out f
     return is_leaving ? COVERAGE_LEAVING : COVERAGE_NONE;
 }
 
-// Whether an instance seen from `distance` looks too small to be drawn:
-// its largest dimension makes less than the server's angle, and it is too
-// small to hide a character or allowed to go all the same.
-bool vanishes(InstanceRecord instance, float distance)
+// Whether an instance may be left out at all for looking small: it is too
+// small to hide a character or allowed to go all the same, and not kept
+// whatever its size.
+bool may_vanish(InstanceRecord instance)
 {
     if ((instance.flags & INSTANCE_NEVER_VANISHES) != 0)
     {
         return false;
     }
-    float size = instance.model_size.x;
-    bool may_vanish = (instance.flags & INSTANCE_MAY_VANISH) != 0 || size < frame.vanishing.y;
-    return may_vanish && size < distance * frame.vanishing.x;
+    return (instance.flags & INSTANCE_MAY_VANISH) != 0 || instance.model_size.x < frame.vanishing.y;
+}
+
+// Whether an instance seen from `distance` looks too small to be drawn:
+// its largest dimension makes less than the server's angle, and it may be
+// left out at all.
+bool vanishes(InstanceRecord instance, float distance)
+{
+    return may_vanish(instance) && instance.model_size.x < distance * frame.vanishing.x;
 }
 
 // Whether every triangle of a cluster is seen from behind by the camera,
@@ -388,7 +399,7 @@ void task_main(uint3 group : SV_GroupID)
     // perhaps fewer levels than its model.
     uint run_level = run.flags >> RUN_LEVEL_SHIFT;
     float distance = model_distance(instance);
-    LevelState state = frame_state(instance, run.instance, distance);
+    LevelState state = frame_state(instance, run.instance, distance, false);
     float share;
     uint coverage = run_coverage(state, run_level, instance.mesh_level_count, share);
     bool is_vanished = vanishes(instance, distance);
@@ -1161,7 +1172,7 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
     TransparentOutput output;
     output.light = float4(0.0);
     output.filter = float4(1.0);
-    bool is_lit = frame.view_mode == VIEW_LIT;
+    bool is_lit = frame.view_mode == VIEW_LIT || frame.view_mode == VIEW_SHADOW_CASCADES;
     if (!is_lit && frame.view_mode != VIEW_UNLIT)
     {
         return output;
@@ -1185,12 +1196,15 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         covered.metal = surface.metal;
         covered.roughness = filtered_roughness(surface.roughness, normal);
         covered.normal = normal;
+        // Glass reads the cascades: the depth buffer holds what is behind
+        // it, not the pane, so it has no contact shadows.
+        float2 visibility = light_visibility(cascade_shadow(input.relative_position, normal, input.clip_position.xy));
         // Clean glass, as most of a pane is, skips the light of its dirt.
-        dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer) : float3(0.0);
+        dirt = coverage > 0.0 ? reflected_light(covered, surface.occlusion, to_viewer, visibility) : float3(0.0);
         Surface pane = covered;
         pane.base_colour = tint * clear_opacity;
         pane.metal = 0.0;
-        clear = reflected_light(pane, surface.occlusion, to_viewer);
+        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility);
     }
     else
     {

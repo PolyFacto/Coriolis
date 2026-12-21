@@ -1077,6 +1077,7 @@ impl Session {
                 &self.stage.light(now),
             )
         })?;
+        self.stats.note_passes(frame.pass_times);
         self.note_figures(frame, panel_is_open)?;
         self.debug_view = debug_view;
         self.panel_is_open = panel_is_open;
@@ -1200,6 +1201,8 @@ pub(crate) fn frame_of<'a>(
         sky: light.sky,
         celestial: light.celestial,
         picture: light.picture,
+        sky_occlusion: light.sky_occlusion,
+        shadows: light.shadows,
         moving,
         lines,
         overlay,

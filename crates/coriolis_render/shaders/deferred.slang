@@ -6,8 +6,12 @@
 // pixel reflects, as Unreal's Default Lit: from the sun and the moon,
 // Lambert diffuse and GGX specular, and from the sky, its irradiance as
 // ambient light and its prefiltered reflection, both darkened by ambient
-// occlusion, which never darkens the sun nor the moon. Foliage adds the
-// light it lets through from behind, as Unreal's Two Sided Foliage. The haze
+// occlusion and by how much of the sky the pixel sees, which
+// `sky_occlusion.slang` traced, neither of which darkens the sun nor the
+// moon. Foliage adds the light it lets through from behind, as Unreal's Two
+// Sided Foliage. The sun and the moon are held back by the shadows of
+// `shadow.slang`: the cascades, and the contact shadows the depth buffer
+// gives. The haze
 // between the camera and the surface then dims all of it, the light the
 // surface emits included, and adds its own. Where nothing is drawn the sky
 // shows, with the sun's disc, the moon and the stars. The view modes that
@@ -34,6 +38,7 @@
 [[vk::binding(AERIAL_PERSPECTIVE_BINDING, FRAME_SET)]] Sampler3D<float4> aerial_perspective;
 [[vk::binding(SKY_IRRADIANCE_BINDING, FRAME_SET)]] StructuredBuffer<float4> sky_harmonics;
 [[vk::binding(MOON_BINDING, FRAME_SET)]] Sampler2D<float4> moon_map;
+[[vk::binding(SKY_VISIBILITY_BINDING, FRAME_SET)]] Texture2D<float> sky_visibility;
 
 #include "lighting.slang"
 #include "atmosphere.slang"
@@ -49,6 +54,10 @@ static const float FULLSCREEN_DEPTH = 0.0;
 // Base colour of every surface in the view of the light alone: a neutral
 // grey, as Unreal's Lighting Only.
 static const float3 LIGHTING_ONLY_GREY = float3(0.5, 0.5, 0.5);
+
+// Share of the base colour of a surface the colour of its cascade takes in
+// the view of the cascades.
+static const float CASCADE_TINT = 0.6;
 
 // One triangle that covers the screen: its corners are the top left of the
 // screen, twice its width to the right and twice its height below.
@@ -121,6 +130,9 @@ LightingOutput lighting_main(float4 position : SV_Position)
     case VIEW_EMISSIVE:
         shown = float3(0.0);
         break;
+    case VIEW_SKY_OCCLUSION:
+        shown = shown_as_is(float3(sky_visibility.Load(texel)));
+        break;
     default:
     {
         Surface surface;
@@ -128,18 +140,30 @@ LightingOutput lighting_main(float4 position : SV_Position)
         surface.metal = stored_surface.g;
         surface.roughness = stored_surface.r;
         surface.normal = decode_normal(stored_normal);
+        float3 relative = camera_relative(ndc, scene_depth.Load(texel));
         if (frame.view_mode == VIEW_LIGHTING_ONLY)
         {
             surface.base_colour = LIGHTING_ONLY_GREY;
             surface.metal = 0.0;
         }
-        float3 relative = camera_relative(ndc, scene_depth.Load(texel));
+        else if (frame.view_mode == VIEW_SHADOW_CASCADES)
+        {
+            surface.base_colour = lerp(surface.base_colour, cascade_colour(relative), CASCADE_TINT);
+        }
         float3 to_viewer = -normalize(relative);
-        shown = reflected_light(surface, base_colour_occlusion.a, to_viewer);
+        // What darkens the light of the sky: the material's ambient
+        // occlusion, and what hides the sky from the pixel.
+        float sky_occlusion = base_colour_occlusion.a * sky_visibility.Load(texel);
+        float cascades = cascade_shadow(relative, surface.normal, position.xy);
+        // What a leaf lets through comes from behind it, where the depth
+        // buffer holds nothing of what may shade it: only the cascades
+        // shadow it.
+        float contact = contact_shadow(scene_depth, relative, position.xy);
+        shown = reflected_light(surface, sky_occlusion, to_viewer, light_visibility(cascades * contact));
         if (shading_model == SHADING_MODEL_TWO_SIDED_FOLIAGE)
         {
             float3 subsurface = gbuffer_subsurface.Load(texel).rgb;
-            shown += foliage_light(surface.normal, to_viewer, subsurface, base_colour_occlusion.a);
+            shown += foliage_light(surface.normal, to_viewer, subsurface, sky_occlusion, light_visibility(cascades));
         }
         float4 haze = aerial_perspective_at(aerial_perspective, screen_share, length(relative));
         shown = shown * haze.a + haze.rgb;

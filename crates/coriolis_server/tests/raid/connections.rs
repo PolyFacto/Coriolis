@@ -181,9 +181,13 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// intents (step 3a), before shooting (step 3b), before intents said
     /// which moment the client displays (step 4a), before the server named
     /// its scene (step 4b), before it said what it collides against
-    /// (step 5a), before rounds went through matter (step 6a), then before
-    /// the server said what may be left out of the picture (step 6b).
-    const EARLIER_PROTOCOLS: [u16; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    /// (step 5a), before rounds went through matter (step 6a), before the
+    /// server said what may be left out of the picture (step 6b), before
+    /// levels of detail cross-faded (step 7), then before the server kept
+    /// the world's clock and sent the lighting values (step 9), and before
+    /// those values held the shadows of the sun and the moon and sky
+    /// occlusion (step 9, second branch).
+    const EARLIER_PROTOCOLS: [u16; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {

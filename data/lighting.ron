@@ -1,8 +1,10 @@
-// How bright the picture is made and how much the brightest light spreads.
-// What a player can see in the dark and through glare depends on them, so
-// they are the server's values, sent to its clients: nobody sees better than
-// the others. Saving this file applies it to the running server and its
-// clients.
+// How bright the picture is made, how much the brightest light spreads and
+// How bright the picture is made, how much the brightest light spreads, how
+// far the sun and the moon cast shadows and how dark the sky leaves an
+// interior. What a player can see in the dark, through glare, in the shade of
+// a distant building and in a room depends on them, so they are the server's
+// values, sent to its clients: nobody sees better than the others. Saving
+// this file applies it to the running server and its clients.
 (
     // Exposure, as Unreal's Auto Exposure Histogram, in two stages: a base
     // that follows the light of the sky, then the adaptation of the eye
@@ -57,5 +59,85 @@
             (size: 30.0, weight: 0.066),
             (size: 64.0, weight: 0.061),
         ],
+    ),
+    // Shadows of the sun, and of the moon at night, as Unreal's Cascaded
+    // Shadow Maps of a Directional Light: the view is cut into slices by
+    // distance, each with its own shadow map, sharp near the camera and
+    // coarser farther away. Only the brighter of the two casts a shadow; the
+    // other is always far too dim to matter. The resolution of the shadow
+    // maps is a quality setting of each player (client.ron); these
+    // distances are the same for everybody.
+    shadows: (
+        // Where each of the four fine cascades ends, in metres ahead of the
+        // camera, the nearest first: the split distances Unreal works out
+        // from its Dynamic Shadow Distance (here the last one) and its
+        // Cascade Distribution Exponent (here about 3). Nearer splits give
+        // sharper shadows close by.
+        cascade_ends: (4.0, 15.0, 50.0, 150.0),
+        // How far from the camera the coarse far cascade keeps shadows, in
+        // metres, as Unreal's Far Shadow Cascades and Far Shadow Distance.
+        // It is too coarse for the shadow of a branch, but a building, a
+        // wall or a hedge keeps its shadow out to here: a player in the
+        // shade of a building 400 m away stays in shade in a scope. Things
+        // that cast a shadow are taken as far towards the sun.
+        far_distance: 1000.0,
+        // The far cascade is drawn again every this many frames: it changes
+        // little from one frame to the next. 1 draws it every frame.
+        far_interval: 4,
+        // How far the shadow test is pushed towards the light, in texels of
+        // each shadow map, as Unreal's Shadow Bias. More removes shadow
+        // acne (stripes of shadow on lit surfaces); too much detaches the
+        // shadow from what casts it (peter-panning).
+        depth_bias: 1.0,
+        // How far the point tested is pushed out of its surface, in texels,
+        // as Unreal's Shadow Slope Bias: what keeps a surface the sun
+        // grazes from shadowing itself.
+        normal_bias: 1.5,
+        // Radius of the disc of samples that softens the edge of a shadow,
+        // in texels of each shadow map, the disc turned differently at each
+        // pixel, as the filtering of Unreal's shadow maps. Larger hides the
+        // steps of the shadow maps under a fine grain and softens the edge;
+        // too large blurs shadows. 0 reads a single texel. At most 8.
+        filter_radius: 2.0,
+        // Length of the contact shadows, in metres, as Unreal's Contact
+        // Shadow Length with "In World Space Units": a short search towards
+        // the light in the depth of the picture, which gives small detail
+        // (a brick, a step, a cup on a table) the shadow the cascades are
+        // too coarse for. 0 switches them off.
+        contact_length: 0.25,
+    ),
+    // Sky occlusion, in the role of Unreal's Distance Field Ambient
+    // Occlusion: how much of the sky each pixel sees, which darkens the
+    // light of the sky (its ambient light and its reflection) but never the
+    // sun's nor the moon's. A room gets the sky through its windows and
+    // darkens towards its back; a covered passage is dark. Each pixel casts
+    // rays by hardware ray tracing over the half of the sky its surface
+    // faces, then a blur smooths the grain without crossing the edges of
+    // objects. Glass hides no sky. The "sky_occlusion" view mode shows it in
+    // grey, white where the whole sky is seen.
+    sky_occlusion: (
+        // Rays each pixel casts, from 1 to 16, traced at half the resolution
+        // of the screen: more rays, less grain before the blur, at a cost.
+        // With 4, the rays and the blur take about a third of a millisecond
+        // at 1920x1080 on a GeForce RTX 4070 Ti.
+        rays_per_pixel: 4,
+        // How far a ray looks, in metres, as Unreal's Occlusion Max
+        // Distance (10 by default there): what is farther hides no sky. A
+        // longer distance darkens wide courtyards and streets; a shorter one
+        // leaves the back of a deep room lit. At most 100.
+        max_distance: 10.0,
+        // How far the blur reaches, in pixels of the half resolution image
+        // on each side, at most 16: wider is smoother but softer. 0 shows
+        // the rays as traced, grain and all. 6 is 12 pixels of the screen.
+        blur_radius: 6,
+        // How far two pixels may stand apart in depth for the blur to mix
+        // them, as a share of their distance from the camera: 0.03 is 3 cm
+        // at 1 m, 30 cm at 10 m. Smaller keeps edges sharper but leaves
+        // grain on slanted surfaces. Above 0, at most 1.
+        depth_threshold: 0.03,
+        // The widest angle between two surfaces, in degrees, that the blur
+        // mixes: a wall and the floor it meets stay apart. Above 0, at most
+        // 180.
+        normal_threshold: 30.0,
     ),
 )

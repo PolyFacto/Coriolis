@@ -150,5 +150,16 @@
         // below half of it, red above twice it. 1024 is a 2K texture over
         // 2 metres.
         texel_density_target: 1024.0,
+        // Texels along each side of the shadow map of each of the four fine
+        // cascades of the sun and the moon (see shadows in lighting.ron), as
+        // Unreal's Shadow Map Resolution. Higher is sharper and takes more
+        // video memory: 2048 takes 16 MiB per cascade. A power of two from
+        // 512 to 8192. Quality changes only how sharp shadows are, never how
+        // far they reach nor what casts one.
+        shadow_resolution: 2048,
+        // The same for the coarse far cascade, which spans about two
+        // kilometres: at 4096 a texel is about half a metre and takes
+        // 64 MiB.
+        far_shadow_resolution: 4096,
     ),
 )

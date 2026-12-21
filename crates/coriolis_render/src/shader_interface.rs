@@ -64,6 +64,14 @@ shader_interface! {
         /// Quad Overdraw: what draws a pixel over and over, as leaves or
         /// panes one behind the other, shows hot.
         VIEW_OVERDRAW = 14;
+        /// View mode: how much of the sky each surface sees, in grey: white
+        /// where it sees the whole sky, black where it sees none, as Unreal's
+        /// Ambient Occlusion visualisation.
+        VIEW_SKY_OCCLUSION = 15;
+        /// View mode: the scene lit, each pixel tinted by the cascade of
+        /// the shadows of the sun and the moon it reads, as Unreal's Shadow
+        /// Cascades visualisation.
+        VIEW_SHADOW_CASCADES = 16;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -183,6 +191,44 @@ shader_interface! {
         /// that remembers, and the draw calls of what is seen through in
         /// it, which no other pass draws.
         DRAW_KEEPS_LEVELS = 4;
+        /// Flag of a draw call into a cascade that draws depth alone,
+        /// without a fragment shader: the runs of its list are neither cut
+        /// out nor fading.
+        DRAW_DEPTH_ONLY = 8;
+        /// Number of bits the cascade a shadow draw call draws into is
+        /// shifted by in its flags.
+        DRAW_CASCADE_SHIFT = 8;
+
+        /// Number of fine cascades of the shadows of the sun and the moon.
+        FINE_CASCADE_COUNT = 4;
+        /// Number of cascades read: the fine ones, then the far one.
+        CASCADE_COUNT = 5;
+        /// Place of the far cascade read among the cascades: the last.
+        FAR_CASCADE = 4;
+        /// Place of the far cascade being drawn, a share of its casters in
+        /// each frame, after those read.
+        DRAWN_FAR_CASCADE = 5;
+        /// Number of planes that bound the slice of the view a fine cascade
+        /// holds shadows for: near, far, left, right, bottom and top.
+        SLICE_PLANE_COUNT = 6;
+        /// Number of ways a run is drawn into a cascade: depth alone, then
+        /// through the fragment shader that cuts out and fades.
+        SHADOW_PATH_COUNT = 2;
+        /// The way of the runs drawn depth alone.
+        SHADOW_PATH_DEPTH_ONLY = 0;
+        /// The way of the runs drawn through the fragment shader.
+        SHADOW_PATH_MASKED = 1;
+        /// Number of runs one group of the selection pass of the shadows
+        /// judges, one per thread.
+        SHADOW_SELECT_GROUP_SIZE = 64;
+        /// Number of comparisons of the shadow filter, points of a disc
+        /// turned by an angle of its own at each pixel, each filtered
+        /// bilinearly by the sampler.
+        SHADOW_FILTER_SAMPLES = 16;
+        /// Which light casts the shadows: the sun.
+        SHADOWED_LIGHT_SUN = 0;
+        /// Which light casts the shadows: the moon.
+        SHADOWED_LIGHT_MOON = 1;
 
         /// Number of pixels along each side of the square of the pattern
         /// of a fade.
@@ -264,6 +310,17 @@ shader_interface! {
         TRANSMITTANCE_BINDING = 17;
         /// Binding of the colour map of the moon, sampled.
         MOON_BINDING = 18;
+        /// Binding of the values of the shadows of the sun and the moon.
+        SHADOW_UNIFORMS_BINDING = 19;
+        /// Binding of the shadow maps of the fine cascades, an array of
+        /// depths sampled with a comparison.
+        CASCADES_BINDING = 20;
+        /// Binding of the shadow maps of the far cascade, an array of the
+        /// one read and the one drawn, the same.
+        FAR_CASCADE_BINDING = 21;
+        /// Binding of how much of the sky each pixel sees, from 0 to 1, which
+        /// the passes of sky occlusion leave for the lighting pass.
+        SKY_VISIBILITY_BINDING = 22;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -396,6 +453,59 @@ shader_interface! {
         SKY_PASS_CUBE_TARGETS_BINDING = 9;
         /// Binding of the spherical harmonics of the sky, written.
         SKY_PASS_IRRADIANCE_TARGET_BINDING = 10;
+
+        /// Descriptor set of the passes of sky occlusion, after the frame
+        /// set and the geometry set.
+        SKY_OCCLUSION_SET = 2;
+        /// Binding of the acceleration structure of the scene, around the
+        /// camera.
+        SKY_OCCLUSION_SCENE_BINDING = 0;
+        /// Binding of the instances cut out by their alpha, each its
+        /// material and the place of its first triangle among the traced
+        /// corners: what the custom index of such an instance names.
+        SKY_OCCLUSION_CUTOUTS_BINDING = 1;
+        /// Binding of the corners of the traced triangles of the meshes cut
+        /// out by their alpha, three places among the vertices of every
+        /// mesh per triangle.
+        SKY_OCCLUSION_CORNERS_BINDING = 2;
+        /// Binding of what the traced pixels stand on: their normal, then
+        /// their distance from the camera, zero where the sky shows.
+        SKY_OCCLUSION_GUIDE_BINDING = 3;
+        /// Binding of how much of the sky each traced pixel sees, as traced
+        /// and once blurred down.
+        SKY_OCCLUSION_TRACED_BINDING = 4;
+        /// Binding of the same once blurred across.
+        SKY_OCCLUSION_BLURRED_BINDING = 5;
+        /// Binding of how much of the sky each pixel of the picture sees.
+        SKY_OCCLUSION_VISIBILITY_BINDING = 6;
+        /// Number of texels along each side of the square one group of a
+        /// pass of sky occlusion writes.
+        SKY_OCCLUSION_GROUP_SIDE = 8;
+        /// Number of pixels along each side of the square over which the
+        /// directions of the rays of sky occlusion are shared out: each of
+        /// its pixels casts its own share, each square turns the pattern its
+        /// own way, the same in every frame, and the blur gathers them.
+        SKY_RAY_TILE_SIDE = 4;
+        /// Number of halvings between the picture and the images the rays
+        /// of sky occlusion are traced into: one, half its width and height.
+        SKY_OCCLUSION_RESOLUTION_SHIFT = 1;
+        /// Flag of a pass of the blur of sky occlusion that runs down the
+        /// picture; without it, it runs across.
+        SKY_BLUR_DOWN = 1;
+
+        /// Descriptor set of the lists of the shadows of the sun and the
+        /// moon, after the frame set, the geometry set and the batch set.
+        SHADOW_LIST_SET = 3;
+        /// Binding of the lists: for each cascade drawn and each way, the
+        /// places of the runs that cast into it, as the selection pass
+        /// leaves them.
+        SHADOW_LISTS_BINDING = 0;
+        /// Binding of the number of runs of each list.
+        SHADOW_COUNTS_BINDING = 1;
+        /// Binding of the indirect draw calls of each list, one per share
+        /// of at most as many runs as one draw call may start, as
+        /// `VkDrawMeshTasksIndirectCommandEXT` lays them out.
+        SHADOW_ARGS_BINDING = 2;
     }
 
     /// Values shared by everything drawn in a frame.
@@ -527,6 +637,80 @@ shader_interface! {
         /// Takes a direction of the equatorial frame to the axes of the
         /// world: the turn of the sky.
         world_from_equatorial: float4x4,
+    }
+
+    /// What the passes that draw the shadows of the sun and the moon and
+    /// those that read them share in a frame: the rules of `cascades.rs`.
+    struct ShadowUniforms {
+        /// For each cascade, the fine ones nearest first then the far one,
+        /// three rows of the matrix that takes a position relative to the
+        /// camera, in the axes of the world, to its clip space: across, up,
+        /// then depth, 1 on the side of the light and 0 on the other. Its
+        /// fourth row is 0, 0, 0, 1.
+        cascade_rows: [float4; 18],
+        /// For each cascade, the size of one of its texels in metres; how
+        /// much its depth changes over a metre; then, for the far cascade
+        /// read alone, how far from its centre, in clip coordinates, its
+        /// shadows start to fade out, and where they are gone.
+        cascade_texels: [float4; 6],
+        /// For each fine cascade, the planes that bound the slice of the
+        /// view it holds shadows for, widened by what its filter and normal
+        /// bias reach: each a unit vector that points inside, then the
+        /// distance of the camera from it, positions relative to the camera.
+        slice_planes: [float4; 24],
+        /// Unit vector from any surface towards the light that casts the
+        /// shadows. The last is unused.
+        to_light: float4,
+        /// The depth bias and the normal bias, in texels of a cascade; the
+        /// share of the length of the slice of each fine cascade in which it
+        /// blends into the next; the radius of the shadow filter, in texels
+        /// of a cascade.
+        biases: float4,
+        /// Where each fine cascade ends, in metres ahead of the camera.
+        cascade_ends: float4,
+        /// Unit vector the camera looks along, then the distance of its
+        /// near plane, in metres.
+        camera_forward: float4,
+        /// The length of contact shadows, in metres, 0 when they are off;
+        /// how thick what the depth buffer holds is taken to be when a
+        /// contact shadow passes behind it, in metres; how much farther
+        /// than the depth buffer, as a share of the distance, a step must
+        /// be to be behind it; unused.
+        contact: float4,
+        /// Which light casts the shadows: `SHADOWED_LIGHT_SUN` or
+        /// `SHADOWED_LIGHT_MOON`.
+        shadowed_light: uint,
+        /// Which word of each instance the shadow passes read the level of
+        /// detail it shows from: the one the camera's passes of the frame
+        /// left.
+        level_parity: uint,
+        /// The layer of the map of the far cascade that is read.
+        far_layer: uint,
+        /// The smallest a caster may be, in texels of a cascade, before it
+        /// is left out of it, when it may be left out at all.
+        small_caster_texels: float,
+    }
+
+    /// Values of the pass that selects, for one batch, the runs that cast
+    /// into each cascade drawn in a frame.
+    struct ShadowSelectConstants {
+        /// Number of opaque runs of the batch.
+        run_count: uint,
+        /// Place of the first list of the batch among the lists.
+        first_list: uint,
+        /// Place of the first entry of that list among the entries of the
+        /// lists; the others follow, `list_capacity` entries apart.
+        first_entry: uint,
+        /// Room of each list of the batch, in runs.
+        list_capacity: uint,
+        /// Most runs one indirect draw call starts.
+        chunk_runs: uint,
+        /// Indirect draw calls per list.
+        chunk_count: uint,
+        /// Which share of the casters of the far cascade the frame draws.
+        far_part: uint,
+        /// Number of shares the far cascade is drawn in, one a frame.
+        far_part_count: uint,
     }
 
     /// One vertex of a mesh.
@@ -765,6 +949,43 @@ shader_interface! {
         tap_count: uint,
         /// Flags of the pass.
         flags: uint,
+    }
+
+    /// Values of one pass of sky occlusion: the rules of `sky_occlusion.rs`.
+    struct SkyOcclusionConstants {
+        /// How far a ray looks before it counts as seeing the sky, in
+        /// metres; how far above its surface it starts, in metres, and how
+        /// much farther per metre between the surface and the camera; the
+        /// cosine of the widest angle between the normals of two pixels the
+        /// blur mixes.
+        tracing: float4,
+        /// The farthest a pixel may stand from the plane of another for the
+        /// blur to mix them, as a share of its distance from the camera; the
+        /// standard deviation of the blur, in texels; what a weight of the
+        /// upsampling may fall to before the nearest traced pixel is taken
+        /// alone; an unused value.
+        blur: float4,
+        /// Where the camera is from the anchor the top-level structure
+        /// places the instances around, in metres: what is added to a
+        /// position relative to the camera to trace from it. The last is
+        /// unused.
+        camera_offset: float4,
+        /// Rays each traced pixel casts.
+        rays_per_pixel: uint,
+        /// Texels the blur reads on each side of each texel.
+        blur_radius: uint,
+        /// Flags of the pass.
+        flags: uint,
+        /// Width of the images the rays are traced into.
+        traced_width: uint,
+        /// Their height.
+        traced_height: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+        /// Unused.
+        padding_2: uint,
     }
 
     /// The state of the exposure, kept on the graphics card from one frame

@@ -15,8 +15,10 @@ use egui_ash_renderer::{DynamicRendering, Options, RenderMode};
 use gpu_allocator::MemoryLocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use crate::acceleration::Acceleration;
 use crate::atmosphere::SkyLights;
 use crate::buffer::Buffer;
+use crate::cascades::{ShadowResolutions, ShadowSettings};
 use crate::celestial::{CelestialSphere, CelestialUniforms, Star, StarVertex};
 use crate::cluster_pipeline::{
     ClusterPipeline, DRAW_CONSTANT_STAGES, FrameImages, GeometryTables, Remembered,
@@ -38,7 +40,7 @@ use crate::interface::{
     InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
     VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHTING_ONLY, VIEW_LIT,
     VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
-    VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
@@ -55,28 +57,31 @@ use crate::shading::{
     FRESNEL_EXPONENT, MAX_FILTER_ALPHA_SQUARED, MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP,
     PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
 };
+use crate::shadow::{ShadowBatch, ShadowFrame, ShadowMaps, ShadowPass};
 use crate::sky::{Sky, SkyUniforms};
+use crate::sky_occlusion::{SkyOcclusion, SkyOcclusionSettings};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
     subresource_range, upload_image, upload_texture,
 };
+use crate::timing::{Mark, PassTimer, PassTimes};
 use crate::transparency::{TransparentRuns, farthest_first};
 use crate::vanishing::Vanishing;
 
 /// Number of frames the CPU may prepare while the GPU is still drawing.
-const FRAMES_IN_FLIGHT: usize = 2;
+pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 
 /// Smallest and largest depth values the viewport writes: the whole range
 /// of the depth buffer.
-const DEPTH_RANGE: (f32, f32) = (0.0, 1.0);
+pub(crate) const DEPTH_RANGE: (f32, f32) = (0.0, 1.0);
 
 /// Distance of the near clipping plane, in metres.
-const NEAR_PLANE: f32 = 0.05;
+pub(crate) const NEAR_PLANE: f32 = 0.05;
 
 /// Most instances that may move in one frame: the characters of a raid,
 /// each made of a few meshes.
-const MAX_MOVING_INSTANCES: usize = 1024;
+pub(crate) const MAX_MOVING_INSTANCES: usize = 1024;
 
 /// Most runs of clusters that draw the moving instances of one frame.
 const MAX_MOVING_RUNS: usize = 8192;
@@ -99,7 +104,12 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
                            lit once per pixel by the sun, the moon and the computed sky, \
-                           leaves lit from behind too, seen through the haze of the \
+                           the brighter of the sun and the moon shadowed by four fine \
+                           cascades and a far one drawn over four frames, its casters chosen \
+                           by the graphics card, and by contact shadows, the sky darkened by \
+                           how much of it each pixel sees, traced by hardware ray tracing at \
+                           half resolution and smoothed by a blur that depth and normals \
+                           stop, leaves lit from behind too, seen through the haze of the \
                            atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it; then exposed around a \
                            base that follows the light, the eye adapting within its range, \
@@ -214,8 +224,15 @@ const GEOMETRY_TO_READABLE: LayoutChange = LayoutChange {
     source_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
     destination_access: vk::AccessFlags::SHADER_READ,
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-    destination_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+    destination_stage: LIGHTING_READERS,
 };
+
+/// Stages that read what the geometry passes leave: the passes of sky
+/// occlusion and the lighting pass.
+const LIGHTING_READERS: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw(),
+);
 
 /// Scene colour holding the light emitted, about to have the light
 /// reflected added to it.
@@ -239,7 +256,7 @@ const DEPTH_TO_LIGHTING: LayoutChange = LayoutChange {
     source_access: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
     destination_access: vk::AccessFlags::SHADER_READ,
     source_stage: DEPTH_STAGES,
-    destination_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+    destination_stage: LIGHTING_READERS,
 };
 
 /// Depth buffer the lighting pass read, about to test the debug lines.
@@ -347,6 +364,15 @@ pub enum DebugView {
     /// white for five times or more. Leaves and panes one behind the other
     /// show hot.
     Overdraw,
+    /// How much of the sky each surface sees, in grey: white where it sees
+    /// the whole sky, black where it sees none, as Unreal's Ambient
+    /// Occlusion visualisation. What darkens the light of the sky.
+    SkyOcclusion,
+    /// Each surface tinted by the cascade of the shadows of the sun and the
+    /// moon it reads, as Unreal's Shadow Cascades: red, green, blue and
+    /// yellow from the nearest fine cascade, magenta for the far one,
+    /// blended where two meet; untinted beyond them. Lit.
+    ShadowCascades,
 }
 
 impl DebugView {
@@ -363,7 +389,8 @@ impl DebugView {
             | Self::Surfaces
             | Self::Emissive
             | Self::LightingOnly
-            | Self::Layers => true,
+            | Self::Layers
+            | Self::ShadowCascades => true,
             Self::BaseColour
             | Self::WorldNormal
             | Self::Roughness
@@ -371,12 +398,13 @@ impl DebugView {
             | Self::Occlusion
             | Self::Unlit
             | Self::TexelDensity
-            | Self::Overdraw => false,
+            | Self::Overdraw
+            | Self::SkyOcclusion => false,
         }
     }
 
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -393,6 +421,8 @@ impl DebugView {
         Self::TexelDensity,
         Self::Layers,
         Self::Overdraw,
+        Self::SkyOcclusion,
+        Self::ShadowCascades,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -415,6 +445,8 @@ impl DebugView {
             Self::TexelDensity => "texel_density",
             Self::Layers => "layers",
             Self::Overdraw => "overdraw",
+            Self::SkyOcclusion => "sky_occlusion",
+            Self::ShadowCascades => "shadow_cascades",
         }
     }
 
@@ -442,6 +474,8 @@ impl DebugView {
             Self::TexelDensity => VIEW_TEXEL_DENSITY,
             Self::Layers => VIEW_LAYERS,
             Self::Overdraw => VIEW_OVERDRAW,
+            Self::SkyOcclusion => VIEW_SKY_OCCLUSION,
+            Self::ShadowCascades => VIEW_SHADOW_CASCADES,
         }
     }
 }
@@ -499,6 +533,10 @@ pub struct FrameFigures {
     /// The exposure of a recent frame, read back like the counts; none
     /// until the first frame comes back.
     pub exposure: Option<ExposureFigures>,
+    /// What the graphics card took over the passes whose cost is followed,
+    /// timed and read back with the counts; none when it was not asked to
+    /// count or has no timestamps.
+    pub pass_times: Option<PassTimes>,
 }
 
 /// Where the scene is seen from.
@@ -560,6 +598,8 @@ pub struct Frame<'a> {
     pub celestial: CelestialSphere,
     /// How the light becomes the picture.
     pub picture: Picture,
+    /// How much of the sky each pixel sees is traced and smoothed.
+    pub sky_occlusion: SkyOcclusionSettings,
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
     /// The debug lines to draw.
@@ -570,6 +610,8 @@ pub struct Frame<'a> {
     pub view: DebugView,
     /// How detailed the scene is drawn, and what is left out of it.
     pub detail: DetailSettings,
+    /// How the sun and the moon cast shadows, as the server says.
+    pub shadows: ShadowSettings,
     /// Whether the graphics card counts what it leaves out and draws.
     /// Counting has a cost: it is asked for while the figures are looked
     /// at, not in normal play.
@@ -762,6 +804,8 @@ struct FrameSlot {
     /// What this slot's last frame took, when its counters are still to be
     /// read back.
     awaited: Option<FrameFigures>,
+    /// The timestamps of the passes of this slot's frames.
+    timer: PassTimer,
     /// Overlay textures to release once this slot's last frame is drawn.
     overlay_textures_to_free: Vec<egui::TextureId>,
 }
@@ -848,6 +892,7 @@ impl FrameSlot {
             moving_set,
             line_vertices,
             awaited: None,
+            timer: PassTimer::new(gpu)?,
             overlay_textures_to_free: Vec::new(),
         };
 
@@ -914,6 +959,7 @@ impl FrameSlot {
             clusters_drawn: read(COUNTER_CLUSTERS_DRAWN),
             triangles_drawn: read(COUNTER_TRIANGLES_DRAWN),
         });
+        figures.pass_times = self.timer.read()?;
         Ok(Some(figures))
     }
 }
@@ -973,6 +1019,10 @@ struct FrameResources {
     /// Whether the frame shows how many times each pixel was drawn: the
     /// counts are cleared before it and read at the end.
     shows_overdraw: bool,
+    /// How much of the sky each pixel sees is traced and smoothed.
+    sky_occlusion: SkyOcclusionSettings,
+    /// What it draws into the shadow maps.
+    shadows: ShadowPass,
     /// Which frame in flight it is.
     slot: usize,
 }
@@ -1184,6 +1234,12 @@ pub struct Renderer {
     overlay_textures_to_free: Vec<egui::TextureId>,
     /// The passes that bring the picture to the screen.
     post: Post,
+    /// The acceleration structures of the scene and of what moves.
+    acceleration: Acceleration,
+    /// The passes that work out how much of the sky each pixel sees.
+    sky_occlusion: SkyOcclusion,
+    /// The shadows of the sun and the moon.
+    shadows: ShadowMaps,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
@@ -1281,6 +1337,9 @@ impl Renderer {
             pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
             pipeline.write_moon(slot.frame_set, moon_map.view());
         }
+        let acceleration = Acceleration::new(&gpu, upload_pool.handle)?;
+        let sky_occlusion = SkyOcclusion::new(&gpu, &pipeline, &acceleration)?;
+        let shadows = ShadowMaps::new(&gpu, &pipeline, &frame_sets(&frames))?;
         let overlay = egui_ash_renderer::Renderer::with_gpu_allocator(
             gpu.shared_allocator(),
             gpu.device.clone(),
@@ -1322,6 +1381,9 @@ impl Renderer {
             texel_density_target: DEFAULT_TEXEL_DENSITY_TARGET,
             overlay_textures_to_free: Vec::new(),
             post,
+            acceleration,
+            sky_occlusion,
+            shadows,
             pipeline,
             line_pipeline,
             pyramid: None,
@@ -1587,6 +1649,22 @@ impl Renderer {
         self.texel_density_target = texels_per_metre;
     }
 
+    /// Makes the shadow maps of the sun and the moon `resolutions` texels
+    /// wide, from the next frame on. Waits for every frame to be drawn when
+    /// they change; does nothing otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the graphics card has no room for the new maps, or when
+    /// the graphics driver reports an error.
+    pub fn set_shadow_resolutions(
+        &mut self,
+        resolutions: ShadowResolutions,
+    ) -> Result<(), RenderError> {
+        self.shadows
+            .set_resolutions(resolutions, &self.pipeline, &frame_sets(&self.frames))
+    }
+
     /// Draws the moon's disc with `map`, an equirectangular colour map of
     /// its surface centred on the middle of its near side, north up, whose
     /// texels average `mean_albedo` in linear light: only its variation
@@ -1660,10 +1738,18 @@ impl Renderer {
             &mut materials,
             |place| self.holds_texture(place),
         )?;
-        self.scene_materials = materials;
         // SAFETY: the device is alive. Waiting makes it safe to replace the
         // tables the frames in flight draw with.
         unsafe { self.gpu.device.device_wait_idle()? };
+        self.acceleration.set_scene(
+            &self.geometry,
+            self.upload_pool.handle,
+            &self.scene_instances,
+            &batch.instances,
+            materials.records(),
+        )?;
+        self.sky_occlusion.trace_through(&self.acceleration);
+        self.scene_materials = materials;
         self.scene = None;
         if batch.runs.is_empty() {
             return Ok(());
@@ -1735,6 +1821,8 @@ impl Renderer {
         let Some(surface) = self.surface() else {
             return Ok(FrameFigures::default());
         };
+        self.acceleration
+            .prepare(&self.geometry, self.upload_pool.handle, frame.moving)?;
 
         // Whatever may be refused is worked out before the frame is begun.
         let mut moving_materials = MaterialTable::starting_at(self.scene_materials.end()?);
@@ -1781,6 +1869,8 @@ impl Renderer {
 
         let slot_index = self.next_frame;
         self.reclaim_slot(slot_index)?;
+        self.acceleration
+            .write_instances(slot_index, frame.camera.position, frame.moving)?;
         let Some(destination) = self.destination(slot_index)? else {
             return Ok(FrameFigures::default());
         };
@@ -1988,6 +2078,7 @@ impl Renderer {
                 moon_map_mean: self.moon_map_mean,
             },
         );
+        let shadows = self.prepare_shadows(index, frame, content)?;
         let materials: Vec<MaterialRecord> = self
             .scene_materials
             .records()
@@ -2033,6 +2124,8 @@ impl Renderer {
             clip_from_camera_relative: content.clip_from_camera_relative,
             is_frozen: content.is_frozen,
             shows_overdraw: frame.view == DebugView::Overdraw,
+            sky_occlusion: frame.sky_occlusion,
+            shadows,
             slot: index,
         };
         let figures = FrameFigures {
@@ -2045,12 +2138,41 @@ impl Renderer {
             objects: scene_totals.objects + moving.totals.objects,
             clusters: scene_totals.clusters + moving.totals.clusters,
             triangles: scene_totals.triangles + moving.totals.triangles,
-            culling: None,
-            aimed_instance: None,
-            exposure: None,
+            ..FrameFigures::default()
         };
         slot.awaited = frame.counts_culling.then_some(figures);
         Ok((resources, figures, transparent))
+    }
+
+    /// Places the cascades of the shadows of a frame drawn into slot
+    /// `index` and writes the values its passes read them with.
+    fn prepare_shadows(
+        &mut self,
+        index: usize,
+        frame: &Frame<'_>,
+        content: &FrameContent,
+    ) -> Result<ShadowPass, RenderError> {
+        self.shadows.prepare(
+            index,
+            &ShadowFrame {
+                camera: &frame.camera,
+                aspect_ratio: pixels_as_f32(content.extent.width)
+                    / pixels_as_f32(content.extent.height),
+                sky: &frame.sky,
+                settings: &frame.shadows,
+                // The late pass of a frame that is not frozen keeps the
+                // level it chose for each instance in the other copy.
+                level_parity: if content.is_frozen {
+                    content.level_parity
+                } else {
+                    1 - content.level_parity
+                },
+                run_counts: &[
+                    self.scene.as_ref().map_or(0, |scene| scene.run_count),
+                    content.moving.opaque_run_count,
+                ],
+            },
+        )
     }
 
     /// Records the commands of a slot's frame and hands them to the GPU,
@@ -2077,7 +2199,13 @@ impl Renderer {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(commands, &begin_info)?;
         }
+        if resources.counters.is_some() {
+            self.slot(slot_index)?.timer.record_reset(commands);
+        }
         self.sky.record(commands, slot_index)?;
+        self.mark(commands, resources, Mark::TopLevelStart);
+        self.acceleration.record_build(commands, slot_index)?;
+        self.mark(commands, resources, Mark::TopLevelEnd);
         self.record_frame(
             commands,
             destination,
@@ -2255,8 +2383,11 @@ impl Renderer {
             depth,
             overdraw: gbuffer.overdraw(),
         };
+        let sky_visibility = self.sky_occlusion.resize(self.upload_pool.handle, extent)?;
         for slot in &self.frames {
             self.pipeline.write_frame_images(slot.frame_set, &images);
+            self.pipeline
+                .write_sky_visibility(slot.frame_set, sky_visibility);
         }
         self.gbuffer = Some(gbuffer);
         Ok(())
@@ -2349,8 +2480,11 @@ impl Renderer {
         let device = &self.gpu.device;
         // SAFETY: rendering was begun above on this command buffer.
         unsafe { device.cmd_end_rendering(commands) };
+        // The shadows draw each instance at the level the late pass kept.
+        self.record_remembered_barrier(commands);
+        self.record_shadows(commands, resources);
 
-        self.record_lighting(commands, &surface, resources.frame_set);
+        self.record_lighting(commands, &surface, resources)?;
         self.record_transparent(commands, &surface, resources.frame_set, transparent);
         if resources.shows_overdraw {
             self.record_overdraw_barrier(commands);
@@ -2394,17 +2528,20 @@ impl Renderer {
         overlay
     }
 
-    /// Records the lighting pass, which adds the light every surface of the
-    /// G-buffer reflects, and the sky where nothing was drawn, to the light
-    /// emitted the geometry passes left in the scene colour. The command
-    /// buffer must be outside a rendering scope, the images of the G-buffer
-    /// and the depth buffer where the geometry passes left them.
+    /// Records the passes of sky occlusion, then the lighting pass, which
+    /// adds the light every surface of the G-buffer reflects, and the sky
+    /// where nothing was drawn, to the light emitted the geometry passes left
+    /// in the scene colour. The command buffer must be outside a rendering
+    /// scope, the images of the G-buffer and the depth buffer where the
+    /// geometry passes left them, the top-level structure of the frame
+    /// built.
     fn record_lighting(
         &self,
         commands: vk::CommandBuffer,
         surface: &Surface,
-        frame_set: vk::DescriptorSet,
-    ) {
+        resources: FrameResources,
+    ) -> Result<(), RenderError> {
+        let frame_set = resources.frame_set;
         let device = &self.gpu.device;
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let (scene_colour_image, scene_colour_view) = surface.scene_colour();
@@ -2425,6 +2562,18 @@ impl Renderer {
             subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1),
             DEPTH_TO_LIGHTING,
         );
+        self.mark(commands, resources, Mark::SkyOcclusionStart);
+        self.sky_occlusion.record(
+            commands,
+            resources.slot,
+            (
+                frame_set,
+                self.geometry_buffers.as_ref().map(|_| self.geometry_set),
+            ),
+            &resources.sky_occlusion,
+            self.acceleration.camera_offset(resources.slot),
+        )?;
+        self.mark(commands, resources, Mark::SkyOcclusionEnd);
         self.record_fullscreen(
             commands,
             surface.extent,
@@ -2435,6 +2584,7 @@ impl Renderer {
         );
         // SAFETY: rendering was begun by `record_fullscreen` just above.
         unsafe { device.cmd_end_rendering(commands) };
+        Ok(())
     }
 
     /// Records the drawing of the stars, then of what is seen through, over
@@ -2956,6 +3106,36 @@ impl Renderer {
         }
     }
 
+    /// Records the drawing of the shadow maps of the frame: the opaque runs
+    /// of every batch, the scene first, into each cascade drawn. Glass,
+    /// whose runs come after, casts nothing. The command buffer must be outside a rendering scope.
+    fn record_shadows(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+        let batches = resources.batches.map(|batch| {
+            batch.map(|batch| ShadowBatch {
+                set: batch.set,
+                run_count: batch.run_count,
+                instance_offset: batch.instance_offset,
+            })
+        });
+        self.shadows.record(
+            commands,
+            resources.shadows,
+            (resources.frame_set, self.geometry_set),
+            &batches,
+            &|mark| self.mark(commands, resources, mark),
+        );
+    }
+
+    /// Records the timestamp of `mark` in a frame that times its passes,
+    /// as every frame that counts does.
+    fn mark(&self, commands: vk::CommandBuffer, resources: FrameResources, mark: Mark) {
+        if resources.counters.is_some()
+            && let Some(slot) = self.frames.get(resources.slot)
+        {
+            slot.timer.record_mark(commands, mark);
+        }
+    }
+
     /// Records the drawing of the runs `runs` of the batch of `set`, whose
     /// first instance is at `instance_offset` among those of both batches:
     /// as few draw calls as the graphics card allows, each starting one
@@ -3234,6 +3414,11 @@ fn frame_uniforms(
     }
 }
 
+/// The set of each frame in flight, in the order of the frames.
+fn frame_sets(frames: &[FrameSlot]) -> Vec<vk::DescriptorSet> {
+    frames.iter().map(|slot| slot.frame_set).collect()
+}
+
 /// The ends of the lines of a frame, placed relative to the camera so that
 /// precision does not degrade far from the world origin.
 fn line_vertices(lines: &[Line], camera_position: Vec3) -> Result<Vec<LineVertex>, RenderError> {
@@ -3305,8 +3490,24 @@ mod tests {
                     cover_size: 0.5,
                 }),
             },
+            shadows: ShadowSettings {
+                cascade_ends: [4.0, 15.0, 50.0, 150.0],
+                far_distance: 1000.0,
+                far_interval: 4,
+                depth_bias: 1.0,
+                normal_bias: 1.5,
+                filter_radius: 2.0,
+                contact_length: 0.25,
+            },
             counts_culling: true,
             freezes_culling: false,
+            sky_occlusion: SkyOcclusionSettings {
+                rays_per_pixel: 2,
+                max_distance: 10.0,
+                blur_radius: 4,
+                depth_threshold: 0.03,
+                normal_threshold_degrees: 30.0,
+            },
         }
     }
 
@@ -3464,7 +3665,9 @@ mod tests {
                 VIEW_UNLIT,
                 VIEW_TEXEL_DENSITY,
                 VIEW_LAYERS,
-                VIEW_OVERDRAW
+                VIEW_OVERDRAW,
+                VIEW_SKY_OCCLUSION,
+                VIEW_SHADOW_CASCADES
             ]
         );
     }
@@ -3478,6 +3681,17 @@ mod tests {
         }
         assert_eq!(DebugView::default().name(), "lit");
         assert_eq!(DebugView::from_name("overdraw"), Some(DebugView::Overdraw));
+        assert_eq!(
+            DebugView::from_name("sky_occlusion"),
+            Some(DebugView::SkyOcclusion)
+        );
+        assert!(!DebugView::SkyOcclusion.shows_light());
+        assert_eq!(
+            DebugView::from_name("shadow_cascades"),
+            Some(DebugView::ShadowCascades)
+        );
+        assert_eq!(DebugView::ALL.last(), Some(&DebugView::ShadowCascades));
+        assert!(DebugView::ShadowCascades.shows_light());
         // The view of the normals is named after the axes it is drawn in.
         assert_eq!(DebugView::from_name("normal"), None);
         assert_eq!(

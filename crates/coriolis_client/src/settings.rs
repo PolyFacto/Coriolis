@@ -7,6 +7,7 @@ use std::time::Duration;
 use coriolis_core::data::{InvalidValue, Record, require, require_not_negative, require_positive};
 use coriolis_core::math::Vec3;
 use coriolis_net::{ConnectionSettings, LinkConditions, MAX_INTENTS_PER_PACKET, Version};
+use coriolis_render::ShadowResolutions;
 use serde::Deserialize;
 
 use crate::shots::MarkKind;
@@ -26,6 +27,14 @@ const MAX_PACE_RANGE: f32 = 0.2;
 /// Longest a cross-fade between two levels of detail may last, in seconds:
 /// beyond it the grain of the fade would stay on objects as one walks.
 const MAX_FADE_TIME: f32 = 2.0;
+
+/// Fewest texels along a side of a shadow map: below, even a building's
+/// shadow would blur away.
+const MIN_SHADOW_RESOLUTION: u32 = 512;
+
+/// Most texels along a side of a shadow map: a far cascade of this size
+/// takes 256 MiB of video memory.
+const MAX_SHADOW_RESOLUTION: u32 = 8192;
 
 /// What the client lets the owner tune that is not part of the simulation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -66,6 +75,21 @@ pub(crate) struct RenderingSettings {
     pub(crate) fade_time: f32,
     /// Texels per metre the texture density view shows in green.
     pub(crate) texel_density_target: f32,
+    /// Texels along each side of the shadow map of each fine cascade of
+    /// the sun and the moon.
+    pub(crate) shadow_resolution: u32,
+    /// Texels along each side of the shadow map of the far cascade.
+    pub(crate) far_shadow_resolution: u32,
+}
+
+impl RenderingSettings {
+    /// The resolutions of the shadow maps, as the renderer takes them.
+    pub(crate) fn shadow_resolutions(&self) -> ShadowResolutions {
+        ShadowResolutions {
+            cascades: self.shadow_resolution,
+            far: self.far_shadow_resolution,
+        }
+    }
 }
 
 /// How the content folder is followed while the client runs.
@@ -300,6 +324,25 @@ impl Record for ClientSettings {
             self.rendering.texel_density_target,
             "rendering.texel_density_target",
         )?;
+        for (resolution, field) in [
+            (
+                self.rendering.shadow_resolution,
+                "rendering.shadow_resolution",
+            ),
+            (
+                self.rendering.far_shadow_resolution,
+                "rendering.far_shadow_resolution",
+            ),
+        ] {
+            require(
+                resolution.is_power_of_two()
+                    && (MIN_SHADOW_RESOLUTION..=MAX_SHADOW_RESOLUTION).contains(&resolution),
+                field,
+                &format!(
+                    "be a power of two from {MIN_SHADOW_RESOLUTION} to {MAX_SHADOW_RESOLUTION} texels"
+                ),
+            )?;
+        }
         require_positive(self.free_camera.speed, "free_camera.speed")?;
         require_positive(
             self.free_camera.fast_speed_factor,
@@ -434,6 +477,34 @@ mod tests {
             let text = BUILT_IN_SETTINGS.replace("fade_time: 0.25", &format!("fade_time: {time}"));
             let expected = (!is_valid).then_some("rendering.fade_time");
             assert_eq!(refused_field(&text), expected, "{time}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_map_is_a_power_of_two_of_a_reasonable_size() {
+        let shipped: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
+        let resolutions = shipped.rendering.shadow_resolutions();
+        for (field, shipped_value) in [
+            ("shadow_resolution", resolutions.cascades),
+            ("far_shadow_resolution", resolutions.far),
+        ] {
+            let line = |value: u32| format!("\n        {field}: {value},");
+            assert!(BUILT_IN_SETTINGS.contains(&line(shipped_value)), "{field}");
+            for (value, is_valid) in [
+                (1024, true),
+                (8192, true),
+                (1000, false),
+                (256, false),
+                (16_384, false),
+            ] {
+                let text = BUILT_IN_SETTINGS.replace(&line(shipped_value), &line(value));
+                let expected = format!("rendering.{field}");
+                assert_eq!(
+                    refused_field(&text),
+                    (!is_valid).then_some(expected.as_str()),
+                    "{field}: {value}"
+                );
+            }
         }
     }
 

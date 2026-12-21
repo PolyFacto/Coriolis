@@ -27,7 +27,7 @@ use coriolis_sim::weapon::WeaponState;
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 9;
+const PROTOCOL_VERSION: u16 = 10;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -1583,7 +1583,7 @@ mod tests {
                 client_salt: 1,
                 reason: RefusalReason::VersionMismatch {
                     server: Version {
-                        protocol: 9,
+                        protocol: 10,
                         build: "9.9.9".to_owned(),
                     },
                 },

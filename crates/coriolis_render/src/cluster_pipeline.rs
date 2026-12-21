@@ -16,23 +16,27 @@ use crate::error::RenderError;
 use crate::gbuffer::{GEOMETRY_FORMATS, GEOMETRY_IMAGE_COUNT, SCENE_COLOUR_FORMAT};
 use crate::gpu::Gpu;
 use crate::interface::{
-    AERIAL_PERSPECTIVE_BINDING, AIMED_BINDING, BATCH_SET, CLUSTER_TRIANGLES_BINDING,
-    CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING, COUNTERS_BINDING, DrawConstants,
-    ENVIRONMENT_BRDF_BINDING, FRAME_SET, FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING,
-    GBUFFER_NORMAL_BINDING, GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET,
-    INSTANCES_BINDING, LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING,
-    OVERDRAW_BINDING, PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
-    SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING,
-    VERTICES_BINDING, VISIBILITY_BINDING,
+    AERIAL_PERSPECTIVE_BINDING, AIMED_BINDING, BATCH_SET, CASCADES_BINDING,
+    CLUSTER_TRIANGLES_BINDING, CLUSTER_VERTICES_BINDING, CLUSTERS_BINDING, COUNTERS_BINDING,
+    DrawConstants, ENVIRONMENT_BRDF_BINDING, FAR_CASCADE_BINDING, FRAME_SET,
+    FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
+    GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING,
+    LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING, OVERDRAW_BINDING,
+    PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
+    SHADOW_UNIFORMS_BINDING, SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING,
+    SKY_VISIBILITY_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING, VERTICES_BINDING,
+    VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
     vertex_attribute,
 };
 use crate::sky::{SKY_LAYOUT, SkyViews};
+use crate::sky_occlusion::SKY_OCCLUSION_LAYOUT;
 
 /// Compiled task stage of `shaders/clusters.slang`.
-const TASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.task.spv"));
+pub(crate) const TASK_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/clusters.task.spv"));
 
 /// Compiled mesh stage of `shaders/clusters.slang`.
 const MESH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clusters.mesh.spv"));
@@ -75,19 +79,24 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
 const FRAME_BUFFER_COUNT: u32 = 5;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
-/// depths, the images of the G-buffer and the scene colour, and the depth
-/// buffer.
+/// depths, the images of the G-buffer and the scene colour, the depth
+/// buffer and how much of the sky each pixel sees.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the geometry images are a handful, far within u32"
 )]
-const FRAME_IMAGE_COUNT: u32 = 2 + GEOMETRY_IMAGE_COUNT as u32;
+const FRAME_IMAGE_COUNT: u32 = 3 + GEOMETRY_IMAGE_COUNT as u32;
 
 /// Number of images a frame set samples: the sky prefiltered by roughness,
 /// the table of the environment BRDF, the sky seen from the camera, the
-/// haze between the camera and what it sees, the table of transmittance and
-/// the colour map of the moon.
-const FRAME_SAMPLED_COUNT: u32 = 6;
+/// haze between the camera and what it sees, the table of transmittance,
+/// the colour map of the moon, and the shadow maps of the fine cascades and
+/// of the far one.
+const FRAME_SAMPLED_COUNT: u32 = 8;
+
+/// Number of uniform buffers of a frame set: the values of the frame and
+/// those of its shadows.
+const FRAME_UNIFORM_COUNT: u32 = 2;
 
 /// Sharpest anisotropic filtering asked for, when the card allows it.
 const MAX_ANISOTROPY: f32 = 16.0;
@@ -109,20 +118,37 @@ const BATCH_BUFFER_COUNT: u32 = 4;
 
 /// Stages that read the values of a draw call.
 pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
-    vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+    vk::ShaderStageFlags::TASK_EXT.as_raw()
+        | vk::ShaderStageFlags::MESH_EXT.as_raw()
+        | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
-/// Every stage of the pipelines: the vertex stage is the stars'.
+/// Every stage of the pipelines: the vertex stage is the stars', the
+/// compute stage the passes' of sky occlusion, which read the frame set and
+/// the geometry set too.
 const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw()
         | vk::ShaderStageFlags::TASK_EXT.as_raw()
         | vk::ShaderStageFlags::MESH_EXT.as_raw()
-        | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+        | vk::ShaderStageFlags::FRAGMENT.as_raw()
+        | vk::ShaderStageFlags::COMPUTE.as_raw(),
+);
+
+/// The stages that read what the passes of sky occlusion read besides the
+/// fragment shaders: theirs.
+const FRAGMENT_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
 /// The two stages that read clusters.
 const TASK_AND_MESH: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw(),
+);
+
+/// The stages that read the runs of a batch and the levels its instances
+/// showed: the task shaders, and the selection pass of the shadows.
+const TASK_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
 /// What a batch remembers from one frame to the next.
@@ -220,7 +246,7 @@ impl ClusterPipeline {
                     task_shader: TASK_SHADER,
                     mesh_shader: MESH_SHADER,
                 },
-                fragment_shader: FRAGMENT_SHADER,
+                fragment_shader: Some(FRAGMENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &GEOMETRY_FORMATS,
@@ -234,7 +260,7 @@ impl ClusterPipeline {
                 shape: Shape::Fullscreen {
                     vertex_shader: FULLSCREEN_SHADER,
                 },
-                fragment_shader: LIGHTING_SHADER,
+                fragment_shader: Some(LIGHTING_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &[SCENE_COLOUR_FORMAT],
@@ -251,7 +277,7 @@ impl ClusterPipeline {
                     task_shader: TASK_SHADER,
                     mesh_shader: MESH_SHADER,
                 },
-                fragment_shader: TRANSPARENT_SHADER,
+                fragment_shader: Some(TRANSPARENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &[SCENE_COLOUR_FORMAT],
@@ -282,7 +308,7 @@ impl ClusterPipeline {
                     vertex_attributes: &star_attributes,
                     topology: vk::PrimitiveTopology::POINT_LIST,
                 },
-                fragment_shader: STARS_FRAGMENT_SHADER,
+                fragment_shader: Some(STARS_FRAGMENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &[SCENE_COLOUR_FORMAT],
@@ -322,6 +348,32 @@ impl ClusterPipeline {
     /// read.
     pub(crate) fn frame_set_layout(&self) -> vk::DescriptorSetLayout {
         self.set_layouts[FRAME_SET as usize]
+    }
+
+    /// The layouts of the sets of a frame, of the geometry and of a batch,
+    /// in their order, which the passes of the shadows also read.
+    pub(crate) fn set_layouts(&self) -> [vk::DescriptorSetLayout; SET_COUNT] {
+        self.set_layouts
+    }
+
+    /// The layout of the set of the geometry, which the passes of sky
+    /// occlusion also read.
+    pub(crate) fn geometry_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layouts[GEOMETRY_SET as usize]
+    }
+
+    /// Points a frame set to how much of the sky each pixel sees, which the
+    /// passes of sky occlusion leave in the general layout. No frame that
+    /// uses the set may still be drawing.
+    pub(crate) fn write_sky_visibility(&self, set: vk::DescriptorSet, view: vk::ImageView) {
+        self.write_image(
+            set,
+            SKY_VISIBILITY_BINDING,
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(SKY_OCCLUSION_LAYOUT),
+        );
     }
 
     /// Creates the descriptor set of one frame in flight: its values, the
@@ -423,6 +475,38 @@ impl ClusterPipeline {
             vk::DescriptorType::STORAGE_BUFFER,
             sky.irradiance,
         );
+    }
+
+    /// Points a frame set to the values of its shadows and to the shadow
+    /// maps, read through `sampler`, a sampler that compares. No frame that
+    /// uses the set may still be drawing.
+    pub(crate) fn write_shadows(
+        &self,
+        set: vk::DescriptorSet,
+        uniforms: vk::Buffer,
+        maps: [vk::ImageView; 2],
+        sampler: vk::Sampler,
+    ) {
+        self.write_buffer(
+            set,
+            SHADOW_UNIFORMS_BINDING,
+            vk::DescriptorType::UNIFORM_BUFFER,
+            uniforms,
+        );
+        for (place, view) in [CASCADES_BINDING, FAR_CASCADE_BINDING]
+            .into_iter()
+            .zip(maps)
+        {
+            self.write_image(
+                set,
+                place,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(view)
+                    .image_layout(DEPTH_READ_LAYOUT),
+            );
+        }
     }
 
     /// Points a frame set to the colour map of the moon. No frame that uses
@@ -593,21 +677,17 @@ impl ClusterPipeline {
         let image = vk::DescriptorType::SAMPLED_IMAGE;
         let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
         let fragment = vk::ShaderStageFlags::FRAGMENT;
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let frame = [
-            binding(
-                FRAME_UNIFORMS_BINDING,
-                vk::DescriptorType::UNIFORM_BUFFER,
-                1,
-                ALL_STAGES,
-            ),
+            binding(FRAME_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
             binding(COUNTERS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
             binding(PYRAMID_BINDING, image, 1, vk::ShaderStageFlags::TASK_EXT),
             binding(AIMED_BINDING, storage, 1, fragment),
-            binding(MATERIALS_BINDING, storage, 1, fragment),
+            binding(MATERIALS_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
             binding(GBUFFER_BASE_COLOUR_BINDING, image, 1, fragment),
-            binding(GBUFFER_NORMAL_BINDING, image, 1, fragment),
+            binding(GBUFFER_NORMAL_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
             binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
-            binding(SCENE_DEPTH_BINDING, image, 1, fragment),
+            binding(SCENE_DEPTH_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
             binding(SCENE_COLOUR_BINDING, image, 1, fragment),
             binding(SKY_BINDING, sampled, 1, fragment),
             binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
@@ -618,10 +698,15 @@ impl ClusterPipeline {
             binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
             binding(TRANSMITTANCE_BINDING, sampled, 1, fragment),
             binding(MOON_BINDING, sampled, 1, fragment),
+            binding(SHADOW_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
+            binding(CASCADES_BINDING, sampled, 1, fragment),
+            binding(FAR_CASCADE_BINDING, sampled, 1, fragment),
+            binding(SKY_VISIBILITY_BINDING, image, 1, fragment),
         ];
         let mesh = vk::ShaderStageFlags::MESH_EXT;
+        let mesh_and_compute = mesh | vk::ShaderStageFlags::COMPUTE;
         let geometry = [
-            binding(VERTICES_BINDING, storage, 1, mesh),
+            binding(VERTICES_BINDING, storage, 1, mesh_and_compute),
             binding(CLUSTER_VERTICES_BINDING, storage, 1, mesh),
             binding(CLUSTER_TRIANGLES_BINDING, storage, 1, mesh),
             binding(CLUSTERS_BINDING, storage, 1, TASK_AND_MESH),
@@ -629,7 +714,7 @@ impl ClusterPipeline {
                 TEXTURES_BINDING,
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 MAX_TEXTURES,
-                vk::ShaderStageFlags::FRAGMENT,
+                FRAGMENT_AND_COMPUTE,
             ),
         ];
         // Textures are added while frames are drawn, and not every place is
@@ -645,14 +730,14 @@ impl ClusterPipeline {
         ];
         let batch = [
             binding(INSTANCES_BINDING, storage, 1, ALL_STAGES),
-            binding(RUNS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(RUNS_BINDING, storage, 1, TASK_AND_COMPUTE),
             binding(
                 VISIBILITY_BINDING,
                 storage,
                 1,
                 vk::ShaderStageFlags::TASK_EXT,
             ),
-            binding(LEVELS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
+            binding(LEVELS_BINDING, storage, 1, TASK_AND_COMPUTE),
         ];
         // A batch that remembers nothing leaves those bindings empty: its
         // draw calls say so to the shaders, and its instances have a single
@@ -713,7 +798,7 @@ impl ClusterPipeline {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(frame_count),
+                .descriptor_count(frame_count * FRAME_UNIFORM_COUNT),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(

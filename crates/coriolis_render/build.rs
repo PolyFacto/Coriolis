@@ -152,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 24] = [
+const STAGES: [ShaderStage; 32] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -176,6 +176,36 @@ const STAGES: [ShaderStage; 24] = [
         entry_point: "transparent_main",
         kind: "fragment",
         output: "transparent.frag.spv",
+    },
+    ShaderStage {
+        source: "shadow_casting.slang",
+        entry_point: "shadow_select_main",
+        kind: "compute",
+        output: "shadow_select.comp.spv",
+    },
+    ShaderStage {
+        source: "shadow_casting.slang",
+        entry_point: "shadow_task_main",
+        kind: "amplification",
+        output: "shadow.task.spv",
+    },
+    ShaderStage {
+        source: "shadow_casting.slang",
+        entry_point: "shadow_depth_mesh_main",
+        kind: "mesh",
+        output: "shadow_depth.mesh.spv",
+    },
+    ShaderStage {
+        source: "shadow_casting.slang",
+        entry_point: "shadow_mesh_main",
+        kind: "mesh",
+        output: "shadow.mesh.spv",
+    },
+    ShaderStage {
+        source: "shadow_casting.slang",
+        entry_point: "shadow_fragment_main",
+        kind: "fragment",
+        output: "shadow.frag.spv",
     },
     ShaderStage {
         source: "deferred.slang",
@@ -284,6 +314,24 @@ const STAGES: [ShaderStage; 24] = [
         entry_point: "irradiance_main",
         kind: "compute",
         output: "sky_irradiance.comp.spv",
+    },
+    ShaderStage {
+        source: "sky_occlusion.slang",
+        entry_point: "trace_main",
+        kind: "compute",
+        output: "sky_trace.comp.spv",
+    },
+    ShaderStage {
+        source: "sky_occlusion.slang",
+        entry_point: "blur_main",
+        kind: "compute",
+        output: "sky_blur.comp.spv",
+    },
+    ShaderStage {
+        source: "sky_occlusion.slang",
+        entry_point: "upsample_main",
+        kind: "compute",
+        output: "sky_upsample.comp.spv",
     },
     ShaderStage {
         source: "lines.slang",
