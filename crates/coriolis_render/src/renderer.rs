@@ -140,7 +140,11 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            out; deferred: the standard material written to a G-buffer, then \
                            lit once per pixel by the sun, the moon, the computed sky and \
                            the point and spot lights its cell of a clustered light grid \
-                           lists, the brighter of the sun and the moon shadowed by four fine \
+                           lists, the nearest of those that cast shadowed by a map of their \
+                           own, a cube for a point light, the scenery's shadow of an \
+                           immobile light kept until something changes and what moves drawn \
+                           over a copy each frame, the brighter of the sun and the moon \
+                           shadowed by four fine \
                            cascades and a far one drawn over four frames, its casters chosen \
                            by the graphics card, and by contact shadows, the sky darkened by \
                            how much of it each pixel sees, traced by hardware ray tracing at \
@@ -4279,6 +4283,86 @@ mod tests {
                 dark + 30 < bright,
                 "{light:?}: {dark} shadowed, {bright} lit"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn what_moves_casts_over_the_kept_shadow_of_an_immobile_spot() {
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        renderer.set_scene(&[ground]).unwrap();
+        let slab = grey_box(
+            &mut renderer,
+            Vec3::new(-0.5, -0.5, 1.5),
+            Vec3::new(0.5, 0.5, 1.6),
+        );
+        let spot = Light {
+            shape: LightShape::Spot {
+                inner_angle: 0.9,
+                outer_angle: 1.1,
+            },
+            position: Vec3::new(0.0, 0.0, 3.0),
+            direction: Vec3::NEG_Z,
+            colour: Vec3::ONE,
+            intensity: 400.0,
+            attenuation_radius: 8.0,
+            shadow: LightShadow::Cast,
+            key: LightKey(1),
+        };
+        renderer.set_lights(&[spot]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -6.0, 5.0),
+            forward: Vec3::new(0.0, 6.0, -5.0).normalize(),
+            vertical_fov: 1.2,
+        };
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        let (under, aside) = (
+            Vec3::new(0.0, 0.0, 0.0) - camera.position,
+            Vec3::new(1.5, 0.0, 0.0) - camera.position,
+        );
+        for (moving, is_shadowed) in [(vec![slab], true), (Vec::new(), false)] {
+            let mut figures = FrameFigures::default();
+            for _ in 0..=FRAMES_IN_FLIGHT * 2 {
+                let mut night = frame(camera);
+                night.sky.sun.direction = Vec3::new(0.0, 0.2, -1.0);
+                night.sky.moon.direction = Vec3::new(0.0, 0.2, -1.0);
+                night.view = DebugView::Lit;
+                night.picture.illuminance_lux = 20.0;
+                figures = renderer
+                    .draw(Frame {
+                        moving: &moving,
+                        ..night
+                    })
+                    .unwrap();
+            }
+            let picture = renderer.picture().unwrap();
+            let (dark, bright) = (
+                brightness_at(&picture, clip, under),
+                brightness_at(&picture, clip, aside),
+            );
+            assert_eq!(
+                dark + 30 < bright,
+                is_shadowed,
+                "{dark} under the slab, {bright} aside"
+            );
+            // The shadow of the scenery is kept from the first frame on.
+            let shadows = figures.lights.shadows;
+            assert_eq!((shadows.kept_reused, shadows.kept_redrawn), (1, 0));
         }
     }
 }

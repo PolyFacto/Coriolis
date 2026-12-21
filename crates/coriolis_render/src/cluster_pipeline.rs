@@ -186,7 +186,7 @@ fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         binding(COUNTERS_BINDING, storage, 1, TASK_AND_COMPUTE),
         binding(PYRAMID_BINDING, image, 1, vk::ShaderStageFlags::TASK_EXT),
         binding(AIMED_BINDING, storage, 1, fragment),
-        binding(MATERIALS_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
+        binding(MATERIALS_BINDING, storage, 1, ALL_STAGES),
         binding(GBUFFER_BASE_COLOUR_BINDING, image, 1, fragment),
         binding(GBUFFER_NORMAL_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
         binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
