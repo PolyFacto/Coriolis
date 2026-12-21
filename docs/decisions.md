@@ -1108,3 +1108,38 @@ Reason: planned with the owner on 2026-12-21. The reference images accumulate st
 
 `low_sun_ground` (the open ground of the test ground and the long shadows over it) and `low_sun_stairs` (the stairs of the sample models, lit across), on 2026-08-21 at 18:06, the sun 8 degrees high (twenty-three views).
 Reason: planned with the owner on 2026-12-21. No view showed a low sun, where the owner saw acne and teeth in game.
+
+## 2026-12-21 — Indirect light is step 10, its first branch a measured prototype
+
+The probes of indirect light are built as step 10, whose first branch builds them for the sun, the moon and the sky, measures them and stops: the owner judges the picture and the figures and decides to go on, adjust or change technique before the second branch is written.
+Reason: chosen by the owner on 2026-12-21 when the order after step 9 was reviewed, over a throwaway prototype before any plan: the stop point gives the confirmation the decision of 2026-12-18 asked for, without building the same thing twice. The reliability of the reference images comes later, but for the part that touches the rays the probes multiply (below).
+
+## 2026-12-21 — What the probes give and what bounces
+
+The probes give the light that bounces and a blurry reflection for shiny surfaces, as Unreal's Reflection Captures that would update by themselves; sharp reflections by ray tracing come later, with weather. The sun, the moon, the sky, every lamp, immobile or mobile, and emissive surfaces bounce; muzzle flashes, too brief for the probes, do not. An emissive surface lights what is around it, softly, through the probes, as emissive with Lumen: this replaces the rule of step 8 that emissive lights nothing around it.
+Reason: chosen by the owner on 2026-12-21 while planning step 10 (`docs/plans/step-10-indirect-light.md`). Without reflections from the probes, shiny surfaces indoors would stay nearly black until a later step; without lamps and emissive surfaces bouncing, a lamp in a room lights only what it faces and night interiors stay black behind it. Sharp reflections are what puddles and wet floors need, so they are planned with them. The bounce of a mobile lamp follows it a few tenths of a second late, judged at the stop point.
+
+## 2026-12-21 — Probes are laid out around the camera, nobody places them
+
+Nested grids of probes follow the camera, dense near it (about one a metre) and wider farther away, as Lumen. No volume is placed on a map.
+Reason: chosen by the owner on 2026-12-21 while planning step 10, as for occlusion, where artists place nothing either. A volume forcing a finer density somewhere stays an open question, reopened only if measurements on real buildings ask for it. A room seen from far, in a scope, gets coarser indirect light; how much it differs is measured in the first branch.
+
+## 2026-12-21 — Walls are closed volumes at least 10 cm thick
+
+A wall is a closed volume at least 10 cm thick, never a single plane, so that the probes on either side tell its two faces apart. A pair of rooms on the test ground, dark and sunlit side by side, measures the glow that still leaks at the foot of their common wall.
+Reason: chosen by the owner on 2026-12-21 while planning step 10, over accepting leaks without a rule and over aiming at no leak at all (probes far denser or rays per pixel, another technique and a far larger cost). Probes about a metre apart can see both sides of a thin wall; the rule that a dark interior stays dark, so that a player hidden in the dark is not shown, is why the leak is measured and judged. Epic gives the same advice for Lumen; the sample scenes' walls are 20 cm.
+
+## 2026-12-21 — Indirect light costs 1 ms at most on the owner's card
+
+The probes and all they add to the frame take at most 1 ms on the GeForce RTX 4070 Ti, about 2 ms on an RTX 3060.
+Reason: chosen by the owner on 2026-12-21 while planning step 10. The frame of the district takes 2.2 ms on that card; fog, clouds, vegetation, characters, scopes, particles and the interface are still to come within 16.6 ms on an RTX 3060. Over the budget, what fewer probes updated per frame save, and what it costs in reaction time, is shown to the owner before any decision.
+
+## 2026-12-21 — Sky occlusion keeps short rays once the probes exist
+
+With the probes, sky occlusion traces short rays, about a metre, for the detail of contact only (a corner, under a table, behind a crate), as Lumen's Short Range AO; the probes carry the sky's light and its occlusion by walls at large.
+Reason: chosen by the owner on 2026-12-21 while planning step 10. Kept as it is, it would darken twice what the probes already darken; removed, objects would no longer sit on the ground, the probes being about a metre apart. Removing it stays a setting to compare at the stop point, which would also remove its grain.
+
+## 2026-12-21 — Step 10 opens with a bounded search for why reference images differ
+
+The first branch of step 10 starts by looking for why the reference images differ from run to run, among causes listed beforehand (the hazard of the depth buffer, reads out of bounds or uninitialised in the tracing shaders under GPU-assisted validation, a texture read while still in its fast compression), and stops there if none is the cause.
+Reason: chosen by the owner on 2026-12-21. The differences come from rays through cut-out surfaces, which the probes trace too, while the step changes nearly every view; a tolerance in the comparison would hide small real changes. If the cause is not found, changed views are drawn three times before being shown, and the question stays open.
