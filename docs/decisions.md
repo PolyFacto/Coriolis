@@ -1017,7 +1017,7 @@ Reason: found against Unreal's documentation while planning the third branch, af
 A light declared in a model's settings may name one of the model's materials (`glow`); the emissive of that material follows the light's switch, at the same share, dark when it is out. The share is a multiplier of each drawn instance, so the acceleration structure of the scene is not built again when a lamp is switched.
 Reason: decided by the owner while planning the third branch. A lantern whose bulb stays lit when its light is out reads as a mistake; in Unreal it takes a Blueprint to tie them, here the settings file does.
 
-## 2026-12-21 — The night look of lights is corrected at the end of step 9
+## 2026-12-21 — The night look of lights is corrected in a conversation of its own
 
-Seen in the third branch's views: under the exposure of a night, what a light falls on burns white and the emissive of lamps veils the picture through the bloom. It is corrected at the end of step 9 with the defects seen in the second branch, not in the third branch.
-Reason: the owner's choice on 2026-12-21, keeping to judging step 9 as a whole. The proposed correction (the eye adapting further towards the light when lights fill part of the night's picture, a ceiling on what feeds the bloom) is in `rendering.md`, open questions.
+Seen in the third branch's views: under the exposure of a night, what a light falls on burns white and the emissive of lamps veils the picture through the bloom. The owner first left it to the end of step 9, then, after seeing it again in game and the assistant's measurements, asked for the fix in a conversation of its own, prepared by `docs/plans/step-9-night-exposure.md`.
+Reason: the owner's choice on 2026-12-21. The cause is mostly the exposure, not the lights: the lights of the third branch cannot be judged at night until it is fixed. A conversation of its own keeps the work out of a conversation about to be compacted.
