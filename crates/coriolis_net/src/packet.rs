@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
 use coriolis_core::bytes::{ByteError, ByteReader, ByteWriter};
+use coriolis_core::content::MAX_SWITCH_NAME_LENGTH;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::math::{Vec3, ViewAngles};
 use coriolis_sim::character::{CharacterState, MovementIntent};
@@ -22,12 +23,13 @@ use coriolis_sim::hit_zones::HitZone;
 use coriolis_sim::projectile::{Passage, PassageKind};
 use coriolis_sim::surface::SurfaceId;
 use coriolis_sim::weapon::WeaponState;
+use coriolis_sim::{LightSwitch, LightSwitches};
 
 /// First bytes of every packet: "CORI" in ASCII.
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 10;
+const PROTOCOL_VERSION: u16 = 11;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.
@@ -114,6 +116,22 @@ const EVENT_JUDGED_TARGET: u8 = 5;
 const EVENT_SCENERY: u8 = 6;
 const EVENT_PASSAGE: u8 = 7;
 const EVENT_CLOCK: u8 = 8;
+const EVENT_SWITCHES: u8 = 9;
+
+/// Most switches one event carries: more are told in several events.
+pub const MAX_SWITCHES_PER_EVENT: usize = 32;
+
+/// Most bytes one switch takes in an event: its name, its length first,
+/// whether it is on and its intensity.
+const SWITCH_SIZE: usize = 1 + MAX_SWITCH_NAME_LENGTH + 1 + size_of::<f32>();
+
+/// Bytes an event of switches takes besides its switches: its number, its
+/// kind and its count.
+const SWITCHES_EVENT_ENVELOPE: usize = size_of::<u32>() + 1 + 1;
+
+// The most switches an event carries always fit in a packet of events.
+const _: () =
+    assert!(SWITCHES_EVENT_ENVELOPE + MAX_SWITCHES_PER_EVENT * SWITCH_SIZE <= EVENTS_BUDGET);
 
 const PASSAGE_CROSSED: u8 = 0;
 const PASSAGE_BOUNCED: u8 = 1;
@@ -125,6 +143,41 @@ const STEP_PARTS: f32 = 65_536.0;
 const OUTCOME_EXPIRED: u8 = 0;
 const OUTCOME_SCENERY: u8 = 1;
 const OUTCOME_HIT: u8 = 2;
+
+/// Writes `switches`, at most [`MAX_SWITCHES_PER_EVENT`] of them, their
+/// count first.
+fn encode_switches(writer: &mut ByteWriter, switches: &[(String, LightSwitch)]) {
+    let switches = switches.get(..MAX_SWITCHES_PER_EVENT).unwrap_or(switches);
+    writer.u8(u8::try_from(switches.len()).unwrap_or(u8::MAX));
+    for (name, switch) in switches {
+        encode_text(writer, name, MAX_SWITCH_NAME_LENGTH);
+        writer.bool(switch.on);
+        writer.f32(switch.intensity);
+    }
+}
+
+/// Reads what [`encode_switches`] wrote, refusing a name or an intensity a
+/// switch cannot have.
+fn decode_switches(reader: &mut ByteReader<'_>) -> Result<Vec<(String, LightSwitch)>, ByteError> {
+    let count = usize::from(reader.u8()?);
+    if count > MAX_SWITCHES_PER_EVENT {
+        return Err(ByteError::Invalid("number of switches"));
+    }
+    let mut switches = LightSwitches::new();
+    let mut told = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = decode_text(reader, MAX_SWITCH_NAME_LENGTH, "name of a switch")?;
+        let switch = LightSwitch {
+            on: reader.bool()?,
+            intensity: reader.f32()?,
+        };
+        switches
+            .set(&name, switch)
+            .map_err(|_| ByteError::Invalid("switch"))?;
+        told.push((name, switch));
+    }
+    Ok(told)
+}
 
 /// Writes a short text: its length in bytes, then its bytes. A text longer
 /// than `max_length` bytes is cut.
@@ -699,6 +752,10 @@ pub enum RaidEvent {
     /// The world's clock: told to a client when it arrives, and again
     /// whenever it is set or moved.
     Clock(WorldClock),
+    /// What switches of lights say, by name, at most
+    /// [`MAX_SWITCHES_PER_EVENT`]: every switch set is told to a client
+    /// when it arrives, and each again whenever it changes.
+    Switches(Vec<(String, LightSwitch)>),
 }
 
 impl RaidEvent {
@@ -782,6 +839,10 @@ impl RaidEvent {
             Self::Clock(clock) => {
                 writer.u8(EVENT_CLOCK);
                 clock.encode(writer);
+            }
+            Self::Switches(switches) => {
+                writer.u8(EVENT_SWITCHES);
+                encode_switches(writer, switches);
             }
         }
     }
@@ -877,8 +938,22 @@ impl RaidEvent {
                 }))
             }
             EVENT_CLOCK => Ok(Self::Clock(WorldClock::decode(reader)?)),
+            EVENT_SWITCHES => Ok(Self::Switches(decode_switches(reader)?)),
             _ => Err(ByteError::Invalid("event")),
         }
+    }
+
+    /// The events that tell every switch of `switches`, as many as it
+    /// takes, in the order of their names; none when no switch is set.
+    #[must_use]
+    pub fn switches(switches: &LightSwitches) -> Vec<Self> {
+        let told: Vec<(String, LightSwitch)> = switches
+            .iter()
+            .map(|(name, switch)| (name.to_owned(), switch))
+            .collect();
+        told.chunks(MAX_SWITCHES_PER_EVENT)
+            .map(|chunk| Self::Switches(chunk.to_vec()))
+            .collect()
     }
 
     /// Number of bytes the event takes in a packet, with its number.
@@ -1362,6 +1437,7 @@ mod tests {
     use coriolis_sim::clock::WorldTime;
 
     use super::*;
+    use coriolis_sim::MAX_SWITCH_INTENSITY;
 
     const HEADER: ChannelHeader = ChannelHeader {
         sequence: 40_000,
@@ -1583,7 +1659,7 @@ mod tests {
                 client_salt: 1,
                 reason: RefusalReason::VersionMismatch {
                     server: Version {
-                        protocol: 10,
+                        protocol: 11,
                         build: "9.9.9".to_owned(),
                     },
                 },
@@ -1652,10 +1728,25 @@ mod tests {
                             RaidEvent::Passage(passage(PassageKind::Bounced { angle: 0.2 })),
                         ),
                         (51, RaidEvent::Clock(clock())),
+                        (52, switches()),
                     ],
                 },
             },
         ]
+    }
+
+    fn switches() -> RaidEvent {
+        RaidEvent::Switches(vec![
+            ("street_lamps".to_owned(), LightSwitch::ON),
+            (
+                "s".repeat(MAX_SWITCH_NAME_LENGTH),
+                LightSwitch {
+                    on: true,
+                    intensity: 0.25,
+                },
+            ),
+            ("porch".to_owned(), LightSwitch::OFF),
+        ])
     }
 
     /// A sequence of numbers that looks random and is the same on every
@@ -1967,5 +2058,80 @@ mod tests {
         })));
         unknown_kind[6] = 9;
         assert!(RaidEvent::decode(&mut ByteReader::new(&unknown_kind)).is_err());
+    }
+
+    /// The bytes of an event of switches with one switch named `name`, said
+    /// `on` at `intensity`, written by hand.
+    fn one_switch(count: u8, name: &[u8], intensity: f32) -> Vec<u8> {
+        let mut writer = ByteWriter::new();
+        writer.u8(EVENT_SWITCHES);
+        writer.u8(count);
+        writer.u8(u8::try_from(name.len()).unwrap());
+        writer.raw(name);
+        writer.bool(true);
+        writer.f32(intensity);
+        writer.into_bytes()
+    }
+
+    #[test]
+    fn a_switch_that_cannot_be_is_refused() {
+        let decoded = |bytes: Vec<u8>| RaidEvent::decode(&mut ByteReader::new(&bytes));
+        assert_eq!(
+            decoded(one_switch(1, b"street_lamps", 0.5)),
+            Ok(RaidEvent::Switches(vec![(
+                "street_lamps".to_owned(),
+                LightSwitch {
+                    on: true,
+                    intensity: 0.5
+                }
+            )]))
+        );
+        assert!(decoded(one_switch(1, b"", 1.0)).is_err());
+        assert!(decoded(one_switch(1, &[b's'; MAX_SWITCH_NAME_LENGTH + 1], 1.0)).is_err());
+        assert!(decoded(one_switch(1, &[0xFF, 0xFE], 1.0)).is_err());
+        assert!(decoded(one_switch(1, b"porch", -1.0)).is_err());
+        assert!(decoded(one_switch(1, b"porch", f32::NAN)).is_err());
+        assert!(decoded(one_switch(1, b"porch", MAX_SWITCH_INTENSITY * 2.0)).is_err());
+        // More switches than an event carries, and fewer than it says.
+        let too_many = u8::try_from(MAX_SWITCHES_PER_EVENT + 1).unwrap();
+        assert!(decoded(one_switch(too_many, b"porch", 1.0)).is_err());
+        assert!(decoded(one_switch(2, b"porch", 1.0)).is_err());
+        let mut not_a_bool = one_switch(1, b"porch", 1.0);
+        not_a_bool[2 + 1 + 5] = 7;
+        assert!(decoded(not_a_bool).is_err());
+    }
+
+    #[test]
+    fn many_switches_are_told_in_as_many_events_as_fit_in_a_packet() {
+        let mut switches = LightSwitches::new();
+        assert!(RaidEvent::switches(&switches).is_empty());
+        let total = MAX_SWITCHES_PER_EVENT * 2 + 3;
+        for index in 0..total {
+            // The longest names a switch may have.
+            let name = format!("{index:0>MAX_SWITCH_NAME_LENGTH$}");
+            switches.set(&name, LightSwitch::ON).unwrap();
+        }
+        let events = RaidEvent::switches(&switches);
+        let counts: Vec<usize> = events
+            .iter()
+            .map(|event| match event {
+                RaidEvent::Switches(told) => told.len(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(counts, [MAX_SWITCHES_PER_EVENT, MAX_SWITCHES_PER_EVENT, 3]);
+        // The fullest of them fits in one packet with nothing else.
+        let packet = Packet::FromServer {
+            token: 1,
+            header: HEADER,
+            message: ServerMessage::Events {
+                oldest: u32::MAX,
+                events: vec![(u32::MAX, events[0].clone())],
+            },
+        };
+        assert!(events[0].size_in_packet() <= EVENTS_BUDGET);
+        let datagram = packet.encode();
+        assert!(datagram.len() <= MAX_DATAGRAM_SIZE, "{}", datagram.len());
+        assert_eq!(Packet::decode(&datagram), Ok(packet));
     }
 }
