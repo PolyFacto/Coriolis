@@ -697,6 +697,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_glowing_part_of_a_district_model_follows_one_of_its_lights() {
+        let mut glowing = 0;
+        for model in ObjectModel::ALL {
+            if model.glow_mesh().unwrap().is_none() {
+                continue;
+            }
+            glowing += 1;
+            let placed: Vec<PlacedLight> = model
+                .lights()
+                .iter()
+                .map(|light| light.placed(Mat4::IDENTITY))
+                .collect();
+            assert!(
+                Glow::of_material(STREET_LAMP_GLOW, &placed).is_some(),
+                "{model:?}"
+            );
+        }
+        assert!(glowing > 0);
+    }
+
+    #[test]
     fn only_the_untextured_crate_shows_the_missing_texture() {
         for kind in BlockKind::ALL {
             assert_eq!(
