@@ -230,3 +230,39 @@ fn saving_the_lighting_file_changes_the_exposure_and_bloom_of_every_client() {
     assert!(matches!(&player.lighting, Some((2, _))));
     assert_eq!(player.tuning_messages, 1);
 }
+
+#[test]
+fn saving_the_shadows_of_the_lights_reaches_every_client_and_is_refused_out_of_range() {
+    let mut raid = Raid::new("light_shadows_changed");
+    let mut player = raid.join();
+    let shipped = shipped_lighting().lights;
+    assert_eq!(shipped.priority_shadows, 16);
+    assert_eq!(shipped.nearest_shadows, 8);
+    let fewer = BUILT_IN_LIGHTING.replace("nearest_shadows: 8", "nearest_shadows: 4");
+    assert_ne!(fewer, BUILT_IN_LIGHTING);
+    fs::write(&raid.lighting_path, fewer).unwrap();
+    step_until(
+        &mut raid,
+        &mut player,
+        |_, player| matches!(&player.lighting, Some((2, values)) if values.lights.nearest_shadows == 4),
+    );
+    assert_eq!(raid.server.lighting().lights.nearest_shadows, 4);
+
+    // More shadows than a light may have keeps the values everywhere.
+    fs::write(
+        &raid.lighting_path,
+        BUILT_IN_LIGHTING.replace("priority_shadows: 16", "priority_shadows: 33"),
+    )
+    .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        thread::sleep(POLL_INTERVAL);
+        raid.step(&mut [(&mut player, facing(NORTH))]);
+    }
+    let error = raid.server.lighting_status().last_error.clone().unwrap();
+    assert!(
+        error.to_string().contains("lights.priority_shadows"),
+        "{error}"
+    );
+    assert!(matches!(&player.lighting, Some((2, values)) if values.lights.nearest_shadows == 4));
+}

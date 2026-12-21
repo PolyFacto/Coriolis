@@ -5,7 +5,9 @@ use std::fmt;
 
 use coriolis_core::content::{
     ContentFolders, ContentProblem, MaterialFiles, PlacedCollision, load_map_collisions,
+    read_map_settings,
 };
+use coriolis_core::data::DataError;
 use coriolis_net::Transport;
 use coriolis_samples::{District, SampleScene, TargetTrack, TestGround};
 use coriolis_sim::DEFAULT_STEPS_PER_SECOND;
@@ -41,6 +43,15 @@ pub enum StartError {
     /// places, as the content has it now.
     #[error(transparent)]
     Content(#[from] ContentRefusal),
+    /// The settings file of the map of the scene, which says where on Earth
+    /// it lies, cannot be used.
+    #[error("the settings of the map {map} cannot be used: {error}")]
+    MapSettings {
+        /// The map.
+        map: String,
+        /// What is wrong with its settings file.
+        error: DataError,
+    },
     /// The operating system gave no random number to scatter shots and
     /// draw ricochets with.
     #[error("the operating system gave no random number: {0}")]
@@ -186,17 +197,19 @@ pub fn named_scene(settings: &ServerSettings) -> Result<SampleScene, StartError>
 /// `scenery` placed in it, and applies the rules of the test ground there,
 /// with the values of their data files and its targets moving as
 /// `targets` says, listening on `transport`. The world's clock follows the
-/// `clock` block of the settings file while the server runs. What is
-/// wrong with the surfaces of the scene is logged: materials left without
-/// a type, files that cannot be used, names the list does not have.
+/// `clock` block of the settings file while the server runs; where the map
+/// lies on Earth is read from its settings file in the content folder
+/// beside the program. What is wrong with the surfaces of the scene is
+/// logged: materials left without a type, files that cannot be used, names
+/// the list does not have.
 ///
 /// # Errors
 ///
 /// Fails when the settings name no sample scene, when built-in values are
 /// unusable, when the server cannot be built from them and from `settings`,
-/// when the placed models cannot be collided against, when the targets are
-/// to be held without one point for each, or when the operating system
-/// gives no random number.
+/// when the settings file of the map cannot be used, when the placed models
+/// cannot be collided against, when the targets are to be held without one
+/// point for each, or when the operating system gives no random number.
 pub fn start_on_sample_scene(
     transport: Box<dyn Transport>,
     settings: ServerSettings,
@@ -204,6 +217,11 @@ pub fn start_on_sample_scene(
     targets: &TargetMotion,
 ) -> Result<Server, StartError> {
     let (mut scene, target_tracks) = sample_scene(named_scene(&settings)?)?;
+    let map = read_map_settings(&ContentFolders::beside_program().content, &settings.scene)
+        .map_err(|error| StartError::MapSettings {
+            map: settings.scene.clone(),
+            error,
+        })?;
     let target_tracks = targets.tracks(target_tracks)?;
     let surfaces = watch_data_file::<SurfaceTypes>(SURFACE_TYPES_FILE, BUILT_IN_SURFACE_TYPES)?;
     scene.place(&scenery.placed, &scenery.materials, surfaces.value())?;
@@ -221,6 +239,7 @@ pub fn start_on_sample_scene(
             surfaces,
             visibility: watch_data_file(VISIBILITY_FILE, BUILT_IN_VISIBILITY)?,
             lighting: watch_data_file(LIGHTING_FILE, BUILT_IN_LIGHTING)?,
+            map,
             clock_file: Some(watch_data_file(SETTINGS_FILE, BUILT_IN_SETTINGS)?),
             scene,
             steps_per_second: DEFAULT_STEPS_PER_SECOND,

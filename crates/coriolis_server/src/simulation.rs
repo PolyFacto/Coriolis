@@ -4,7 +4,9 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use coriolis_core::content::MapSettings;
 use coriolis_core::counter::is_later;
+use coriolis_core::data::InvalidValue;
 use coriolis_core::ecs::{Component, DenseStorage, Entity, Schedule, World};
 use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_core::random::SeededRandom;
@@ -14,6 +16,7 @@ use coriolis_net::{
     ShotPassage,
 };
 use coriolis_sim::character::{CharacterState, MovementIntent, Stance, step_character};
+use coriolis_sim::clock::{WorldClock, WorldTime};
 use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 use coriolis_sim::hit_zones::HitZones;
 use coriolis_sim::penetration::round_seed;
@@ -23,7 +26,7 @@ use coriolis_sim::projectile::{
 use coriolis_sim::rewind::{BlendedBody, StateHistory};
 use coriolis_sim::surface::{SurfaceId, SurfaceTypes};
 use coriolis_sim::weapon::{Shot, WeaponState, step_held_weapon};
-use coriolis_sim::{MovementTuning, Shooting};
+use coriolis_sim::{LightSwitch, LightSwitches, MovementTuning, Shooting};
 
 use crate::rules::{HitEvent, NoRules, RaidControl, Rules};
 use crate::scene::Scene;
@@ -305,6 +308,20 @@ impl Component for Placed {
     type Storage = DenseStorage<Self>;
 }
 
+/// The world's clock, where the map lies and the switches of its lights:
+/// what the game sets and every client is told.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Environment {
+    /// The world's clock.
+    pub(crate) clock: WorldClock,
+    /// Where on Earth the map lies.
+    pub(crate) map: MapSettings,
+    /// The switches of the lights, as last set.
+    pub(crate) switches: LightSwitches,
+    /// Duration of one step, in seconds, as the world's clock counts it.
+    pub(crate) step_seconds: f64,
+}
+
 /// What the systems need besides the entities.
 pub(crate) struct Simulation {
     pub(crate) tuning: MovementTuning,
@@ -325,6 +342,8 @@ pub(crate) struct Simulation {
     pub(crate) events: Vec<RaidEvent>,
     /// What happened that only the client of one character must learn.
     pub(crate) own_events: Vec<(CharacterId, RaidEvent)>,
+    /// The world's clock, the map's place and the switches of its lights.
+    pub(crate) environment: Environment,
     /// How far back in time shots are judged.
     limits: RewindLimits,
     /// Whether shooters are told where the characters they hit were judged
@@ -373,6 +392,8 @@ pub(crate) struct SimulationParts {
     /// Whether shooters are told where the characters they hit were judged
     /// to be.
     pub(crate) tells_judgements: bool,
+    /// The world's clock, the map's place and the switches of its lights.
+    pub(crate) environment: Environment,
 }
 
 impl Simulation {
@@ -388,6 +409,7 @@ impl Simulation {
             rules: parts.rules,
             events: Vec::new(),
             own_events: Vec::new(),
+            environment: parts.environment,
             limits: parts.limits,
             tells_judgements: parts.tells_judgements,
             hits: Vec::new(),
@@ -401,6 +423,28 @@ impl Simulation {
             spans: Vec::new(),
             crowd: None,
         }
+    }
+
+    /// The moment the world's clock shows at the step being run, or the
+    /// latest one between two steps.
+    pub(crate) fn world_time(&self) -> WorldTime {
+        self.environment
+            .clock
+            .time_at(self.step, self.environment.step_seconds)
+    }
+
+    /// Sets the switch named `name`, and tells every client when that
+    /// changes what it says.
+    pub(crate) fn set_light_switch(
+        &mut self,
+        name: &str,
+        switch: LightSwitch,
+    ) -> Result<(), InvalidValue> {
+        if self.environment.switches.set(name, switch)? {
+            self.events
+                .push(RaidEvent::Switches(vec![(name.to_owned(), switch)]));
+        }
+        Ok(())
     }
 
     /// Lets the rules see and change the raid.

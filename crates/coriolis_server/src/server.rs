@@ -6,9 +6,9 @@ use std::mem;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use coriolis_core::content::{MaterialFiles, PlacedCollision};
+use coriolis_core::content::{MapSettings, MaterialFiles, PlacedCollision};
 use coriolis_core::data::{
-    DataError, InvalidValue, Record, ReloadStatus, WatchedRecord, record_text,
+    DataError, InvalidValue, Record, ReloadStatus, WatchedRecord, record_text, written_field,
 };
 use coriolis_core::ecs::{Entity, Schedule, World};
 use coriolis_core::fingerprint::Fingerprint;
@@ -23,7 +23,8 @@ use coriolis_sim::clock::{ClockSetting, WorldClock, WorldTime};
 use coriolis_sim::surface::SurfaceTypes;
 use coriolis_sim::weapon::WeaponState;
 use coriolis_sim::{
-    FixedStepClock, LightingTuning, MovementTuning, Shooting, ShootingTuning, VisibilityTuning,
+    FixedStepClock, LightSwitch, LightSwitches, LightingTuning, MovementTuning, Shooting,
+    ShootingTuning, VisibilityTuning,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -32,7 +33,7 @@ use crate::rules::Rules;
 use crate::scene::{Scene, SceneError};
 use crate::settings::{ClockFile, ServerSettings};
 use crate::simulation::{
-    self, IntentQueue, Link, Placed, RewindLimits, Simulation, SimulationParts, View,
+    self, Environment, IntentQueue, Link, Placed, RewindLimits, Simulation, SimulationParts, View,
 };
 
 /// Time between two sendings of tuning values to a client that has not said
@@ -82,10 +83,13 @@ pub enum ServerError {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TuningError {
     /// A value cannot be used.
-    #[error("{field} must {requirement}")]
+    #[error("{} must {requirement}", written_field(field, *.element))]
     Invalid {
         /// Name of the field.
         field: &'static str,
+        /// When the first name of `field` is a list, the place in it of
+        /// the element that holds the value.
+        element: Option<usize>,
         /// What the value must satisfy.
         requirement: String,
     },
@@ -101,6 +105,7 @@ impl From<InvalidValue> for TuningError {
     fn from(invalid: InvalidValue) -> Self {
         Self::Invalid {
             field: invalid.field,
+            element: invalid.element,
             requirement: invalid.requirement,
         }
     }
@@ -121,9 +126,12 @@ pub struct ServerConfig {
     /// What may be left out of the picture when it looks small and far,
     /// the same for every client, and the file it is kept in step with.
     pub visibility: WatchedRecord<VisibilityTuning>,
-    /// The values of exposure and bloom, the same for every client, and the
-    /// file they are kept in step with.
+    /// The values of exposure, bloom and shadows, the same for every
+    /// client, and the file they are kept in step with.
     pub lighting: WatchedRecord<LightingTuning>,
+    /// Where on Earth the map of the scene lies: with the world's clock,
+    /// what places the sun, for the rules that switch lights by it.
+    pub map: MapSettings,
     /// The `clock` block of the settings file, for a server that sets its
     /// clock again whenever that block is saved changed, as the sample
     /// scenes do; none for a game that sets the clock through
@@ -172,11 +180,15 @@ impl SharedValues {
 }
 
 /// The events of a player who just arrived: what the server collides
-/// against, which every client is told first, then the world's clock.
-fn arrival_told(scenery: Fingerprint, clock: WorldClock) -> EventOutbox {
+/// against, which every client is told first, then the world's clock and
+/// every switch of the lights.
+fn arrival_told(scenery: Fingerprint, clock: WorldClock, switches: &LightSwitches) -> EventOutbox {
     let mut events = EventOutbox::new();
     events.push(RaidEvent::Scenery(scenery));
     events.push(RaidEvent::Clock(clock));
+    for told in RaidEvent::switches(switches) {
+        events.push(told);
+    }
     events
 }
 
@@ -254,8 +266,6 @@ pub struct Server {
     visibility: WatchedRecord<VisibilityTuning>,
     lighting: WatchedRecord<LightingTuning>,
     clock_file: Option<WatchedRecord<ClockFile>>,
-    /// The world's clock.
-    clock: WorldClock,
     /// The tuning values in use as sent to clients, in the order of
     /// [`TuningRecord::ALL`].
     shared: [SharedValues; TuningRecord::ALL.len()],
@@ -331,6 +341,12 @@ impl Server {
                     tolerance: config.settings.rewind_tolerance,
                 },
                 tells_judgements: config.settings.allow_development_requests,
+                environment: Environment {
+                    clock,
+                    map: config.map,
+                    switches: LightSwitches::new(),
+                    step_seconds: step_duration.as_secs_f64(),
+                },
             }),
             seats: HashMap::new(),
             settings: config.settings,
@@ -340,7 +356,6 @@ impl Server {
             visibility: config.visibility,
             lighting: config.lighting,
             clock_file: config.clock_file,
-            clock,
             shared: [
                 SharedValues::new(movement_text),
                 SharedValues::new(shooting_text),
@@ -424,14 +439,14 @@ impl Server {
         self.visibility.status()
     }
 
-    /// The values of exposure and bloom.
+    /// The values of exposure, bloom and shadows.
     #[must_use]
     pub fn lighting(&self) -> &LightingTuning {
         self.lighting.value()
     }
 
     /// Outcome of the latest attempts to read the file of the values of
-    /// exposure and bloom.
+    /// exposure, bloom and shadows.
     #[must_use]
     pub fn lighting_status(&self) -> &ReloadStatus {
         self.lighting.status()
@@ -440,13 +455,46 @@ impl Server {
     /// The world's clock, as last set or moved.
     #[must_use]
     pub fn clock(&self) -> &WorldClock {
-        &self.clock
+        &self.simulation.environment.clock
     }
 
     /// The moment the world's clock shows at the latest step.
     #[must_use]
     pub fn world_time(&self) -> WorldTime {
-        self.clock.time_at(self.step, self.step_seconds())
+        self.simulation.world_time()
+    }
+
+    /// Where on Earth the map of the scene lies.
+    #[must_use]
+    pub fn map_settings(&self) -> &MapSettings {
+        &self.simulation.environment.map
+    }
+
+    /// The switches of the lights, as last set.
+    #[must_use]
+    pub fn light_switches(&self) -> &LightSwitches {
+        &self.simulation.environment.switches
+    }
+
+    /// Sets the switch named `name`: every light that names it, on every
+    /// client, is switched on or off and dimmed as `switch` says, as the
+    /// bulbs on one wall switch. Every client is told with the next step,
+    /// and only when that changes what the switch says; a client that
+    /// arrives later is told every switch. This is how the game switches
+    /// lights between two steps; its rules can during one, through
+    /// [`crate::RaidControl::set_light_switch`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is empty or longer than
+    /// [`coriolis_core::content::MAX_SWITCH_NAME_LENGTH`] bytes, or the
+    /// intensity is out of range; nothing changes then.
+    pub fn set_light_switch(
+        &mut self,
+        name: &str,
+        switch: LightSwitch,
+    ) -> Result<(), InvalidValue> {
+        self.simulation.set_light_switch(name, switch)
     }
 
     /// Sets the world's clock: from the latest step it shows the moment of
@@ -461,7 +509,7 @@ impl Server {
     /// left as it was.
     pub fn set_clock(&mut self, setting: &ClockSetting) -> Result<(), InvalidValue> {
         setting.validate()?;
-        self.clock = WorldClock::new(setting, self.step);
+        self.simulation.environment.clock = WorldClock::new(setting, self.step);
         tracing::info!(
             "the world's clock is set to {:04}-{:02}-{:02} at {:.2} h, {} hours per hour{}",
             setting.date.year,
@@ -478,13 +526,22 @@ impl Server {
     /// Moves the world's clock by `hours` from the latest step, forwards or
     /// backwards, and tells every client.
     fn scroll_clock(&mut self, hours: f64) {
-        self.clock = self.clock.scrolled(self.step, self.step_seconds(), hours);
+        let clock = &mut self.simulation.environment.clock;
+        *clock = clock.scrolled(self.step, self.step_duration.as_secs_f64(), hours);
         self.tell_clock();
+    }
+
+    /// The clock as it runs from the latest step.
+    fn clock_now(&self) -> WorldClock {
+        self.simulation
+            .environment
+            .clock
+            .at_step(self.step, self.step_seconds())
     }
 
     /// Tells every client the clock, as it runs from the latest step.
     fn tell_clock(&mut self) {
-        let clock = self.clock.at_step(self.step, self.step_seconds());
+        let clock = self.clock_now();
         for seat in self.seats.values_mut() {
             seat.events.push(RaidEvent::Clock(clock));
         }
@@ -578,6 +635,8 @@ impl Server {
         self.step = self.step.wrapping_add(1);
         self.simulation.step = self.step;
         self.schedule.run(&mut self.world, &mut self.simulation);
+        self.simulation
+            .with_rules(&mut self.world, |rules, raid| rules.switch_lights(raid));
         self.send_to_everyone(now);
         self.measure(started.elapsed(), now);
     }
@@ -667,7 +726,8 @@ impl Server {
                         tuning_sent: [None; TuningRecord::ALL.len()],
                         events: arrival_told(
                             self.simulation.scene.scenery,
-                            self.clock.at_step(self.step, self.step_seconds()),
+                            self.clock_now(),
+                            &self.simulation.environment.switches,
                         ),
                         return_requests: None,
                         clock_scroll: None,

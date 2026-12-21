@@ -12,6 +12,7 @@ mod compensation;
 mod connections;
 mod district;
 mod integrity;
+mod lights;
 mod matter;
 mod movement;
 mod scenery;

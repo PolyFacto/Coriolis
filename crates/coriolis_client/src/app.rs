@@ -892,6 +892,7 @@ impl Session {
                 )
             }),
             world_time: self.stage.game.world_time(now),
+            light_switches: self.stage.game.light_switches(),
             content: self.stage.content.as_ref().map(SceneContent::status),
             surface: SurfaceInfo {
                 aimed: self

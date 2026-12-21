@@ -7,13 +7,17 @@
 //! also add characters of their own and say what those ask for at each
 //! step. What they want clients to know travels as bytes the engine carries
 //! without reading them: a short status with each snapshot, and notices.
+//! They may read the world's clock and set the switches of the lights.
 
+use coriolis_core::content::MapSettings;
+use coriolis_core::data::InvalidValue;
 use coriolis_core::ecs::World;
 use coriolis_core::math::StartPoint;
 use coriolis_net::{CharacterId, Hit, MAX_NOTICE_LENGTH, RaidEvent};
-use coriolis_sim::MovementTuning;
 use coriolis_sim::character::{CharacterState, MovementIntent};
+use coriolis_sim::clock::WorldTime;
 use coriolis_sim::projectile::Passage;
+use coriolis_sim::{LightSwitch, MovementTuning};
 
 use crate::simulation::{self, Simulation};
 
@@ -48,6 +52,12 @@ pub trait Rules: Send {
     /// of the step in the order they happened.
     fn judge(&mut self, hits: &[HitEvent], raid: &mut RaidControl<'_>);
 
+    /// Called at each step once the characters have moved and the rounds
+    /// have flown: the moment to switch lights by the game's rules, through
+    /// [`RaidControl::set_light_switch`], from the world's clock or from
+    /// what happened.
+    fn switch_lights(&mut self, raid: &mut RaidControl<'_>);
+
     /// What the client of `player` is told with each snapshot, at most
     /// [`coriolis_net::MAX_STATUS_LENGTH`] bytes.
     fn status(&self, player: CharacterId) -> Vec<u8>;
@@ -65,6 +75,8 @@ impl Rules for NoRules {
     fn drive_characters(&mut self, _raid: &mut RaidControl<'_>) {}
 
     fn judge(&mut self, _hits: &[HitEvent], _raid: &mut RaidControl<'_>) {}
+
+    fn switch_lights(&mut self, _raid: &mut RaidControl<'_>) {}
 
     fn status(&self, _player: CharacterId) -> Vec<u8> {
         Vec::new()
@@ -88,6 +100,42 @@ impl RaidControl<'_> {
     #[must_use]
     pub fn movement(&self) -> &MovementTuning {
         &self.simulation.tuning
+    }
+
+    /// The moment the world's clock shows at the step being run.
+    #[must_use]
+    pub fn world_time(&self) -> WorldTime {
+        self.simulation.world_time()
+    }
+
+    /// Where on Earth the map lies: with the world's clock, what places
+    /// the sun and the moon (`coriolis_sim::astronomy::sky_bodies`).
+    #[must_use]
+    pub fn map_settings(&self) -> &MapSettings {
+        &self.simulation.environment.map
+    }
+
+    /// What the switch named `name` says, once set.
+    #[must_use]
+    pub fn light_switch(&self, name: &str) -> Option<LightSwitch> {
+        self.simulation.environment.switches.get(name)
+    }
+
+    /// Sets the switch named `name`: every light that names it follows it,
+    /// on every client, which is told once the step ends, and only when
+    /// that changes what the switch says.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is empty or longer than
+    /// [`coriolis_core::content::MAX_SWITCH_NAME_LENGTH`] bytes, or the
+    /// intensity is out of range; nothing changes then.
+    pub fn set_light_switch(
+        &mut self,
+        name: &str,
+        switch: LightSwitch,
+    ) -> Result<(), InvalidValue> {
+        self.simulation.set_light_switch(name, switch)
     }
 
     /// Every character of the raid, players' and others.

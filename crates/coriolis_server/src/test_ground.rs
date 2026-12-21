@@ -1,6 +1,7 @@
-//! The rules of the engine's test ground: every character has a life that
-//! hits take from, goes back to where it starts when it runs out, and
-//! targets walk to and fro across the firing lane.
+//! The rules of the engine's sample scenes: every character has a life that
+//! hits take from, goes back to where it starts when it runs out, targets
+//! walk to and fro across the firing lane of the test ground, and the street
+//! lamps of the district are lit while the sun is below the horizon.
 //!
 //! They show what the engine offers a game and let shooting be judged; they
 //! are not the rules of any game.
@@ -10,11 +11,14 @@ use std::collections::HashMap;
 use coriolis_core::data::{InvalidValue, Record, WatchedRecord, require_positive};
 use coriolis_core::math::{StartPoint, Vec3, ViewAngles};
 use coriolis_net::CharacterId;
-use coriolis_samples::{TargetPace, TargetTrack};
+use coriolis_samples::{STREET_LAMP_SWITCH, TargetPace, TargetTrack, street_lamps_lit};
+use coriolis_sim::LightSwitch;
+use coriolis_sim::astronomy::sky_bodies;
 use coriolis_sim::character::MovementIntent;
 use serde::Deserialize;
 
 use crate::rules::{HitEvent, RaidControl, Rules};
+use crate::server::TuningError;
 
 /// The rules of the test ground, relative to the directory a server is
 /// started in.
@@ -180,7 +184,8 @@ impl Target {
     }
 }
 
-/// The rules of the test ground.
+/// The rules of the test ground, which also light the street lamps of the
+/// district.
 pub struct TestGroundRules {
     tuning: WatchedRecord<TestGroundTuning>,
     /// Where the targets of the firing lane walk.
@@ -276,6 +281,22 @@ impl Rules for TestGroundRules {
                 .encode(),
             );
             self.send_back(hit.target, raid);
+        }
+    }
+
+    fn switch_lights(&mut self, raid: &mut RaidControl<'_>) {
+        let time = raid.world_time();
+        let sky = sky_bodies(time.date, time.hour, raid.map_settings());
+        let street_lamps = if street_lamps_lit(sky.direction_to_sun) {
+            LightSwitch::ON
+        } else {
+            LightSwitch::OFF
+        };
+        if let Err(error) = raid.set_light_switch(STREET_LAMP_SWITCH, street_lamps) {
+            tracing::error!(
+                "the street lamps cannot be switched: {}",
+                TuningError::from(error)
+            );
         }
     }
 

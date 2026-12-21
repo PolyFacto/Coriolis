@@ -12,7 +12,7 @@ mod test_ground;
 
 pub use district::{
     Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel, Pane,
-    PlacedObject,
+    PlacedObject, STREET_LAMP_SWITCH, STREET_LAMPS_SUN_ALTITUDE, street_lamps_lit,
 };
 pub use materials::{
     GeneratedMaterial, GeneratedTextures, TEXTURE_SIZE, layered_wall_textures, sample_textures,
