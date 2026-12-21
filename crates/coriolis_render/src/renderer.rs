@@ -212,12 +212,13 @@ const REMEMBERED_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
     vk::AccessFlags::SHADER_READ.as_raw() | vk::AccessFlags::SHADER_WRITE.as_raw(),
 );
 
-/// Swapchain image just acquired, about to be drawn to.
+/// Swapchain image just acquired, about to be drawn to by a pass that
+/// loads what it holds (`begin_fullscreen`).
 const TARGET_TO_DRAWABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::empty(),
-    destination_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    destination_access: ATTACHMENT_LOADED_AND_WRITTEN,
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
     destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
 };
@@ -232,13 +233,20 @@ const TARGET_TO_PRESENTABLE: LayoutChange = LayoutChange {
     destination_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
 };
 
+/// Accesses of a pass that loads a colour attachment and writes it, as
+/// every pass begun by `begin_fullscreen` does.
+const ATTACHMENT_LOADED_AND_WRITTEN: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw(),
+);
+
 /// Image of a renderer without a window, about to be drawn to: its
 /// previous picture is discarded once any copy of it is done.
 const IMAGE_TO_DRAWABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::empty(),
-    destination_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    destination_access: ATTACHMENT_LOADED_AND_WRITTEN,
     source_stage: vk::PipelineStageFlags::TRANSFER,
     destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
 };
@@ -290,23 +298,25 @@ const SCENE_COLOUR_TO_BLENDED: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-    destination_access: vk::AccessFlags::from_raw(
-        vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
-            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw(),
-    ),
+    destination_access: ATTACHMENT_LOADED_AND_WRITTEN,
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
     destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
 };
 
 /// Depth buffer the geometry passes left, about to be read by the lighting
-/// pass.
+/// pass, then tested, never written, by the stars and what is seen through.
 const DEPTH_TO_LIGHTING: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     new_layout: DEPTH_READ_LAYOUT,
     source_access: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-    destination_access: vk::AccessFlags::SHADER_READ,
+    destination_access: vk::AccessFlags::from_raw(
+        vk::AccessFlags::SHADER_READ.as_raw()
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw(),
+    ),
     source_stage: DEPTH_STAGES,
-    destination_stage: LIGHTING_READERS,
+    destination_stage: vk::PipelineStageFlags::from_raw(
+        LIGHTING_READERS.as_raw() | DEPTH_STAGES.as_raw(),
+    ),
 };
 
 /// Depth buffer the lighting pass and the temporal anti-aliasing read,
