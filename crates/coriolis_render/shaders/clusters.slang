@@ -712,12 +712,14 @@ static const uint DITHER_ORDER[DITHER_SIDE * DITHER_SIDE] = {
 };
 
 // Whether a pixel of the screen belongs to the level a fading instance goes
-// to: its place in the pattern comes before the share of the fade.
+// to: its place in the pattern, mixed with the rank of the frame in the
+// cycle of the temporal anti-aliasing (`temporal_rank` of `sampling.slang`),
+// comes before the share of the fade, as `fade::dither_threshold`.
 bool is_arriving_pixel(float2 position, float share)
 {
     uint2 cell = uint2(position) % DITHER_SIDE;
-    float order = float(DITHER_ORDER[cell.y * DITHER_SIDE + cell.x]);
-    return (order + 0.5) / float(DITHER_SIDE * DITHER_SIDE) < share;
+    uint place = DITHER_ORDER[cell.y * DITHER_SIDE + cell.x] ^ temporal_rank(frame.temporal_index);
+    return (float(place) + 0.5) / float(DITHER_SIDE * DITHER_SIDE) < share;
 }
 
 // The texture coordinates a map of a material is read at: the second ones
