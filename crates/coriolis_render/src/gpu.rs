@@ -663,9 +663,6 @@ fn describe_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Devi
     }
 }
 
-/// Checks that a graphics card offers everything the renderer relies on:
-/// presenting to the window's `surface` when there is one, drawing into
-/// an image it can copy from when there is none.
 /// Whether a device has the features of Vulkan 1.0 the renderer cannot do
 /// without, besides those of the 64-bit atomics.
 fn has_required_core_features(features: &vk::PhysicalDeviceFeatures) -> bool {
@@ -682,6 +679,9 @@ fn has_required_core_features(features: &vk::PhysicalDeviceFeatures) -> bool {
     .all(|feature| feature == vk::TRUE)
 }
 
+/// Checks that a graphics card offers everything the renderer relies on:
+/// presenting to the window's `surface` when there is one, drawing into
+/// an image it can copy from when there is none.
 fn evaluate_physical_device(
     instance: &ash::Instance,
     surface: Option<&SurfaceGuard>,
