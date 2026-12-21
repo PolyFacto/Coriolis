@@ -323,6 +323,8 @@ Settled by the owner on 2026-12-21 while planning the fourth branch of step 9 (`
 - Behind some far posts of the wire fence the mesh keeps dark dotted streaks under a still camera: whether they are faithful (posts and wires overlapping) or history rejected is not settled.
 - A still pixel that flickers by nature (a sub-pixel wire caught one frame in three) still ripples by a few levels over the cycle, from mixing in each frame at a tenth.
 - The distance of a camera cut (2 m in one frame) and the tolerance of disocclusion (25 % of the distance) were not tuned on a fast flight.
+- Seen by the owner in game on 2026-12-21: where shadows of the sun have acne (stripes on the ground under a low sun), the picture flickers under a still camera with the anti-aliasing on and stops flickering with F7. The shifted camera and the turning disc make each striped pixel swap between lit and shadowed from frame to frame, and a history mixed at a tenth leaves about a tenth of that swap. Two remedies: lower the share of each new frame on still pixels as their history accumulates (to about a thirtieth, as Unreal), and remove the acne itself. The owner chose on 2026-12-21 to merge the branch as it is and fix it with the shadows.
+- Seen by the owner in game on 2026-12-21: the grain of sky occlusion in the rooms is worse while the camera moves than before this branch, its rays now changing from frame to frame and the history being held closer while moving; its blotches are tens of pixels wide, beyond what the anti-aliasing averages. The remedy proposed is a history of sky occlusion's own, kept at its resolution before the blur, as Unreal's denoisers of ambient occlusion; to plan with the shadows.
 
 ## Status
 
