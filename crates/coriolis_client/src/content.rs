@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use coriolis_core::content::{
-    ContentFolders, ContentPath, ContentProblem, MaterialFiles, PlacedCollision,
+    ContentFolders, ContentPath, ContentProblem, MaterialFiles, PlacedCollision, PlacedLight,
     scenery_fingerprint,
 };
 use coriolis_core::fingerprint::Fingerprint;
@@ -24,11 +24,13 @@ use coriolis_import::{
 };
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    EMISSIVE_AS_MATERIAL, Instance, LayeredMaterial, LevelSettings, Look, Material, MaterialMap,
-    MeshHandle, RenderError, Renderer, TextureHandle, Transmission,
+    Instance, LayeredMaterial, LevelSettings, Look, Material, MaterialMap, MeshHandle, RenderError,
+    Renderer, TextureHandle, Transmission,
 };
+use coriolis_sim::LightSwitches;
 use coriolis_sim::surface::{MaterialSurfaces, Matter, SurfaceId, SurfaceTypes};
 
+use crate::lights::{DeclaredLight, Glow, LightSource, emissive_of};
 use crate::scene::{Generated, missing_material};
 
 /// How long the content must stay untouched before it is read again.
@@ -261,6 +263,8 @@ pub(crate) struct SceneContent {
     drawn_materials: Vec<String>,
     /// What the map places now.
     placed: Vec<PlacedModel>,
+    /// The lights the map places by hand, each a file of its folder.
+    map_lights: Vec<PlacedLight>,
     /// The surface type of the materials of the placed models.
     surfaces: MaterialSurfaces,
     /// The solid materials of the placed models worn by an open mesh.
@@ -322,6 +326,7 @@ impl SceneContent {
             textures: HashMap::new(),
             drawn_materials: Vec::new(),
             placed: Vec::new(),
+            map_lights: Vec::new(),
             surfaces: MaterialSurfaces::default(),
             open_materials: Vec::new(),
         })
@@ -362,6 +367,7 @@ impl SceneContent {
         generated: &[Generated],
         types: &SurfaceTypes,
         shows_surfaces: bool,
+        switches: &LightSwitches,
     ) -> Result<Option<NewScenery>, RenderError> {
         let mut scenery = None;
         while let Ok(message) = self.messages.try_recv() {
@@ -387,7 +393,13 @@ impl SceneContent {
                         Err(reason) => problems.push(ContentProblem::new(COLLISIONS, &reason)),
                     }
                     let surface_view = shows_surfaces.then_some(types);
-                    self.apply(update.map, problems, renderer, generated, surface_view)?;
+                    self.apply(
+                        update.map,
+                        problems,
+                        renderer,
+                        generated,
+                        (surface_view, switches),
+                    )?;
                 }
                 Message::Refined(refinement) => self.refine(*refinement, renderer)?,
                 Message::NotWatched(reason) => {
@@ -400,14 +412,16 @@ impl SceneContent {
     }
 
     /// What draws the scene: `generated` and what the map places, as they
-    /// are, or each surface in the colour of its type when `surface_view`
-    /// gives the list of surface types.
+    /// are, what glows as bright as its light when `switches` say, or each
+    /// surface in the colour of its type when `surface_view` gives the list
+    /// of surface types.
     pub(crate) fn instances(
         &self,
         generated: &[Generated],
         surface_view: Option<&SurfaceTypes>,
+        switches: &LightSwitches,
     ) -> DrawnScene {
-        let mut scene = surface_instances(generated, self.white, surface_view);
+        let mut scene = surface_instances(generated, self.white, surface_view, switches);
         for object in &self.placed {
             let Some(parts) = self.models.get(&object.model) else {
                 continue;
@@ -428,12 +442,13 @@ impl SceneContent {
                         Vec3::ONE,
                     ),
                 };
+                let glow = Glow::of_material(&part.material, &object.lights);
                 scene.push(
                     Instance {
                         mesh: part.mesh,
                         material,
                         tint,
-                        emissive: EMISSIVE_AS_MATERIAL,
+                        emissive: emissive_of(glow.as_ref(), switches),
                         world_from_local: object.world_from_local,
                         levels: LevelSettings {
                             detail: object.detail,
@@ -456,8 +471,9 @@ impl SceneContent {
         renderer: &mut Renderer,
         generated: &[Generated],
         surface_view: Option<&SurfaceTypes>,
+        switches: &LightSwitches,
     ) -> Result<(), RenderError> {
-        let scene = self.instances(generated, surface_view);
+        let scene = self.instances(generated, surface_view, switches);
         renderer.set_scene(&scene.instances)?;
         self.drawn_materials = scene.materials;
         Ok(())
@@ -469,13 +485,40 @@ impl SceneContent {
         self.drawn_materials.get(place).map(String::as_str)
     }
 
+    /// The lights the map places by hand, then those the placed models
+    /// bring, in the world.
+    pub(crate) fn lights(&self) -> impl Iterator<Item = DeclaredLight> + '_ {
+        let by_hand = self
+            .map_lights
+            .iter()
+            .enumerate()
+            .map(|(place, light)| DeclaredLight {
+                source: LightSource::Map(place),
+                light: light.clone(),
+            });
+        let brought = self.placed.iter().enumerate().flat_map(|(copy, object)| {
+            object
+                .lights
+                .iter()
+                .enumerate()
+                .map(move |(light, placed)| DeclaredLight {
+                    source: LightSource::Copy { copy, light },
+                    light: placed.clone(),
+                })
+        });
+        by_hand.chain(brought)
+    }
+
+    /// Gives the renderer what a reading of the content brought, and shows
+    /// the scene as `(surface_view, switches)` say: see
+    /// [`SceneContent::instances`].
     fn apply(
         &mut self,
         update: MapUpdate,
         mut problems: Vec<ContentProblem>,
         renderer: &mut Renderer,
         generated: &[Generated],
-        surface_view: Option<&SurfaceTypes>,
+        (surface_view, switches): (Option<&SurfaceTypes>, &LightSwitches),
     ) -> Result<(), RenderError> {
         problems.extend(update.problems);
         for (key, texture) in &update.textures {
@@ -503,6 +546,7 @@ impl SceneContent {
         }
 
         self.placed = update.placed;
+        self.map_lights = update.lights;
         let placed: HashSet<ContentPath> = self
             .placed
             .iter()
@@ -519,7 +563,7 @@ impl SceneContent {
             .iter()
             .map(|(name, material)| (name.clone(), self.drawn(material)))
             .collect();
-        self.show(renderer, generated, surface_view)?;
+        self.show(renderer, generated, surface_view, switches)?;
 
         // What nothing draws any more leaves graphics memory, or exporting
         // a model a hundred times would fill it.
@@ -690,12 +734,14 @@ fn add_parts(
 
 /// The scenery generated by code tinted for the "surface types" view
 /// when `surface_view` gives the list of surface types, and as it is
-/// otherwise. What names no surface type, or one the list does not have,
-/// has the default type.
+/// otherwise, what glows as bright as its light when `switches` say. What
+/// names no surface type, or one the list does not have, has the default
+/// type.
 pub(crate) fn surface_instances(
     generated: &[Generated],
     white: Material,
     surface_view: Option<&SurfaceTypes>,
+    switches: &LightSwitches,
 ) -> DrawnScene {
     let mut scene = DrawnScene::default();
     for generated in generated {
@@ -715,7 +761,10 @@ pub(crate) fn surface_instances(
                     ..generated.instance
                 }
             }
-            None => generated.instance.clone(),
+            None => Instance {
+                emissive: emissive_of(generated.glow.as_ref(), switches),
+                ..generated.instance.clone()
+            },
         };
         scene.push(instance, generated.material);
     }

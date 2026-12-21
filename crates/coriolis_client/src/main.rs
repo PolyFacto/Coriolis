@@ -19,6 +19,7 @@ mod game;
 mod hud;
 mod input;
 mod internal_server;
+mod lights;
 mod look;
 mod notice;
 mod pace;
@@ -53,8 +54,8 @@ fn main() -> ExitCode {
     let purpose = match arguments::launch(std::env::args().skip(1)) {
         Ok(Launch::ReferenceImages(order)) => return reference_images(&order),
         Ok(Launch::Play(server)) => Purpose::Play(server),
-        Ok(Launch::Replay(path)) => match Flight::load(&path) {
-            Ok(flight) => Purpose::Replay { path, flight },
+        Ok(Launch::Replay { flight: path, hour }) => match Flight::load(&path) {
+            Ok(flight) => Purpose::Replay { path, flight, hour },
             Err(error) => {
                 tracing::error!("{error}");
                 return ExitCode::FAILURE;

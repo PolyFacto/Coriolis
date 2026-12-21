@@ -50,6 +50,9 @@ struct ViewsRecord {
     /// Where each target of the firing lane is held, in the order of the
     /// lane, as a share of its track.
     target_points: Vec<f32>,
+    /// Where the searchlight of the firing lane is held, as a share of its
+    /// rail.
+    searchlight_point: f32,
     /// The views, in the order they are drawn and shown.
     views: Vec<ViewRecord>,
 }
@@ -129,6 +132,11 @@ impl Record for ViewsRecord {
                 .all(|share| (first..=last).contains(share)),
             "target_points",
             "each be a share of its track, from 0 at its start to 1 at its far end",
+        )?;
+        require(
+            (first..=last).contains(&self.searchlight_point),
+            "searchlight_point",
+            "be a share of its rail, from 0 at its start to 1 at its far end",
         )
     }
 }
@@ -171,6 +179,9 @@ pub(crate) struct ReferenceViews {
     /// Where each target of the firing lane is held, as a share of its
     /// track.
     pub(crate) target_points: Vec<f32>,
+    /// Where the searchlight of the firing lane is held, as a share of its
+    /// rail.
+    pub(crate) searchlight_point: f32,
 }
 
 impl ReferenceViews {
@@ -201,6 +212,7 @@ impl ReferenceViews {
                 pixels: record.pixel_threshold,
             },
             target_points: record.target_points,
+            searchlight_point: record.searchlight_point,
         }
     }
 
@@ -261,9 +273,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_sixteen_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_seventeen_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 16);
+        assert_eq!(views.views.len(), 17);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -301,11 +313,11 @@ mod tests {
     }
 
     #[test]
-    fn the_views_of_daylight_share_one_afternoon_and_four_show_other_hours() {
+    fn the_views_of_daylight_share_one_afternoon_and_five_show_other_hours() {
         let views = read(SHIPPED).unwrap();
         let district: MapSettings =
             parse_record(include_str!("../../../../content/maps/district.ron")).unwrap();
-        let other_hours = ["dawn", "dusk", "night"];
+        let other_hours = ["dawn", "dusk", "night", "searchlight"];
         for view in &views.views {
             if !other_hours.contains(&view.name.as_str()) {
                 assert_eq!(view.time, FIXED_AFTERNOON, "{}", view.name);
@@ -336,6 +348,17 @@ mod tests {
                 < 30.0
         );
         assert_eq!(view(&views, "room_by_day").time, FIXED_AFTERNOON);
+        // The searchlight shines in a night without moon.
+        let test_ground: MapSettings =
+            parse_record(include_str!("../../../../content/maps/test_ground.ron")).unwrap();
+        let searchlight = view(&views, "searchlight");
+        assert_eq!(searchlight.scene, SampleScene::TestGround);
+        let dark = sky_bodies(searchlight.time.date, searchlight.time.hour, &test_ground);
+        assert!(height(dark.direction_to_sun) < -18.0);
+        assert!(
+            height(dark.direction_to_moon) < 0.0 || dark.moon_illuminated_fraction < 0.05,
+            "{dark:?}"
+        );
     }
 
     #[test]
@@ -380,6 +403,19 @@ mod tests {
             let mut text = SHIPPED.to_owned();
             text.replace_range(start..end, points);
             assert_eq!(refused_field(&text), Some("target_points"), "{points}");
+        }
+    }
+
+    #[test]
+    fn a_searchlight_point_outside_its_rail_is_refused() {
+        let views = read(SHIPPED).unwrap();
+        assert!((0.0..=1.0).contains(&views.searchlight_point));
+        let start = SHIPPED.find("searchlight_point: ").unwrap();
+        let end = start + SHIPPED[start..].find(',').unwrap();
+        for point in ["searchlight_point: 1.5", "searchlight_point: -0.1"] {
+            let mut text = SHIPPED.to_owned();
+            text.replace_range(start..end, point);
+            assert_eq!(refused_field(&text), Some("searchlight_point"), "{point}");
         }
     }
 

@@ -15,6 +15,13 @@ const SCENE_ARGUMENT: &str = "--scene";
 /// The argument that is followed by the file of a camera flight to replay.
 const REPLAY_ARGUMENT: &str = "--replay";
 
+/// The argument that follows `--replay <file>` and is followed by the hour
+/// of the world the flight is replayed at.
+const HOUR_ARGUMENT: &str = "--hour";
+
+/// The hours of a day, the end excluded: what `--hour` may be.
+const DAY_HOURS: std::ops::Range<f64> = 0.0..24.0;
+
 /// The argument that draws the reference images and compares them.
 const REFERENCE_IMAGES_ARGUMENT: &str = "--reference-images";
 
@@ -27,14 +34,16 @@ const ACCEPT_ARGUMENT: &str = "--accept";
 const ARGUMENT_START: &str = "--";
 
 /// How to start the client, shown when the command line is not understood.
-pub(crate) const USAGE: &str = "usage: coriolis_client [--connect <address>:<port> | --scene <name> | --replay <file> \
-    | --reference-images [--accept <view> <view>...]]\n\
+pub(crate) const USAGE: &str = "usage: coriolis_client [--connect <address>:<port> | --scene <name> \
+    | --replay <file> [--hour <hour>] | --reference-images [--accept <view> <view>...]]\n\
     Without argument, the client plays alone on a server it runs inside itself, on the scene \
     of data/server.ron.\n\
     --connect joins a dedicated server, on the scene that server simulates.\n\
     --scene plays alone on that scene: test_ground or district.\n\
     --replay replays a recorded flight, such as data/flights/district.ron, writes its \
     report under reports/ and closes.\n\
+    --hour replays it at that hour of local solar time, from 0 to 24, such as 22 for the street \
+    lamps lit, instead of the afternoon of the reference images.\n\
     --reference-images draws the views of data/reference_views.ron without a window, compares \
     them with the references under docs/reference-images/, writes a page under \
     reports/reference-images/ and closes; it fails when a view differs or is new.\n\
@@ -60,12 +69,17 @@ pub(crate) enum ReferenceOrder {
 }
 
 /// What the command line asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Launch {
     /// Playing on a server.
     Play(ServerChoice),
-    /// Replaying the camera flight of this file, then closing.
-    Replay(PathBuf),
+    /// Replaying a camera flight, then closing.
+    Replay {
+        /// The file of the flight.
+        flight: PathBuf,
+        /// The hour of the world it is replayed at, when one is asked.
+        hour: Option<f64>,
+    },
     /// Drawing the reference images, then closing.
     ReferenceImages(ReferenceOrder),
 }
@@ -100,6 +114,12 @@ pub(crate) enum ArgumentError {
     /// Views to accept were given without asking for the reference images.
     #[error("--accept follows --reference-images, and is followed by the names of views")]
     AcceptAlone,
+    /// An hour was given without a flight to replay.
+    #[error("--hour follows --replay <file>, and is followed by an hour from 0 to 24")]
+    HourAlone,
+    /// The hour asked for is not one.
+    #[error("{0} is not an hour of the day: it must be a number from 0 to 24")]
+    BadHour(String),
 }
 
 /// The address of a server, as given on the command line.
@@ -145,6 +165,23 @@ pub(crate) fn launch(arguments: impl IntoIterator<Item = String>) -> Result<Laun
             }
             continue;
         }
+        if argument == HOUR_ARGUMENT {
+            let value = arguments
+                .next()
+                .ok_or(ArgumentError::MissingValue(HOUR_ARGUMENT))?;
+            let asked = value
+                .parse::<f64>()
+                .ok()
+                .filter(|hour| DAY_HOURS.contains(hour))
+                .ok_or(ArgumentError::BadHour(value))?;
+            match &mut launch {
+                Some(Launch::Replay {
+                    hour: hour @ None, ..
+                }) => *hour = Some(asked),
+                _ => return Err(ArgumentError::HourAlone),
+            }
+            continue;
+        }
         let name = [CONNECT_ARGUMENT, SCENE_ARGUMENT, REPLAY_ARGUMENT]
             .into_iter()
             .find(|name| *name == argument)
@@ -157,7 +194,10 @@ pub(crate) fn launch(arguments: impl IntoIterator<Item = String>) -> Result<Laun
                     SampleScene::from_name(&value).ok_or(ArgumentError::UnknownScene(value))?;
                 Launch::Play(ServerChoice::Internal(Some(scene)))
             }
-            _ => Launch::Replay(PathBuf::from(value)),
+            _ => Launch::Replay {
+                flight: PathBuf::from(value),
+                hour: None,
+            },
         };
         if launch.replace(asked).is_some() {
             return Err(ArgumentError::Conflict);
@@ -206,8 +246,39 @@ mod tests {
     fn a_flight_is_replayed_from_its_file() {
         assert_eq!(
             asked(&["--replay", "data/flights/district.ron"]),
-            Ok(Launch::Replay(PathBuf::from("data/flights/district.ron")))
+            Ok(Launch::Replay {
+                flight: PathBuf::from("data/flights/district.ron"),
+                hour: None,
+            })
         );
+    }
+
+    #[test]
+    fn a_flight_is_replayed_at_the_hour_asked() {
+        assert_eq!(
+            asked(&["--replay", "flight.ron", "--hour", "22.5"]),
+            Ok(Launch::Replay {
+                flight: PathBuf::from("flight.ron"),
+                hour: Some(22.5),
+            })
+        );
+        for hour in ["24", "-1", "noon"] {
+            assert_eq!(
+                asked(&["--replay", "flight.ron", "--hour", hour]),
+                Err(ArgumentError::BadHour(hour.to_owned()))
+            );
+        }
+        assert_eq!(
+            asked(&["--replay", "flight.ron", "--hour"]),
+            Err(ArgumentError::MissingValue("--hour"))
+        );
+        for arguments in [
+            &["--hour", "22", "--replay", "flight.ron"][..],
+            &["--scene", "district", "--hour", "22"],
+            &["--replay", "flight.ron", "--hour", "22", "--hour", "23"],
+        ] {
+            assert_eq!(asked(arguments), Err(ArgumentError::HourAlone));
+        }
     }
 
     #[test]

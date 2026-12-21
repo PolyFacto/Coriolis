@@ -538,6 +538,18 @@ impl Game {
         )
     }
 
+    /// The server's time `now`, in seconds from its first step: the step of
+    /// its newest snapshot and the time since it arrived. None before the
+    /// first snapshot. What the server's sample scenes move by their own
+    /// rule, such as the searchlight of the test ground, is placed by it.
+    pub(crate) fn server_seconds(&self, now: Instant) -> Option<f64> {
+        let (step, at) = self.newest_step?;
+        Some(
+            f64::from(step) * self.clock.step().as_secs_f64()
+                + now.saturating_duration_since(at).as_secs_f64(),
+        )
+    }
+
     /// Asks the server to move the world's clock by `minutes`, forwards or
     /// backwards. The server decides; the request leaves with the next
     /// intents. Parts of a minute add up until they make one.

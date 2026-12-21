@@ -13,13 +13,21 @@ use coriolis_render::{
     SurfaceSize,
 };
 use coriolis_samples::SampleScene;
+use coriolis_sim::clock::WorldTime;
 
+use crate::debug_panel::{clock_text, hours_and_minutes};
 use crate::flight::MeasuredFrame;
+use crate::sky::FIXED_AFTERNOON;
 
 /// Where reports are written, relative to the directory the client is
 /// started in. Git ignores it: a report that is to be kept as a reference
 /// is copied under docs/reports/.
 const REPORT_DIRECTORY: &str = "reports";
+
+/// What follows the name of the flight in the name of the report of a
+/// flight replayed at another hour than the reference images, before the
+/// hour and minute.
+const AT_HOUR: &str = "_at_";
 
 /// What ends the name of a report, after the name of its flight.
 const REPORT_EXTENSION: &str = "txt";
@@ -245,6 +253,8 @@ pub(crate) struct Setting {
     pub(crate) device: DeviceInfo,
     /// Size of the drawn image, in pixels.
     pub(crate) resolution: SurfaceSize,
+    /// The moment of the world it was replayed at.
+    pub(crate) time: WorldTime,
 }
 
 fn milliseconds(time: Duration) -> f64 {
@@ -267,6 +277,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Graphics card: {card}\n\
          Driver: {driver}\n\
          Resolution: {width} x {height}\n\
+         World time: {time} (local solar time)\n\
          Presentation: not waiting for the display\n\
          \n\
          Frame time, mean: {mean:.3} ms\n\
@@ -281,6 +292,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          {lights}\
          {passes}",
         flight = setting.flight.display(),
+        time = clock_text(setting.time),
         renderer = setting.renderer,
         objects = figures.objects,
         clusters = figures.clusters,
@@ -387,12 +399,19 @@ fn passes_text(times: Option<&PassTimes>) -> String {
     )
 }
 
-/// Where the report of a flight is written: under the directory of the
-/// reports, named after the file of the flight.
-pub(crate) fn report_path(flight: &Path) -> PathBuf {
-    let name = flight
+/// Where the report of a flight replayed at `time` is written: under the
+/// directory of the reports, named after the file of the flight, and the
+/// hour when it is not that of the reference images.
+pub(crate) fn report_path(flight: &Path, time: WorldTime) -> PathBuf {
+    let mut name = flight
         .file_stem()
-        .map_or_else(|| Path::new("flight").to_owned(), PathBuf::from);
+        .map_or_else(|| "flight".into(), ToOwned::to_owned);
+    // A flight replayed at another hour than the reference images keeps
+    // the report of the afternoon.
+    if time != FIXED_AFTERNOON {
+        let (hours, minutes) = hours_and_minutes(time.hour);
+        name.push(format!("{AT_HOUR}{hours:02}{minutes:02}"));
+    }
     Path::new(REPORT_DIRECTORY)
         .join(name)
         .with_extension(REPORT_EXTENSION)
@@ -401,7 +420,7 @@ pub(crate) fn report_path(flight: &Path) -> PathBuf {
 /// Writes a report where the reports of its flight go, replacing the
 /// previous one, and says where.
 pub(crate) fn write_report(setting: &Setting, figures: &Figures) -> Result<PathBuf, io::Error> {
-    let path = report_path(&setting.flight);
+    let path = report_path(&setting.flight, setting.time);
     fs::create_dir_all(REPORT_DIRECTORY)?;
     fs::write(&path, report_text(setting, figures))?;
     Ok(path)
@@ -547,6 +566,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
+            time: FIXED_AFTERNOON,
         }
     }
 
@@ -597,8 +617,26 @@ mod tests {
             );
         }
         assert_eq!(
-            report_path(&setting.flight),
+            report_path(&setting.flight, setting.time),
             Path::new("reports").join("district.txt")
+        );
+        let night = WorldTime {
+            hour: 22.5,
+            ..FIXED_AFTERNOON
+        };
+        assert_eq!(
+            report_path(&setting.flight, night),
+            Path::new("reports").join("district_at_2230.txt")
+        );
+        assert!(
+            report_text(
+                &Setting {
+                    time: night,
+                    ..setting
+                },
+                &Figures::of(&frames()).unwrap()
+            )
+            .contains("World time: 2026-08-21 22:30 (local solar time)")
         );
     }
 }

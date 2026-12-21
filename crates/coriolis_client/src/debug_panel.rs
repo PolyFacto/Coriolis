@@ -253,19 +253,28 @@ pub(crate) struct SurfaceInfo<'a> {
     pub(crate) matches_server: Option<bool>,
 }
 
-/// What the panel says of the world's clock.
-fn world_time_text(time: Option<WorldTime>) -> String {
-    let Some(WorldTime { date, hour }) = time else {
-        return "World clock: not received from the server yet".to_owned();
-    };
+/// A moment of the world as the panel and the reports write it: its date,
+/// then its hour and minute of local solar time.
+pub(crate) fn clock_text(WorldTime { date, hour }: WorldTime) -> String {
+    let (hours, minutes) = hours_and_minutes(hour);
+    format!(
+        "{:04}-{:02}-{:02} {hours:02}:{minutes:02}",
+        date.year, date.month, date.day,
+    )
+}
+
+/// The whole hours and the whole minutes past them of an hour of the day.
+pub(crate) fn hours_and_minutes(hour: f64) -> (f64, f64) {
     let minutes = (hour * MINUTES_PER_HOUR).floor();
     let whole_hours = (minutes / MINUTES_PER_HOUR).floor();
-    format!(
-        "World clock: {:04}-{:02}-{:02} {whole_hours:02}:{:02} (local solar time)",
-        date.year,
-        date.month,
-        date.day,
-        minutes - whole_hours * MINUTES_PER_HOUR,
+    (whole_hours, minutes - whole_hours * MINUTES_PER_HOUR)
+}
+
+/// What the panel says of the world's clock.
+fn world_time_text(time: Option<WorldTime>) -> String {
+    time.map_or_else(
+        || "World clock: not received from the server yet".to_owned(),
+        |time| format!("World clock: {} (local solar time)", clock_text(time)),
     )
 }
 

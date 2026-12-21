@@ -60,6 +60,7 @@ impl Clock {
             });
         stage.follow_scene(mode)?;
         stage.list_other_characters(now);
+        stage.list_moving_lights(now);
         Ok(())
     }
 }
@@ -101,12 +102,13 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
 fn draw(
     stage: &mut Stage,
     clock: &mut Clock,
-    view: &ReferenceView,
+    (view, searchlight_point): (&ReferenceView, f32),
 ) -> Result<Image, ReferenceError> {
+    stage.hold_lights(view.time, searchlight_point);
     for _ in 0..=WARM_UP_FRAMES {
         clock.step(stage, view.mode)?;
         let frame = frame_of(
-            &stage.moving,
+            (&stage.moving, &stage.moving_lights),
             view.position,
             view.angles,
             &[],
@@ -130,10 +132,11 @@ fn draw(
 }
 
 /// Draws `views` without a window, each scene loaded once on a server
-/// of its own whose targets stand at `target_points`.
+/// of its own whose targets stand at `target_points`, the searchlight of
+/// the firing lane at `searchlight_point` of its rail.
 pub(crate) fn draw_views(
     views: &[&ReferenceView],
-    target_points: &[f32],
+    (target_points, searchlight_point): (&[f32], f32),
 ) -> Result<Drawn, ReferenceError> {
     let mut scenes: Vec<SampleScene> = Vec::new();
     for view in views {
@@ -170,7 +173,7 @@ pub(crate) fn draw_views(
             pictures.push((
                 place,
                 view.name.clone(),
-                draw(&mut stage, &mut clock, view)?,
+                draw(&mut stage, &mut clock, (view, searchlight_point))?,
             ));
         }
     }
