@@ -323,9 +323,9 @@ impl Replay {
     }
 
     /// The frame that started last was drawn: this is what it took.
-    pub(crate) fn note_drawn(&mut self, figures: FrameFigures, memory: u64) {
+    pub(crate) fn note_drawn(&mut self, figures: &FrameFigures, memory: u64) {
         if self.is_measuring {
-            self.drawn = Some((figures, memory));
+            self.drawn = Some((*figures, memory));
         }
     }
 
@@ -469,7 +469,7 @@ mod tests {
             };
             drawn.push(view);
             replay.note_drawn(
-                FrameFigures {
+                &FrameFigures {
                     draw_calls: u64::from(frame_count),
                     triangles: 1000,
                     ..FrameFigures::default()

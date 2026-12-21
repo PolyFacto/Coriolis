@@ -34,14 +34,18 @@ use crate::gpu::{DEPTH_FORMAT, DeviceInfo, ENVIRONMENT_BRDF_FORMAT, Gpu, IMAGE_F
 use crate::image_target::ImageTarget;
 use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
-    COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
+    COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_LIGHTS_LEFT_OUT,
+    COUNTER_MOST_LIGHTS_IN_CELL, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
     COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
     DRAW_KEEPS_LEVELS, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET,
     InstanceRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, RunRecord,
-    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHTING_ONLY, VIEW_LIT,
-    VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
-    VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY,
+    VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL, VIEW_OBJECTS, VIEW_OCCLUSION,
+    VIEW_OVERDRAW, VIEW_ROUGHNESS, VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY,
+    VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
+use crate::light_grid::{FIRST_SLICE_END, LightGrid, slices_per_log};
+use crate::lights::{Light, LightFigures, LightGridFigures};
 use crate::line_pipeline::{LineConstants, LinePipeline, LineVertex, MAX_LINES, VERTICES_PER_LINE};
 use crate::material::MaterialTable;
 use crate::occlusion::{GridSize, ScreenProjection};
@@ -54,8 +58,9 @@ use crate::scene::{
 };
 use crate::shading::{
     DIELECTRIC_REFLECTANCE, DISC_WIDENING, DISC_WIDENING_BIAS, FOLIAGE_SCATTER_ALPHA, FOLIAGE_WRAP,
-    FRESNEL_EXPONENT, MAX_FILTER_ALPHA_SQUARED, MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP,
-    PIXEL_FILTER_VARIANCE, environment_brdf_table, f16_bits,
+    FRESNEL_EXPONENT, LIGHT_COMPLEXITY_RAMP, LIGHT_DISTANCE_BIAS, MAX_FILTER_ALPHA_SQUARED,
+    MIN_COSINE, MIN_ROUGHNESS, OVERDRAW_RAMP, PIXEL_FILTER_VARIANCE, environment_brdf_table,
+    f16_bits,
 };
 use crate::shadow::{ShadowBatch, ShadowFrame, ShadowMaps, ShadowPass};
 use crate::sky::{Sky, SkyUniforms};
@@ -96,6 +101,34 @@ const COUNTERS_BYTES: usize = size_of::<[u32; COUNTER_SLOTS]>();
 /// them and copying them.
 const TRANSFER: vk::PipelineStageFlags = vk::PipelineStageFlags::TRANSFER;
 
+/// The stages whose shaders add to the counters of a frame: the task
+/// shaders, and the pass that fills the light grid.
+const COUNTING_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::TASK_SHADER_EXT.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw(),
+);
+
+/// Prepares to draw the overlay with `gpu` in `color_format`.
+fn create_overlay(
+    gpu: &Gpu,
+    color_format: vk::Format,
+) -> Result<egui_ash_renderer::Renderer<GpuAllocator>, RenderError> {
+    Ok(egui_ash_renderer::Renderer::with_gpu_allocator(
+        gpu.shared_allocator(),
+        gpu.device.clone(),
+        RenderMode::DynamicRendering(DynamicRendering {
+            color_attachment_format: color_format,
+            depth_attachment_format: Some(DEPTH_FORMAT),
+            stencil_attachment_format: None,
+        }),
+        Options {
+            in_flight_frames: FRAMES_IN_FLIGHT,
+            srgb_framebuffer: is_srgb(color_format),
+            ..Options::default()
+        },
+    )?)
+}
+
 /// How the renderer draws, in the words of a flight report.
 const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by the graphics \
                            card when out of view, facing away or hidden behind what the \
@@ -103,8 +136,9 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            each object at the level of detail the graphics card chose for it, \
                            cross-faded from one level to the next, small distant objects left \
                            out; deferred: the standard material written to a G-buffer, then \
-                           lit once per pixel by the sun, the moon and the computed sky, \
-                           the brighter of the sun and the moon shadowed by four fine \
+                           lit once per pixel by the sun, the moon, the computed sky and \
+                           the point and spot lights its cell of a clustered light grid \
+                           lists, the brighter of the sun and the moon shadowed by four fine \
                            cascades and a far one drawn over four frames, its casters chosen \
                            by the graphics card, and by contact shadows, the sky darkened by \
                            how much of it each pixel sees, traced by hardware ray tracing at \
@@ -373,6 +407,10 @@ pub enum DebugView {
     /// yellow from the nearest fine cascade, magenta for the far one,
     /// blended where two meet; untinted beyond them. Lit.
     ShadowCascades,
+    /// How many point and spot lights reach each surface, as Unreal's
+    /// Light Complexity: black for none, then dark blue, blue, green,
+    /// yellow, orange, red, purple and pink to near white for ten or more.
+    LightComplexity,
 }
 
 impl DebugView {
@@ -399,12 +437,13 @@ impl DebugView {
             | Self::Unlit
             | Self::TexelDensity
             | Self::Overdraw
-            | Self::SkyOcclusion => false,
+            | Self::SkyOcclusion
+            | Self::LightComplexity => false,
         }
     }
 
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -423,6 +462,7 @@ impl DebugView {
         Self::Overdraw,
         Self::SkyOcclusion,
         Self::ShadowCascades,
+        Self::LightComplexity,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -447,6 +487,7 @@ impl DebugView {
             Self::Overdraw => "overdraw",
             Self::SkyOcclusion => "sky_occlusion",
             Self::ShadowCascades => "shadow_cascades",
+            Self::LightComplexity => "light_complexity",
         }
     }
 
@@ -476,6 +517,7 @@ impl DebugView {
             Self::Overdraw => VIEW_OVERDRAW,
             Self::SkyOcclusion => VIEW_SKY_OCCLUSION,
             Self::ShadowCascades => VIEW_SHADOW_CASCADES,
+            Self::LightComplexity => VIEW_LIGHT_COMPLEXITY,
         }
     }
 }
@@ -537,6 +579,8 @@ pub struct FrameFigures {
     /// timed and read back with the counts; none when it was not asked to
     /// count or has no timestamps.
     pub pass_times: Option<PassTimes>,
+    /// The point and spot lights of the frame and what became of them.
+    pub lights: LightFigures,
 }
 
 /// Where the scene is seen from.
@@ -602,6 +646,10 @@ pub struct Frame<'a> {
     pub sky_occlusion: SkyOcclusionSettings,
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
+    /// The point and spot lights that move, or that the program places
+    /// anew each frame, besides the immobile ones given to
+    /// [`Renderer::set_lights`].
+    pub moving_lights: &'a [Light],
     /// The debug lines to draw.
     pub lines: &'a [Line],
     /// The debug interface drawn on top, if any.
@@ -699,17 +747,30 @@ impl GeometryBuffers {
 /// The instances of the scene in graphics memory.
 struct SceneBatch {
     _instances: Buffer,
-    _runs: Buffer,
-    /// Which clusters of each run were visible in the previous frame.
-    _visibility: Buffer,
-    /// The level of detail each instance showed.
-    _levels: Buffer,
+    /// The runs, and what they remember from one frame to the next, kept
+    /// together: a scene that changes the instances but not their runs
+    /// keeps them.
+    remembered: RememberedRuns,
     /// Number of the runs the geometry passes draw: those of the opaque
     /// instances.
     run_count: u32,
     /// The runs of each instance seen through.
     transparent: Vec<TransparentRuns>,
     totals: Totals,
+}
+
+/// The runs of the scene in graphics memory, with what they remember from
+/// one frame to the next.
+struct RememberedRuns {
+    /// The runs as the CPU drew them up, to tell whether a new scene has
+    /// the same.
+    runs: Vec<RunRecord>,
+    /// The same in graphics memory.
+    runs_table: Buffer,
+    /// Which clusters of each run were visible in the previous frame.
+    visibility: Buffer,
+    /// The level of detail each instance showed.
+    levels: Buffer,
 }
 
 /// One draw call of an instance seen through.
@@ -959,6 +1020,10 @@ impl FrameSlot {
             clusters_drawn: read(COUNTER_CLUSTERS_DRAWN),
             triangles_drawn: read(COUNTER_TRIANGLES_DRAWN),
         });
+        figures.lights.grid = Some(LightGridFigures {
+            most_in_cell: read(COUNTER_MOST_LIGHTS_IN_CELL),
+            left_out_of_cells: read(COUNTER_LIGHTS_LEFT_OUT),
+        });
         figures.pass_times = self.timer.read()?;
         Ok(Some(figures))
     }
@@ -1023,6 +1088,8 @@ struct FrameResources {
     sky_occlusion: SkyOcclusionSettings,
     /// What it draws into the shadow maps.
     shadows: ShadowPass,
+    /// Number of the point and spot lights it draws.
+    light_count: u32,
     /// Which frame in flight it is.
     slot: usize,
 }
@@ -1240,6 +1307,9 @@ pub struct Renderer {
     sky_occlusion: SkyOcclusion,
     /// The shadows of the sun and the moon.
     shadows: ShadowMaps,
+    /// The point and spot lights, those of each frame and the grid that
+    /// lists them by cell.
+    light_grid: LightGrid,
     pipeline: ClusterPipeline,
     line_pipeline: LinePipeline,
     /// The pyramid of depths of the depth buffer, once there is one.
@@ -1324,10 +1394,9 @@ impl Renderer {
         let pyramid_pipeline = PyramidPipeline::new(&gpu)?;
         let geometry_set = pipeline.create_geometry_set()?;
         let scene_set = pipeline.create_batch_set()?;
-        let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
-        for _ in 0..FRAMES_IN_FLIGHT {
-            frames.push(FrameSlot::new(&gpu, &pipeline)?);
-        }
+        let frames = (0..FRAMES_IN_FLIGHT)
+            .map(|_| FrameSlot::new(&gpu, &pipeline))
+            .collect::<Result<Vec<_>, _>>()?;
         let environment_brdf = upload_environment_brdf(&gpu, upload_pool.handle)?;
         let frame_uniforms: Vec<vk::Buffer> =
             frames.iter().map(|slot| slot.uniforms.handle()).collect();
@@ -1340,20 +1409,8 @@ impl Renderer {
         let acceleration = Acceleration::new(&gpu, upload_pool.handle)?;
         let sky_occlusion = SkyOcclusion::new(&gpu, &pipeline, &acceleration)?;
         let shadows = ShadowMaps::new(&gpu, &pipeline, &frame_sets(&frames))?;
-        let overlay = egui_ash_renderer::Renderer::with_gpu_allocator(
-            gpu.shared_allocator(),
-            gpu.device.clone(),
-            RenderMode::DynamicRendering(DynamicRendering {
-                color_attachment_format: color_format,
-                depth_attachment_format: Some(DEPTH_FORMAT),
-                stencil_attachment_format: None,
-            }),
-            Options {
-                in_flight_frames: FRAMES_IN_FLIGHT,
-                srgb_framebuffer: is_srgb(color_format),
-                ..Options::default()
-            },
-        )?;
+        let light_grid = LightGrid::new(&gpu, &pipeline, &frame_sets(&frames))?;
+        let overlay = create_overlay(&gpu, color_format)?;
 
         let mut renderer = Self {
             overlay,
@@ -1384,6 +1441,7 @@ impl Renderer {
             acceleration,
             sky_occlusion,
             shadows,
+            light_grid,
             pipeline,
             line_pipeline,
             pyramid: None,
@@ -1643,6 +1701,20 @@ impl Renderer {
         self.upload_scene()
     }
 
+    /// Sets the immobile point and spot lights, from the next frame on: the
+    /// lights that do not move, given once and again whenever one of them
+    /// changes, is switched on or off, or changes colour or intensity. Each
+    /// is known by its key, which [`Light::placement`] tells apart from
+    /// what it lights with.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a light holds a value that cannot be drawn, or when two
+    /// share a key; the lights are then left as they were.
+    pub fn set_lights(&mut self, lights: &[Light]) -> Result<(), RenderError> {
+        self.light_grid.set_immobile(lights)
+    }
+
     /// Sets the texels per metre the texel-density view calls ideal, from
     /// the next frame on.
     pub fn set_texel_density_target(&mut self, texels_per_metre: f32) {
@@ -1750,7 +1822,14 @@ impl Renderer {
         )?;
         self.sky_occlusion.trace_through(&self.acceleration);
         self.scene_materials = materials;
-        self.scene = None;
+        // A scene whose runs are those of the last one, as when only the
+        // tint or the emissive light of instances changed, keeps what they
+        // remember.
+        let kept = self
+            .scene
+            .take()
+            .map(|scene| scene.remembered)
+            .filter(|remembered| remembered.runs == batch.runs);
         if batch.runs.is_empty() {
             return Ok(());
         }
@@ -1764,28 +1843,33 @@ impl Renderer {
             )
         };
         let instances = table("scene instances", bytemuck::cast_slice(&batch.instances))?;
-        let runs = table("scene runs", bytemuck::cast_slice(&batch.runs))?;
-        // Nothing is remembered of a new scene: its first frame judges
-        // everything in the late pass, and chooses every level on the
-        // threshold alone.
-        let nothing_visible = vec![0_u32; batch.runs.len()];
-        let visibility = table("scene visibility", bytemuck::cast_slice(&nothing_visible))?;
-        let no_level = UNKNOWN_STATE.repeat(batch.instances.len() * LEVEL_STATE_COPIES);
-        let levels = table("scene levels", bytemuck::cast_slice(&no_level))?;
+        let remembered = if let Some(kept) = kept {
+            kept
+        } else {
+            // Nothing is remembered of a new scene: its first frame judges
+            // everything in the late pass, and chooses every level on the
+            // threshold alone.
+            let nothing_visible = vec![0_u32; batch.runs.len()];
+            let no_level = UNKNOWN_STATE.repeat(batch.instances.len() * LEVEL_STATE_COPIES);
+            RememberedRuns {
+                runs_table: table("scene runs", bytemuck::cast_slice(&batch.runs))?,
+                visibility: table("scene visibility", bytemuck::cast_slice(&nothing_visible))?,
+                levels: table("scene levels", bytemuck::cast_slice(&no_level))?,
+                runs: batch.runs,
+            }
+        };
         self.pipeline.write_batch(
             self.scene_set,
             instances.handle(),
-            runs.handle(),
+            remembered.runs_table.handle(),
             Some(Remembered {
-                visibility: visibility.handle(),
-                levels: levels.handle(),
+                visibility: remembered.visibility.handle(),
+                levels: remembered.levels.handle(),
             }),
         );
         self.scene = Some(SceneBatch {
             _instances: instances,
-            _runs: runs,
-            _visibility: visibility,
-            _levels: levels,
+            remembered,
             run_count: batch.opaque_run_count,
             transparent: batch.transparent,
             totals: batch.totals,
@@ -1836,6 +1920,7 @@ impl Renderer {
         if moving.instances.len() > MAX_MOVING_INSTANCES || moving.runs.len() > MAX_MOVING_RUNS {
             return Err(RenderError::TooManyMovingInstances);
         }
+        self.light_grid.check_moving(frame.moving_lights)?;
         let clip_from_camera_relative = clip_from_camera_relative(&frame.camera, surface.extent);
         // Culling stays frozen only while the pyramid of depths still holds
         // what the frame it was frozen at drew.
@@ -2033,6 +2118,31 @@ impl Renderer {
         }
     }
 
+    /// Prepares the exposure of the frame of slot `index` and draws up its
+    /// shader values, for `light_count` point and spot lights.
+    fn prepare_uniforms(
+        &mut self,
+        index: usize,
+        frame: &Frame<'_>,
+        content: &FrameContent,
+        light_count: u32,
+    ) -> Result<FrameUniforms, RenderError> {
+        let pre_exposure = self
+            .post
+            .prepare(index, &frame.picture, frame.view.shows_light())?;
+        Ok(frame_uniforms(
+            frame,
+            content,
+            &FrameEnvironment {
+                sky_top_level: Sky::top_level(),
+                texel_density_target: self.texel_density_target,
+                pre_exposure,
+                moon_map_mean: self.moon_map_mean,
+                light_count,
+            },
+        ))
+    }
+
     /// Copies what a frame draws to its slot, and says what drawing it
     /// takes, with the draw calls of what is seen through, from the
     /// farthest to the nearest. The GPU must be done with the slot's last
@@ -2065,19 +2175,13 @@ impl Renderer {
                 transparent_draws(self.scene_set, 0, &scene.transparent, !content.is_frozen)
             })
             .collect();
-        let pre_exposure = self
-            .post
-            .prepare(index, &frame.picture, frame.view.shows_light())?;
-        let uniforms = frame_uniforms(
-            frame,
-            content,
-            &FrameEnvironment {
-                sky_top_level: Sky::top_level(),
-                texel_density_target: self.texel_density_target,
-                pre_exposure,
-                moon_map_mean: self.moon_map_mean,
-            },
-        );
+        let (light_count, light_figures) = self.light_grid.prepare(
+            index,
+            frame.moving_lights,
+            frame.camera.position,
+            &Frustum::new(content.clip_from_camera_relative),
+        )?;
+        let uniforms = self.prepare_uniforms(index, frame, content, light_count)?;
         let shadows = self.prepare_shadows(index, frame, content)?;
         let materials: Vec<MaterialRecord> = self
             .scene_materials
@@ -2126,6 +2230,7 @@ impl Renderer {
             shows_overdraw: frame.view == DebugView::Overdraw,
             sky_occlusion: frame.sky_occlusion,
             shadows,
+            light_count,
             slot: index,
         };
         let figures = FrameFigures {
@@ -2138,6 +2243,7 @@ impl Renderer {
             objects: scene_totals.objects + moving.totals.objects,
             clusters: scene_totals.clusters + moving.totals.clusters,
             triangles: scene_totals.triangles + moving.totals.triangles,
+            lights: light_figures,
             ..FrameFigures::default()
         };
         slot.awaited = frame.counts_culling.then_some(figures);
@@ -2384,6 +2490,8 @@ impl Renderer {
             overdraw: gbuffer.overdraw(),
         };
         let sky_visibility = self.sky_occlusion.resize(self.upload_pool.handle, extent)?;
+        self.light_grid
+            .resize(extent, &self.pipeline, &frame_sets(&self.frames))?;
         for slot in &self.frames {
             self.pipeline.write_frame_images(slot.frame_set, &images);
             self.pipeline
@@ -2562,6 +2670,10 @@ impl Renderer {
             subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1),
             DEPTH_TO_LIGHTING,
         );
+        self.mark(commands, resources, Mark::LightGridStart);
+        self.light_grid
+            .record(commands, frame_set, resources.light_count);
+        self.mark(commands, resources, Mark::LightGridEnd);
         self.mark(commands, resources, Mark::SkyOcclusionStart);
         self.sky_occlusion.record(
             commands,
@@ -2923,14 +3035,14 @@ impl Renderer {
         if let Some((counters, _)) = resources.counters {
             // SAFETY: the command buffer is being recorded outside a
             // rendering scope, and the buffer may be the target of a
-            // transfer. The barrier makes the task shaders wait for the
-            // counters to be cleared.
+            // transfer. The barrier makes the shaders that count wait for
+            // the counters to be cleared.
             unsafe {
                 device.cmd_fill_buffer(commands, counters, 0, vk::WHOLE_SIZE, 0);
                 device.cmd_pipeline_barrier(
                     commands,
                     TRANSFER,
-                    vk::PipelineStageFlags::TASK_SHADER_EXT,
+                    COUNTING_STAGES,
                     vk::DependencyFlags::empty(),
                     &[vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -2961,11 +3073,11 @@ impl Renderer {
             // SAFETY: the command buffer is being recorded outside a
             // rendering scope, both buffers are that long and were created
             // for these transfers. The barrier makes the copy wait for the
-            // task shaders to be done counting.
+            // shaders that count to be done.
             unsafe {
                 device.cmd_pipeline_barrier(
                     commands,
-                    vk::PipelineStageFlags::TASK_SHADER_EXT,
+                    COUNTING_STAGES,
                     TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[vk::MemoryBarrier::default()
@@ -3267,6 +3379,8 @@ struct FrameEnvironment {
     pre_exposure: f32,
     /// The mean albedo the colour map of the moon shows.
     moon_map_mean: f32,
+    /// Number of the point and spot lights of the frame.
+    light_count: u32,
 }
 
 /// Uploads the colour map the moon is drawn with until the program gives
@@ -3405,12 +3519,20 @@ fn frame_uniforms(
         target_width: content.extent.width,
         target_height: content.extent.height,
         pre_exposure: environment.pre_exposure,
-        padding_1: 0,
+        light_count: environment.light_count,
         padding_2: 0,
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
         moon_surface: celestial.moon_surface,
         celestial: celestial.celestial,
         world_from_equatorial: celestial.world_from_equatorial,
+        camera_forward: frame
+            .camera
+            .forward
+            .normalize_or_zero()
+            .extend(0.0)
+            .to_array(),
+        light_grid: [FIRST_SLICE_END, slices_per_log(), LIGHT_DISTANCE_BIAS, 0.0],
+        light_complexity_ramp: LIGHT_COMPLEXITY_RAMP.map(|colour| colour.extend(1.0).to_array()),
     }
 }
 
@@ -3479,6 +3601,7 @@ mod tests {
                 eye_adapts: false,
             },
             moving: &[],
+            moving_lights: &[],
             lines: &[],
             overlay: None,
             view: DebugView::Clusters,
@@ -3556,6 +3679,7 @@ mod tests {
                 texel_density_target: 512.0,
                 pre_exposure: 0.5,
                 moon_map_mean: 0.25,
+                light_count: 3,
             },
         )
     }
@@ -3667,7 +3791,8 @@ mod tests {
                 VIEW_LAYERS,
                 VIEW_OVERDRAW,
                 VIEW_SKY_OCCLUSION,
-                VIEW_SHADOW_CASCADES
+                VIEW_SHADOW_CASCADES,
+                VIEW_LIGHT_COMPLEXITY
             ]
         );
     }
@@ -3690,8 +3815,13 @@ mod tests {
             DebugView::from_name("shadow_cascades"),
             Some(DebugView::ShadowCascades)
         );
-        assert_eq!(DebugView::ALL.last(), Some(&DebugView::ShadowCascades));
         assert!(DebugView::ShadowCascades.shows_light());
+        assert_eq!(
+            DebugView::from_name("light_complexity"),
+            Some(DebugView::LightComplexity)
+        );
+        assert_eq!(DebugView::ALL.last(), Some(&DebugView::LightComplexity));
+        assert!(!DebugView::LightComplexity.shows_light());
         // The view of the normals is named after the axes it is drawn in.
         assert_eq!(DebugView::from_name("normal"), None);
         assert_eq!(
@@ -3712,6 +3842,15 @@ mod tests {
         let uniforms = uniforms_of(
             &frame(camera),
             &content(clip, culling_from(&camera), 0, false, 0.0),
+        );
+        // The lights and their grid.
+        assert_eq!(uniforms.light_count, 3);
+        assert_eq!(uniforms.camera_forward, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(uniforms.light_grid[0], FIRST_SLICE_END);
+        assert_eq!(uniforms.light_grid[2], LIGHT_DISTANCE_BIAS);
+        assert_eq!(
+            uniforms.light_complexity_ramp[0],
+            LIGHT_COMPLEXITY_RAMP[0].extend(1.0).to_array()
         );
         // The inverse takes a point of the screen back where it came from.
         let ahead = WORLD_FORWARD * 10.0 + Vec3::new(1.0, 0.0, -0.5);

@@ -97,4 +97,18 @@ pub enum RenderError {
     /// A handle does not belong to this renderer.
     #[error("a mesh or texture handle does not belong to this renderer")]
     UnknownHandle,
+    /// A point or spot light holds a value that cannot be drawn.
+    #[error("the light {key} cannot be drawn: {problem}")]
+    InvalidLight {
+        /// The key of the light.
+        key: u64,
+        /// What is wrong with it.
+        problem: &'static str,
+    },
+    /// Two lights were given the same key.
+    #[error("two lights share the key {key}")]
+    DuplicateLightKey {
+        /// The key given twice.
+        key: u64,
+    },
 }

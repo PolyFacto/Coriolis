@@ -24,8 +24,8 @@ use coriolis_import::{
 };
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LayeredMaterial, LevelSettings, Look, Material, MaterialMap, MeshHandle, RenderError,
-    Renderer, TextureHandle, Transmission,
+    EMISSIVE_AS_MATERIAL, Instance, LayeredMaterial, LevelSettings, Look, Material, MaterialMap,
+    MeshHandle, RenderError, Renderer, TextureHandle, Transmission,
 };
 use coriolis_sim::surface::{MaterialSurfaces, Matter, SurfaceId, SurfaceTypes};
 
@@ -433,6 +433,7 @@ impl SceneContent {
                         mesh: part.mesh,
                         material,
                         tint,
+                        emissive: EMISSIVE_AS_MATERIAL,
                         world_from_local: object.world_from_local,
                         levels: LevelSettings {
                             detail: object.detail,

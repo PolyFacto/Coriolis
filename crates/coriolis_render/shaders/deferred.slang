@@ -11,7 +11,8 @@
 // moon. Foliage adds the light it lets through from behind, as Unreal's Two
 // Sided Foliage. The sun and the moon are held back by the shadows of
 // `shadow.slang`: the cascades, and the contact shadows the depth buffer
-// gives. The haze
+// gives. The point and spot lights of the pixel's cell of the light grid
+// add their light by the same rules, as `lights.slang` reads them. The haze
 // between the camera and the surface then dims all of it, the light the
 // surface emits included, and adds its own. Where nothing is drawn the sky
 // shows, with the sun's disc, the moon and the stars. The view modes that
@@ -133,6 +134,12 @@ LightingOutput lighting_main(float4 position : SV_Position)
     case VIEW_SKY_OCCLUSION:
         shown = shown_as_is(float3(sky_visibility.Load(texel)));
         break;
+    case VIEW_LIGHT_COMPLEXITY:
+    {
+        uint reaching = lights_reaching(camera_relative(ndc, scene_depth.Load(texel)), position.xy);
+        shown = shown_as_is(frame.light_complexity_ramp[min(reaching, LIGHT_COMPLEXITY_COLOURS - 1)].rgb);
+        break;
+    }
     default:
     {
         Surface surface;
@@ -160,11 +167,13 @@ LightingOutput lighting_main(float4 position : SV_Position)
         // shadow it.
         float contact = contact_shadow(scene_depth, relative, position.xy);
         shown = reflected_light(surface, sky_occlusion, to_viewer, light_visibility(cascades * contact));
-        if (shading_model == SHADING_MODEL_TWO_SIDED_FOLIAGE)
+        bool is_leaf = shading_model == SHADING_MODEL_TWO_SIDED_FOLIAGE;
+        float3 subsurface = is_leaf ? gbuffer_subsurface.Load(texel).rgb : float3(0.0);
+        if (is_leaf)
         {
-            float3 subsurface = gbuffer_subsurface.Load(texel).rgb;
             shown += foliage_light(surface.normal, to_viewer, subsurface, sky_occlusion, light_visibility(cascades));
         }
+        shown += point_lights(surface, to_viewer, relative, position.xy, is_leaf, subsurface);
         float4 haze = aerial_perspective_at(aerial_perspective, screen_share, length(relative));
         shown = shown * haze.a + haze.rgb;
         output.filter = float4(haze.aaa, 1.0);

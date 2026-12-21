@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
-use coriolis_render::{CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, PassTimes, SurfaceSize};
+use coriolis_render::{
+    CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, LightFigures, LightGridFigures, PassTimes,
+    SurfaceSize,
+};
 use coriolis_samples::SampleScene;
 
 use crate::flight::MeasuredFrame;
@@ -89,6 +92,8 @@ pub(crate) struct Figures {
     pub(crate) culling: Option<CullingCounts>,
     /// Draw calls per frame.
     pub(crate) draw_calls: Count,
+    /// The point and spot lights per frame.
+    pub(crate) lights: LightCounts,
     /// The mean time the graphics card took over the passes it timed;
     /// nothing when it timed none.
     pub(crate) pass_times: Option<PassTimes>,
@@ -116,6 +121,53 @@ pub(crate) struct CullingCounts {
     pub(crate) objects_fading: Count,
     /// Instances in view left out because they looked too small.
     pub(crate) objects_vanished: Count,
+}
+
+/// The point and spot lights of the frames of a flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightCounts {
+    /// Immobile lights in the scene.
+    pub(crate) immobile: Count,
+    /// Moving lights.
+    pub(crate) moving: Count,
+    /// Lights in view each frame drew.
+    pub(crate) visible: Count,
+    /// Lights in view left out of a frame that held no more.
+    pub(crate) left_out: Count,
+    /// What the graphics card counted of the light grid; nothing when it
+    /// counted no frame.
+    pub(crate) grid: Option<LightGridCounts>,
+}
+
+/// What the graphics card counted of the light grid, over the frames of a
+/// flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightGridCounts {
+    /// The most lights that touched one cell.
+    pub(crate) most_in_cell: Count,
+    /// Lights left out of cells that had no room for them.
+    pub(crate) left_out_of_cells: Count,
+}
+
+impl LightCounts {
+    /// Works the counts out from the frames of a flight.
+    fn of(frames: &[MeasuredFrame]) -> Self {
+        let count = |read: fn(LightFigures) -> u64| {
+            Count::of(frames.iter().map(move |frame| read(frame.figures.lights)))
+        };
+        let counted = || frames.iter().filter_map(|frame| frame.figures.lights.grid);
+        let grid_count = |read: fn(LightGridFigures) -> u64| Count::of(counted().map(read));
+        Self {
+            immobile: count(|lights| lights.immobile),
+            moving: count(|lights| lights.moving),
+            visible: count(|lights| lights.visible),
+            left_out: count(|lights| lights.left_out),
+            grid: counted().next().map(|_| LightGridCounts {
+                most_in_cell: grid_count(|grid| grid.most_in_cell),
+                left_out_of_cells: grid_count(|grid| grid.left_out_of_cells),
+            }),
+        }
+    }
 }
 
 impl CullingCounts {
@@ -161,6 +213,7 @@ impl Figures {
             triangles: frames.iter().map(|frame| frame.figures.triangles).max()?,
             culling: CullingCounts::of(frames),
             draw_calls: Count::of(frames.iter().map(|frame| frame.figures.draw_calls)),
+            lights: LightCounts::of(frames),
             pass_times: PassTimes::mean(frames.iter().filter_map(|frame| frame.figures.pass_times)),
         })
     }
@@ -225,6 +278,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Triangles in the scene: {triangles}\n\
          {culling}\
          Draw calls: {draw_calls}\n\
+         {lights}\
          {passes}",
         flight = setting.flight.display(),
         renderer = setting.renderer,
@@ -233,6 +287,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
         triangles = figures.triangles,
         culling = culling_text(figures.culling.as_ref()),
         draw_calls = figures.draw_calls.text(),
+        lights = lights_text(&figures.lights),
         passes = passes_text(figures.pass_times.as_ref()),
         frames = figures.frame_count,
         scene = setting.scene,
@@ -289,6 +344,33 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
     )
 }
 
+/// The lines of a report that say how many point and spot lights the
+/// frames had and what became of them.
+fn lights_text(lights: &LightCounts) -> String {
+    let grid = lights.grid.map_or_else(
+        || "Light grid: not counted\n".to_owned(),
+        |grid| {
+            format!(
+                "Most lights touching one cell of the light grid: {}\n\
+                 Lights left out of full cells of the light grid: {}\n",
+                grid.most_in_cell.text(),
+                grid.left_out_of_cells.text(),
+            )
+        },
+    );
+    format!(
+        "Point and spot lights in the scene, immobile: {}\n\
+         Point and spot lights in the scene, moving: {}\n\
+         Point and spot lights in view: {}\n\
+         Point and spot lights in view left out of a full frame: {}\n\
+         {grid}",
+        lights.immobile.text(),
+        lights.moving.text(),
+        lights.visible.text(),
+        lights.left_out.text(),
+    )
+}
+
 /// The lines of a report that say what the graphics card took over the
 /// passes it timed.
 fn passes_text(times: Option<&PassTimes>) -> String {
@@ -299,8 +381,9 @@ fn passes_text(times: Option<&PassTimes>) -> String {
         "Shadows of the sun and the moon on the graphics card, mean: {:.3} ms \
          (of which the far cascade {:.3} ms)\n\
          Sky occlusion on the graphics card, mean: {:.3} ms\n\
-         Top-level acceleration structure on the graphics card, mean: {:.3} ms\n",
-        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level,
+         Top-level acceleration structure on the graphics card, mean: {:.3} ms\n\
+         Light grid on the graphics card, mean: {:.3} ms\n",
+        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level, times.light_grid,
     )
 }
 
@@ -361,7 +444,18 @@ mod tests {
                         far_cascade: f64::from(number) * 0.002,
                         sky_occlusion: 0.3,
                         top_level: if number % 2 == 0 { 0.2 } else { 0.0 },
+                        light_grid: 0.04,
                     }),
+                    lights: LightFigures {
+                        immobile: 12,
+                        moving: u64::from(number % 2),
+                        visible: 6,
+                        left_out: 0,
+                        grid: Some(LightGridFigures {
+                            most_in_cell: u64::from(number % 5),
+                            left_out_of_cells: 0,
+                        }),
+                    },
                 },
                 memory: u64::from(number) * 1_048_576,
             })
@@ -428,12 +522,15 @@ mod tests {
         for frame in &mut frames {
             frame.figures.culling = None;
             frame.figures.pass_times = None;
+            frame.figures.lights.grid = None;
         }
         let figures = Figures::of(&frames).unwrap();
         assert_eq!(figures.culling, None);
         assert_eq!(figures.pass_times, None);
+        assert_eq!(figures.lights.grid, None);
         let text = report_text(&setting(), &figures);
         assert!(text.contains("Culling: not counted"));
+        assert!(text.contains("Light grid: not counted"));
         assert!(text.contains("Time of the passes on the graphics card: not measured"));
     }
 
@@ -486,6 +583,13 @@ mod tests {
              (of which the far cascade 0.201 ms)",
             "Sky occlusion on the graphics card, mean: 0.300 ms",
             "Top-level acceleration structure on the graphics card, mean: 0.100 ms",
+            "Light grid on the graphics card, mean: 0.040 ms",
+            "Point and spot lights in the scene, immobile: mean 12, peak 12",
+            "Point and spot lights in the scene, moving: mean 0, peak 1",
+            "Point and spot lights in view: mean 6, peak 6",
+            "Point and spot lights in view left out of a full frame: mean 0, peak 0",
+            "Most lights touching one cell of the light grid: mean 2, peak 4",
+            "Lights left out of full cells of the light grid: mean 0, peak 0",
         ] {
             assert!(
                 text.lines().any(|found| found.starts_with(line)),

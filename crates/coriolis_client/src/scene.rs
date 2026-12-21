@@ -14,7 +14,8 @@ use coriolis_geometry::{DetailedMesh, ReductionSettings};
 use coriolis_import::{CompressionQuality, encode, encoding_for};
 use coriolis_physics::StaticCollisionWorld;
 use coriolis_render::{
-    Instance, LevelSettings, Material, MaterialMap, MeshHandle, Renderer, Transmission,
+    EMISSIVE_AS_MATERIAL, Instance, LevelSettings, Material, MaterialMap, MeshHandle, Renderer,
+    Transmission,
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, SampleScene, TestGround,
@@ -241,6 +242,7 @@ impl PlayerMeshes {
             mesh,
             material: self.material.into(),
             tint,
+            emissive: EMISSIVE_AS_MATERIAL,
             world_from_local,
             levels: LevelSettings::default(),
         }
@@ -474,6 +476,7 @@ fn scenery_instance(
         mesh,
         material: material.into(),
         tint,
+        emissive: EMISSIVE_AS_MATERIAL,
         world_from_local,
         levels: LevelSettings::default(),
     }
