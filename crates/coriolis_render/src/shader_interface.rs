@@ -705,8 +705,13 @@ shader_interface! {
         /// Number of point and spot lights of the frame; zero when there
         /// are none, and the light grid is then not filled.
         light_count: uint,
-        /// Unused.
-        padding_2: uint,
+        /// Which frame of `TEMPORAL_CYCLE` this is, from 0: what turns the
+        /// patterns that change from frame to frame for the temporal
+        /// anti-aliasing to smooth (the shift of the camera, the dither of
+        /// fades, the disc of the shadow filter, the rays of sky occlusion,
+        /// the march of contact shadows). Always 0 while the anti-aliasing
+        /// is off, so that they stand still.
+        temporal_index: uint,
         /// The colour of the overdraw view for a pixel drawn as many times
         /// as its place, the last for that many times or more, in the
         /// colours of the screen: the ramp of `shading.rs`.

@@ -1,10 +1,12 @@
 //! The values of exposure, bloom, the shadows of the sun, the moon and the
-//! lights, and sky occlusion; and the switches of the lights.
+//! lights, sky occlusion and the temporal anti-aliasing; and the switches of
+//! the lights.
 //!
 //! How bright the picture is made, how much the brightest light spreads, how
 //! far shadows reach and how dark the sky leaves an interior decide what a
 //! player can see in the dark, through glare, in the shade of a distant
-//! building and in a room, so these are the server's values, sent to its
+//! building and in a room, and how clearly a distant player shows when
+//! moving, so these are the server's values, sent to its
 //! clients as the other tuning values are: nobody sees better than the
 //! others. The renderer applies them.
 //!
@@ -70,6 +72,11 @@ pub const MAX_PRIORITY_LIGHT_SHADOWS: u32 = 32;
 
 /// Most of the other lights that may cast a shadow at once.
 pub const MAX_NEAREST_LIGHT_SHADOWS: u32 = 32;
+
+/// Widest the temporal anti-aliasing may let the history stray from the
+/// colours around a pixel, in standard deviations of those colours: past
+/// it, nothing is held back and what moves trails behind itself.
+pub const MAX_HISTORY_SPREAD: f32 = 4.0;
 
 /// Brightest a switch may make its lights, as a multiplier of the lumens
 /// they are declared with.
@@ -178,6 +185,48 @@ pub struct SkyOcclusionTuning {
     pub normal_threshold: f32,
 }
 
+/// How the temporal anti-aliasing mixes each frame with the ones before
+/// it, as Unreal's Temporal AA: each frame is drawn from a point shifted by
+/// less than a pixel, and the picture keeps part of the frames before it,
+/// held to the colours around each pixel so that what moves does not trail.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemporalAaTuning {
+    /// Share of each new frame in the picture, the rest being the frames
+    /// before it, as Unreal's `r.TemporalAACurrentFrameWeight`: above 0
+    /// and at most 1, which keeps no history.
+    pub current_frame_weight: f32,
+    /// How much the picture is sharpened after it is mixed, from 0, not at
+    /// all, to 1.
+    pub sharpening: f32,
+    /// How far the history may stray from the colours around a pixel in
+    /// the new frame, in standard deviations of those colours, above 0 and
+    /// at most [`MAX_HISTORY_SPREAD`]: less trails less behind what moves,
+    /// more shimmers less.
+    pub history_spread: f32,
+}
+
+impl TemporalAaTuning {
+    /// Checks the values, each refused with its name under `temporal_aa`.
+    fn validate(&self) -> Result<(), InvalidValue> {
+        require(
+            self.current_frame_weight > 0.0 && self.current_frame_weight <= 1.0,
+            "temporal_aa.current_frame_weight",
+            "be above 0 and at most 1, no history",
+        )?;
+        require(
+            (0.0..=1.0).contains(&self.sharpening),
+            "temporal_aa.sharpening",
+            "be between 0, no sharpening, and 1",
+        )?;
+        require(
+            self.history_spread > 0.0 && self.history_spread <= MAX_HISTORY_SPREAD,
+            "temporal_aa.history_spread",
+            &format!("be above 0 and at most {MAX_HISTORY_SPREAD}"),
+        )
+    }
+}
+
 /// How far the sun and the moon cast shadows and how those shadows are kept
 /// clean, as Unreal's Cascaded Shadow Maps of a Directional Light, with its
 /// Far Shadow Cascades and its Contact Shadow Length.
@@ -243,7 +292,8 @@ pub struct LocalLightTuning {
     pub filter_radius: f32,
 }
 
-/// The values of exposure, bloom, shadows and sky occlusion.
+/// The values of exposure, bloom, shadows, sky occlusion and the temporal
+/// anti-aliasing.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightingTuning {
@@ -257,6 +307,8 @@ pub struct LightingTuning {
     pub lights: LocalLightTuning,
     /// How much of the sky each pixel sees is worked out.
     pub sky_occlusion: SkyOcclusionTuning,
+    /// How each frame is mixed with the ones before it.
+    pub temporal_aa: TemporalAaTuning,
 }
 
 /// Checks the shares of the picture the eye leaves out of its measure, in
@@ -450,7 +502,8 @@ impl Record for LightingTuning {
             &format!("be above 0 and at most {MAX_NORMAL_THRESHOLD_DEGREES} degrees"),
         )?;
         self.shadows.validate()?;
-        self.lights.validate()
+        self.lights.validate()?;
+        self.temporal_aa.validate()
     }
 }
 
@@ -585,6 +638,7 @@ mod tests {
             depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
         lights: (priority_shadows: 16, nearest_shadows: 8, depth_bias: 0.5, normal_bias: 1.25,
             filter_radius: 1.5),
+        temporal_aa: (current_frame_weight: 0.1, sharpening: 0.25, history_spread: 1.0),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -630,6 +684,55 @@ mod tests {
         assert_eq!(shadows.far_interval, 4);
         assert!((shadows.contact_length - 0.25).abs() < f32::EPSILON);
         assert!((shadows.filter_radius - 2.0).abs() < f32::EPSILON);
+        assert_eq!(
+            values.temporal_aa,
+            TemporalAaTuning {
+                current_frame_weight: 0.1,
+                sharpening: 0.25,
+                history_spread: 1.0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_temporal_anti_aliasing_out_of_range_is_refused_with_the_name_of_the_field() {
+        assert_refused(&[
+            (
+                "current_frame_weight: 0.1",
+                "current_frame_weight: 0.0",
+                "temporal_aa.current_frame_weight",
+            ),
+            (
+                "current_frame_weight: 0.1",
+                "current_frame_weight: 1.5",
+                "temporal_aa.current_frame_weight",
+            ),
+            (
+                "current_frame_weight: 0.1",
+                "current_frame_weight: NaN",
+                "temporal_aa.current_frame_weight",
+            ),
+            (
+                "sharpening: 0.25",
+                "sharpening: -0.1",
+                "temporal_aa.sharpening",
+            ),
+            (
+                "sharpening: 0.25",
+                "sharpening: 1.5",
+                "temporal_aa.sharpening",
+            ),
+            (
+                "history_spread: 1.0",
+                "history_spread: 0.0",
+                "temporal_aa.history_spread",
+            ),
+            (
+                "history_spread: 1.0",
+                "history_spread: 4.5",
+                "temporal_aa.history_spread",
+            ),
+        ]);
     }
 
     /// Checks that each change of the built-in values, from one text to
@@ -957,7 +1060,8 @@ mod tests {
     }
 
     #[test]
-    fn night_may_be_as_bright_as_dusk_bloom_switched_off_and_sky_occlusion_left_unblurred() {
+    fn night_may_be_as_bright_as_dusk_bloom_switched_off_sky_occlusion_unblurred_and_no_history_kept()
+     {
         let text = VALUES
             .replace("night_darkness: 0.7", "night_darkness: 0.0")
             .replace("intensity: 0.675", "intensity: 0.0");
@@ -975,7 +1079,10 @@ mod tests {
                 contact_length: 0.0),
             lights: (priority_shadows: 0, nearest_shadows: 0, depth_bias: 0.0, normal_bias: 0.0,
                 filter_radius: 0.0),
+            temporal_aa: (current_frame_weight: 1.0, sharpening: 1.0, history_spread: 4.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
+        let unsharpened = VALUES.replace("sharpening: 0.25", "sharpening: 0.0");
+        assert!(parse_record::<LightingTuning>(&unsharpened).is_ok());
     }
 }

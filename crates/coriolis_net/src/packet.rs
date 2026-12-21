@@ -29,7 +29,7 @@ use coriolis_sim::{LightSwitch, LightSwitches};
 const MAGIC: u32 = u32::from_le_bytes(*b"CORI");
 
 /// Version of the packet formats. It changes with any change to them.
-const PROTOCOL_VERSION: u16 = 12;
+const PROTOCOL_VERSION: u16 = 13;
 
 /// Longest datagram ever sent, in bytes: it fits in one Ethernet frame with
 /// the headers of UDP and of either version of IP.

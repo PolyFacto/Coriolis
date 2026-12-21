@@ -68,6 +68,7 @@ use crate::shadow::{ShadowBatch, ShadowFrame, ShadowMaps, ShadowPass};
 use crate::sky::{Sky, SkyUniforms};
 use crate::sky_occlusion::{SkyOcclusion, SkyOcclusionSettings};
 use crate::swapchain::{Swapchain, Target, is_srgb, surface_format};
+use crate::temporal::{TemporalAaSettings, next_temporal_index};
 use crate::texture::{
     DEPTH_STAGES, GpuImage, ImageDescription, ImageKind, ImagePart, LayoutChange, change_layout,
     subresource_range, upload_image, upload_texture,
@@ -682,6 +683,10 @@ pub struct Frame<'a> {
     /// out, while the scene is drawn from the camera of this frame. A
     /// development tool, to fly around what was left out.
     pub freezes_culling: bool,
+    /// How each frame is mixed with the ones before it, as the server
+    /// says; `None` turns the temporal anti-aliasing off, to compare, and
+    /// what changes from frame to frame for it then stands still.
+    pub temporal_aa: Option<TemporalAaSettings>,
 }
 
 /// One of the two passes that draw the scene.
@@ -1125,6 +1130,9 @@ struct FrameContent {
     /// The time of the frame, in seconds, from the creation of the
     /// renderer: what fades are timed with.
     now: f32,
+    /// Which frame of the temporal cycle it is; 0 without the temporal
+    /// anti-aliasing.
+    temporal_index: u32,
 }
 
 /// What a frame is drawn to, besides the image shown.
@@ -1336,6 +1344,9 @@ pub struct Renderer {
     /// Which word of each instance the next frame reads the level it
     /// showed from: the one the latest frame that was not frozen wrote.
     level_parity: u32,
+    /// Which frame of the temporal cycle the next frame drawn with the
+    /// temporal anti-aliasing is.
+    temporal_index: u32,
     /// When the renderer was created: what fades are timed from.
     created: Instant,
     output: Output,
@@ -1470,6 +1481,7 @@ impl Renderer {
             pyramid_pipeline,
             culling: None,
             level_parity: 0,
+            temporal_index: 0,
             created: Instant::now(),
             output,
             output_generation: 0,
@@ -1977,6 +1989,11 @@ impl Renderer {
             is_frozen: frozen.is_some(),
             level_parity: self.level_parity,
             now: self.created.elapsed().as_secs_f32(),
+            temporal_index: if frame.temporal_aa.is_some() {
+                self.temporal_index
+            } else {
+                0
+            },
         };
 
         let slot_index = self.next_frame;
@@ -2001,6 +2018,9 @@ impl Renderer {
         self.culling = Some(culling);
         if frozen.is_none() {
             self.level_parity = 1 - self.level_parity;
+        }
+        if frame.temporal_aa.is_some() {
+            self.temporal_index = next_temporal_index(self.temporal_index);
         }
         Ok(FrameFigures {
             aimed_instance: self.aimed,
@@ -3594,7 +3614,7 @@ fn frame_uniforms(
         target_height: content.extent.height,
         pre_exposure: environment.pre_exposure,
         light_count: environment.light_count,
-        padding_2: 0,
+        temporal_index: content.temporal_index,
         overdraw_ramp: OVERDRAW_RAMP.map(|colour| colour.extend(1.0).to_array()),
         moon_surface: celestial.moon_surface,
         celestial: celestial.celestial,
@@ -3729,6 +3749,7 @@ mod tests {
                 depth_threshold: 0.03,
                 normal_threshold_degrees: 30.0,
             },
+            temporal_aa: None,
         }
     }
 
@@ -3764,6 +3785,7 @@ mod tests {
             is_frozen,
             level_parity,
             now,
+            temporal_index: 0,
         }
     }
 

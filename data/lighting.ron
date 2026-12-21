@@ -187,4 +187,27 @@
         // 180.
         normal_threshold: 30.0,
     ),
+    // The temporal anti-aliasing, as Unreal's Temporal AA: each frame is
+    // drawn from a point shifted by less than a pixel, and the picture keeps
+    // part of the frames before it, so that edges, thin wires and leaves
+    // stop crawling, and the grain of the fade between levels of detail, of
+    // the edges of shadows and of sky occlusion melts away. How clearly a
+    // distant player shows when moving depends on it, so these values are
+    // the same for everybody. F7 turns it off to compare; it is not a
+    // player's option.
+    temporal_aa: (
+        // Share of each new frame in the picture, the rest being the frames
+        // before it, as Unreal's r.TemporalAACurrentFrameWeight (0.04
+        // there). More is sharper in motion but shimmers more; 1 keeps no
+        // history at all.
+        current_frame_weight: 0.1,
+        // How much the picture is sharpened after it is mixed, from 0, not
+        // at all, to 1: mixing frames softens it a little.
+        sharpening: 0.25,
+        // How far the frames before may stray from the colours around each
+        // pixel of the new frame, in standard deviations of those colours,
+        // at most 4: less leaves less of a trail behind what moves, more
+        // shimmers less on fine detail.
+        history_spread: 1.0,
+    ),
 )
