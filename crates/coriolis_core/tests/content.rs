@@ -11,9 +11,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use coriolis_core::content::{
-    ContentPath, DEFAULT_LATITUDE, Dependency, DependencyReading, FileFingerprints, LocateError,
-    MapSettings, MaterialFiles, find_model_source, list_files, list_maps, list_model_sources,
-    read_map, read_map_settings, scenery_fingerprint,
+    ContentPath, DEFAULT_LATITUDE, Dependency, DependencyReading, FileFingerprints, LightShape,
+    LocateError, MapEntry, MapSettings, MaterialFiles, find_model_source, list_files, list_maps,
+    list_model_sources, read_map, read_map_settings, scenery_fingerprint,
 };
 use coriolis_core::data::DataError;
 use coriolis_core::fingerprint::Fingerprint;
@@ -215,13 +215,83 @@ fn a_map_is_a_folder_with_one_file_per_placed_object() {
             "maps/test_ground/yard/stairs.ron"
         ]
     );
-    assert!(matches!(map.files[0].object, Err(DataError::Syntax { .. })));
-    assert_eq!(map.files[1].object.as_ref().unwrap().model, "samples/crate");
-    assert_eq!(map.files[2].object.as_ref().unwrap().scale, (2.0, 2.0, 2.0));
+    let object = |index: usize| match &map.files[index].entry {
+        Ok(MapEntry::Object(object)) => object.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(map.files[0].entry, Err(DataError::Syntax { .. })));
+    assert_eq!(object(1).model, "samples/crate");
+    assert_eq!(object(2).scale, (2.0, 2.0, 2.0));
 
     // A scene without a folder has no placed object.
     assert!(read_map(&content, "nowhere").files.is_empty());
     assert_eq!(read_map(&content, "../outside").problems.len(), 1);
+}
+
+#[test]
+fn a_map_reads_its_lights_and_its_objects_together() {
+    let content = content_for(
+        "map_lights",
+        &[
+            (
+                "maps/yard/crate.ron",
+                r#"(model: "samples/crate", position: (1.0, 2.0, 0.0))"#,
+            ),
+            (
+                "maps/yard/lamp.ron",
+                "// A lamp over the door.\n(\n    light: (\n        shape: Spot(inner_angle: 20.0, outer_angle: 40.0),\n        position: (0.0, 0.0, 3.0),\n        lumens: 1500.0,\n    ),\n)",
+            ),
+            (
+                "maps/yard/bulb.ron",
+                "/* A bulb. */ (light: (shape: Point, position: (2, 0, 2.5), lumens: -1.0))",
+            ),
+            (
+                "maps/yard/glowing.ron",
+                r#"(light: (shape: Point, position: (0, 0, 1), lumens: 10.0, glow: Some("M_Lamp")))"#,
+            ),
+        ],
+    );
+    let map = read_map(&content, "yard");
+    assert!(map.problems.is_empty());
+    let files: Vec<&str> = map.files.iter().map(|file| file.file.as_str()).collect();
+    assert_eq!(
+        files,
+        [
+            "maps/yard/bulb.ron",
+            "maps/yard/crate.ron",
+            "maps/yard/glowing.ron",
+            "maps/yard/lamp.ron"
+        ]
+    );
+    assert!(matches!(
+        &map.files[0].entry,
+        Err(DataError::OutOfRange {
+            field: "light.lumens",
+            ..
+        })
+    ));
+    assert!(matches!(&map.files[1].entry, Ok(MapEntry::Object(_))));
+    let lights: Vec<bool> = map.files.iter().map(|file| file.places_light).collect();
+    assert_eq!(lights, [true, false, true, true]);
+    // A light of a map has no model whose material could glow with it.
+    assert!(matches!(
+        &map.files[2].entry,
+        Err(DataError::OutOfRange {
+            field: "light.glow",
+            ..
+        })
+    ));
+    let Ok(MapEntry::Light(lamp)) = &map.files[3].entry else {
+        panic!("{:?}", map.files[3].entry);
+    };
+    assert!((lamp.lumens - 1500.0).abs() < f32::EPSILON);
+    assert_eq!(
+        lamp.shape,
+        LightShape::Spot {
+            inner_angle: 20.0,
+            outer_angle: 40.0
+        }
+    );
 }
 
 #[test]

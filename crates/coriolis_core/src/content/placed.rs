@@ -3,6 +3,7 @@
 use glam::EulerRot;
 use serde::{Deserialize, Serialize};
 
+use crate::content::light::{LightOverride, validate_overrides};
 use crate::content::{
     ContentPath, Disappearance, ModelSettings, validate_detail, validate_lod_count,
 };
@@ -10,7 +11,7 @@ use crate::data::{InvalidValue, Record, require};
 use crate::math::{Mat4, Quat, Vec3};
 
 /// Three numbers along X, Y and Z, as a placed object file writes them.
-type Triplet = (f32, f32, f32);
+pub(crate) type Triplet = (f32, f32, f32);
 
 /// The scale of an object placed without one.
 const UNIT_SCALE: Triplet = (1.0, 1.0, 1.0);
@@ -55,6 +56,11 @@ pub struct PlacedObject {
     /// model's when left out.
     #[serde(default)]
     pub disappears: Option<Disappearance>,
+    /// What this copy changes of the lights of its model, for this copy
+    /// only: `[(light: Name("bulb"), on: Some(false))]` switches off the
+    /// light named "bulb". None when left out.
+    #[serde(default)]
+    pub lights: Vec<LightOverride>,
 }
 
 impl PlacedObject {
@@ -81,24 +87,28 @@ impl PlacedObject {
     /// Takes the model's own space to the world.
     #[must_use]
     pub fn world_from_local(&self) -> Mat4 {
-        let (x, y, z) = self.rotation;
-        // Blender's XYZ mode turns around X first and Z last, each around
-        // the fixed axes of the world.
-        let rotation = Quat::from_euler(
-            EulerRot::ZYX,
-            z.to_radians(),
-            y.to_radians(),
-            x.to_radians(),
-        );
         Mat4::from_scale_rotation_translation(
             Vec3::from(self.scale),
-            rotation,
+            blender_rotation(self.rotation),
             Vec3::from(self.position),
         )
     }
 }
 
-fn is_finite((x, y, z): Triplet) -> bool {
+/// The turn of Blender's "XYZ Euler" mode by `(x, y, z)` degrees.
+pub(crate) fn blender_rotation((x, y, z): Triplet) -> Quat {
+    // Blender's XYZ mode turns around X first and Z last, each around the
+    // fixed axes of the world.
+    Quat::from_euler(
+        EulerRot::ZYX,
+        z.to_radians(),
+        y.to_radians(),
+        x.to_radians(),
+    )
+}
+
+/// Whether three numbers are all numbers.
+pub(crate) fn is_finite((x, y, z): Triplet) -> bool {
     x.is_finite() && y.is_finite() && z.is_finite()
 }
 
@@ -124,7 +134,7 @@ impl Record for PlacedObject {
         if let Some(count) = self.lod_count {
             validate_lod_count(count, "lod_count")?;
         }
-        Ok(())
+        validate_overrides(&self.lights)
     }
 }
 
@@ -210,6 +220,7 @@ mod tests {
                 lod_count: None,
                 fade: None,
                 disappears: None,
+                lights: Vec::new(),
             }
             .world_from_local()
         };
@@ -244,6 +255,7 @@ mod tests {
             lod_count: None,
             fade: None,
             disappears: None,
+            lights: Vec::new(),
         };
         let corner = placed.world_from_local().transform_point3(Vec3::X);
         assert!(corner.abs_diff_eq(Vec3::new(10.0, 2.0, 0.0), TOLERANCE));

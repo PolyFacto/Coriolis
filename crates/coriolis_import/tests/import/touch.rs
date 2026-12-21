@@ -436,6 +436,7 @@ fn a_placed_model_is_turned_and_scaled_for_both_collisions() {
         lod_count: None,
         fade: None,
         disappears: None,
+        lights: Vec::new(),
     };
     let world = floor_with(&[placed(collision, object.world_from_local())]);
     let heights = |along: Vec3| {

@@ -5,6 +5,7 @@
 
 mod build;
 pub mod bytes;
+pub mod colour;
 pub mod content;
 pub mod counter;
 pub mod data;
