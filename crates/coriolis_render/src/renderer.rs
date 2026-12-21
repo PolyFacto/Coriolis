@@ -157,7 +157,9 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            time, each frame drawn from a camera shifted by a fraction of a \
                            pixel along a cycle of 16 and mixed with the frames before it, \
                            found where each surface was, its history held to the colours \
-                           around each pixel and lightly sharpened; then exposed around a \
+                           around each pixel, or for a still pixel to how much it varies \
+                           from frame to frame when that is wider, and lightly sharpened; \
+                           then exposed around a \
                            base that follows the light, the eye adapting far towards light \
                            and little towards darkness and measuring the lit part of the \
                            picture at night, with Unreal's Standard bloom held below a \
@@ -4346,8 +4348,6 @@ mod tests {
         assert!(near_lit > brightness_at(&dark, clip, near) + 30);
     }
 
-    /// Adds to `renderer` a mesh of a box between `min` and `max`, and says
-    /// how to place a grey instance of it.
     #[test]
     #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
     fn a_still_picture_drawn_again_after_a_restart_is_the_same_and_differs_without_smoothing() {
@@ -4382,11 +4382,7 @@ mod tests {
             temporal_aa,
             ..frame(camera)
         };
-        let settings = TemporalAaSettings {
-            current_frame_weight: 0.1,
-            sharpening: 0.25,
-            history_spread: 1.0,
-        };
+        let settings = smoothing(STILL_HISTORY_SPREAD);
         let frames = usize::try_from(2 * TEMPORAL_CYCLE).unwrap();
         let mut draw = |temporal_aa| {
             renderer.restart_history();
@@ -4398,6 +4394,9 @@ mod tests {
         // The first frames of a renderer are drawn before the eye has
         // measured the scene, and the history would keep a trace of them.
         draw(None);
+        // The edges of the box flicker under the shifts of the camera: the
+        // variance of their pixels the first drawing leaves, as its colours,
+        // must not reach the second.
         let first = draw(Some(settings));
         let again = draw(Some(settings));
         let without = draw(None);
@@ -4405,6 +4404,181 @@ mod tests {
         assert_ne!(first, without);
     }
 
+    /// The values of the temporal anti-aliasing of `data/lighting.ron`,
+    /// the history of still pixels as wide as `still_history_spread`.
+    fn smoothing(still_history_spread: f32) -> TemporalAaSettings {
+        TemporalAaSettings {
+            current_frame_weight: 0.1,
+            sharpening: 0.25,
+            history_spread: 1.0,
+            still_history_spread,
+        }
+    }
+
+    /// How far the history of still pixels strays in the GPU tests of
+    /// smoothing, as in `data/lighting.ron`.
+    const STILL_HISTORY_SPREAD: f32 = 3.0;
+
+    /// Frames a still picture is drawn for its history to settle: four
+    /// cycles of the shifts of the camera.
+    const SETTLING_FRAMES: u32 = 4 * TEMPORAL_CYCLE;
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_change_of_light_on_a_still_surface_leaves_no_trail() {
+        /// Frames drawn in the new light before the picture is compared
+        /// with one whose history knew no other.
+        const FRAMES_AFTER_CHANGE: u32 = 4;
+        /// Largest difference of brightness, over the three channels from
+        /// 0 to 255, between the two at a point the shadow left or reached.
+        const TRAIL_TOLERANCE: u32 = 12;
+        /// Least difference of brightness the change of light makes there.
+        const CHANGE_OF_LIGHT: u32 = 60;
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        let pillar = grey_box(
+            &mut renderer,
+            Vec3::new(-0.5, -0.5, 0.0),
+            Vec3::new(0.5, 0.5, 1.5),
+        );
+        renderer.set_scene(&[ground, pillar]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -6.0, 4.0),
+            forward: Vec3::new(0.0, 6.0, -4.0).normalize(),
+            vertical_fov: 1.0,
+        };
+        // The sun as high in the east, then in the west: the light of the
+        // picture stays, the shadow of the pillar swings across.
+        let (east, west) = (Vec3::new(1.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, 1.0));
+        let lit_from = |direction: Vec3| {
+            let mut lit = frame(camera);
+            lit.sky.sun.direction = direction;
+            lit.view = DebugView::Lit;
+            lit.temporal_aa = Some(smoothing(STILL_HISTORY_SPREAD));
+            lit
+        };
+        let mut draw = |direction: Vec3, frames: u32, restarts: bool| {
+            if restarts {
+                renderer.restart_history();
+            }
+            for _ in 0..frames {
+                renderer.draw(lit_from(direction)).unwrap();
+            }
+            renderer.picture().unwrap()
+        };
+        let before = draw(east, SETTLING_FRAMES, true);
+        let changed = draw(west, FRAMES_AFTER_CHANGE, false);
+        let fresh = draw(west, SETTLING_FRAMES, true);
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        for point in [Vec3::new(-1.3, 0.0, 0.0), Vec3::new(1.3, 0.0, 0.0)] {
+            let relative = point - camera.position;
+            let (was, is, should) = (
+                brightness_at(&before, clip, relative),
+                brightness_at(&changed, clip, relative),
+                brightness_at(&fresh, clip, relative),
+            );
+            assert!(
+                was.abs_diff(should) >= CHANGE_OF_LIGHT,
+                "{point}: {was} before, {should} after"
+            );
+            assert!(
+                is.abs_diff(should) <= TRAIL_TOLERANCE,
+                "{point}: {is}, fresh {should}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_bar_thinner_than_a_pixel_stays_in_every_frame_under_a_still_camera() {
+        /// Least the bar darkens its pixel against the sky beside it, over
+        /// the three channels from 0 to 255, in every frame of a cycle.
+        const VISIBLE_DARKENING: u32 = 8;
+        /// Most a pixel the bar vanished from differs from the sky beside it.
+        const VANISHED: u32 = 2;
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let ground = grey_box(
+            &mut renderer,
+            Vec3::new(-50.0, -50.0, -0.1),
+            Vec3::new(50.0, 50.0, 0.0),
+        );
+        // At 10 m, a third of a pixel wide against the sky.
+        let bar = grey_box(
+            &mut renderer,
+            Vec3::new(-0.0075, 0.0, 0.0),
+            Vec3::new(0.0075, 0.1, 4.0),
+        );
+        renderer.set_scene(&[ground, bar]).unwrap();
+        let camera = Camera {
+            position: Vec3::new(0.0, -10.0, 1.5),
+            forward: Vec3::Y,
+            vertical_fov: 1.0,
+        };
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        let watched = Vec3::new(0.0, 0.0, 3.0) - camera.position;
+        let beside = watched + Vec3::new(0.5, 0.0, 0.0);
+        // How much the bar darkens its pixel in each frame of a cycle once
+        // the history settled.
+        let mut darkening = |still_history_spread| {
+            let lit = || {
+                let mut lit = frame(camera);
+                lit.view = DebugView::Lit;
+                lit.temporal_aa = Some(smoothing(still_history_spread));
+                lit
+            };
+            renderer.restart_history();
+            for _ in 0..SETTLING_FRAMES {
+                renderer.draw(lit()).unwrap();
+            }
+            (0..TEMPORAL_CYCLE)
+                .map(|_| {
+                    renderer.draw(lit()).unwrap();
+                    let picture = renderer.picture().unwrap();
+                    brightness_at(&picture, clip, beside)
+                        .saturating_sub(brightness_at(&picture, clip, watched))
+                })
+                .collect::<Vec<u32>>()
+        };
+        let settled = darkening(STILL_HISTORY_SPREAD);
+        let held_to_the_neighbourhood = darkening(0.0);
+        assert!(
+            settled.iter().all(|seen| *seen >= VISIBLE_DARKENING),
+            "{settled:?}"
+        );
+        assert!(
+            held_to_the_neighbourhood
+                .iter()
+                .any(|seen| *seen <= VANISHED),
+            "{held_to_the_neighbourhood:?}"
+        );
+    }
+
+    /// Adds to `renderer` a mesh of a box between `min` and `max`, and says
+    /// how to place a grey instance of it.
     fn grey_box(renderer: &mut Renderer, min: Vec3, max: Vec3) -> Instance {
         let solid = Mesh::from_solids([Solid::Box(Aabb::from_corners(min, max))]).unwrap();
         let clustered = ClusteredMesh::build(&solid).unwrap();

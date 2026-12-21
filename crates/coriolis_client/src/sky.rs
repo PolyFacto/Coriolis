@@ -107,6 +107,7 @@ fn temporal_aa_settings(tuning: &TemporalAaTuning) -> TemporalAaSettings {
         current_frame_weight: tuning.current_frame_weight,
         sharpening: tuning.sharpening,
         history_spread: tuning.history_spread,
+        still_history_spread: tuning.still_history_spread,
     }
 }
 

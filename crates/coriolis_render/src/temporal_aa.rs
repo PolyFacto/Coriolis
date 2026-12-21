@@ -39,7 +39,7 @@ use crate::gpu::Gpu;
 use crate::interface::{
     FRAME_SET, MotionRecord, TEMPORAL_AA_GROUP_SIDE, TEMPORAL_AA_SET, TEMPORAL_HISTORY_BINDING,
     TEMPORAL_RESOLVED_BINDING, TEMPORAL_RESTARTS, TEMPORAL_SCENE_COLOUR_BINDING,
-    TemporalAaConstants,
+    TEMPORAL_VARIANCE_HISTORY_BINDING, TEMPORAL_VARIANCE_RESOLVED_BINDING, TemporalAaConstants,
 };
 use crate::pipeline::{create_compute_pipeline, size_as_u32};
 use crate::projection::pixels_as_f32;
@@ -105,6 +105,19 @@ const HISTORY_COUNT: usize = 2;
 /// Format of the history: the light of the scene colour, then the distance
 /// from the camera of what each pixel showed.
 const HISTORY_FORMAT: vk::Format = SCENE_COLOUR_FORMAT;
+
+/// Format of how much each pixel of the history varies from frame to frame:
+/// the variance of its luma, a half float.
+pub(crate) const VARIANCE_FORMAT: vk::Format = vk::Format::R16_SFLOAT;
+
+/// Motion below which a pixel is still, in pixels: its history may then
+/// stray as far as the pixel varies from frame to frame.
+pub(crate) const STILL_MOTION_PIXELS: f32 = 0.1;
+
+/// Motion from which a pixel moves fully, in pixels: its history is then
+/// held to the colours around it alone, as with no variance kept. Between
+/// the two, it strays less and less.
+pub(crate) const MOVING_MOTION_PIXELS: f32 = 0.5;
 
 /// Layout the history stays in: written by one frame, read by the next.
 const HISTORY_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
@@ -334,6 +347,53 @@ pub fn clipped(history: Vec3, mean: Vec3, spread: Vec3) -> Vec3 {
     }
 }
 
+/// How still a pixel that moved `motion_pixels` is: 1 below
+/// [`STILL_MOTION_PIXELS`], 0 from [`MOVING_MOTION_PIXELS`], in a straight
+/// line between. The rule of `stillness` in `temporal_aa.slang`.
+#[must_use]
+pub fn stillness(motion_pixels: f32) -> f32 {
+    1.0 - ((motion_pixels - STILL_MOTION_PIXELS) / (MOVING_MOTION_PIXELS - STILL_MOTION_PIXELS))
+        .clamp(0.0, 1.0)
+}
+
+/// How far the history may stray from the mean of the colours around a
+/// pixel along each axis of `YCoCg`: `history_spread` of their
+/// `spatial_deviation`, or for a pixel of `stillness` above 0, as far as
+/// `still_history_spread` of how it varies from frame to frame,
+/// `temporal_deviation`, when that is wider.
+#[must_use]
+pub fn widened_spread(
+    (spatial_deviation, history_spread): (Vec3, f32),
+    (temporal_deviation, still_history_spread): (f32, f32),
+    stillness: f32,
+) -> Vec3 {
+    (spatial_deviation * history_spread).max(Vec3::splat(
+        temporal_deviation * still_history_spread * stillness,
+    ))
+}
+
+/// The variance of the luma of a pixel once a new frame is mixed in with
+/// `current_frame_weight`: that of the history, `variance`, and the square
+/// of how far the new luma, `current`, lies from the history's, `kept`,
+/// mixed as the colours are. The rule of `next_variance` in
+/// `temporal_aa.slang`.
+#[must_use]
+pub fn next_variance(variance: f32, (kept, current): (f32, f32), current_frame_weight: f32) -> f32 {
+    let offset = current - kept;
+    (1.0 - current_frame_weight) * (variance + current_frame_weight * offset * offset)
+}
+
+/// What the variance of the tone-mapped luma of the history is multiplied
+/// by once its light is multiplied by `scale`, the luminance of that light
+/// now being `luminance`: the square of the slope of the tone mapping
+/// between the two. The rule of `variance_scale` in `temporal_aa.slang`.
+#[must_use]
+pub fn variance_scale(scale: f32, luminance: f32) -> f32 {
+    let before = 1.0 + luminance / scale;
+    let slope = scale * before * before / ((1.0 + luminance) * (1.0 + luminance));
+    slope * slope
+}
+
 /// The weight Keys's cubic gives a texel at `distance` texels from the
 /// point sampled: the rule of `keys_weight` in `temporal_aa.slang`.
 #[must_use]
@@ -377,9 +437,9 @@ pub(crate) fn constants(
         ],
         camera_motion: camera_motion.extend(DISOCCLUSION_TOLERANCE).to_array(),
         flags: if keeps_history { 0 } else { TEMPORAL_RESTARTS },
-        padding_0: 0,
-        padding_1: 0,
-        padding_2: 0,
+        still_history_spread: settings.still_history_spread,
+        still_motion_pixels: STILL_MOTION_PIXELS,
+        moving_motion_pixels: MOVING_MOTION_PIXELS,
     }
 }
 
@@ -430,7 +490,10 @@ impl FrameMotion {
 
 /// The images of the history for pictures of one size.
 struct History {
-    images: [GpuImage; HISTORY_COUNT],
+    /// The light of each pixel and its distance.
+    colours: [GpuImage; HISTORY_COUNT],
+    /// How much each pixel varies from frame to frame.
+    variances: [GpuImage; HISTORY_COUNT],
     extent: vk::Extent2D,
 }
 
@@ -624,13 +687,13 @@ impl TemporalAa {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         };
         let storage = vk::DescriptorType::STORAGE_IMAGE;
+        let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
         let bindings = [
-            binding(
-                TEMPORAL_HISTORY_BINDING,
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            ),
+            binding(TEMPORAL_HISTORY_BINDING, sampled),
             binding(TEMPORAL_RESOLVED_BINDING, storage),
             binding(TEMPORAL_SCENE_COLOUR_BINDING, storage),
+            binding(TEMPORAL_VARIANCE_HISTORY_BINDING, sampled),
+            binding(TEMPORAL_VARIANCE_RESOLVED_BINDING, storage),
         ];
         let set_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let push_constants = [vk::PushConstantRange::default()
@@ -664,12 +727,14 @@ impl TemporalAa {
     }
 
     fn create_sets(&mut self) -> Result<(), RenderError> {
-        /// Storage images of a set: the history written and the scene
-        /// colour.
-        const IMAGES_PER_SET: u32 = 2;
+        /// Sampled images of a set: the history read and its variance.
+        const SAMPLED_PER_SET: u32 = 2;
+        /// Storage images of a set: the history written, its variance and
+        /// the scene colour.
+        const IMAGES_PER_SET: u32 = 3;
         let set_count = u32::try_from(HISTORY_COUNT).map_err(|_| RenderError::ResourceTooLarge)?;
         let pool_sizes = [
-            (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1),
+            (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, SAMPLED_PER_SET),
             (vk::DescriptorType::STORAGE_IMAGE, IMAGES_PER_SET),
         ]
         .map(|(ty, per_set)| {
@@ -707,30 +772,43 @@ impl TemporalAa {
     ) -> Result<(), RenderError> {
         self.history = None;
         self.drawn = None;
-        let image = |name| {
-            GpuImage::new(
-                &self.gpu,
-                &ImageDescription {
-                    name,
-                    format: HISTORY_FORMAT,
-                    extent,
-                    mip_levels: 1,
-                    usage: vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
-                    aspect: vk::ImageAspectFlags::COLOR,
-                    kind: ImageKind::Flat,
-                },
-            )
+        let pair = |format, names: [&str; HISTORY_COUNT]| -> Result<_, RenderError> {
+            let [first, second] = names.map(|name| {
+                GpuImage::new(
+                    &self.gpu,
+                    &ImageDescription {
+                        name,
+                        format,
+                        extent,
+                        mip_levels: 1,
+                        usage: vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                        aspect: vk::ImageAspectFlags::COLOR,
+                        kind: ImageKind::Flat,
+                    },
+                )
+            });
+            Ok([first?, second?])
         };
         let history = History {
-            images: [
-                image("temporal anti-aliasing history")?,
-                image("temporal anti-aliasing other history")?,
-            ],
+            colours: pair(
+                HISTORY_FORMAT,
+                [
+                    "temporal anti-aliasing history",
+                    "temporal anti-aliasing other history",
+                ],
+            )?,
+            variances: pair(
+                VARIANCE_FORMAT,
+                [
+                    "temporal anti-aliasing variance",
+                    "temporal anti-aliasing other variance",
+                ],
+            )?,
             extent,
         };
         let device = &self.gpu.device;
         self.gpu.run_commands(upload_pool, |commands| {
-            for image in &history.images {
+            for image in history.colours.iter().chain(&history.variances) {
                 change_layout(
                     device,
                     commands,
@@ -740,44 +818,70 @@ impl TemporalAa {
                 );
             }
         })?;
-        let in_layout = |view| {
-            [vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(HISTORY_LAYOUT)]
-        };
-        let views = history.images.each_ref().map(GpuImage::view);
+        self.point_sets(&history, scene_colour);
+        self.history = Some(history);
+        Ok(())
+    }
+
+    /// Points the set of each image of `history` written to it, the other
+    /// read, and to the scene colour, `scene_colour`. No frame may still
+    /// be drawing.
+    fn point_sets(&self, history: &History, scene_colour: vk::ImageView) {
+        let device = &self.gpu.device;
+        let colours = history.colours.each_ref().map(GpuImage::view);
+        let variances = history.variances.each_ref().map(GpuImage::view);
         for (written, set) in self.sets.iter().enumerate() {
-            let read = views[(written + 1) % HISTORY_COUNT];
-            let read_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(read)
-                .image_layout(HISTORY_LAYOUT)];
-            let resolved_info = in_layout(views[written % HISTORY_COUNT]);
-            let scene_colour_info = in_layout(scene_colour);
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(*set)
-                    .dst_binding(TEMPORAL_HISTORY_BINDING)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&read_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(*set)
-                    .dst_binding(TEMPORAL_RESOLVED_BINDING)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&resolved_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(*set)
-                    .dst_binding(TEMPORAL_SCENE_COLOUR_BINDING)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&scene_colour_info),
+            let read = next_history(written);
+            let image = |view, sampler| {
+                [vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(view)
+                    .image_layout(HISTORY_LAYOUT)]
+            };
+            let (sampled, storage, none) = (
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorType::STORAGE_IMAGE,
+                vk::Sampler::null(),
+            );
+            let images = [
+                (
+                    TEMPORAL_HISTORY_BINDING,
+                    sampled,
+                    image(colours[read], self.sampler),
+                ),
+                (
+                    TEMPORAL_VARIANCE_HISTORY_BINDING,
+                    sampled,
+                    image(variances[read], self.sampler),
+                ),
+                (
+                    TEMPORAL_RESOLVED_BINDING,
+                    storage,
+                    image(colours[written], none),
+                ),
+                (
+                    TEMPORAL_VARIANCE_RESOLVED_BINDING,
+                    storage,
+                    image(variances[written], none),
+                ),
+                (
+                    TEMPORAL_SCENE_COLOUR_BINDING,
+                    storage,
+                    image(scene_colour, none),
+                ),
             ];
+            let writes = images.each_ref().map(|(binding, descriptor_type, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(*binding)
+                    .descriptor_type(*descriptor_type)
+                    .image_info(info)
+            });
             // SAFETY: the set, the views and the sampler belong to this
             // device, the bindings have these types in the layout of the
             // set, and no frame is drawing.
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
-        self.history = Some(history);
-        Ok(())
     }
 
     /// Records the passes of the frame begun, when it mixes, outside a
@@ -1089,6 +1193,138 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "the ends of the ramp are exact")]
+    fn a_pixel_is_still_below_a_tenth_of_a_pixel_and_moving_from_half_a_pixel() {
+        assert_eq!(stillness(0.0), 1.0);
+        assert_eq!(stillness(STILL_MOTION_PIXELS), 1.0);
+        assert_eq!(stillness(MOVING_MOTION_PIXELS), 0.0);
+        assert_eq!(stillness(10.0), 0.0);
+        let halfway = f32::midpoint(STILL_MOTION_PIXELS, MOVING_MOTION_PIXELS);
+        assert!((stillness(halfway) - 0.5).abs() < TOLERANCE);
+    }
+
+    /// The mean and deviation of the luma of a pixel that shows `centre`
+    /// and of the eight around it, which show `around`.
+    fn neighbourhood(centre: f32, around: f32) -> (Vec3, Vec3) {
+        const PIXELS: f32 = 9.0;
+        let mean = (centre + (PIXELS - 1.0) * around) / PIXELS;
+        let square = (centre * centre + (PIXELS - 1.0) * around * around) / PIXELS;
+        (
+            Vec3::new(mean, 0.0, 0.0),
+            Vec3::new((square - mean * mean).max(0.0).sqrt(), 0.0, 0.0),
+        )
+    }
+
+    /// The luma of the history of a still pixel after each of `frames`,
+    /// each the luma of the pixel and of the eight around it, mixed and
+    /// clipped as the resolve does with the values of `data/lighting.ron`
+    /// and the history of still pixels `still_history_spread` wide.
+    fn resolved(frames: &[(f32, f32)], still_history_spread: f32) -> Vec<f32> {
+        const CURRENT_FRAME_WEIGHT: f32 = 0.1;
+        const HISTORY_SPREAD: f32 = 1.0;
+        let mut history = Vec3::new(frames[0].0, 0.0, 0.0);
+        let mut variance = 0.0;
+        frames
+            .iter()
+            .map(|(luma, around)| {
+                let current = Vec3::new(*luma, 0.0, 0.0);
+                let (mean, deviation) = neighbourhood(*luma, *around);
+                let spread = widened_spread(
+                    (deviation, HISTORY_SPREAD),
+                    (f32::sqrt(variance), still_history_spread),
+                    stillness(0.0),
+                );
+                variance = next_variance(variance, (history.x, *luma), CURRENT_FRAME_WEIGHT);
+                history = clipped(history, mean, spread).lerp(current, CURRENT_FRAME_WEIGHT);
+                history.x
+            })
+            .collect()
+    }
+
+    /// Frames drawn before a history is taken as settled in the tests of
+    /// the resolve.
+    const SETTLING: usize = 60;
+
+    /// How far the history of still pixels strays in the tests of the
+    /// resolve, as in `data/lighting.ron`.
+    const STILL_HISTORY_SPREAD: f32 = 3.0;
+
+    #[test]
+    fn a_still_pixel_that_flickers_keeps_its_history() {
+        const SKY: f32 = 0.8;
+        const WIRE: f32 = 0.1;
+        // A wire a third of a pixel wide against the sky covers the centre
+        // of the pixel in a third of the shifts of the camera.
+        let turn = [(WIRE, SKY), (SKY, SKY), (SKY, SKY)];
+        let frames: Vec<(f32, f32)> = turn
+            .iter()
+            .copied()
+            .cycle()
+            .take(SETTLING * turn.len())
+            .collect();
+        let average = (WIRE + 2.0 * SKY) / 3.0;
+        let kept = resolved(&frames, STILL_HISTORY_SPREAD);
+        // The wire shows in every frame of the last turn, near its share.
+        let last = &kept[kept.len() - turn.len()..];
+        assert!(
+            last.iter()
+                .all(|luma| (luma - average).abs() < (SKY - average) * 0.5),
+            "{last:?}"
+        );
+        // Held to its neighbourhood, the history forgets it between hits.
+        let held = resolved(&frames, 0.0);
+        let last = &held[held.len() - turn.len()..];
+        assert!(
+            last.iter().any(|luma| (luma - SKY).abs() < TOLERANCE),
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn a_still_pixel_that_changes_at_once_lets_its_history_go() {
+        const BEFORE: f32 = 0.2;
+        const NOISE: f32 = 0.01;
+        const AFTER: f32 = 0.7;
+        // A surface that shimmers a little, then a light switched on over
+        // the whole neighbourhood.
+        let mut frames: Vec<(f32, f32)> = [BEFORE - NOISE, BEFORE + NOISE]
+            .iter()
+            .cycle()
+            .take(SETTLING)
+            .map(|luma| (*luma, *luma))
+            .collect();
+        frames.push((AFTER, AFTER));
+        let kept = resolved(&frames, STILL_HISTORY_SPREAD);
+        // Mixed into the first frame of the new light, the history kept no
+        // more of the change than as many times the shimmer as it may
+        // stray.
+        let changed = kept[kept.len() - 1];
+        assert!(
+            (changed - AFTER).abs() < STILL_HISTORY_SPREAD * NOISE,
+            "{changed}"
+        );
+    }
+
+    #[test]
+    fn the_variance_follows_the_history_to_the_pre_exposure_of_the_frame() {
+        const STEP: f32 = 1e-3;
+        const RELATIVE: f32 = 1e-2;
+        let tone_mapped = |luminance: f32| luminance / (1.0 + luminance);
+        for (scale, luminance) in [(2.5, 0.7), (0.3, 4.0), (1.0, 2.0)] {
+            // Two lights of the history a step apart, before and after the
+            // scale: the square of their difference is how they vary.
+            let before = tone_mapped(luminance + STEP) - tone_mapped(luminance);
+            let after = tone_mapped(scale * (luminance + STEP)) - tone_mapped(scale * luminance);
+            let expected = after * after / (before * before);
+            let found = variance_scale(scale, scale * luminance);
+            assert!(
+                (found / expected - 1.0).abs() < RELATIVE,
+                "{scale}: {found}, {expected}"
+            );
+        }
+    }
+
+    #[test]
     #[expect(clippy::float_cmp, reason = "the weights on a texel are exact")]
     fn catmull_rom_keeps_the_texels_it_falls_on_and_sums_to_one() {
         assert_eq!(catmull_rom_weights(0.0), [0.0, 1.0, 0.0, 0.0]);
@@ -1144,6 +1380,7 @@ mod tests {
             current_frame_weight: 0.1,
             sharpening: 0.25,
             history_spread: 1.0,
+            still_history_spread: 3.0,
         };
         let kept = constants(&settings, 2.0, Vec3::X, true);
         assert_eq!(kept.flags, 0);

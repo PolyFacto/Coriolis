@@ -209,5 +209,14 @@
         // at most 4: less leaves less of a trail behind what moves, more
         // shimmers less on fine detail.
         history_spread: 1.0,
+        // Where the camera and the surface stand still, how far the frames
+        // before may stray, in standard deviations of how much that pixel
+        // changes from frame to frame, when that is wider than the above:
+        // from 0, never, to 8. More lets what flickers by nature settle (a
+        // wire thinner than a pixel, cables against the sky, the grain of
+        // sky occlusion); less holds a light that changes on a still
+        // surface (a shadow that passes, a lamp switched on) closer, with
+        // less of a trail.
+        still_history_spread: 3.0,
     ),
 )

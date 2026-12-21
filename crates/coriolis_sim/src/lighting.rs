@@ -78,6 +78,11 @@ pub const MAX_NEAREST_LIGHT_SHADOWS: u32 = 32;
 /// it, nothing is held back and what moves trails behind itself.
 pub const MAX_HISTORY_SPREAD: f32 = 4.0;
 
+/// Widest the temporal anti-aliasing may let the history of a pixel that
+/// stands still stray, in standard deviations of that pixel from frame to
+/// frame: past it, a light that changes on a still surface trails.
+pub const MAX_STILL_HISTORY_SPREAD: f32 = 8.0;
+
 /// Brightest a switch may make its lights, as a multiplier of the lumens
 /// they are declared with.
 pub const MAX_SWITCH_INTENSITY: f32 = 10.0;
@@ -204,6 +209,14 @@ pub struct TemporalAaTuning {
     /// at most [`MAX_HISTORY_SPREAD`]: less trails less behind what moves,
     /// more shimmers less.
     pub history_spread: f32,
+    /// How far the history of a pixel that stands still, camera and
+    /// surface, may stray from the colours around it, in standard
+    /// deviations of that pixel from frame to frame, when that is wider
+    /// than [`Self::history_spread`] allows: from 0, never, to
+    /// [`MAX_STILL_HISTORY_SPREAD`]. More lets what flickers by nature, a
+    /// wire thinner than a pixel or the grain of sky occlusion, settle;
+    /// less holds a light that changes on a still surface closer.
+    pub still_history_spread: f32,
 }
 
 impl TemporalAaTuning {
@@ -223,6 +236,11 @@ impl TemporalAaTuning {
             self.history_spread > 0.0 && self.history_spread <= MAX_HISTORY_SPREAD,
             "temporal_aa.history_spread",
             &format!("be above 0 and at most {MAX_HISTORY_SPREAD}"),
+        )?;
+        require(
+            (0.0..=MAX_STILL_HISTORY_SPREAD).contains(&self.still_history_spread),
+            "temporal_aa.still_history_spread",
+            &format!("be between 0, never wider, and {MAX_STILL_HISTORY_SPREAD}"),
         )
     }
 }
@@ -638,7 +656,8 @@ mod tests {
             depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
         lights: (priority_shadows: 16, nearest_shadows: 8, depth_bias: 0.5, normal_bias: 1.25,
             filter_radius: 1.5),
-        temporal_aa: (current_frame_weight: 0.1, sharpening: 0.25, history_spread: 1.0),
+        temporal_aa: (current_frame_weight: 0.1, sharpening: 0.25, history_spread: 1.0,
+            still_history_spread: 3.0),
     )";
 
     fn refused_field(text: &str) -> Option<&'static str> {
@@ -690,6 +709,7 @@ mod tests {
                 current_frame_weight: 0.1,
                 sharpening: 0.25,
                 history_spread: 1.0,
+                still_history_spread: 3.0,
             }
         );
     }
@@ -731,6 +751,21 @@ mod tests {
                 "history_spread: 1.0",
                 "history_spread: 4.5",
                 "temporal_aa.history_spread",
+            ),
+            (
+                "still_history_spread: 3.0",
+                "still_history_spread: -0.5",
+                "temporal_aa.still_history_spread",
+            ),
+            (
+                "still_history_spread: 3.0",
+                "still_history_spread: 8.5",
+                "temporal_aa.still_history_spread",
+            ),
+            (
+                "still_history_spread: 3.0",
+                "still_history_spread: NaN",
+                "temporal_aa.still_history_spread",
             ),
         ]);
     }
@@ -1079,10 +1114,13 @@ mod tests {
                 contact_length: 0.0),
             lights: (priority_shadows: 0, nearest_shadows: 0, depth_bias: 0.0, normal_bias: 0.0,
                 filter_radius: 0.0),
-            temporal_aa: (current_frame_weight: 1.0, sharpening: 1.0, history_spread: 4.0),
+            temporal_aa: (current_frame_weight: 1.0, sharpening: 1.0, history_spread: 4.0,
+                still_history_spread: 8.0),
         )";
         assert!(parse_record::<LightingTuning>(no_blur).is_ok());
         let unsharpened = VALUES.replace("sharpening: 0.25", "sharpening: 0.0");
         assert!(parse_record::<LightingTuning>(&unsharpened).is_ok());
+        let never_wider = VALUES.replace("still_history_spread: 3.0", "still_history_spread: 0.0");
+        assert!(parse_record::<LightingTuning>(&never_wider).is_ok());
     }
 }

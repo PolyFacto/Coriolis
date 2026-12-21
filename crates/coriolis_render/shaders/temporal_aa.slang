@@ -13,11 +13,21 @@
 // the box of the colours of the nine pixels around, a few standard
 // deviations wide, in YCoCg (variance clipping), and mixed with the new
 // frame. Where the reprojection leaves the screen, or the history at that
-// place was another surface, nearer or farther, the new frame is taken
-// alone. Colours are mixed as tone mapped, each divided by one plus its
-// luminance (Karis 2014), so that a very bright pixel weighs as a bright
-// one and neither flickers nor leaves a trail. The history keeps, in its
-// alpha, the distance from the camera of what each pixel showed.
+// place was another surface, nearer than the nearest of the nine pixels or
+// farther than the farthest, the new frame is taken alone.
+//
+// The history also keeps how much each pixel varies from frame to frame:
+// the running variance of the luma of its tone-mapped colour, mixed with
+// the same weight. Where the camera and the surface stand still, the box is
+// widened to cover that variance: what flickers by nature, a wire thinner
+// than a pixel or the rays of sky occlusion, keeps its history and settles,
+// while a steady pixel whose light changes at once varies little and is
+// held to the new colours, leaving no trail.
+//
+// Colours are mixed as tone mapped, each divided by one plus its luminance
+// (Karis 2014), so that a very bright pixel weighs as a bright one and
+// neither flickers nor leaves a trail. The history keeps, in its alpha, the
+// distance from the camera of what each pixel showed.
 //
 // The sharpening then brings the mixed picture to the scene colour, a light
 // unsharp mask of its four neighbours, held between the darkest and the
@@ -35,6 +45,9 @@
 [[vk::binding(TEMPORAL_HISTORY_BINDING, TEMPORAL_AA_SET)]] Sampler2D<float4> history;
 [[vk::binding(TEMPORAL_RESOLVED_BINDING, TEMPORAL_AA_SET)]] RWTexture2D<float4> resolved;
 [[vk::binding(TEMPORAL_SCENE_COLOUR_BINDING, TEMPORAL_AA_SET)]] RWTexture2D<float4> sharpened;
+[[vk::binding(TEMPORAL_VARIANCE_HISTORY_BINDING, TEMPORAL_AA_SET)]] Sampler2D<float> variance_history;
+[[vk::binding(TEMPORAL_VARIANCE_RESOLVED_BINDING, TEMPORAL_AA_SET)]] [[vk::image_format("r16f")]]
+RWTexture2D<float> variance_resolved;
 
 [[vk::push_constant]] ConstantBuffer<TemporalAaConstants> constants;
 
@@ -46,6 +59,9 @@ static const float3 LUMINANCE = float3(0.2126, 0.7152, 0.0722);
 // The largest value a half float holds: the brightest light the scene
 // colour keeps.
 static const float HALF_FLOAT_MAX = 65504.0;
+
+// Depth of the near plane with reversed depth: nearer than any surface.
+static const float NEAR_DEPTH = 1.0;
 
 // Distance kept for a pixel where the sky shows, in metres: farther than
 // any surface, within what a half float holds.
@@ -160,27 +176,76 @@ float3 history_at(float2 share)
     return max(sum / total, 0.0);
 }
 
-// Whether the history around `share` holds the surface now at `distance`
-// from the camera: one of the four texels nearest it kept a distance close
-// to the one the surface had from the camera of the previous frame,
-// `previous_distance`.
-bool history_holds(float2 share, float previous_distance)
+// The distance from the camera of what the pixel `texel` shows at `depth`,
+// then its distance from the camera of the previous frame; the sky is
+// farther than anything.
+float2 distances(int2 texel, float depth)
+{
+    if (!(depth > FAR_DEPTH))
+    {
+        return float2(SKY_DISTANCE, SKY_DISTANCE);
+    }
+    float2 ndc = ((float2(texel) + TEXEL_CENTRE) / picture_size() - NDC_TO_SHARE) / NDC_TO_SHARE;
+    float4 point = mul(frame.camera_relative_from_clip, float4(ndc, depth, 1.0));
+    float3 relative = point.xyz / point.w;
+    return float2(length(relative), length(relative + constants.camera_motion.xyz));
+}
+
+// Whether the history around `share` holds what the pixels around now
+// show: one of the four texels nearest it kept a distance within the range
+// of those pixels from the camera of the previous frame, from `nearest` to
+// `farthest`, widened by the tolerance on each side. A wire thinner than a
+// pixel, which the history kept in some frames and the sky behind it in
+// others, keeps its history.
+bool history_holds(float2 share, float nearest, float farthest)
 {
     int2 last = int2(frame.target_width, frame.target_height) - 1;
     int2 first = int2(floor(share * picture_size() - TEXEL_CENTRE));
-    float tolerance = constants.camera_motion.w * previous_distance;
+    float tolerance = constants.camera_motion.w;
     for (int y = 0; y <= 1; y++)
     {
         for (int x = 0; x <= 1; x++)
         {
             int2 texel = clamp(first + int2(x, y), 0, last);
-            if (abs(history.Load(int3(texel, 0)).a - previous_distance) <= tolerance)
+            float kept = history.Load(int3(texel, 0)).a;
+            if (kept >= nearest * (1.0 - tolerance) && kept <= farthest * (1.0 + tolerance))
             {
                 return true;
             }
         }
     }
     return false;
+}
+
+// How still a pixel that moved `motion`, in shares of the screen, is: 1
+// below the motion of a still pixel, 0 from that of a moving one.
+float stillness(float2 motion)
+{
+    float pixels = length(motion * picture_size());
+    return 1.0 - saturate((pixels - constants.still_motion_pixels)
+        / (constants.moving_motion_pixels - constants.still_motion_pixels));
+}
+
+// What the variance of the history, drawn at another pre-exposure, is
+// multiplied by once its light is multiplied by `scale`, the luminance of
+// that light now being `luminance`: the square of the slope of the tone
+// mapping between the two.
+float variance_scale(float scale, float luminance)
+{
+    float before = 1.0 + luminance / scale;
+    float slope = scale * before * before / ((1.0 + luminance) * (1.0 + luminance));
+    return slope * slope;
+}
+
+// The variance of the luma of a pixel once the frame is mixed in: that of
+// the history, `variance`, and the square of how far the new luma,
+// `current`, lies from the history's, `kept`, mixed with the weight of the
+// new frame.
+float next_variance(float variance, float kept, float current)
+{
+    float weight = constants.mixing.x;
+    float offset = current - kept;
+    return (1.0 - weight) * (variance + weight * offset * offset);
 }
 
 // The history pulled towards the mean of the neighbourhood until it lies in
@@ -212,6 +277,8 @@ void resolve_main(uint3 thread : SV_DispatchThreadID)
     float3 current = float3(0.0);
     float nearest_depth = FAR_DEPTH;
     int2 nearest = pixel;
+    float farthest_depth = NEAR_DEPTH;
+    int2 farthest = pixel;
     for (int y = -1; y <= 1; y++)
     {
         for (int x = -1; x <= 1; x++)
@@ -231,36 +298,43 @@ void resolve_main(uint3 thread : SV_DispatchThreadID)
                 nearest_depth = depth;
                 nearest = texel;
             }
+            if (depth < farthest_depth)
+            {
+                farthest_depth = depth;
+                farthest = texel;
+            }
         }
     }
     float3 mean = sum / NEIGHBOURHOOD_PIXELS;
     float3 deviation = sqrt(max(sum_of_squares / NEIGHBOURHOOD_PIXELS - mean * mean, 0.0));
 
-    float2 nearest_pixel = float2(nearest) + TEXEL_CENTRE;
     bool is_sky = !(nearest_depth > FAR_DEPTH);
-    float2 motion = is_sky ? camera_motion(nearest_pixel, nearest_depth) : gbuffer_motion.Load(int3(nearest, 0)).xy;
-    float2 ndc = (nearest_pixel / picture_size() - NDC_TO_SHARE) / NDC_TO_SHARE;
-    float3 relative = float3(0.0);
-    if (!is_sky)
-    {
-        float4 point = mul(frame.camera_relative_from_clip, float4(ndc, nearest_depth, 1.0));
-        relative = point.xyz / point.w;
-    }
-    float distance = is_sky ? SKY_DISTANCE : length(relative);
-    float previous_distance = is_sky ? SKY_DISTANCE : length(relative + constants.camera_motion.xyz);
+    float2 motion = is_sky ? camera_motion(float2(nearest) + TEXEL_CENTRE, nearest_depth) : gbuffer_motion.Load(int3(nearest, 0)).xy;
+    float2 near = distances(nearest, nearest_depth);
+    float2 far = distances(farthest, farthest_depth);
+    float distance = distances(pixel, scene_depth.Load(int3(pixel, 0))).x;
 
+    float still = stillness(motion);
     float2 share = (float2(pixel) + TEXEL_CENTRE) / picture_size();
     float2 history_share = share + motion;
     bool keeps_history = (constants.flags & TEMPORAL_RESTARTS) == 0
         && all(history_share >= 0.0) && all(history_share <= 1.0)
-        && history_holds(history_share, previous_distance);
+        && history_holds(history_share, near.y, far.y);
     float3 mixed = current;
+    float variance = 0.0;
     if (keeps_history)
     {
-        float3 previous = tone_mapped(kept_colour(history_at(history_share) * constants.mixing.w));
-        float3 kept = mul(RGB_FROM_YCOCG, clipped(mul(YCOCG_FROM_RGB, previous), mean, deviation * constants.mixing.z));
+        float3 light = kept_colour(history_at(history_share) * constants.mixing.w);
+        float3 previous = mul(YCOCG_FROM_RGB, tone_mapped(light));
+        float previous_variance = variance_history.SampleLevel(history_share, 0.0)
+            * variance_scale(constants.mixing.w, dot(light, LUMINANCE));
+        float3 spread = max(deviation * constants.mixing.z,
+            sqrt(previous_variance) * constants.still_history_spread * still);
+        float3 kept = mul(RGB_FROM_YCOCG, clipped(previous, mean, spread));
         mixed = lerp(kept, current, constants.mixing.x);
+        variance = next_variance(previous_variance, previous.x, mul(YCOCG_FROM_RGB, current).x);
     }
+    variance_resolved[pixel] = min(variance, HALF_FLOAT_MAX);
     resolved[pixel] = float4(light_of(mixed), distance);
 }
 

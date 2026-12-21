@@ -618,6 +618,11 @@ shader_interface! {
         /// Binding of the scene colour, which the sharpening writes the
         /// picture of the frame into.
         TEMPORAL_SCENE_COLOUR_BINDING = 2;
+        /// Binding of how much each pixel of the history the previous frame
+        /// left varied from frame to frame, sampled.
+        TEMPORAL_VARIANCE_HISTORY_BINDING = 3;
+        /// Binding of how much each pixel varies, as this frame leaves it.
+        TEMPORAL_VARIANCE_RESOLVED_BINDING = 4;
         /// Number of pixels along each side of the square one group of a
         /// pass of the temporal anti-aliasing writes.
         TEMPORAL_AA_GROUP_SIDE = 8;
@@ -1246,11 +1251,13 @@ shader_interface! {
         camera_motion: float4,
         /// Flags of the resolve.
         flags: uint,
-        /// Unused.
-        padding_0: uint,
-        /// Unused.
-        padding_1: uint,
-        /// Unused.
-        padding_2: uint,
+        /// How far the history of a still pixel may stray from the colours
+        /// around it, in deviations of that pixel from frame to frame.
+        still_history_spread: float,
+        /// Motion below which a pixel is still, in pixels.
+        still_motion_pixels: float,
+        /// Motion from which a pixel moves fully, in pixels: between the
+        /// two, its history strays less and less as it moves faster.
+        moving_motion_pixels: float,
     }
 }

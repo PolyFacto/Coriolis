@@ -56,6 +56,10 @@ pub struct TemporalAaSettings {
     /// How far the history may stray from the colours around a pixel in
     /// the new frame, in standard deviations of those colours.
     pub history_spread: f32,
+    /// How far the history of a pixel that stands still may stray from the
+    /// colours around it, in standard deviations of that pixel from frame
+    /// to frame, when that is wider: what flickers by nature settles.
+    pub still_history_spread: f32,
 }
 
 /// Which frame of [`TEMPORAL_CYCLE`] comes after `index`.
