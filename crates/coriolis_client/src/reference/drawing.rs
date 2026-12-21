@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use coriolis_core::image::Image;
 use coriolis_import::TexturePace;
-use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Frame, Picture, Renderer};
+use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Eye, Frame, Picture, Renderer};
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
 use coriolis_sim::character::MovementIntent;
@@ -95,10 +95,11 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
 }
 
 /// Draws one view after the warm-up of a replay, and gives its picture.
-/// Objects change level at once and the eye stays at the base of the
-/// exposure: a fade or an adaptation would still be under way after
-/// warm-up frames drawn without waiting for the display, and two drawings
-/// of the same view would differ.
+/// Objects change level at once and the eye settles at once where it comes
+/// to rest on the view: a fade or an adaptation at its speeds would still be
+/// under way after warm-up frames drawn without waiting for the display, and
+/// two drawings of the same view would differ. Settled, the eye shows what a
+/// player sees once used to the place.
 fn draw(
     stage: &mut Stage,
     clock: &mut Clock,
@@ -122,7 +123,7 @@ fn draw(
         stage.renderer.draw(Frame {
             view: view.mode,
             picture: Picture {
-                eye_adapts: false,
+                eye: Eye::Settles,
                 ..frame.picture
             },
             ..frame

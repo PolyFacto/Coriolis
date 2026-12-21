@@ -1,7 +1,7 @@
 // The passes after the lighting, which bring the light of the scene to the
 // screen as Unreal's post-processing does: a histogram of the luminance of
 // the picture, the adaptation of the eye around the base of the exposure,
-// Unreal's Standard bloom without threshold, then the pass that exposes the
+// Unreal's Standard bloom without threshold, held below a ceiling, then the pass that exposes the
 // picture, adds the bloom, applies Unreal's filmic tone mapping and writes
 // to the image shown.
 //
@@ -111,8 +111,9 @@ float measured_ev100(float base)
 }
 
 // Reads the histogram and empties it for the next frame, then moves the eye
-// towards what it measures within its range around the base, at its speeds,
-// as `adapted_ev100`; or puts it at the base when it starts there.
+// towards where it comes to rest on the picture, far towards the light and
+// little towards darkness, at its speeds, as `adapted_ev100`; or settles it
+// there at once, as `settled_ev100`, when it starts or is asked to.
 [shader("compute")]
 [numthreads(HISTOGRAM_BINS, 1, 1)]
 void adapt_main(uint index : SV_GroupIndex)
@@ -125,17 +126,19 @@ void adapt_main(uint index : SV_GroupIndex)
         return;
     }
     float base = post.exposure.x;
-    float range = max(post.exposure.y, 0.0);
+    float lowest = base - max(post.exposure.z, 0.0);
+    float highest = base + max(post.exposure.y, 0.0);
     float measured = measured_ev100(base);
-    float adapted = base;
-    if (post.starts_at_base == 0)
+    float steps = float(SETTLED_STEPS_PER_STOP);
+    float settled = clamp(round(measured * steps) / steps, lowest, highest);
+    float adapted = settled;
+    if (post.eye_settles == 0)
     {
         float previous = exposure[0].ev100.x;
-        float target_ev100 = clamp(measured, base - range, base + range);
-        float difference = target_ev100 - previous;
-        float speed = difference > 0.0 ? post.exposure.z : post.exposure.w;
+        float difference = settled - previous;
+        float speed = difference > 0.0 ? post.exposure.w : post.speed_down;
         float step = max(speed * post.measure.z, 0.0);
-        adapted = clamp(previous + clamp(difference, -step, step), base - range, base + range);
+        adapted = clamp(previous + clamp(difference, -step, step), lowest, highest);
     }
     ExposureState state;
     state.ev100 = float4(adapted, measured, base, 1.0 / (post.meter.y * exp2(adapted)));
@@ -150,8 +153,20 @@ float2 target_uv(uint2 texel)
     return (float2(texel) + TEXEL_CENTRE) / float2(pass.target_width, pass.target_height);
 }
 
+// The light of the source around `uv` as it feeds the bloom: as it is, or,
+// when `ceiled`, held to `limit`, its colour kept, as `fed_to_bloom`.
+float3 fed(float2 uv, bool ceiled, float limit)
+{
+    float3 colour = source.SampleLevel(uv, 0.0).rgb;
+    float luminance = dot(colour, LUMINANCE);
+    return ceiled && luminance > limit ? colour * (limit / luminance) : colour;
+}
+
 // Halves the source into the target with Jimenez's 13-texel filter, which
-// keeps small bright points from flickering as the picture moves.
+// keeps small bright points from flickering as the picture moves. The
+// halving that reads the picture holds what it takes to the ceiling of the
+// bloom: the scene colour is pre-exposed at the exposure of a recent frame,
+// so an exposed luminance holds there as it is.
 [shader("compute")]
 [numthreads(BLOOM_GROUP_SIDE, BLOOM_GROUP_SIDE, 1)]
 void downsample_main(uint3 thread : SV_DispatchThreadID)
@@ -162,19 +177,21 @@ void downsample_main(uint3 thread : SV_DispatchThreadID)
     }
     float2 uv = target_uv(thread.xy);
     float2 texel = pass.sampling.xy;
-    float3 a = source.SampleLevel(uv + texel * float2(-2.0, -2.0), 0.0).rgb;
-    float3 b = source.SampleLevel(uv + texel * float2(0.0, -2.0), 0.0).rgb;
-    float3 c = source.SampleLevel(uv + texel * float2(2.0, -2.0), 0.0).rgb;
-    float3 d = source.SampleLevel(uv + texel * float2(-1.0, -1.0), 0.0).rgb;
-    float3 e = source.SampleLevel(uv + texel * float2(1.0, -1.0), 0.0).rgb;
-    float3 f = source.SampleLevel(uv + texel * float2(-2.0, 0.0), 0.0).rgb;
-    float3 g = source.SampleLevel(uv, 0.0).rgb;
-    float3 h = source.SampleLevel(uv + texel * float2(2.0, 0.0), 0.0).rgb;
-    float3 i = source.SampleLevel(uv + texel * float2(-1.0, 1.0), 0.0).rgb;
-    float3 j = source.SampleLevel(uv + texel * float2(1.0, 1.0), 0.0).rgb;
-    float3 k = source.SampleLevel(uv + texel * float2(-2.0, 2.0), 0.0).rgb;
-    float3 l = source.SampleLevel(uv + texel * float2(0.0, 2.0), 0.0).rgb;
-    float3 m = source.SampleLevel(uv + texel * float2(2.0, 2.0), 0.0).rgb;
+    bool ceiled = (pass.flags & BLOOM_CEILED) != 0;
+    float limit = pass.sampling.z;
+    float3 a = fed(uv + texel * float2(-2.0, -2.0), ceiled, limit);
+    float3 b = fed(uv + texel * float2(0.0, -2.0), ceiled, limit);
+    float3 c = fed(uv + texel * float2(2.0, -2.0), ceiled, limit);
+    float3 d = fed(uv + texel * float2(-1.0, -1.0), ceiled, limit);
+    float3 e = fed(uv + texel * float2(1.0, -1.0), ceiled, limit);
+    float3 f = fed(uv + texel * float2(-2.0, 0.0), ceiled, limit);
+    float3 g = fed(uv, ceiled, limit);
+    float3 h = fed(uv + texel * float2(2.0, 0.0), ceiled, limit);
+    float3 i = fed(uv + texel * float2(-1.0, 1.0), ceiled, limit);
+    float3 j = fed(uv + texel * float2(1.0, 1.0), ceiled, limit);
+    float3 k = fed(uv + texel * float2(-2.0, 2.0), ceiled, limit);
+    float3 l = fed(uv + texel * float2(0.0, 2.0), ceiled, limit);
+    float3 m = fed(uv + texel * float2(2.0, 2.0), ceiled, limit);
     float3 centre = (d + e + i + j) * (HALVING_CENTRE_WEIGHT / TEXELS_PER_GROUP);
     float3 corners = (a + b + f + g) + (b + c + g + h) + (f + g + k + l) + (g + h + l + m);
     float3 halved = centre + corners * (HALVING_CORNER_WEIGHT / TEXELS_PER_GROUP);

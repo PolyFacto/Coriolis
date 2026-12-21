@@ -273,9 +273,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_seventeen_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_twenty_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 17);
+        assert_eq!(views.views.len(), 20);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -313,11 +313,19 @@ mod tests {
     }
 
     #[test]
-    fn the_views_of_daylight_share_one_afternoon_and_five_show_other_hours() {
+    fn the_views_of_daylight_share_one_afternoon_and_the_others_show_other_hours() {
         let views = read(SHIPPED).unwrap();
         let district: MapSettings =
             parse_record(include_str!("../../../../content/maps/district.ron")).unwrap();
-        let other_hours = ["dawn", "dusk", "night", "searchlight"];
+        let other_hours = [
+            "dawn",
+            "dusk",
+            "night",
+            "searchlight",
+            "street_night",
+            "avenue_night",
+            "room_night",
+        ];
         for view in &views.views {
             if !other_hours.contains(&view.name.as_str()) {
                 assert_eq!(view.time, FIXED_AFTERNOON, "{}", view.name);
@@ -358,6 +366,21 @@ mod tests {
         assert!(
             height(dark.direction_to_moon) < 0.0 || dark.moon_illuminated_fraction < 0.05,
             "{dark:?}"
+        );
+        // The district's street and avenue, and the test ground's room, are
+        // seen under their lamps in the same night without moon.
+        for name in ["street_night", "avenue_night", "room_night"] {
+            assert_eq!(view(&views, name).time, searchlight.time, "{name}");
+        }
+        assert_eq!(view(&views, "street_night").scene, SampleScene::District);
+        assert_eq!(view(&views, "avenue_night").scene, SampleScene::District);
+        assert_eq!(view(&views, "room_night").scene, SampleScene::TestGround);
+        let district_dark = sky_bodies(searchlight.time.date, searchlight.time.hour, &district);
+        assert!(height(district_dark.direction_to_sun) < -18.0);
+        assert!(
+            height(district_dark.direction_to_moon) < 0.0
+                || district_dark.moon_illuminated_fraction < 0.05,
+            "{district_dark:?}"
         );
     }
 

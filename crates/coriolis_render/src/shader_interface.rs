@@ -472,6 +472,12 @@ shader_interface! {
         /// Flag of a pass of the bloom that replaces what the bloom holds
         /// instead of adding to it.
         BLOOM_REPLACES = 1;
+        /// Flag of the halving that reads the picture: what it takes is
+        /// held to the ceiling of the bloom its constants give.
+        BLOOM_CEILED = 2;
+        /// Number of steps of a stop the eye comes to rest on, as
+        /// `exposure::settled_ev100`.
+        SETTLED_STEPS_PER_STOP = 64;
 
         /// Width of the table of transmittance: what crosses the air from
         /// any height in any direction.
@@ -1065,9 +1071,9 @@ shader_interface! {
         /// Its black clip, white clip, and the scales of its toe and of its
         /// shoulder.
         film_clips: float4,
-        /// The base of the exposure in EV100, how many stops the eye adapts
-        /// on each side of it, and how fast, in stops per second, it follows
-        /// a picture that gets brighter and one that gets darker.
+        /// The base of the exposure in EV100; how many stops the eye adapts
+        /// to light above it and to darkness below it; how fast it follows a
+        /// picture that gets brighter, in stops per second.
         exposure: float4,
         /// The shares, 0 to 1, of the darkest pixels below which and above
         /// which the eye does not measure; the seconds since the previous
@@ -1079,23 +1085,25 @@ shader_interface! {
         /// the one it names; the EV100 of the lowest end of the histogram;
         /// the stops one of its bins spans.
         meter: float4,
-        /// 1 when the eye starts at the base, without adapting: in the
-        /// first frame, and in every frame that asks for it; 0 when it
-        /// adapts.
-        starts_at_base: uint,
+        /// How fast the eye follows a picture that gets darker, in stops per
+        /// second.
+        speed_down: float,
+        /// 1 when the eye settles at once where it comes to rest on the
+        /// picture: in the first frame, and in every frame that asks for
+        /// it; 0 when it adapts at its speeds.
+        eye_settles: uint,
         /// 1 when the view shows light, which is exposed, bloomed and tone
         /// mapped; 0 for the views of data, shown as they are.
         shows_light: uint,
         /// Unused.
-        padding_0: uint,
-        /// Unused.
-        padding_1: uint,
+        padding: uint,
     }
 
     /// Values of one pass of the bloom, or of the histogram.
     struct PostConstants {
         /// For a halving, the size of a texel of the source in coordinates
-        /// of 0 to 1; for a blur, the step between two texels it reads in
+        /// of 0 to 1, then, for the one that reads the picture, the ceiling
+        /// of the light it takes; for a blur, the step between two texels it reads in
         /// those coordinates, then its standard deviation in texels; for a
         /// combination, its weight last.
         sampling: float4,

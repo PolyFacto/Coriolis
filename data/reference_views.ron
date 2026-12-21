@@ -89,5 +89,14 @@
         // the shadow it casts down the lane, a light that moves and keeps its
         // shadow as a priority.
         (name: "searchlight", scene: "test_ground", mode: "lit", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: -0.05, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        // The district on a night without moon, under its street lamps: the
+        // street of the view `street`, then the sight line of `avenue`.
+        // Pools of light on the ground, the façades between them dark.
+        (name: "street_night", scene: "district", mode: "lit", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        (name: "avenue_night", scene: "district", mode: "lit", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        // The room of the test ground on a night without moon, looking south
+        // at its two wall lamps, the second following the switch of the
+        // street lamps: a room lit only by its lamps.
+        (name: "room_night", scene: "test_ground", mode: "lit", position: (0.0, 3.5, 1.7), yaw: 3.1416, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
     ],
 )

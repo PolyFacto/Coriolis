@@ -188,8 +188,10 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// those values held the shadows of the sun and the moon and sky
     /// occlusion (step 9, second branch), and before the server set the
     /// switches of lights and those values held their shadows (step 9,
-    /// third branch).
-    const EARLIER_PROTOCOLS: [u16; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    /// third branch), and before those values held an eye adapting apart
+    /// to light and darkness, its measure at night and the ceiling of the
+    /// bloom (step 9, night exposure).
+    const EARLIER_PROTOCOLS: [u16; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {

@@ -152,8 +152,10 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            stop, leaves lit from behind too, seen through the haze of the \
                            atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it; then exposed around a \
-                           base that follows the light, the eye adapting within its range, \
-                           with Unreal's Standard bloom and filmic tone mapping (step 9)";
+                           base that follows the light, the eye adapting far towards light \
+                           and little towards darkness and measuring the lit part of the \
+                           picture at night, with Unreal's Standard bloom held below a \
+                           ceiling and filmic tone mapping (step 9)";
 
 /// Number of texels along each side of the table of the environment BRDF.
 const ENVIRONMENT_BRDF_SIZE: u32 = 32;
@@ -3645,7 +3647,7 @@ mod tests {
 
     use super::*;
     use crate::atmosphere::AtmosphereLight;
-    use crate::exposure::{BloomBlur, BloomSettings, ExposureSettings, MAX_BLOOM_BLURS};
+    use crate::exposure::{BloomBlur, BloomSettings, ExposureSettings, Eye, MAX_BLOOM_BLURS};
     use crate::lights::{LightKey, LightShadow, LightShape};
     use crate::material::Material;
     use crate::scene::LevelSettings;
@@ -3671,18 +3673,23 @@ mod tests {
                 exposure: ExposureSettings {
                     dusk_ev100: 8.0,
                     night_darkness: 0.5,
-                    adaptation_stops: 2.0,
+                    night_ev100: 0.0,
+                    light_adaptation_stops: 12.0,
+                    dark_adaptation_stops: 2.0,
                     speed_up: 3.0,
                     speed_down: 1.0,
                     low_percent: 10.0,
                     high_percent: 90.0,
+                    night_low_percent: 70.0,
+                    night_high_percent: 98.0,
                 },
                 bloom: BloomSettings {
                     intensity: 0.0,
                     size_scale: 1.0,
+                    ceiling_stops: 4.0,
                     blurs: [BloomBlur::default(); MAX_BLOOM_BLURS],
                 },
-                eye_adapts: false,
+                eye: Eye::Settles,
             },
             moving: &[],
             moving_lights: &[],

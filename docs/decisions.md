@@ -916,6 +916,7 @@ Reason: decided by the owner on the preparation's recommendation. It costs almos
 
 A base exposure follows the light of the sky and makes up only part of the night, by one setting, the darkness of night; around it the eye adapts by about ±2 stops. Unreal's filmic tone mapping and Standard bloom without threshold. These values are a set of tuning values the server sends to every client.
 Reason: decided by the owner while planning step 9. A single range as Unreal's Min and Max EV100 either lets a room brighten as by day and night turn grey, or makes night pitch black; two stages keep both rules of the questionnaire, that night stays night and a dark interior stays dark.
+Amended on 2026-12-21: the eye adapts far towards light and little towards darkness, and measures the lit part of the picture at night (below, "The eye adapts far to light and little to darkness").
 
 ## 2026-12-20 — A far shadow cascade over the sight lines
 
@@ -981,6 +982,7 @@ Reason: set with the owner on the gallery once exposure gave nits a meaning. 100
 
 The bloom stays as Unreal's Standard bloom without threshold and without a ceiling on what feeds it. At night an emissive of a hundred nits veils the whole picture, as a lit screen dazzles on a moonless night.
 Reason: the owner judged it the normal physical behaviour and kept it for now. A ceiling on what feeds the bloom, and a setting by which a material's emissive follows the eye as Unreal's EyeAdaptationInverse, are open questions in `rendering.md`, to decide before flashlights exist.
+Replaced on 2026-12-21 by "The bloom is held below a ceiling" (below).
 
 ## 2026-12-20 — The planet's ground stays under the horizon
 
@@ -1021,3 +1023,18 @@ Reason: decided by the owner while planning the third branch. A lantern whose bu
 
 Seen in the third branch's views: under the exposure of a night, what a light falls on burns white and the emissive of lamps veils the picture through the bloom. The owner first left it to the end of step 9, then, after seeing it again in game and the assistant's measurements, asked for the fix in a conversation of its own, prepared by `docs/plans/step-9-night-exposure.md`.
 Reason: the owner's choice on 2026-12-21. The cause is mostly the exposure, not the lights: the lights of the third branch cannot be judged at night until it is fixed. A conversation of its own keeps the work out of a conversation about to be compacted.
+
+## 2026-12-21 — The eye adapts far to light and little to darkness
+
+Around the base of the exposure, the eye adapts up to 12 stops towards light, which darkens the picture, and up to 2 stops towards darkness, which brightens it (`light_adaptation_stops` and `dark_adaptation_stops` of `data/lighting.ron`, as Unreal's Max and Min EV100 set from the base). Above dusk it measures the picture as Unreal's histogram by default, leaving out the darkest 10 % and the brightest 10 %; as night falls, between `dusk_ev100` and `night_ev100` (0, about the end of twilight), its measure moves gradually to the lit part of the picture, leaving out the darkest 70 % and the brightest 2 %. These values remain the server's.
+Reason: decided by the owner on 2026-12-21 while planning the fix of the night look. A street lamp's pool of light wants 10 to 13 stops more than the base of a moonless night: with ±2 stops it burnt white. Far towards light, a lit place reads among dark ones; little towards darkness, a place without light stays dark and night stays night. At night half of a street is black façades and sky, which pulled the measure down even with a wide range; measured on its lit part only at night, dusk and day keep the measure the owner validated. A player in a dark alley sees a lit street well and the alley darker still; one under a lamp sees little in the shadows around.
+
+## 2026-12-21 — The bloom is held below a ceiling
+
+What feeds the bloom is held to a ceiling, `ceiling_stops` of `data/lighting.ron` (4 stops above the white of the exposed picture, sixteen times it, to tune): below it light spreads in proportion to its brightness as Unreal's Standard bloom, above it no more, its colour kept. The ceiling follows the eye, so it applies to what looks dazzling at any hour.
+Reason: decided by the owner on 2026-12-21. Once the exposure is right the halos of the lamps are acceptable, but a very strong emissive still veiled a dark picture (the material gallery's emissive model in the `searchlight` view). Unreal's Standard bloom has no ceiling; this one is a safety beyond it, so that no emissive, nor a lamp shone at the eye, veils the whole screen whatever an artist sets: unbounded glare is also a matter of fairness between players.
+
+## 2026-12-21 — Reference images are drawn with the eye settled
+
+Every reference view is drawn with the eye settled at once where it comes to rest on the view, within its range and without its speeds, instead of frozen at the base; the first frame of a game settles the same way.
+Reason: decided by the owner on 2026-12-21. Frozen at the base, every night view showed worse than what a player sees once used to the place; settling at once keeps two drawings of a view identical, since it depends only on the picture; the eye rests on steps of a 64th of a stop, so that a few pixels drawn otherwise do not move it. One rule for every view, rather than a line between night and day views that dusk would fall on.

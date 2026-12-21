@@ -37,6 +37,16 @@ Measured on copies of `step-9-lights` (at `4804d4b`'s parent, `c689cf7`), with `
 6. New views: the district at night in a street and on the avenue, the room under its wall lamps?
 7. The street lamps: keep 8000 lm, or lower them towards a residential street (about 2000 to 3000 lm at 4.4 m)?
 
+## Answers of the owner (2026-12-21)
+
+1. A branch `step-9-night-exposure` from `step-9-lights`, merged into it.
+2. The eye: 12 stops towards light, 2 towards darkness, to refine on the views.
+3. The meter: the lit part at night only, moving gradually from the day's measure (10/90) to the night's (70/98) as night falls; day and dusk keep their measure.
+4. The bloom: a ceiling now, at 4 stops above the exposed white, to refine. Asked whether Unreal would show the same burnt picture: no; with its default range of some thirty stops a night street would read but night would turn grey, which is why Unreal's artists narrow Min and Max EV100 at night; its bloom would give the same halos once the exposure is right, and has no ceiling. The owner chose the assistant's recommendation, the ceiling.
+5. The reference images: all of them drawn with the eye settled.
+6. New views: the three, a street and the avenue of the district and the room of the test ground at night.
+7. The street lamps: lowered to 3000 lm.
+
 ## Checks of the coding conversation
 
 The checks of `CLAUDE.md`; headless tests of the asymmetric adaptation, of the meter's percentiles and of the bloom's ceiling in `coriolis_render::exposure`, and of the new values read and refused by field in `coriolis_sim::lighting`; the reference images (every view is expected to move); the flights at the fixed hour and at 22:00 (`--hour 22`); the owner's judgement in game on the district at night and in the test ground's room.

@@ -61,7 +61,7 @@ pub use cascades::{ShadowResolutions, ShadowSettings};
 pub use celestial::{CelestialSphere, Star};
 pub use error::RenderError;
 pub use exposure::{
-    BloomBlur, BloomSettings, ExposureFigures, ExposureSettings, MAX_BLOOM_BLURS, Picture,
+    BloomBlur, BloomSettings, ExposureFigures, ExposureSettings, Eye, MAX_BLOOM_BLURS, Picture,
 };
 pub use gpu::DeviceInfo;
 pub use light_shadows::{LightShadowFigures, LightShadowSettings};

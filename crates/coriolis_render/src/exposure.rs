@@ -16,7 +16,7 @@
 
 use coriolis_core::math::{Mat3, Mat4, Vec3};
 
-use crate::interface::{HISTOGRAM_BINS, HISTOGRAM_STOPS};
+use crate::interface::{HISTOGRAM_BINS, HISTOGRAM_STOPS, SETTLED_STEPS_PER_STOP};
 
 /// ISO sensitivity of the exposure value: EV100 is the exposure value of a
 /// camera at ISO 100.
@@ -84,8 +84,16 @@ pub struct ExposureSettings {
     /// Below dusk, the share of the fall of light the base does not make
     /// up: 0 keeps night as bright as dusk, 1 makes up none of it.
     pub night_darkness: f32,
-    /// How many stops the eye adapts on each side of the base.
-    pub adaptation_stops: f32,
+    /// The EV100 an incident-light meter reads when night has fallen:
+    /// below it the eye measures as at night, and between it and dusk its
+    /// measure moves gradually from the day's to the night's.
+    pub night_ev100: f32,
+    /// How many stops the eye adapts to light above the base, which darkens
+    /// the picture: Unreal's Max EV100, set from the base.
+    pub light_adaptation_stops: f32,
+    /// How many stops it adapts to darkness below the base, which brightens
+    /// the picture: Unreal's Min EV100, set from the base.
+    pub dark_adaptation_stops: f32,
     /// How fast the eye follows a picture that gets brighter, in stops per
     /// second, as Unreal's Speed Up.
     pub speed_up: f32,
@@ -98,6 +106,12 @@ pub struct ExposureSettings {
     /// The share of the pixels below which the eye measures, in percent:
     /// the brightest beyond it are ignored, as Unreal's High Percent.
     pub high_percent: f32,
+    /// The share of the darkest pixels the eye ignores at night, in
+    /// percent.
+    pub night_low_percent: f32,
+    /// The share of the pixels below which it measures at night, in
+    /// percent.
+    pub night_high_percent: f32,
 }
 
 /// One of the blurs a bloom adds together.
@@ -120,6 +134,9 @@ pub struct BloomSettings {
     pub intensity: f32,
     /// What multiplies the size of every blur.
     pub size_scale: f32,
+    /// The ceiling of what feeds the blurs, in stops above the white of the
+    /// exposed picture: brighter light feeds them as much as the ceiling.
+    pub ceiling_stops: f32,
     /// The blurs, at most six; those of weight 0 are not drawn.
     pub blurs: [BloomBlur; MAX_BLOOM_BLURS],
 }
@@ -134,10 +151,19 @@ pub struct Picture {
     pub exposure: ExposureSettings,
     /// The bloom.
     pub bloom: BloomSettings,
-    /// Whether the eye adapts from one frame to the next. Without, every
-    /// frame is exposed at the base, so that a single frame is drawn the
-    /// same way every time: what reference images need.
-    pub eye_adapts: bool,
+    /// How the eye follows the picture.
+    pub eye: Eye,
+}
+
+/// How the eye follows the picture from one frame to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eye {
+    /// It adapts at its speeds, as a player's: what a game draws.
+    Adapts,
+    /// It settles at once where it would come to rest on this picture, so
+    /// that a single frame is drawn the same way every time and shows what
+    /// a player sees once used to it: what reference images need.
+    Settles,
 }
 
 /// What the exposure of a recent frame was, read back from the graphics
@@ -264,11 +290,37 @@ pub fn measured_ev100(counts: &[u32], base_ev100: f32, low_share: f32, high_shar
     }
 }
 
+/// The lowest and the highest EV100 the eye may reach around `base`: it
+/// adapts to darkness down to the first, which brightens the picture, and
+/// to light up to the second, which darkens it.
+#[must_use]
+pub fn adaptation_range(base: f32, settings: &ExposureSettings) -> (f32, f32) {
+    (
+        base - settings.dark_adaptation_stops.max(0.0),
+        base + settings.light_adaptation_stops.max(0.0),
+    )
+}
+
+/// The EV100 the eye comes to rest at when it measures `measured` around
+/// `base`: the nearest of its steps to what it measures, held within its
+/// range. Its steps, far finer than the eye can tell, keep a picture that
+/// differs by a few pixels from one drawing to the next, which moves the
+/// measure by far less than a step, from moving the whole picture.
+#[must_use]
+pub fn settled_ev100(measured: f32, base: f32, settings: &ExposureSettings) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a small power of two, exact as a float"
+    )]
+    let steps = SETTLED_STEPS_PER_STOP as f32;
+    let (lowest, highest) = adaptation_range(base, settings);
+    ((measured * steps).round() / steps).clamp(lowest, highest)
+}
+
 /// The EV100 the eye is adapted to after `seconds`, from `previous`, when
-/// it measures `measured` around `base`: it moves towards what it
-/// measures, held within its range around the base, at `speed_up` when the
-/// picture got brighter and `speed_down` when it got darker, and never
-/// leaves its range.
+/// it measures `measured` around `base`: it moves towards where it would
+/// settle, at `speed_up` when the picture got brighter and `speed_down`
+/// when it got darker, and never leaves its range.
 #[must_use]
 pub fn adapted_ev100(
     previous: f32,
@@ -277,25 +329,71 @@ pub fn adapted_ev100(
     settings: &ExposureSettings,
     seconds: f32,
 ) -> f32 {
-    let range = settings.adaptation_stops.max(0.0);
-    let target = measured.clamp(base - range, base + range);
-    let difference = target - previous;
+    let (lowest, highest) = adaptation_range(base, settings);
+    let difference = settled_ev100(measured, base, settings) - previous;
     let speed = if difference > 0.0 {
         settings.speed_up
     } else {
         settings.speed_down
     };
     let step = (speed * seconds).max(0.0);
-    (previous + difference.clamp(-step, step)).clamp(base - range, base + range)
+    (previous + difference.clamp(-step, step)).clamp(lowest, highest)
 }
 
-/// The shares of the histogram, 0 to 1, the eye measures between.
+/// How far night has fallen for the measure of the eye, from 0 at dusk and
+/// above to 1 at `night_ev100` and below, for the illuminance of the scene
+/// in lux: in between it follows the EV100 an incident-light meter reads.
 #[must_use]
-pub(crate) fn measured_shares(settings: &ExposureSettings) -> (f32, f32) {
+pub fn nightfall(illuminance_lux: f32, settings: &ExposureSettings) -> f32 {
+    let span = settings.dusk_ev100 - settings.night_ev100;
+    if span <= 0.0 {
+        return if incident_ev100(illuminance_lux) < settings.dusk_ev100 {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    ((settings.dusk_ev100 - incident_ev100(illuminance_lux)) / span).clamp(0.0, 1.0)
+}
+
+/// The shares of the histogram, 0 to 1, the eye measures between, for the
+/// illuminance of the scene in lux: the day's above dusk, the night's once
+/// night has fallen, and gradually from one to the other in between.
+#[must_use]
+pub fn measured_shares(illuminance_lux: f32, settings: &ExposureSettings) -> (f32, f32) {
+    let night = nightfall(illuminance_lux, settings);
+    let share = |day: f32, night_percent: f32| {
+        ((day + (night_percent - day) * night) / PERCENT).clamp(0.0, 1.0)
+    };
     (
-        (settings.low_percent / PERCENT).clamp(0.0, 1.0),
-        (settings.high_percent / PERCENT).clamp(0.0, 1.0),
+        share(settings.low_percent, settings.night_low_percent),
+        share(settings.high_percent, settings.night_high_percent),
     )
+}
+
+/// What the exposed luminance of light feeding the bloom is held to: the
+/// white of the exposed picture, 1, raised by the ceiling's stops.
+#[must_use]
+pub(crate) fn bloom_ceiling(settings: &BloomSettings) -> f32 {
+    settings.ceiling_stops.max(0.0).exp2()
+}
+
+/// The luminance of a linear sRGB colour (Rec. 709), as `LUMINANCE` in
+/// `shaders/post.slang`.
+#[cfg(test)]
+const SRGB_LUMINANCE: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+
+/// The light an exposed colour feeds the bloom with under `ceiling`, as
+/// the first halving of `shaders/post.slang` takes it: all of it up to the
+/// ceiling, then as much as the ceiling, its colour kept.
+#[cfg(test)]
+fn fed_to_bloom(exposed: Vec3, ceiling: f32) -> Vec3 {
+    let luminance = exposed.dot(SRGB_LUMINANCE);
+    if luminance > ceiling {
+        exposed * (ceiling / luminance)
+    } else {
+        exposed
+    }
 }
 
 /// One blur of the bloom as the graphics card draws it: on which of the
@@ -526,16 +624,20 @@ pub(crate) fn shader_matrix(matrix: Mat3) -> [f32; 16] {
 mod tests {
     use super::*;
 
-    /// Unreal's default auto exposure, with a darkness of night chosen for
-    /// the tests.
+    /// Unreal's default auto exposure, with a darkness of night, a range of
+    /// the eye and a measure at night chosen for the tests.
     const SETTINGS: ExposureSettings = ExposureSettings {
         dusk_ev100: 8.0,
         night_darkness: 0.7,
-        adaptation_stops: 2.0,
+        night_ev100: 0.0,
+        light_adaptation_stops: 12.0,
+        dark_adaptation_stops: 2.0,
         speed_up: 3.0,
         speed_down: 1.0,
         low_percent: 10.0,
         high_percent: 90.0,
+        night_low_percent: 70.0,
+        night_high_percent: 98.0,
     };
 
     const TOLERANCE: f32 = 1e-4;
@@ -597,16 +699,18 @@ mod tests {
     fn the_eye_adapts_within_its_range_and_at_its_speeds() {
         let base = 10.0;
         // Far brighter than its range: it goes up at 3 stops a second and
-        // stops at 2 stops above the base.
+        // stops at 12 stops above the base, far towards the light.
         let mut eye = base;
-        eye = adapted_ev100(eye, 20.0, base, &SETTINGS, 0.5);
+        eye = adapted_ev100(eye, 30.0, base, &SETTINGS, 0.5);
         assert!((eye - 11.5).abs() < TOLERANCE);
-        eye = adapted_ev100(eye, 20.0, base, &SETTINGS, 0.5);
-        assert!((eye - 12.0).abs() < TOLERANCE);
-        // Far darker: it comes down at 1 stop a second, to 2 below.
-        eye = adapted_ev100(eye, 0.0, base, &SETTINGS, 1.0);
-        assert!((eye - 11.0).abs() < TOLERANCE);
         for _ in 0..10 {
+            eye = adapted_ev100(eye, 30.0, base, &SETTINGS, 0.5);
+        }
+        assert!((eye - 22.0).abs() < TOLERANCE);
+        // Far darker: it comes down at 1 stop a second, to only 2 below.
+        eye = adapted_ev100(eye, 0.0, base, &SETTINGS, 1.0);
+        assert!((eye - 21.0).abs() < TOLERANCE);
+        for _ in 0..20 {
             eye = adapted_ev100(eye, 0.0, base, &SETTINGS, 1.0);
         }
         assert!((eye - 8.0).abs() < TOLERANCE);
@@ -619,6 +723,128 @@ mod tests {
         assert!((eye - 13.0).abs() < TOLERANCE);
         // No time, no movement within the range.
         assert!((adapted_ev100(9.0, 11.0, base, &SETTINGS, 0.0) - 9.0).abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn the_eye_adapts_far_to_light_and_little_to_darkness() {
+        let base = -6.0;
+        let (lowest, highest) = adaptation_range(base, &SETTINGS);
+        assert!((lowest + 8.0).abs() < TOLERANCE && (highest - 6.0).abs() < TOLERANCE);
+        // A street lit by its lamps under a moonless night, measured 12
+        // stops above the base: the eye settles there and the lit ground
+        // reads.
+        assert!((settled_ev100(6.0, base, &SETTINGS) - 6.0).abs() < TOLERANCE);
+        // Brighter still: held 12 stops above.
+        assert!((settled_ev100(9.0, base, &SETTINGS) - 6.0).abs() < TOLERANCE);
+        // A field without light, measured 6 stops below: the eye goes only
+        // 2 stops down, and the field stays dark.
+        assert!((settled_ev100(-12.0, base, &SETTINGS) + 8.0).abs() < TOLERANCE);
+        // Settling is where adapting long enough leads.
+        let mut eye = base;
+        for _ in 0..100 {
+            eye = adapted_ev100(eye, 3.3, base, &SETTINGS, 1.0);
+        }
+        assert!((eye - settled_ev100(3.3, base, &SETTINGS)).abs() < TOLERANCE);
+        // No range either way: the eye stays at the base.
+        let fixed = ExposureSettings {
+            light_adaptation_stops: 0.0,
+            dark_adaptation_stops: 0.0,
+            ..SETTINGS
+        };
+        assert!((settled_ev100(6.0, base, &fixed) - base).abs() < TOLERANCE);
+        assert!((settled_ev100(-12.0, base, &fixed) - base).abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn the_eye_rests_on_steps_that_a_few_pixels_do_not_move() {
+        let base = -5.8;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a small power of two, exact as a float"
+        )]
+        let steps = SETTLED_STEPS_PER_STOP as f32;
+        let measured = -0.715_1;
+        let settled = settled_ev100(measured, base, &SETTINGS);
+        // On a step, within half a step of what it measures.
+        assert!(((settled * steps).round() - settled * steps).abs() < TOLERANCE);
+        assert!((settled - measured).abs() <= 0.5 / steps);
+        // A measure moved by a hundred-thousandth of a stop, as a few
+        // pixels drawn otherwise move it, rests at the same place.
+        assert!(settled.to_bits() == settled_ev100(measured + 1e-5, base, &SETTINGS).to_bits());
+    }
+
+    #[test]
+    fn the_eye_measures_the_lit_part_of_the_picture_as_night_falls() {
+        let lux_at = |ev100: f32| ev100.exp2() * INCIDENT_METER_CALIBRATION / ISO;
+        // By day and at dusk: the day's measure.
+        for lux in [100_000.0, lux_at(8.0)] {
+            let (low, high) = measured_shares(lux, &SETTINGS);
+            assert!((low - 0.1).abs() < TOLERANCE && (high - 0.9).abs() < TOLERANCE);
+            assert!(nightfall(lux, &SETTINGS).abs() < TOLERANCE);
+        }
+        // Halfway between dusk and night: halfway between the measures.
+        let (low, high) = measured_shares(lux_at(4.0), &SETTINGS);
+        assert!((low - 0.4).abs() < TOLERANCE && (high - 0.94).abs() < TOLERANCE);
+        // Night fallen, and a moonless night far below it: the night's.
+        for lux in [lux_at(0.0), 0.0007, 0.0] {
+            let (low, high) = measured_shares(lux, &SETTINGS);
+            assert!((low - 0.7).abs() < TOLERANCE && (high - 0.98).abs() < TOLERANCE);
+        }
+        // The measure moves the more as night falls, never back.
+        let mut previous = 0.0;
+        for step in 0..=100_u8 {
+            let fallen = nightfall(lux_at(10.0 - f32::from(step) * 0.15), &SETTINGS);
+            assert!(fallen >= previous);
+            previous = fallen;
+        }
+        // On a dark street lit in places, the night's measure follows the
+        // lit part: 60 % of the picture is dark façades and sky 8 stops
+        // below the lit ground.
+        let base = -6.0;
+        let mut counts = [0_u32; HISTOGRAM_BINS as usize];
+        let bin_at = |ev100: f32| histogram_bin(ev100.exp2() / REFLECTED_METER_SCALE, base);
+        counts[bin_at(-2.0)] = 600;
+        counts[bin_at(6.0)] = 400;
+        let (day_low, day_high) = measured_shares(100_000.0, &SETTINGS);
+        let (night_low, night_high) = measured_shares(0.0007, &SETTINGS);
+        let by_day = measured_ev100(&counts, base, day_low, day_high);
+        let by_night = measured_ev100(&counts, base, night_low, night_high);
+        assert!(by_day < 2.0, "{by_day}");
+        assert!((by_night - 6.0).abs() <= stops_per_bin(), "{by_night}");
+    }
+
+    #[test]
+    fn the_bloom_is_fed_in_proportion_up_to_its_ceiling() {
+        let bloom = BloomSettings {
+            intensity: 0.675,
+            size_scale: 4.0,
+            ceiling_stops: 4.0,
+            blurs: [BloomBlur::default(); MAX_BLOOM_BLURS],
+        };
+        let ceiling = bloom_ceiling(&bloom);
+        assert!((ceiling - 16.0).abs() < TOLERANCE);
+        // Below the ceiling, everything bright feeds the bloom as it is.
+        let lamp = Vec3::new(8.0, 6.0, 4.0);
+        assert_eq!(fed_to_bloom(lamp, ceiling), lamp);
+        // Far above, as much as the ceiling, the colour kept.
+        let glare = Vec3::new(4000.0, 2000.0, 1000.0);
+        let fed = fed_to_bloom(glare, ceiling);
+        assert!((fed.dot(SRGB_LUMINANCE) - ceiling).abs() < TOLERANCE);
+        assert!((fed.x / fed.y - 2.0).abs() < TOLERANCE && (fed.y / fed.z - 2.0).abs() < TOLERANCE);
+        // Brighter never feeds less.
+        let mut previous = 0.0;
+        for step in 0..=60_u8 {
+            let fed = fed_to_bloom(Vec3::splat(0.01 * 1.25_f32.powi(i32::from(step))), ceiling);
+            let luminance = fed.dot(SRGB_LUMINANCE);
+            assert!(luminance >= previous - TOLERANCE && luminance <= ceiling + TOLERANCE);
+            previous = luminance;
+        }
+        // A ceiling of 0 stops holds the bloom to the white of the picture.
+        let low = BloomSettings {
+            ceiling_stops: 0.0,
+            ..bloom
+        };
+        assert!((bloom_ceiling(&low) - 1.0).abs() < TOLERANCE);
     }
 
     #[test]
@@ -700,6 +926,7 @@ mod tests {
         let bloom = BloomSettings {
             intensity: 0.675,
             size_scale: 4.0,
+            ceiling_stops: 4.0,
             blurs: [
                 BloomBlur {
                     size: 0.3,

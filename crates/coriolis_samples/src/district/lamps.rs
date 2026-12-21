@@ -16,9 +16,10 @@ pub const STREET_LAMP_SWITCH: &str = "street_lamps";
 /// as it rises, in degrees above the horizon: as it crosses the horizon.
 pub const STREET_LAMPS_SUN_ALTITUDE: f32 = 0.0;
 
-/// The light of a street lamp, in lumens: about a modern street lamp with
-/// a warm white LED.
-const STREET_LAMP_LUMENS: f32 = 8_000.0;
+/// The light of a street lamp, in lumens: about a residential street lamp
+/// with a warm white LED, which leaves some 40 lux at its foot from 4.4 m
+/// up, as a lit street of a town.
+const STREET_LAMP_LUMENS: f32 = 3_000.0;
 
 /// The colour of the light of a street lamp, in kelvins: warm white.
 const STREET_LAMP_TEMPERATURE: f32 = 3_000.0;

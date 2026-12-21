@@ -24,8 +24,12 @@ pub const MAX_BLOOM_BLURS: usize = 6;
 const MIN_DUSK_EV100: f32 = -10.0;
 /// Brightest one: well past the sun on snow.
 const MAX_DUSK_EV100: f32 = 20.0;
-/// Widest range the eye may adapt over around its base, in stops.
-const MAX_ADAPTATION_STOPS: f32 = 10.0;
+/// Farthest the eye may adapt from its base on either side, in stops: the
+/// renderer measures the picture over 16 stops on each side of the base.
+const MAX_ADAPTATION_STOPS: f32 = 16.0;
+/// Highest ceiling of what feeds bloom, in stops above the white of the
+/// exposed picture: past it the ceiling would hold nothing a picture shows.
+const MAX_BLOOM_CEILING_STOPS: f32 = 20.0;
 /// Whole of the histogram, in percent.
 const WHOLE_PERCENT: f32 = 100.0;
 /// Most rays a pixel of sky occlusion may cast: past it the cost grows and
@@ -83,9 +87,20 @@ pub struct ExposureTuning {
     /// Below dusk, the share of the fall of light the base does not make up,
     /// from 0 to 1: 0 keeps night as bright as dusk, 1 makes up nothing.
     pub night_darkness: f32,
-    /// How far the eye adapts around the base, in stops each way: 2 is four
-    /// times brighter or darker. As Unreal's Min and Max EV100 around it.
-    pub adaptation_stops: f32,
+    /// Below this exposure, in EV100 as the light of the sky reads, the eye
+    /// measures the picture as at night, with [`Self::night_low_percent`]
+    /// and [`Self::night_high_percent`]; between it and
+    /// [`Self::dusk_ev100`] its measure moves gradually from the day's to
+    /// the night's. Below dusk.
+    pub night_ev100: f32,
+    /// How far the eye adapts to light above the base, in stops: the
+    /// picture is darkened by up to this many stops so that a lit place
+    /// reads among dark ones. As Unreal's Max EV100, set from the base.
+    pub light_adaptation_stops: f32,
+    /// How far the eye adapts to darkness below the base, in stops: the
+    /// picture is brightened by up to this many stops, so that a place
+    /// without light stays dark. As Unreal's Min EV100, set from the base.
+    pub dark_adaptation_stops: f32,
     /// How fast the eye adapts towards brighter, in stops per second, as
     /// Unreal's Speed Up.
     pub speed_up: f32,
@@ -98,6 +113,13 @@ pub struct ExposureTuning {
     /// The brightest pixels left out start at this percent of the picture,
     /// as Unreal's High Percent.
     pub high_percent: f32,
+    /// The darkest pixels left out of the measure at night, in percent of
+    /// the picture: higher than by day, so that the eye measures the lit
+    /// part of a night street rather than its dark façades and sky.
+    pub night_low_percent: f32,
+    /// The brightest pixels left out at night start at this percent of the
+    /// picture.
+    pub night_high_percent: f32,
 }
 
 /// One blur of bloom: its size and how much of it is added.
@@ -124,6 +146,11 @@ pub struct BloomTuning {
     pub intensity: f32,
     /// What multiplies the size of every blur, as Unreal's Size Scale.
     pub size_scale: f32,
+    /// The ceiling of what feeds the blurs, in stops above the white of the
+    /// exposed picture: below it light spreads in proportion to its
+    /// brightness, above it no more, so that no light veils the picture.
+    /// Unreal's Standard bloom has none.
+    pub ceiling_stops: f32,
     /// The blurs added together, at most [`MAX_BLOOM_BLURS`].
     pub blurs: Vec<BloomBlur>,
 }
@@ -232,6 +259,25 @@ pub struct LightingTuning {
     pub sky_occlusion: SkyOcclusionTuning,
 }
 
+/// Checks the shares of the picture the eye leaves out of its measure, in
+/// percent, each refused with its name in `fields`: the darkest up to
+/// `low`, the brightest from `high`.
+fn validate_measure(
+    (low, high): (f32, f32),
+    (low_field, high_field): (&'static str, &'static str),
+) -> Result<(), InvalidValue> {
+    require(
+        (0.0..WHOLE_PERCENT).contains(&low),
+        low_field,
+        "be from 0 to 100, 100 excluded",
+    )?;
+    require(
+        high > low && high <= WHOLE_PERCENT,
+        high_field,
+        "be more than the low percent and at most 100",
+    )
+}
+
 /// Checks the biases and the filter radius of shadow maps, in texels, each
 /// refused with its name in `fields`: depth bias, normal bias, filter.
 fn validate_shadow_filtering(
@@ -330,25 +376,44 @@ impl Record for LightingTuning {
             "be between 0, night as bright as dusk, and 1, nothing made up",
         )?;
         require(
-            (0.0..=MAX_ADAPTATION_STOPS).contains(&exposure.adaptation_stops),
-            "exposure.adaptation_stops",
-            &format!("be between 0 and {MAX_ADAPTATION_STOPS} stops"),
+            (MIN_DUSK_EV100..exposure.dusk_ev100).contains(&exposure.night_ev100),
+            "exposure.night_ev100",
+            &format!("be from {MIN_DUSK_EV100} to dusk_ev100, dusk excluded"),
         )?;
+        for (stops, field) in [
+            (
+                exposure.light_adaptation_stops,
+                "exposure.light_adaptation_stops",
+            ),
+            (
+                exposure.dark_adaptation_stops,
+                "exposure.dark_adaptation_stops",
+            ),
+        ] {
+            require(
+                (0.0..=MAX_ADAPTATION_STOPS).contains(&stops),
+                field,
+                &format!("be between 0 and {MAX_ADAPTATION_STOPS} stops"),
+            )?;
+        }
         require_positive(exposure.speed_up, "exposure.speed_up")?;
         require_positive(exposure.speed_down, "exposure.speed_down")?;
-        require(
-            (0.0..WHOLE_PERCENT).contains(&exposure.low_percent),
-            "exposure.low_percent",
-            "be from 0 to 100, 100 excluded",
+        validate_measure(
+            (exposure.low_percent, exposure.high_percent),
+            ("exposure.low_percent", "exposure.high_percent"),
         )?;
-        require(
-            exposure.high_percent > exposure.low_percent && exposure.high_percent <= WHOLE_PERCENT,
-            "exposure.high_percent",
-            "be more than low_percent and at most 100",
+        validate_measure(
+            (exposure.night_low_percent, exposure.night_high_percent),
+            ("exposure.night_low_percent", "exposure.night_high_percent"),
         )?;
         let bloom = &self.bloom;
         require_not_negative(bloom.intensity, "bloom.intensity")?;
         require_not_negative(bloom.size_scale, "bloom.size_scale")?;
+        require(
+            (0.0..=MAX_BLOOM_CEILING_STOPS).contains(&bloom.ceiling_stops),
+            "bloom.ceiling_stops",
+            &format!("be between 0 and {MAX_BLOOM_CEILING_STOPS} stops"),
+        )?;
         require(
             bloom.blurs.len() <= MAX_BLOOM_BLURS,
             "bloom.blurs",
@@ -506,9 +571,11 @@ mod tests {
     use super::*;
 
     const VALUES: &str = "(
-        exposure: (dusk_ev100: 8.0, night_darkness: 0.7, adaptation_stops: 2.0,
-            speed_up: 3.0, speed_down: 1.0, low_percent: 10.0, high_percent: 90.0),
-        bloom: (intensity: 0.675, size_scale: 4.0, blurs: [
+        exposure: (dusk_ev100: 8.0, night_darkness: 0.7, night_ev100: 0.0,
+            light_adaptation_stops: 12.0, dark_adaptation_stops: 2.0,
+            speed_up: 3.0, speed_down: 1.0, low_percent: 10.0, high_percent: 90.0,
+            night_low_percent: 70.0, night_high_percent: 98.0),
+        bloom: (intensity: 0.675, size_scale: 4.0, ceiling_stops: 4.0, blurs: [
             (size: 0.3, weight: 0.3465), (size: 1.0, weight: 0.138), (size: 2.0, weight: 0.1176),
             (size: 10.0, weight: 0.066), (size: 30.0, weight: 0.066), (size: 64.0, weight: 0.061),
         ]),
@@ -540,7 +607,14 @@ mod tests {
                 normal_threshold: 30.0,
             }
         );
-        assert!((values.exposure.night_darkness - 0.7).abs() < f32::EPSILON);
+        let exposure = values.exposure;
+        assert!((exposure.night_darkness - 0.7).abs() < f32::EPSILON);
+        assert!(exposure.night_ev100.abs() < f32::EPSILON);
+        assert!((exposure.light_adaptation_stops - 12.0).abs() < f32::EPSILON);
+        assert!((exposure.dark_adaptation_stops - 2.0).abs() < f32::EPSILON);
+        assert!((exposure.night_low_percent - 70.0).abs() < f32::EPSILON);
+        assert!((exposure.night_high_percent - 98.0).abs() < f32::EPSILON);
+        assert!((values.bloom.ceiling_stops - 4.0).abs() < f32::EPSILON);
         assert_eq!(values.bloom.blurs.len(), MAX_BLOOM_BLURS);
         assert_eq!(
             values.bloom.blurs[3],
@@ -584,9 +658,34 @@ mod tests {
                 "exposure.night_darkness",
             ),
             (
-                "adaptation_stops: 2.0",
-                "adaptation_stops: -1.0",
-                "exposure.adaptation_stops",
+                "night_ev100: 0.0",
+                "night_ev100: 8.0",
+                "exposure.night_ev100",
+            ),
+            (
+                "night_ev100: 0.0",
+                "night_ev100: -11.0",
+                "exposure.night_ev100",
+            ),
+            (
+                "light_adaptation_stops: 12.0",
+                "light_adaptation_stops: 17.0",
+                "exposure.light_adaptation_stops",
+            ),
+            (
+                "light_adaptation_stops: 12.0",
+                "light_adaptation_stops: -1.0",
+                "exposure.light_adaptation_stops",
+            ),
+            (
+                "dark_adaptation_stops: 2.0",
+                "dark_adaptation_stops: -1.0",
+                "exposure.dark_adaptation_stops",
+            ),
+            (
+                "dark_adaptation_stops: 2.0",
+                "dark_adaptation_stops: NaN",
+                "exposure.dark_adaptation_stops",
             ),
             ("speed_up: 3.0", "speed_up: 0.0", "exposure.speed_up"),
             ("speed_down: 1.0", "speed_down: -1.0", "exposure.speed_down"),
@@ -604,6 +703,26 @@ mod tests {
                 "high_percent: 90.0",
                 "high_percent: 101.0",
                 "exposure.high_percent",
+            ),
+            (
+                "night_low_percent: 70.0",
+                "night_low_percent: 100.0",
+                "exposure.night_low_percent",
+            ),
+            (
+                "night_high_percent: 98.0",
+                "night_high_percent: 60.0",
+                "exposure.night_high_percent",
+            ),
+            (
+                "ceiling_stops: 4.0",
+                "ceiling_stops: -1.0",
+                "bloom.ceiling_stops",
+            ),
+            (
+                "ceiling_stops: 4.0",
+                "ceiling_stops: 21.0",
+                "bloom.ceiling_stops",
             ),
             ("intensity: 0.675", "intensity: -1.0", "bloom.intensity"),
             ("size_scale: 4.0", "size_scale: -4.0", "bloom.size_scale"),
@@ -844,9 +963,11 @@ mod tests {
             .replace("intensity: 0.675", "intensity: 0.0");
         assert!(parse_record::<LightingTuning>(&text).is_ok());
         let no_blur = "(
-            exposure: (dusk_ev100: 8.0, night_darkness: 1.0, adaptation_stops: 0.0,
-                speed_up: 3.0, speed_down: 1.0, low_percent: 0.0, high_percent: 100.0),
-            bloom: (intensity: 1.0, size_scale: 0.0, blurs: []),
+            exposure: (dusk_ev100: 8.0, night_darkness: 1.0, night_ev100: -10.0,
+                light_adaptation_stops: 0.0, dark_adaptation_stops: 0.0,
+                speed_up: 3.0, speed_down: 1.0, low_percent: 0.0, high_percent: 100.0,
+                night_low_percent: 0.0, night_high_percent: 100.0),
+            bloom: (intensity: 1.0, size_scale: 0.0, ceiling_stops: 0.0, blurs: []),
             sky_occlusion: (rays_per_pixel: 1, max_distance: 100.0, blur_radius: 0,
                 depth_threshold: 1.0, normal_threshold: 180.0),
             shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,

@@ -11,7 +11,7 @@ use coriolis_core::stars::StarCatalogue;
 use coriolis_core::texture::{TextureRole, mean_luminance};
 use coriolis_import::decode_png;
 use coriolis_render::{
-    AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings,
+    AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, Eye,
     LightShadowSettings, MAX_BLOOM_BLURS, Picture, Renderer, ShadowSettings, SkyLights,
     SkyOcclusionSettings, Star, horizontal_illuminance,
 };
@@ -87,7 +87,7 @@ impl SceneLight {
                 illuminance_lux: horizontal_illuminance(&sky),
                 exposure: exposure_settings(&lighting.exposure),
                 bloom: bloom_settings(&lighting.bloom),
-                eye_adapts: true,
+                eye: Eye::Adapts,
             },
             sky_occlusion: sky_occlusion_settings(&lighting.sky_occlusion),
             shadows: shadow_settings(&lighting.shadows),
@@ -137,11 +137,15 @@ fn exposure_settings(tuning: &ExposureTuning) -> ExposureSettings {
     ExposureSettings {
         dusk_ev100: tuning.dusk_ev100,
         night_darkness: tuning.night_darkness,
-        adaptation_stops: tuning.adaptation_stops,
+        night_ev100: tuning.night_ev100,
+        light_adaptation_stops: tuning.light_adaptation_stops,
+        dark_adaptation_stops: tuning.dark_adaptation_stops,
         speed_up: tuning.speed_up,
         speed_down: tuning.speed_down,
         low_percent: tuning.low_percent,
         high_percent: tuning.high_percent,
+        night_low_percent: tuning.night_low_percent,
+        night_high_percent: tuning.night_high_percent,
     }
 }
 
@@ -161,6 +165,7 @@ fn bloom_settings(tuning: &BloomTuning) -> BloomSettings {
     BloomSettings {
         intensity: tuning.intensity,
         size_scale: tuning.size_scale,
+        ceiling_stops: tuning.ceiling_stops,
         blurs,
     }
 }
@@ -247,7 +252,7 @@ mod tests {
         let sun = light.sky.sun.direction.normalize();
         assert!(sun.angle_between(step_8_sun).to_degrees() < 1.0, "{sun}");
         assert!(light.picture.illuminance_lux > 50_000.0);
-        assert!(light.picture.eye_adapts);
+        assert_eq!(light.picture.eye, Eye::Adapts);
     }
 
     #[test]
