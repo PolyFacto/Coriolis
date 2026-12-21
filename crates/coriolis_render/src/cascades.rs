@@ -137,12 +137,18 @@ pub struct ShadowResolutions {
     pub cascades: u32,
     /// The far cascade.
     pub far: u32,
+    /// The map of each spot light.
+    pub spot: u32,
+    /// Each of the six faces of the map of each point light.
+    pub point: u32,
 }
 
 /// Resolutions the renderer starts with, before the client gives its own.
 pub const DEFAULT_SHADOW_RESOLUTIONS: ShadowResolutions = ShadowResolutions {
     cascades: 2048,
     far: 4096,
+    spot: 1024,
+    point: 512,
 };
 
 /// Which light casts the shadows.

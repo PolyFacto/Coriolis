@@ -11,14 +11,16 @@ use coriolis_core::stars::StarCatalogue;
 use coriolis_core::texture::{TextureRole, mean_luminance};
 use coriolis_import::decode_png;
 use coriolis_render::{
-    AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, MAX_BLOOM_BLURS,
-    Picture, Renderer, ShadowSettings, SkyLights, SkyOcclusionSettings, Star,
-    horizontal_illuminance,
+    AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings,
+    LightShadowSettings, MAX_BLOOM_BLURS, Picture, Renderer, ShadowSettings, SkyLights,
+    SkyOcclusionSettings, Star, horizontal_illuminance,
 };
 use coriolis_sim::astronomy::sky_bodies;
 use coriolis_sim::calendar::CalendarDate;
 use coriolis_sim::clock::WorldTime;
-use coriolis_sim::{BloomTuning, ExposureTuning, LightingTuning, ShadowTuning, SkyOcclusionTuning};
+use coriolis_sim::{
+    BloomTuning, ExposureTuning, LightingTuning, LocalLightTuning, ShadowTuning, SkyOcclusionTuning,
+};
 
 use crate::app::ClientError;
 use crate::scene::encoded_at_high_quality;
@@ -56,6 +58,8 @@ pub(crate) struct SceneLight {
     pub(crate) sky_occlusion: SkyOcclusionSettings,
     /// How the sun and the moon cast shadows.
     pub(crate) shadows: ShadowSettings,
+    /// How many point and spot lights cast shadows, and how those are read.
+    pub(crate) light_shadows: LightShadowSettings,
 }
 
 impl SceneLight {
@@ -87,7 +91,20 @@ impl SceneLight {
             },
             sky_occlusion: sky_occlusion_settings(&lighting.sky_occlusion),
             shadows: shadow_settings(&lighting.shadows),
+            light_shadows: light_shadow_settings(&lighting.lights),
         }
+    }
+}
+
+/// The values of the lighting file for the shadows of point and spot
+/// lights as the renderer takes them.
+fn light_shadow_settings(tuning: &LocalLightTuning) -> LightShadowSettings {
+    LightShadowSettings {
+        priority_shadows: tuning.priority_shadows,
+        nearest_shadows: tuning.nearest_shadows,
+        depth_bias: tuning.depth_bias,
+        normal_bias: tuning.normal_bias,
+        filter_radius: tuning.filter_radius,
     }
 }
 
@@ -272,6 +289,9 @@ mod tests {
         values.shadows.far_distance = 800.0;
         values.shadows.contact_length = 0.0;
         values.shadows.filter_radius = 3.5;
+        values.lights.priority_shadows = 3;
+        values.lights.nearest_shadows = 5;
+        values.lights.filter_radius = 1.25;
         let light = SceneLight::at(FIXED_AFTERNOON, &place(), &values);
         assert_eq!(light.sky_occlusion.rays_per_pixel, 5);
         assert_eq!(light.sky_occlusion.normal_threshold_degrees, 45.0);
@@ -287,6 +307,21 @@ mod tests {
         assert_eq!(
             (light.shadows.depth_bias, light.shadows.normal_bias),
             (values.shadows.depth_bias, values.shadows.normal_bias)
+        );
+        assert_eq!(
+            (
+                light.light_shadows.priority_shadows,
+                light.light_shadows.nearest_shadows
+            ),
+            (3, 5)
+        );
+        assert_eq!(light.light_shadows.filter_radius, 1.25);
+        assert_eq!(
+            (
+                light.light_shadows.depth_bias,
+                light.light_shadows.normal_bias
+            ),
+            (values.lights.depth_bias, values.lights.normal_bias)
         );
         assert_eq!(light.picture.exposure.night_darkness, 0.25);
         assert_eq!(light.picture.bloom.intensity, 2.0);

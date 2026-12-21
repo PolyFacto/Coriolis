@@ -27,12 +27,21 @@
 // both, as the geometry passes draw it. Glass is never drawn here: the sun
 // passes through it. Each instance is drawn at the level of detail the
 // camera's passes of the frame chose for it.
+//
+// The same passes draw the shadow maps of point and spot lights, one view
+// at a time: a spot's map, or a face of a point light's cube. The CPU
+// lists for each view the runs of every level of each instance that may
+// cast into it, as `light_shadow_maps.rs` says; its task shader keeps the
+// runs of the level the camera's passes chose, and the clusters that may
+// cast into the view, and its mesh shader places them in the view.
 
 #include "clusters.slang"
 
 [[vk::binding(SHADOW_LISTS_BINDING, SHADOW_LIST_SET)]] RWStructuredBuffer<uint> shadow_lists;
 [[vk::binding(SHADOW_COUNTS_BINDING, SHADOW_LIST_SET)]] RWStructuredBuffer<uint> shadow_counts;
 [[vk::binding(SHADOW_ARGS_BINDING, SHADOW_LIST_SET)]] RWStructuredBuffer<uint> shadow_args;
+
+[[vk::binding(LIGHT_VIEWS_BINDING, FRAME_SET)]] StructuredBuffer<LightViewRecord> light_views;
 
 [[vk::push_constant]] ConstantBuffer<ShadowSelectConstants> select;
 
@@ -139,6 +148,48 @@ void shadow_select_main(uint3 thread : SV_DispatchThreadID)
     }
 }
 
+// Whether a ball, placed relative to the camera, may cast into view `view`
+// of a light: it lies outside none of the planes that bound it.
+bool may_cast_into_light_view(uint view, float3 center, float radius)
+{
+    LightViewRecord record = light_views[view];
+    for (uint plane = 0; plane < LIGHT_VIEW_PLANE_COUNT; plane++)
+    {
+        float4 inside = record.planes[plane];
+        if (dot(inside.xyz, center) + inside.w < -radius)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether a run drawn into the view of a light in the way of its draw call
+// draws there: a run of the level the instance shows, not left out for
+// looking small, drawn depth alone when whole and not cut out, through the
+// fragment shader otherwise.
+bool draws_into_light_view(InstanceRecord instance, uint coverage, float distance)
+{
+    if (coverage == COVERAGE_NONE || vanishes(instance, distance))
+    {
+        return false;
+    }
+    bool is_depth_only = coverage == COVERAGE_WHOLE && (materials[instance.material].flags & MATERIAL_CUTOUT) == 0;
+    return is_depth_only == ((draw.flags & DRAW_DEPTH_ONLY) != 0);
+}
+
+// Whether a ball, placed relative to the camera, may cast into what the
+// draw call draws: the cascade, or the view of a light, its flags name.
+bool may_cast_into_drawn(float3 center, float radius)
+{
+    uint drawn = draw.flags >> DRAW_CASCADE_SHIFT;
+    if ((draw.flags & DRAW_LIGHT_VIEW) != 0)
+    {
+        return may_cast_into_light_view(drawn, center, radius);
+    }
+    return may_cast_into(drawn, center, radius);
+}
+
 // What the task shader of a run hands to the mesh shaders, and how many of
 // its clusters it hands them.
 groupshared RunPayload shadow_payload;
@@ -153,16 +204,24 @@ void shadow_task_main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     uint run_place = shadow_lists[draw.first_run + group.x];
     RunRecord run = runs[run_place];
     InstanceRecord instance = instances[run.instance];
-    uint cascade = draw.flags >> DRAW_CASCADE_SHIFT;
+    bool is_light_view = (draw.flags & DRAW_LIGHT_VIEW) != 0;
     if (thread == 0)
     {
         uint level = run.flags >> RUN_LEVEL_SHIFT;
         uint coverage = COVERAGE_WHOLE;
         float share = 1.0;
-        if ((draw.flags & DRAW_DEPTH_ONLY) == 0)
+        // The selection judged the runs drawn into the cascades depth
+        // alone; the CPU listed those of the views of lights without
+        // knowing their level.
+        if ((draw.flags & DRAW_DEPTH_ONLY) == 0 || is_light_view)
         {
-            LevelState state = frame_state(instance, run.instance, model_distance(instance), true);
+            float distance = model_distance(instance);
+            LevelState state = frame_state(instance, run.instance, distance, true);
             coverage = run_coverage(state, level, instance.mesh_level_count, share);
+            if (is_light_view && !draws_into_light_view(instance, coverage, distance))
+            {
+                coverage = COVERAGE_NONE;
+            }
         }
         shadow_handed = 0;
         shadow_payload.instance = run.instance;
@@ -171,12 +230,12 @@ void shadow_task_main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         shadow_payload.share = share;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (thread < run.cluster_count)
+    if (thread < run.cluster_count && shadow_payload.coverage != COVERAGE_NONE)
     {
         uint cluster_place = run.first_cluster + thread;
         ClusterRecord cluster = clusters[cluster_place];
         float3 center = to_camera_relative(instance, cluster.bounds.xyz);
-        if (may_cast_into(cascade, center, cluster.bounds.w * instance.translation_scale.w))
+        if (may_cast_into_drawn(center, cluster.bounds.w * instance.translation_scale.w))
         {
             uint slot;
             InterlockedAdd(shadow_handed, 1, slot);
@@ -188,12 +247,16 @@ void shadow_task_main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 }
 
 // Where a vertex of a cluster of the instance of `payload` falls in the
-// cascade the draw call names.
+// cascade, or the view of a light, the draw call names.
 float4 shadow_clip_position(RunPayload payload, VertexRecord vertex)
 {
-    uint cascade = draw.flags >> DRAW_CASCADE_SHIFT;
+    uint drawn = draw.flags >> DRAW_CASCADE_SHIFT;
     float3 position = to_camera_relative(instances[payload.instance], vertex.position_u.xyz);
-    return float4(cascade_clip(cascade, position), 1.0);
+    if ((draw.flags & DRAW_LIGHT_VIEW) != 0)
+    {
+        return mul(light_views[drawn].clip_from_camera_relative, float4(position, 1.0));
+    }
+    return float4(cascade_clip(drawn, position), 1.0);
 }
 
 // The corners of a triangle of a cluster, packed in one word.

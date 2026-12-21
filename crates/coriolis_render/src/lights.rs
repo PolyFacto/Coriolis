@@ -16,7 +16,8 @@ use coriolis_core::math::Vec3;
 
 use crate::culling::Frustum;
 use crate::error::RenderError;
-use crate::interface::{LIGHT_IS_SPOT, LightRecord, MAX_VISIBLE_LIGHTS};
+use crate::interface::{LIGHT_IS_SPOT, LightRecord, MAX_VISIBLE_LIGHTS, NO_LIGHT_SHADOW};
+use crate::light_shadows::LightShadowFigures;
 use crate::shading::{distance_falloff, spot_cone};
 
 /// Widest outer half angle of a spot, in radians: Unreal's 89 degrees.
@@ -197,7 +198,7 @@ impl Light {
     }
 
     /// The light as the shaders read it, placed relative to a camera at
-    /// `camera`.
+    /// `camera`, without a shadow.
     pub(crate) fn record(&self, camera: Vec3) -> LightRecord {
         let (direction, cos_outer, cone_scale, flags) = match self.shape {
             LightShape::Point => (Vec3::ZERO, -1.0, 0.0, 0),
@@ -217,7 +218,7 @@ impl Light {
             direction_cone: direction.extend(cos_outer).to_array(),
             cone_scale,
             flags,
-            padding_0: 0,
+            shadow: NO_LIGHT_SHADOW,
             padding_1: 0,
         }
     }
@@ -267,6 +268,8 @@ pub struct LightFigures {
     /// What the graphics card counted of the light grid, when it was asked
     /// to count.
     pub grid: Option<LightGridFigures>,
+    /// Which lights in view cast a shadow, and what their shadow maps took.
+    pub shadows: LightShadowFigures,
 }
 
 /// What the graphics card counted of the light grid of a frame.
@@ -280,9 +283,23 @@ pub struct LightGridFigures {
     pub left_out_of_cells: u64,
 }
 
+/// A light a frame sees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SeenLight {
+    /// The light.
+    pub(crate) light: Light,
+    /// Whether it is one of the moving lights of the frame.
+    pub(crate) moves: bool,
+    /// The square of its distance from the camera, in square metres.
+    pub(crate) distance_squared: f32,
+}
+
 /// The lights a frame draws, as the shaders read them.
 pub(crate) struct FrameLights {
-    /// The lights in view, nearest first, relative to the camera.
+    /// The lights in view, nearest first.
+    pub(crate) seen: Vec<SeenLight>,
+    /// The same relative to the camera, as the shaders read them, without
+    /// their shadows.
     pub(crate) records: Vec<LightRecord>,
     /// How many there were and what became of them; nothing counted by the
     /// graphics card yet.
@@ -298,13 +315,25 @@ pub(crate) fn frame_lights(
     camera: Vec3,
     frustum: &Frustum,
 ) -> FrameLights {
-    let mut seen: Vec<(f32, &Light)> = immobile
+    let moves = immobile
         .iter()
-        .chain(moving)
-        .filter(|light| !frustum.is_out_of_view(light.position - camera, light.attenuation_radius))
-        .map(|light| (light.position.distance_squared(camera), light))
+        .map(|light| (light, false))
+        .chain(moving.iter().map(|light| (light, true)));
+    let mut seen: Vec<SeenLight> = moves
+        .filter(|(light, _)| {
+            !frustum.is_out_of_view(light.position - camera, light.attenuation_radius)
+        })
+        .map(|(light, moves)| SeenLight {
+            light: *light,
+            moves,
+            distance_squared: light.position.distance_squared(camera),
+        })
         .collect();
-    seen.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    seen.sort_by(|a, b| {
+        a.distance_squared
+            .partial_cmp(&b.distance_squared)
+            .unwrap_or(Ordering::Equal)
+    });
     let left_out = seen.len().saturating_sub(MAX_FRAME_LIGHTS);
     seen.truncate(MAX_FRAME_LIGHTS);
     let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
@@ -315,11 +344,10 @@ pub(crate) fn frame_lights(
             visible: count(seen.len()),
             left_out: count(left_out),
             grid: None,
+            shadows: LightShadowFigures::default(),
         },
-        records: seen
-            .into_iter()
-            .map(|(_, light)| light.record(camera))
-            .collect(),
+        records: seen.iter().map(|seen| seen.light.record(camera)).collect(),
+        seen,
     }
 }
 
@@ -534,6 +562,7 @@ mod tests {
                 visible: 4,
                 left_out: 0,
                 grid: None,
+                shadows: LightShadowFigures::default(),
             }
         );
     }

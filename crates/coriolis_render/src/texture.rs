@@ -15,6 +15,7 @@ use crate::gpu::{
     BC4_FORMAT, BC5_FORMAT, DEPTH_FORMAT, Gpu, LINEAR_BC7_FORMAT, LINEAR_TEXTURE_FORMAT,
     SRGB_BC7_FORMAT, SRGB_TEXTURE_FORMAT,
 };
+use crate::interface::CUBE_FACE_COUNT;
 
 /// A change of layout of part of an image, with the accesses and pipeline
 /// stages on each side of it.
@@ -68,10 +69,14 @@ pub(crate) enum ImageKind {
     /// This many pictures of the same size, seen as an array whose
     /// shaders pick one by its place.
     Layers(u32),
+    /// This many cubes, six faces each in Vulkan's order one cube after the
+    /// other, seen as an array of cubes whose shaders pick one by its place
+    /// and sample it along a direction.
+    Cubes(u32),
 }
 
 /// Number of faces of a cube image.
-const CUBE_FACES: u32 = 6;
+const CUBE_FACES: u32 = CUBE_FACE_COUNT;
 
 /// What a new image looks like.
 pub(crate) struct ImageDescription<'a> {
@@ -118,6 +123,11 @@ impl GpuImage {
                 (layers, vk::ImageType::TYPE_2D, 1),
                 vk::ImageCreateFlags::empty(),
                 vk::ImageViewType::TYPE_2D_ARRAY,
+            ),
+            ImageKind::Cubes(cubes) => (
+                (cubes * CUBE_FACES, vk::ImageType::TYPE_2D, 1),
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                vk::ImageViewType::CUBE_ARRAY,
             ),
         };
         let create_info = vk::ImageCreateInfo::default()

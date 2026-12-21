@@ -76,7 +76,7 @@ const CASCADE_ROWS: usize = 3;
 
 /// Depth a shadow map is cleared to: the farthest from the light, where
 /// nothing casts.
-const CLEARED_DEPTH: f32 = 0.0;
+pub(crate) const CLEARED_DEPTH: f32 = 0.0;
 
 /// How thick what the depth buffer holds is taken to be when a contact
 /// shadow passes behind it, in metres: behind more than that, the step has
@@ -90,7 +90,7 @@ const CONTACT_DEPTH_TOLERANCE: f32 = 0.002;
 
 /// Number of ways a caster is drawn: depth alone, or through the fragment
 /// shader.
-const SHADOW_PATHS: usize = SHADOW_PATH_COUNT as usize;
+pub(crate) const SHADOW_PATHS: usize = SHADOW_PATH_COUNT as usize;
 
 /// Number of lists of casters of a batch: one per cascade drawn and way.
 const LISTS_PER_BATCH: u32 = (FINE_CASCADE_COUNT + 1) * SHADOW_PATH_COUNT;
@@ -104,7 +104,7 @@ const MAX_BUFFER_UPDATE: usize = 65_536;
 
 /// The stages that read the values pushed by the passes of the shadows:
 /// those of the draw calls and those of the selection.
-const SHADOW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+pub(crate) const SHADOW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::TASK_EXT.as_raw()
         | vk::ShaderStageFlags::MESH_EXT.as_raw()
         | vk::ShaderStageFlags::FRAGMENT.as_raw()
@@ -119,7 +119,7 @@ const LIST_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 
 /// A shadow map whose previous picture is discarded once the frames before
 /// are done reading it, about to be drawn to.
-const SHADOW_MAP_TO_DRAWABLE: LayoutChange = LayoutChange {
+pub(crate) const SHADOW_MAP_TO_DRAWABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
     new_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::empty(),
@@ -140,13 +140,13 @@ const SHADOW_MAP_TO_DRAWN_FURTHER: LayoutChange = LayoutChange {
 };
 
 /// How a depth attachment is used: read and written.
-const DEPTH_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
+pub(crate) const DEPTH_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
     vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
         | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
 );
 
 /// A shadow map just drawn, about to be read by the passes that light.
-const SHADOW_MAP_TO_READABLE: LayoutChange = LayoutChange {
+pub(crate) const SHADOW_MAP_TO_READABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     new_layout: DEPTH_READ_LAYOUT,
     source_access: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
@@ -505,7 +505,7 @@ impl Targets {
 
 /// A view of layer `layer` of the depth image `image` of `format`, to draw
 /// into.
-fn layer_view(
+pub(crate) fn layer_view(
     gpu: &Gpu,
     image: vk::Image,
     format: vk::Format,
@@ -540,7 +540,7 @@ impl Drop for Targets {
 }
 
 /// The range of the layers `layers` of a depth image.
-fn layer_range(layers: Range<u32>) -> vk::ImageSubresourceRange {
+pub(crate) fn layer_range(layers: Range<u32>) -> vk::ImageSubresourceRange {
     subresource_range(vk::ImageAspectFlags::DEPTH, 0, 1)
         .base_array_layer(layers.start)
         .layer_count(layers.end - layers.start)
@@ -556,6 +556,99 @@ struct DrawnMap {
     list_slot: u32,
     /// Whether it starts from a cleared map.
     clears: bool,
+}
+
+/// What the passes that draw the shadow maps of the sun and the moon share
+/// with those that draw the shadow maps of lights: the layout of the passes,
+/// that of their set of lists of casters, the pipelines of each way, and the
+/// sampler that compares a depth with a shadow map.
+#[derive(Clone, Copy)]
+pub(crate) struct CasterPasses {
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) list_set_layout: vk::DescriptorSetLayout,
+    pub(crate) pipelines: [vk::Pipeline; SHADOW_PATHS],
+    pub(crate) sampler: vk::Sampler,
+}
+
+impl CasterPasses {
+    /// Records the binding of the frame set, the geometry set and the set
+    /// of the lists `list_set` at `bind_point`.
+    pub(crate) fn bind_sets(
+        &self,
+        device: &ash::Device,
+        commands: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        (frame_set, geometry_set): (vk::DescriptorSet, vk::DescriptorSet),
+        list_set: vk::DescriptorSet,
+    ) {
+        for (set, descriptors) in [
+            (FRAME_SET, frame_set),
+            (GEOMETRY_SET, geometry_set),
+            (SHADOW_LIST_SET, list_set),
+        ] {
+            // SAFETY: callers record outside or inside a rendering scope as
+            // the bind point allows, and every set belongs to the layout of
+            // the passes at its place.
+            unsafe {
+                device.cmd_bind_descriptor_sets(
+                    commands,
+                    bind_point,
+                    self.layout,
+                    set,
+                    &[descriptors],
+                    &[],
+                );
+            }
+        }
+    }
+}
+
+/// Records the start of the drawing of a shadow map, `view` of a depth
+/// image `side` texels wide in the layout of an attachment, cleared first
+/// when it `clears`, and sets the viewport and the scissor to the whole
+/// map. The caller ends the rendering scope.
+pub(crate) fn begin_map(
+    device: &ash::Device,
+    commands: vk::CommandBuffer,
+    view: vk::ImageView,
+    side: u32,
+    clears: bool,
+) {
+    let extent = vk::Extent2D {
+        width: side,
+        height: side,
+    };
+    let depth_attachment = vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .load_op(if clears {
+            vk::AttachmentLoadOp::CLEAR
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        })
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: CLEARED_DEPTH,
+                stencil: 0,
+            },
+        });
+    let rendering_info = vk::RenderingInfo::default()
+        .render_area(extent.into())
+        .layer_count(1)
+        .depth_attachment(&depth_attachment);
+    let viewport = vk::Viewport::default()
+        .width(pixels_as_f32(side))
+        .height(pixels_as_f32(side))
+        .min_depth(DEPTH_RANGE.0)
+        .max_depth(DEPTH_RANGE.1);
+    // SAFETY: callers record outside a rendering scope, with the view in
+    // the layout of an attachment, and end the scope this starts.
+    unsafe {
+        device.cmd_begin_rendering(commands, &rendering_info);
+        device.cmd_set_viewport(commands, 0, &[viewport]);
+        device.cmd_set_scissor(commands, 0, &[extent.into()]);
+    }
 }
 
 /// The shadow maps, the passes that draw them and the values each frame in
@@ -768,6 +861,16 @@ impl ShadowMaps {
         Ok(())
     }
 
+    /// What the passes of the shadows of lights share with these.
+    pub(crate) fn caster_passes(&self) -> CasterPasses {
+        CasterPasses {
+            layout: self.layout,
+            list_set_layout: self.list_set_layout,
+            pipelines: self.pipelines,
+            sampler: self.sampler,
+        }
+    }
+
     /// Points the set of each frame in flight, in the order of the frames,
     /// to its values and to the shadow maps. No frame that uses them may
     /// still be drawing.
@@ -782,9 +885,9 @@ impl ShadowMaps {
         }
     }
 
-    /// Makes the shadow maps `resolutions` texels wide, once every frame
-    /// is drawn, and points the sets of the frames in flight to them.
-    /// Nothing happens when they already are.
+    /// Makes the shadow maps of the cascades as wide as `resolutions` says,
+    /// once every frame is drawn, and points the sets of the frames in
+    /// flight to them. Nothing happens when they already are.
     ///
     /// # Errors
     ///
@@ -796,7 +899,8 @@ impl ShadowMaps {
         clusters: &ClusterPipeline,
         frame_sets: &[vk::DescriptorSet],
     ) -> Result<(), RenderError> {
-        if resolutions == self.targets.resolutions {
+        let current = self.targets.resolutions;
+        if (resolutions.cascades, resolutions.far) == (current.cascades, current.far) {
             return Ok(());
         }
         // SAFETY: the device is alive; waiting has no other requirement.
@@ -1034,28 +1138,11 @@ impl ShadowMaps {
         &self,
         commands: vk::CommandBuffer,
         bind_point: vk::PipelineBindPoint,
-        (frame_set, geometry_set): (vk::DescriptorSet, vk::DescriptorSet),
+        sets: (vk::DescriptorSet, vk::DescriptorSet),
         list_set: vk::DescriptorSet,
     ) {
-        for (set, descriptors) in [
-            (FRAME_SET, frame_set),
-            (GEOMETRY_SET, geometry_set),
-            (SHADOW_LIST_SET, list_set),
-        ] {
-            // SAFETY: callers record outside or inside a rendering scope as
-            // the bind point allows, and every set belongs to the layout of
-            // the passes at its place.
-            unsafe {
-                self.gpu.device.cmd_bind_descriptor_sets(
-                    commands,
-                    bind_point,
-                    self.layout,
-                    set,
-                    &[descriptors],
-                    &[],
-                );
-            }
-        }
+        self.caster_passes()
+            .bind_sets(&self.gpu.device, commands, bind_point, sets, list_set);
     }
 
     /// Records the drawing of `map`: the casters of each batch listed for
@@ -1069,45 +1156,15 @@ impl ShadowMaps {
         batches: &[Option<ShadowBatch>],
     ) {
         let device = &self.gpu.device;
-        let extent = vk::Extent2D {
-            width: map.side,
-            height: map.side,
-        };
-        let depth_attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(map.view)
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(if map.clears {
-                vk::AttachmentLoadOp::CLEAR
-            } else {
-                vk::AttachmentLoadOp::LOAD
-            })
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: CLEARED_DEPTH,
-                    stencil: 0,
-                },
-            });
-        let rendering_info = vk::RenderingInfo::default()
-            .render_area(extent.into())
-            .layer_count(1)
-            .depth_attachment(&depth_attachment);
-        let viewport = vk::Viewport::default()
-            .width(pixels_as_f32(map.side))
-            .height(pixels_as_f32(map.side))
-            .min_depth(DEPTH_RANGE.0)
-            .max_depth(DEPTH_RANGE.1);
         let call_size = u32::try_from(size_of_val(&EMPTY_CALL)).unwrap_or(0);
-        // SAFETY: the command buffer is recording outside a rendering scope,
-        // the view is of a map in the layout given here, the pipelines draw
-        // into depth alone of its format, every set belongs to the layout of
-        // the passes, the constants match it, and every indirect call lies
-        // within the buffer of the calls, its groups counted by the
-        // selection within what one call may start.
+        begin_map(device, commands, map.view, map.side, map.clears);
+        // SAFETY: the command buffer is recording inside the rendering scope
+        // of the map, the pipelines draw into depth alone of its format,
+        // every set belongs to the layout of the passes, the constants match
+        // it, and every indirect call lies within the buffer of the calls,
+        // its groups counted by the selection within what one call may
+        // start.
         unsafe {
-            device.cmd_begin_rendering(commands, &rendering_info);
-            device.cmd_set_viewport(commands, 0, &[viewport]);
-            device.cmd_set_scissor(commands, 0, &[extent.into()]);
             for (path, pipeline) in (0..).zip(self.pipelines) {
                 device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 self.bind_sets(commands, vk::PipelineBindPoint::GRAPHICS, sets, lists.set);

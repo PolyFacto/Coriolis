@@ -80,6 +80,11 @@ const _: () = assert!(LIGHT_CELL_WORDS == MAX_LIGHTS_PER_CELL + 1);
 const _: () =
     assert!(SKY_IRRADIANCE_COEFFICIENTS as usize == crate::shading::IRRADIANCE_COEFFICIENT_COUNT);
 
+// A light without a shadow names no shadow of the frame, and each light
+// that casts one has room for the six views of a cube.
+const _: () = assert!(NO_LIGHT_SHADOW >= MAX_LIGHT_SHADOWS);
+const _: () = assert!(MAX_LIGHT_VIEWS == MAX_LIGHT_SHADOWS * CUBE_FACE_COUNT);
+
 // The far cascade of the shadows comes after the fine ones.
 const _: () = assert!(FAR_CASCADE == FINE_CASCADE_COUNT && FAR_CASCADE + 1 == CASCADE_COUNT);
 
