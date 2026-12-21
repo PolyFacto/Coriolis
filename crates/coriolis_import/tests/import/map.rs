@@ -356,6 +356,94 @@ fn a_placed_copy_takes_the_fade_and_the_disappearance_of_its_model_unless_it_has
     assert_eq!(read, [allowed, never]);
 }
 
+#[test]
+fn a_map_hands_over_its_own_lights_and_those_each_copy_brings() {
+    let project = Project::new("map_lights");
+    project.write("lamp.glb", &two_material_model().glb());
+    project.write(
+        "lamp.ron",
+        br#"(lights: [
+            (name: Some("bulb"), shape: Point, position: (0, 0, 2), lumens: 800.0,
+                glow: Some("M_Bulb")),
+            (shape: Spot(inner_angle: 10.0, outer_angle: 30.0), position: (0, 0, 4),
+                lumens: 5000.0, switch: Some("street_lamps")),
+        ])"#,
+    );
+    project.write(
+        "maps/yard/a.ron",
+        r#"(model: "lamp", position: (10, 0, 0))"#.as_bytes(),
+    );
+    project.write(
+        "maps/yard/b.ron",
+        r#"(model: "lamp", position: (20, 0, 0), scale: (2, 2, 2),
+            lights: [(light: Name("bulb"), on: Some(false)), (light: Index(1), lumens: Some(100.0))])"#
+            .as_bytes(),
+    );
+    project.write(
+        "maps/yard/porch.ron",
+        b"(light: (shape: Point, position: (1, 2, 3), lumens: 400.0, colour: Temperature(2700.0)))",
+    );
+    let mut reader = reader(&project);
+    let update = reader.read();
+    assert!(update.problems.is_empty(), "{:?}", update.problems);
+    assert_eq!(update.lights.len(), 1);
+    assert!(
+        update.lights[0]
+            .position
+            .abs_diff_eq(Vec3::new(1.0, 2.0, 3.0), TOLERANCE)
+    );
+    let no_materials = MaterialFiles::default();
+    let scenery = scenery_fingerprint(&update.collisions, &no_materials);
+    let [a, b] = [&update.placed[0], &update.placed[1]];
+    assert_eq!((a.lights.len(), b.lights.len()), (2, 2));
+    assert!(a.lights[0].settings.on && !b.lights[0].settings.on);
+    assert_eq!(a.lights[0].settings.glow.as_deref(), Some("M_Bulb"));
+    assert!((b.lights[1].settings.lumens - 100.0).abs() < f32::EPSILON);
+    assert!(
+        b.lights[1]
+            .position
+            .abs_diff_eq(Vec3::new(20.0, 0.0, 8.0), TOLERANCE)
+    );
+    // The lights are read when the map is: nothing was imported for them.
+    project.write(
+        "lamp.ron",
+        br#"(lights: [(name: Some("bulb"), shape: Point, position: (0, 0, 2), lumens: 900.0)])"#,
+    );
+    let update = reader.read();
+    assert!(update.models.is_empty());
+    // Lights change nothing of what is collided against.
+    assert_eq!(
+        scenery_fingerprint(&update.collisions, &no_materials),
+        scenery
+    );
+    // The second copy overrides a light the model no longer has: it says
+    // so, and brings no light; the first brings the one left.
+    assert_eq!(update.placed[0].lights.len(), 1);
+    assert!(update.placed[1].lights.is_empty());
+    assert_eq!(update.problems.len(), 1);
+    assert_eq!(update.problems[0].file, "maps/yard/b.ron");
+    assert!(
+        update.problems[0].reason.contains("lights[1].light"),
+        "{}",
+        update.problems[0].reason
+    );
+    // A light file that breaks keeps the light as it was, and says so.
+    project.write("maps/yard/porch.ron", b"(light: (shape: Point))");
+    let update = reader.read();
+    assert_eq!(update.lights.len(), 1);
+    assert!(
+        update
+            .problems
+            .iter()
+            .any(|problem| problem.file == "maps/yard/porch.ron"),
+        "{:?}",
+        update.problems
+    );
+    // The server collides against the model alone.
+    let server = load_map_collisions(&project.folders(), "yard").unwrap();
+    assert_eq!(server.len(), 2);
+}
+
 /// How the material of that name is drawn in an update.
 fn drawing<'a>(update: &'a MapUpdate, name: &str) -> &'a MaterialDrawing {
     &update

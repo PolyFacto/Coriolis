@@ -1,7 +1,6 @@
-// How bright the picture is made, how much the brightest light spreads and
 // How bright the picture is made, how much the brightest light spreads, how
-// far the sun and the moon cast shadows and how dark the sky leaves an
-// interior. What a player can see in the dark, through glare, in the shade of
+// far the sun, the moon and the lights cast shadows and how dark the sky
+// leaves an interior. What a player can see in the dark, through glare, in the shade of
 // a distant building and in a room depends on them, so they are the server's
 // values, sent to its clients: nobody sees better than the others. Saving
 // this file applies it to the running server and its clients.
@@ -22,11 +21,15 @@
         // readable, and a moonless night, lit by the glow of the sky and
         // the stars, shows little more than shapes.
         night_darkness: 0.3,
-        // How far the eye adapts around the base, in stops each way: 2 is up
-        // to four times brighter or darker. Entering a dark room, the eye
-        // gets used to it a little, but the room stays dark. As Unreal's Min
-        // and Max EV100, set around the base instead of fixed.
-        adaptation_stops: 2.0,
+        // How far the eye adapts around the base, in stops, as Unreal's Max
+        // and Min EV100 set from the base instead of fixed; each stop is
+        // twice as bright or dark. Towards light, far: the picture darkens
+        // until a place lit at night reads, the ground under a street lamp as
+        // a pool of light among dark façades. Towards darkness, little:
+        // entering a dark room or looking at a field without light, the eye
+        // gets used to it a little, but it stays dark.
+        light_adaptation_stops: 12.0,
+        dark_adaptation_stops: 2.0,
         // How fast the eye adapts, in stops per second: towards brighter, as
         // Unreal's Speed Up, and towards darker, as its Speed Down. Coming
         // out into the sun dazzles briefly; going into the dark takes longer.
@@ -37,16 +40,33 @@
         // as Unreal's Low Percent and High Percent.
         low_percent: 10.0,
         high_percent: 90.0,
+        // The same at night: the eye measures the lit part of the picture,
+        // not the dark façades and sky that fill most of a street at night.
+        night_low_percent: 70.0,
+        night_high_percent: 98.0,
+        // Below this exposure, in EV100 as for dusk above, the eye measures
+        // as at night; from dusk to here it moves gradually from the day's
+        // measure to the night's. 0 is about the end of twilight, when the
+        // light of the sky has fallen to a few lux.
+        night_ev100: 0.0,
     ),
     // Bloom, as Unreal's Standard bloom without threshold (Threshold -1):
     // everything bright spreads a little around itself, in proportion to its
-    // brightness, through several blurs of different sizes added together.
+    // brightness up to a ceiling, through several blurs of different sizes
+    // added together.
     bloom: (
         // How much of the blurs is added, as Unreal's Intensity. 0 switches
         // bloom off.
         intensity: 0.675,
         // What multiplies the size of every blur, as Unreal's Size Scale.
         size_scale: 4.0,
+        // The ceiling of what spreads, in stops above the white of the
+        // picture: below it a light spreads in proportion to its brightness,
+        // so a lamp keeps its halo; above it no more, so that no light, a
+        // glowing panel or a lamp shone at the eye, veils the whole picture.
+        // 4 is sixteen times the white. Unreal's Standard bloom has no such
+        // ceiling.
+        ceiling_stops: 4.0,
         // The blurs, at most six, as Unreal's Bloom1 to Bloom6: the size of
         // each, in percent of the width of the picture before size_scale,
         // and how much of it is added (its Tint, in grey). These are
@@ -105,6 +125,33 @@
         // (a brick, a step, a cup on a table) the shadow the cascades are
         // too coarse for. 0 switches them off.
         contact_length: 0.25,
+    ),
+    // Shadows of the point lights and spot lights, as the shadows of
+    // Unreal's Point Light and Spot Light: each light that casts one gets a
+    // shadow map of its own (a spot light one, a point light six, one per
+    // face of a cube). Every light shines, but only so many cast a shadow at
+    // once, in two reserves. The resolution of these shadow maps is a
+    // quality setting of each player (client.ron); how many lights cast a
+    // shadow is the same for everybody, whatever the quality.
+    lights: (
+        // The first reserve: lights marked as priority (a flashlight, whose
+        // shadow tells where its holder is) always cast their shadow, up to
+        // this many in view at once, the nearest first. From 0 to 32.
+        priority_shadows: 16,
+        // The second reserve: of the other lights, the nearest this many
+        // cast a shadow; the next ones light without one. From 0 to 32.
+        nearest_shadows: 8,
+        // How far the shadow test is pushed towards the light, in texels of
+        // each light's shadow map, as Unreal's Shadow Bias: as for the sun
+        // above.
+        depth_bias: 1.0,
+        // How far the point tested is pushed out of its surface, in texels,
+        // as Unreal's Shadow Slope Bias.
+        normal_bias: 1.5,
+        // Radius of the disc of samples that softens the edge of a shadow,
+        // in texels of each light's shadow map. 0 reads a single texel. At
+        // most 8.
+        filter_radius: 2.0,
     ),
     // Sky occlusion, in the role of Unreal's Distance Field Ambient
     // Occlusion: how much of the sky each pixel sees, which darkens the

@@ -8,15 +8,26 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
-use coriolis_render::{CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, PassTimes, SurfaceSize};
+use coriolis_render::{
+    CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, LightFigures, LightGridFigures,
+    LightShadowFigures, PassTimes, SurfaceSize,
+};
 use coriolis_samples::SampleScene;
+use coriolis_sim::clock::WorldTime;
 
+use crate::debug_panel::{clock_text, hours_and_minutes};
 use crate::flight::MeasuredFrame;
+use crate::sky::FIXED_AFTERNOON;
 
 /// Where reports are written, relative to the directory the client is
 /// started in. Git ignores it: a report that is to be kept as a reference
 /// is copied under docs/reports/.
 const REPORT_DIRECTORY: &str = "reports";
+
+/// What follows the name of the flight in the name of the report of a
+/// flight replayed at another hour than the reference images, before the
+/// hour and minute.
+const AT_HOUR: &str = "_at_";
 
 /// What ends the name of a report, after the name of its flight.
 const REPORT_EXTENSION: &str = "txt";
@@ -89,6 +100,8 @@ pub(crate) struct Figures {
     pub(crate) culling: Option<CullingCounts>,
     /// Draw calls per frame.
     pub(crate) draw_calls: Count,
+    /// The point and spot lights per frame.
+    pub(crate) lights: LightCounts,
     /// The mean time the graphics card took over the passes it timed;
     /// nothing when it timed none.
     pub(crate) pass_times: Option<PassTimes>,
@@ -116,6 +129,97 @@ pub(crate) struct CullingCounts {
     pub(crate) objects_fading: Count,
     /// Instances in view left out because they looked too small.
     pub(crate) objects_vanished: Count,
+}
+
+/// The point and spot lights of the frames of a flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightCounts {
+    /// Immobile lights in the scene.
+    pub(crate) immobile: Count,
+    /// Moving lights.
+    pub(crate) moving: Count,
+    /// Lights in view each frame drew.
+    pub(crate) visible: Count,
+    /// Lights in view left out of a frame that held no more.
+    pub(crate) left_out: Count,
+    /// What the graphics card counted of the light grid; nothing when it
+    /// counted no frame.
+    pub(crate) grid: Option<LightGridCounts>,
+    /// Which lights cast a shadow, and what their shadow maps took.
+    pub(crate) shadows: LightShadowCounts,
+}
+
+/// The shadows of the point and spot lights of the frames of a flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightShadowCounts {
+    /// Priority lights in view.
+    pub(crate) priority_in_view: Count,
+    /// Of which those that cast a shadow.
+    pub(crate) priority_shadowed: Count,
+    /// Other lights in view that cast a shadow.
+    pub(crate) others_in_view: Count,
+    /// Of which those that cast it, the nearest.
+    pub(crate) others_shadowed: Count,
+    /// Of which those left without, beyond their reserve.
+    pub(crate) others_unshadowed: Count,
+    /// Immobile lights whose kept shadow a frame read as it was.
+    pub(crate) kept_reused: Count,
+    /// Immobile lights whose kept shadow a frame drew again.
+    pub(crate) kept_redrawn: Count,
+}
+
+/// What the graphics card counted of the light grid, over the frames of a
+/// flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightGridCounts {
+    /// The most lights that touched one cell.
+    pub(crate) most_in_cell: Count,
+    /// Lights left out of cells that had no room for them.
+    pub(crate) left_out_of_cells: Count,
+}
+
+impl LightCounts {
+    /// Works the counts out from the frames of a flight.
+    fn of(frames: &[MeasuredFrame]) -> Self {
+        let count = |read: fn(LightFigures) -> u64| {
+            Count::of(frames.iter().map(move |frame| read(frame.figures.lights)))
+        };
+        let counted = || frames.iter().filter_map(|frame| frame.figures.lights.grid);
+        let grid_count = |read: fn(LightGridFigures) -> u64| Count::of(counted().map(read));
+        Self {
+            immobile: count(|lights| lights.immobile),
+            moving: count(|lights| lights.moving),
+            visible: count(|lights| lights.visible),
+            left_out: count(|lights| lights.left_out),
+            grid: counted().next().map(|_| LightGridCounts {
+                most_in_cell: grid_count(|grid| grid.most_in_cell),
+                left_out_of_cells: grid_count(|grid| grid.left_out_of_cells),
+            }),
+            shadows: LightShadowCounts::of(frames),
+        }
+    }
+}
+
+impl LightShadowCounts {
+    /// Works the counts out from the frames of a flight.
+    fn of(frames: &[MeasuredFrame]) -> Self {
+        let count = |read: fn(LightShadowFigures) -> u64| {
+            Count::of(
+                frames
+                    .iter()
+                    .map(move |frame| read(frame.figures.lights.shadows)),
+            )
+        };
+        Self {
+            priority_in_view: count(|shadows| shadows.priority_in_view),
+            priority_shadowed: count(|shadows| shadows.priority_shadowed),
+            others_in_view: count(|shadows| shadows.others_in_view),
+            others_shadowed: count(|shadows| shadows.others_shadowed),
+            others_unshadowed: count(|shadows| shadows.others_unshadowed),
+            kept_reused: count(|shadows| shadows.kept_reused),
+            kept_redrawn: count(|shadows| shadows.kept_redrawn),
+        }
+    }
 }
 
 impl CullingCounts {
@@ -161,6 +265,7 @@ impl Figures {
             triangles: frames.iter().map(|frame| frame.figures.triangles).max()?,
             culling: CullingCounts::of(frames),
             draw_calls: Count::of(frames.iter().map(|frame| frame.figures.draw_calls)),
+            lights: LightCounts::of(frames),
             pass_times: PassTimes::mean(frames.iter().filter_map(|frame| frame.figures.pass_times)),
         })
     }
@@ -192,6 +297,8 @@ pub(crate) struct Setting {
     pub(crate) device: DeviceInfo,
     /// Size of the drawn image, in pixels.
     pub(crate) resolution: SurfaceSize,
+    /// The moment of the world it was replayed at.
+    pub(crate) time: WorldTime,
 }
 
 fn milliseconds(time: Duration) -> f64 {
@@ -214,6 +321,7 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Graphics card: {card}\n\
          Driver: {driver}\n\
          Resolution: {width} x {height}\n\
+         World time: {time} (local solar time)\n\
          Presentation: not waiting for the display\n\
          \n\
          Frame time, mean: {mean:.3} ms\n\
@@ -225,14 +333,17 @@ pub(crate) fn report_text(setting: &Setting, figures: &Figures) -> String {
          Triangles in the scene: {triangles}\n\
          {culling}\
          Draw calls: {draw_calls}\n\
+         {lights}\
          {passes}",
         flight = setting.flight.display(),
+        time = clock_text(setting.time),
         renderer = setting.renderer,
         objects = figures.objects,
         clusters = figures.clusters,
         triangles = figures.triangles,
         culling = culling_text(figures.culling.as_ref()),
         draw_calls = figures.draw_calls.text(),
+        lights = lights_text(&figures.lights),
         passes = passes_text(figures.pass_times.as_ref()),
         frames = figures.frame_count,
         scene = setting.scene,
@@ -289,6 +400,48 @@ fn culling_text(culling: Option<&CullingCounts>) -> String {
     )
 }
 
+/// The lines of a report that say how many point and spot lights the
+/// frames had and what became of them.
+fn lights_text(lights: &LightCounts) -> String {
+    let grid = lights.grid.map_or_else(
+        || "Light grid: not counted\n".to_owned(),
+        |grid| {
+            format!(
+                "Most lights touching one cell of the light grid: {}\n\
+                 Lights left out of full cells of the light grid: {}\n",
+                grid.most_in_cell.text(),
+                grid.left_out_of_cells.text(),
+            )
+        },
+    );
+    let shadows = &lights.shadows;
+    format!(
+        "Point and spot lights in the scene, immobile: {}\n\
+         Point and spot lights in the scene, moving: {}\n\
+         Point and spot lights in view: {}\n\
+         Point and spot lights in view left out of a full frame: {}\n\
+         {grid}\
+         Priority lights in view: {}\n\
+         Priority lights in view with a shadow: {}\n\
+         Other lights in view that cast a shadow: {}\n\
+         Other lights in view with a shadow: {}\n\
+         Other lights in view left without a shadow: {}\n\
+         Kept shadows of immobile lights reused: {}\n\
+         Kept shadows of immobile lights drawn again: {}\n",
+        lights.immobile.text(),
+        lights.moving.text(),
+        lights.visible.text(),
+        lights.left_out.text(),
+        shadows.priority_in_view.text(),
+        shadows.priority_shadowed.text(),
+        shadows.others_in_view.text(),
+        shadows.others_shadowed.text(),
+        shadows.others_unshadowed.text(),
+        shadows.kept_reused.text(),
+        shadows.kept_redrawn.text(),
+    )
+}
+
 /// The lines of a report that say what the graphics card took over the
 /// passes it timed.
 fn passes_text(times: Option<&PassTimes>) -> String {
@@ -298,18 +451,32 @@ fn passes_text(times: Option<&PassTimes>) -> String {
     format!(
         "Shadows of the sun and the moon on the graphics card, mean: {:.3} ms \
          (of which the far cascade {:.3} ms)\n\
+         Shadows of point and spot lights on the graphics card, mean: {:.3} ms\n\
          Sky occlusion on the graphics card, mean: {:.3} ms\n\
-         Top-level acceleration structure on the graphics card, mean: {:.3} ms\n",
-        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level,
+         Top-level acceleration structure on the graphics card, mean: {:.3} ms\n\
+         Light grid on the graphics card, mean: {:.3} ms\n",
+        times.shadows,
+        times.far_cascade,
+        times.light_shadows,
+        times.sky_occlusion,
+        times.top_level,
+        times.light_grid,
     )
 }
 
-/// Where the report of a flight is written: under the directory of the
-/// reports, named after the file of the flight.
-pub(crate) fn report_path(flight: &Path) -> PathBuf {
-    let name = flight
+/// Where the report of a flight replayed at `time` is written: under the
+/// directory of the reports, named after the file of the flight, and the
+/// hour when it is not that of the reference images.
+pub(crate) fn report_path(flight: &Path, time: WorldTime) -> PathBuf {
+    let mut name = flight
         .file_stem()
-        .map_or_else(|| Path::new("flight").to_owned(), PathBuf::from);
+        .map_or_else(|| "flight".into(), ToOwned::to_owned);
+    // A flight replayed at another hour than the reference images keeps
+    // the report of the afternoon.
+    if time != FIXED_AFTERNOON {
+        let (hours, minutes) = hours_and_minutes(time.hour);
+        name.push(format!("{AT_HOUR}{hours:02}{minutes:02}"));
+    }
     Path::new(REPORT_DIRECTORY)
         .join(name)
         .with_extension(REPORT_EXTENSION)
@@ -318,7 +485,7 @@ pub(crate) fn report_path(flight: &Path) -> PathBuf {
 /// Writes a report where the reports of its flight go, replacing the
 /// previous one, and says where.
 pub(crate) fn write_report(setting: &Setting, figures: &Figures) -> Result<PathBuf, io::Error> {
-    let path = report_path(&setting.flight);
+    let path = report_path(&setting.flight, setting.time);
     fs::create_dir_all(REPORT_DIRECTORY)?;
     fs::write(&path, report_text(setting, figures))?;
     Ok(path)
@@ -361,7 +528,28 @@ mod tests {
                         far_cascade: f64::from(number) * 0.002,
                         sky_occlusion: 0.3,
                         top_level: if number % 2 == 0 { 0.2 } else { 0.0 },
+                        light_grid: 0.04,
+                        light_shadows: 0.25,
                     }),
+                    lights: LightFigures {
+                        immobile: 12,
+                        moving: u64::from(number % 2),
+                        visible: 6,
+                        left_out: 0,
+                        grid: Some(LightGridFigures {
+                            most_in_cell: u64::from(number % 5),
+                            left_out_of_cells: 0,
+                        }),
+                        shadows: LightShadowFigures {
+                            priority_in_view: 1,
+                            priority_shadowed: 1,
+                            others_in_view: 5,
+                            others_shadowed: 4,
+                            others_unshadowed: 1,
+                            kept_reused: 3 + u64::from(number % 2),
+                            kept_redrawn: 1 - u64::from(number % 2),
+                        },
+                    },
                 },
                 memory: u64::from(number) * 1_048_576,
             })
@@ -428,12 +616,15 @@ mod tests {
         for frame in &mut frames {
             frame.figures.culling = None;
             frame.figures.pass_times = None;
+            frame.figures.lights.grid = None;
         }
         let figures = Figures::of(&frames).unwrap();
         assert_eq!(figures.culling, None);
         assert_eq!(figures.pass_times, None);
+        assert_eq!(figures.lights.grid, None);
         let text = report_text(&setting(), &figures);
         assert!(text.contains("Culling: not counted"));
+        assert!(text.contains("Light grid: not counted"));
         assert!(text.contains("Time of the passes on the graphics card: not measured"));
     }
 
@@ -450,6 +641,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
+            time: FIXED_AFTERNOON,
         }
     }
 
@@ -486,6 +678,21 @@ mod tests {
              (of which the far cascade 0.201 ms)",
             "Sky occlusion on the graphics card, mean: 0.300 ms",
             "Top-level acceleration structure on the graphics card, mean: 0.100 ms",
+            "Light grid on the graphics card, mean: 0.040 ms",
+            "Shadows of point and spot lights on the graphics card, mean: 0.250 ms",
+            "Point and spot lights in the scene, immobile: mean 12, peak 12",
+            "Point and spot lights in the scene, moving: mean 0, peak 1",
+            "Point and spot lights in view: mean 6, peak 6",
+            "Point and spot lights in view left out of a full frame: mean 0, peak 0",
+            "Most lights touching one cell of the light grid: mean 2, peak 4",
+            "Lights left out of full cells of the light grid: mean 0, peak 0",
+            "Priority lights in view: mean 1, peak 1",
+            "Priority lights in view with a shadow: mean 1, peak 1",
+            "Other lights in view that cast a shadow: mean 5, peak 5",
+            "Other lights in view with a shadow: mean 4, peak 4",
+            "Other lights in view left without a shadow: mean 1, peak 1",
+            "Kept shadows of immobile lights reused: mean 4, peak 4",
+            "Kept shadows of immobile lights drawn again: mean 0, peak 1",
         ] {
             assert!(
                 text.lines().any(|found| found.starts_with(line)),
@@ -493,8 +700,26 @@ mod tests {
             );
         }
         assert_eq!(
-            report_path(&setting.flight),
+            report_path(&setting.flight, setting.time),
             Path::new("reports").join("district.txt")
+        );
+        let night = WorldTime {
+            hour: 22.5,
+            ..FIXED_AFTERNOON
+        };
+        assert_eq!(
+            report_path(&setting.flight, night),
+            Path::new("reports").join("district_at_2230.txt")
+        );
+        assert!(
+            report_text(
+                &Setting {
+                    time: night,
+                    ..setting
+                },
+                &Figures::of(&frames()).unwrap()
+            )
+            .contains("World time: 2026-08-21 22:30 (local solar time)")
         );
     }
 }

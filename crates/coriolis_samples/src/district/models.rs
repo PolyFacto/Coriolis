@@ -6,9 +6,12 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
+use coriolis_core::content::LightSettings;
 use coriolis_core::math::{Aabb, Mat4, Vec2, Vec3};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
 use coriolis_core::solid::Heading;
+
+use super::lamps::{street_lamp_lens, street_lamp_light};
 
 /// One piece of a model, in the model's own space: its footprint is centred
 /// on the origin, it stands on the plane of height zero, and its back is
@@ -466,6 +469,47 @@ impl ObjectModel {
             Self::Bed => BED,
             Self::Cabinet => CABINET,
             Self::Shelf => SHELF,
+        }
+    }
+
+    /// The lights the model brings, in its own space, as a model's settings
+    /// file lists them: every copy of a street lamp brings its light.
+    #[must_use]
+    pub fn lights(self) -> Vec<LightSettings> {
+        match self {
+            Self::StreetLamp => vec![street_lamp_light()],
+            Self::Barrel
+            | Self::Bollard
+            | Self::Bench
+            | Self::Skip
+            | Self::Table
+            | Self::Chair
+            | Self::Bed
+            | Self::Cabinet
+            | Self::Shelf => Vec::new(),
+        }
+    }
+
+    /// The part of the model that glows with its lights, in the model's
+    /// own space, drawn in the material its lights name as their glow:
+    /// the lens of a street lamp. None for a model without lights.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mesh would hold more vertices than an index can
+    /// address.
+    pub fn glow_mesh(self) -> Result<Option<Mesh>, MeshTooLarge> {
+        match self {
+            Self::StreetLamp => street_lamp_lens().map(Some),
+            Self::Barrel
+            | Self::Bollard
+            | Self::Bench
+            | Self::Skip
+            | Self::Table
+            | Self::Chair
+            | Self::Bed
+            | Self::Cabinet
+            | Self::Shelf => Ok(None),
         }
     }
 

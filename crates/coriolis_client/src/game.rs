@@ -29,8 +29,8 @@ use coriolis_sim::collision::{CollisionWorld, PlacedCapsule};
 use coriolis_sim::hit_zones::HitZones;
 use coriolis_sim::surface::{SurfaceId, SurfaceTypes};
 use coriolis_sim::{
-    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, LightingTuning, MovementTuning,
-    Shooting, ShootingTuning, VisibilityTuning,
+    DEFAULT_STEPS_PER_SECOND, FixedStepClock, FrameAdvance, LightSwitch, LightSwitches,
+    LightingTuning, MovementTuning, Shooting, ShootingTuning, VisibilityTuning,
 };
 
 use crate::input::turned_by_mouse;
@@ -92,6 +92,18 @@ pub(crate) struct ServerLighting {
     pub(crate) revision: u32,
     /// The values.
     pub(crate) values: LightingTuning,
+}
+
+/// Keeps in `kept` what the server told of switches of the lights.
+fn keep_switches(kept: &mut LightSwitches, told: Vec<(String, LightSwitch)>) {
+    for (name, switch) in told {
+        if let Err(invalid) = kept.set(&name, switch) {
+            tracing::error!(
+                "the server's switch {name} cannot be used: {}",
+                DataError::from(invalid)
+            );
+        }
+    }
 }
 
 /// The world's clock as the server last told it, and when.
@@ -324,6 +336,8 @@ pub(crate) struct Game {
     lighting: Option<ServerLighting>,
     /// The world's clock, once the server told it.
     world_clock: Option<HeardClock>,
+    /// The switches of the lights, as the server last told them.
+    light_switches: LightSwitches,
     /// The newest step the server described, and when that arrived.
     newest_step: Option<(u32, Instant)>,
     /// The sets of values that arrive in several packets, while they do.
@@ -384,6 +398,7 @@ impl Game {
             visibility: None,
             lighting: None,
             world_clock: None,
+            light_switches: LightSwitches::new(),
             newest_step: None,
             assembly: TuningAssembly::new(),
             unreadable_tuning: [None; TuningRecord::ALL.len()],
@@ -492,9 +507,17 @@ impl Game {
         self.visibility.as_ref()
     }
 
-    /// The values of exposure and bloom the server imposes, once received.
+    /// The values of exposure, bloom and shadows the server imposes, once
+    /// received; how many lights cast a shadow among them.
     pub(crate) fn lighting(&self) -> Option<&ServerLighting> {
         self.lighting.as_ref()
+    }
+
+    /// The switches of the lights, as the server last told them: a light
+    /// that names a switch shines as [`LightSwitches::brightness`] says of
+    /// it. Empty until the server sets one.
+    pub(crate) fn light_switches(&self) -> &LightSwitches {
+        &self.light_switches
     }
 
     /// The moment of the world at `now`, once the server told its clock:
@@ -512,6 +535,18 @@ impl Game {
             clock
                 .time_at(step, self.clock.step().as_secs_f64())
                 .advanced(since * clock.hours_per_second()),
+        )
+    }
+
+    /// The server's time `now`, in seconds from its first step: the step of
+    /// its newest snapshot and the time since it arrived. None before the
+    /// first snapshot. What the server's sample scenes move by their own
+    /// rule, such as the searchlight of the test ground, is placed by it.
+    pub(crate) fn server_seconds(&self, now: Instant) -> Option<f64> {
+        let (step, at) = self.newest_step?;
+        Some(
+            f64::from(step) * self.clock.step().as_secs_f64()
+                + now.saturating_duration_since(at).as_secs_f64(),
         )
     }
 
@@ -880,6 +915,10 @@ impl Game {
                                 });
                                 continue;
                             }
+                            RaidEvent::Switches(switches) => {
+                                keep_switches(&mut self.light_switches, switches);
+                                continue;
+                            }
                             _ => {}
                         }
                         let shown_from = match (&event, &self.raid) {
@@ -921,11 +960,7 @@ impl Game {
             TuningRecord::Movement => parse_record(text)
                 .map(|values| self.tuning = Some(ServerTuning { revision, values })),
             TuningRecord::Shooting => parse_record::<ShootingTuning>(text).and_then(|values| {
-                let values = Shooting::new(values).map_err(|invalid| DataError::OutOfRange {
-                    line: None,
-                    field: invalid.field,
-                    requirement: invalid.requirement,
-                })?;
+                let values = Shooting::new(values).map_err(DataError::from)?;
                 self.shooting = Some(ServerShooting { revision, values });
                 Ok(())
             }),

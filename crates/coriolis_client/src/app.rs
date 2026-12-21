@@ -15,14 +15,15 @@ use coriolis_import::TexturePace;
 use coriolis_net::{LinkStats, RandomnessError};
 use coriolis_physics::PhysicsError;
 use coriolis_render::{
-    Camera, DebugOverlay, DebugView, DetailSettings, Frame, FrameFigures, Instance, Line, Pacing,
-    RenderError, Renderer, SurfaceSize,
+    Camera, DebugOverlay, DebugView, DetailSettings, Frame, FrameFigures, Instance, Light, Line,
+    Pacing, RenderError, Renderer, SurfaceSize,
 };
 use coriolis_server::{
     BuiltInDataError, LIGHTING_FILE, MOVEMENT_FILE, SHOOTING_FILE, SURFACE_TYPES_FILE,
     TargetMotion, TestGroundNotice, TestGroundStatus, VISIBILITY_FILE,
 };
 use coriolis_sim::character::MovementIntent;
+use coriolis_sim::clock::WorldTime;
 use coriolis_sim::collision::Capsule;
 use coriolis_sim::{FrameAdvance, MovementTuning};
 use thiserror::Error;
@@ -62,6 +63,11 @@ const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 720.0);
 /// Size of the drawn image while a flight is replayed, in pixels: the same
 /// on every screen, so that reports compare.
 const REPLAY_RESOLUTION: PhysicalSize<u32> = PhysicalSize::new(1920, 1080);
+
+/// Where the searchlight of the test ground stands along its rail while a
+/// flight is replayed, from 0 at its start to 1 where it turns back: still,
+/// so that two replays light alike.
+const REPLAYED_SEARCHLIGHT: f32 = 0.0;
 
 /// Vertical field of view of the camera, in radians.
 const VERTICAL_FOV: f32 = 60.0_f32.to_radians();
@@ -188,6 +194,9 @@ pub(crate) enum Purpose {
         path: PathBuf,
         /// The flight.
         flight: Flight,
+        /// The hour of the world it is replayed at, when one was asked:
+        /// else the afternoon of the reference images.
+        hour: Option<f64>,
     },
 }
 
@@ -195,6 +204,8 @@ pub(crate) enum Purpose {
 struct ReplayRun {
     path: PathBuf,
     replay: Replay,
+    /// The moment of the world the flight is replayed at.
+    time: WorldTime,
 }
 
 /// Opens the client window and runs until the user closes it, or until the
@@ -332,11 +343,15 @@ impl Session {
         // A flight is replayed alone, on the scene it was recorded on.
         let (server, replay) = match purpose {
             Purpose::Play(server) => (server, None),
-            Purpose::Replay { path, flight } => (
+            Purpose::Replay { path, flight, hour } => (
                 ServerChoice::Internal(Some(flight.scene())),
                 Some(ReplayRun {
                     path,
                     replay: Replay::new(flight),
+                    time: hour.map_or(FIXED_AFTERNOON, |hour| WorldTime {
+                        hour,
+                        ..FIXED_AFTERNOON
+                    }),
                 }),
             ),
         };
@@ -892,6 +907,7 @@ impl Session {
                 )
             }),
             world_time: self.stage.game.world_time(now),
+            light_switches: self.stage.game.light_switches(),
             content: self.stage.content.as_ref().map(SceneContent::status),
             surface: SurfaceInfo {
                 aimed: self
@@ -928,22 +944,24 @@ impl Session {
     fn draw_replayed(&mut self, view: FlightSample) -> Result<(), ClientError> {
         self.camera_position = view.position;
         let drawn_as = self.drawn_view();
+        let time = self.replay.as_ref().map_or(FIXED_AFTERNOON, |run| run.time);
+        self.stage.hold_lights(time, REPLAYED_SEARCHLIGHT);
         let figures = self.stage.renderer.draw(Frame {
             view: drawn_as,
             counts_culling: true,
             ..frame_of(
-                &self.stage.moving,
+                (&self.stage.moving, &self.stage.moving_lights),
                 view.position,
                 view.view,
                 &[],
                 None,
                 self.stage.detail(),
-                &self.stage.light_at(FIXED_AFTERNOON),
+                &self.stage.light_at(time),
             )
         })?;
         let memory = self.stage.renderer.memory_in_use()?;
         if let Some(run) = &mut self.replay {
-            run.replay.note_drawn(figures, memory);
+            run.replay.note_drawn(&figures, memory);
         }
         Ok(())
     }
@@ -963,6 +981,7 @@ impl Session {
             renderer: self.stage.renderer.description(),
             device: self.stage.renderer.device_info().clone(),
             resolution: surface_size(self.window.inner_size()),
+            time: run.time,
         };
         let path = report::write_report(&setting, &figures).map_err(ClientError::Report)?;
         tracing::info!(
@@ -985,6 +1004,7 @@ impl Session {
         let advance = self.exchange_with_server(frame_time, now);
         self.follow_scene()?;
         self.stage.list_other_characters(now);
+        self.stage.list_moving_lights(now);
 
         // A replay starts once there is a scene to fly through.
         if self.stage.scene.is_some()
@@ -1068,7 +1088,7 @@ impl Session {
             counts_culling: self.panel_is_open,
             freezes_culling: self.frozen_view.is_some(),
             ..frame_of(
-                &self.stage.moving,
+                (&self.stage.moving, &self.stage.moving_lights),
                 camera_position,
                 view,
                 &lines,
@@ -1078,7 +1098,7 @@ impl Session {
             )
         })?;
         self.stats.note_passes(frame.pass_times);
-        self.note_figures(frame, panel_is_open)?;
+        self.note_figures(&frame, panel_is_open)?;
         self.debug_view = debug_view;
         self.panel_is_open = panel_is_open;
         Ok(Flow::Continue)
@@ -1101,12 +1121,12 @@ impl Session {
     /// Keeps what drawing a frame took for the panel, while it is open.
     fn note_figures(
         &mut self,
-        frame: FrameFigures,
+        frame: &FrameFigures,
         panel_is_open: bool,
     ) -> Result<(), ClientError> {
         self.figures = if panel_is_open {
             Some(DrawnFigures {
-                frame,
+                frame: *frame,
                 memory_in_use: self.stage.renderer.memory_in_use()?,
                 memory_budget: self.stage.renderer.memory_budget(),
             })
@@ -1180,11 +1200,11 @@ fn server_values<'a>(
     }
 }
 
-/// A frame that shows the scene and `moving` from `position` along `view`,
-/// as they are and without counting what is culled, as detailed as
-/// `detail` says and lit by `light`.
+/// A frame that shows the scene, what moves and the lights that move from
+/// `position` along `view`, as they are and without counting what is
+/// culled, as detailed as `detail` says and lit by `light`.
 pub(crate) fn frame_of<'a>(
-    moving: &'a [Instance],
+    (moving, moving_lights): (&'a [Instance], &'a [Light]),
     position: Vec3,
     view: ViewAngles,
     lines: &'a [Line],
@@ -1203,7 +1223,9 @@ pub(crate) fn frame_of<'a>(
         picture: light.picture,
         sky_occlusion: light.sky_occlusion,
         shadows: light.shadows,
+        light_shadows: light.light_shadows,
         moving,
+        moving_lights,
         lines,
         overlay,
         view: DebugView::Lit,

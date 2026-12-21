@@ -36,6 +36,14 @@ const MIN_SHADOW_RESOLUTION: u32 = 512;
 /// takes 256 MiB of video memory.
 const MAX_SHADOW_RESOLUTION: u32 = 8192;
 
+/// Fewest texels along a side of the shadow map of a spot, or of a face of
+/// that of a point light: below, a lamp's shadows would be mere blots.
+const MIN_LIGHT_SHADOW_RESOLUTION: u32 = 128;
+
+/// Most texels along a side of the shadow map of a light: the map of a
+/// point light of this size takes 384 MiB of video memory.
+const MAX_LIGHT_SHADOW_RESOLUTION: u32 = 4096;
+
 /// What the client lets the owner tune that is not part of the simulation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +88,11 @@ pub(crate) struct RenderingSettings {
     pub(crate) shadow_resolution: u32,
     /// Texels along each side of the shadow map of the far cascade.
     pub(crate) far_shadow_resolution: u32,
+    /// Texels along each side of the shadow map of each spot light.
+    pub(crate) spot_shadow_resolution: u32,
+    /// Texels along each side of each of the six faces of the shadow map
+    /// of each point light.
+    pub(crate) point_shadow_resolution: u32,
 }
 
 impl RenderingSettings {
@@ -88,6 +101,8 @@ impl RenderingSettings {
         ShadowResolutions {
             cascades: self.shadow_resolution,
             far: self.far_shadow_resolution,
+            spot: self.spot_shadow_resolution,
+            point: self.point_shadow_resolution,
         }
     }
 }
@@ -307,6 +322,43 @@ impl SimulatorSettings {
     }
 }
 
+impl RenderingSettings {
+    /// Checks that each shadow map is a power of two within its range.
+    ///
+    /// # Errors
+    ///
+    /// Names the first resolution that is not.
+    fn validate_shadow_resolutions(&self) -> Result<(), InvalidValue> {
+        let sun = (MIN_SHADOW_RESOLUTION, MAX_SHADOW_RESOLUTION);
+        let lights = (MIN_LIGHT_SHADOW_RESOLUTION, MAX_LIGHT_SHADOW_RESOLUTION);
+        for (resolution, field, (min, max)) in [
+            (self.shadow_resolution, "rendering.shadow_resolution", sun),
+            (
+                self.far_shadow_resolution,
+                "rendering.far_shadow_resolution",
+                sun,
+            ),
+            (
+                self.spot_shadow_resolution,
+                "rendering.spot_shadow_resolution",
+                lights,
+            ),
+            (
+                self.point_shadow_resolution,
+                "rendering.point_shadow_resolution",
+                lights,
+            ),
+        ] {
+            require(
+                resolution.is_power_of_two() && (min..=max).contains(&resolution),
+                field,
+                &format!("be a power of two from {min} to {max} texels"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl Record for ClientSettings {
     fn validate(&self) -> Result<(), InvalidValue> {
         require_positive(self.mouse_sensitivity, "mouse_sensitivity")?;
@@ -324,25 +376,7 @@ impl Record for ClientSettings {
             self.rendering.texel_density_target,
             "rendering.texel_density_target",
         )?;
-        for (resolution, field) in [
-            (
-                self.rendering.shadow_resolution,
-                "rendering.shadow_resolution",
-            ),
-            (
-                self.rendering.far_shadow_resolution,
-                "rendering.far_shadow_resolution",
-            ),
-        ] {
-            require(
-                resolution.is_power_of_two()
-                    && (MIN_SHADOW_RESOLUTION..=MAX_SHADOW_RESOLUTION).contains(&resolution),
-                field,
-                &format!(
-                    "be a power of two from {MIN_SHADOW_RESOLUTION} to {MAX_SHADOW_RESOLUTION} texels"
-                ),
-            )?;
-        }
+        self.rendering.validate_shadow_resolutions()?;
         require_positive(self.free_camera.speed, "free_camera.speed")?;
         require_positive(
             self.free_camera.fast_speed_factor,
@@ -484,19 +518,29 @@ mod tests {
     fn a_shadow_map_is_a_power_of_two_of_a_reasonable_size() {
         let shipped: ClientSettings = parse_record(BUILT_IN_SETTINGS).unwrap();
         let resolutions = shipped.rendering.shadow_resolutions();
-        for (field, shipped_value) in [
-            ("shadow_resolution", resolutions.cascades),
-            ("far_shadow_resolution", resolutions.far),
+        let sun = [
+            (1024, true),
+            (8192, true),
+            (1000, false),
+            (256, false),
+            (16_384, false),
+        ];
+        let lights = [
+            (128, true),
+            (4096, true),
+            (1000, false),
+            (64, false),
+            (8192, false),
+        ];
+        for (field, shipped_value, values) in [
+            ("shadow_resolution", resolutions.cascades, sun),
+            ("far_shadow_resolution", resolutions.far, sun),
+            ("spot_shadow_resolution", resolutions.spot, lights),
+            ("point_shadow_resolution", resolutions.point, lights),
         ] {
             let line = |value: u32| format!("\n        {field}: {value},");
             assert!(BUILT_IN_SETTINGS.contains(&line(shipped_value)), "{field}");
-            for (value, is_valid) in [
-                (1024, true),
-                (8192, true),
-                (1000, false),
-                (256, false),
-                (16_384, false),
-            ] {
+            for (value, is_valid) in values {
                 let text = BUILT_IN_SETTINGS.replace(&line(shipped_value), &line(value));
                 let expected = format!("rendering.{field}");
                 assert_eq!(

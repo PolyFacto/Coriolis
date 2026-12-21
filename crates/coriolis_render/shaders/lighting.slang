@@ -6,7 +6,8 @@
 // `environment_brdf`, the table of the environment BRDF. Everything it
 // returns is pre-exposed, as the sky is. The shadows of the sun and the
 // moon come from `shadow.slang`: what lights a surface is told how much of
-// each light reaches it.
+// each light reaches it. The point and spot lights come from `lights.slang`,
+// included at the end, which shares these rules.
 //
 // The rules are those of `shading.rs`, where they are tested; the frame
 // gives the constants they share.
@@ -193,3 +194,5 @@ float3 glass_transmittance(float coverage, float opacity, float3 tint, float cos
     float3 reflected = fresnel_schlick(float3(frame.shading_rules.y), cos_view);
     return tint * (1.0 - saturate(coverage)) * (1.0 - reflected) * (1.0 - saturate(opacity));
 }
+
+#include "lights.slang"

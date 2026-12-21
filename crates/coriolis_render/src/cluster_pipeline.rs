@@ -21,11 +21,12 @@ use crate::interface::{
     DrawConstants, ENVIRONMENT_BRDF_BINDING, FAR_CASCADE_BINDING, FRAME_SET,
     FRAME_UNIFORMS_BINDING, GBUFFER_BASE_COLOUR_BINDING, GBUFFER_NORMAL_BINDING,
     GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET, INSTANCES_BINDING,
-    LEVELS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING, OVERDRAW_BINDING,
+    LEVELS_BINDING, LIGHT_GRID_BINDING, LIGHT_SHADOWS_BINDING, LIGHT_VIEWS_BINDING, LIGHTS_BINDING,
+    MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING, OVERDRAW_BINDING, POINT_SHADOWS_BINDING,
     PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING,
     SHADOW_UNIFORMS_BINDING, SKY_BINDING, SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING,
-    SKY_VISIBILITY_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING, VERTICES_BINDING,
-    VISIBILITY_BINDING,
+    SKY_VISIBILITY_BINDING, SPOT_SHADOWS_BINDING, TEXTURES_BINDING, TRANSMITTANCE_BINDING,
+    VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
@@ -74,9 +75,10 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
 ];
 
 /// Number of storage buffers of a frame set: the counters, what the centre
-/// of the screen shows, the materials, the count of what drew each pixel
-/// and the spherical harmonics of the sky.
-const FRAME_BUFFER_COUNT: u32 = 5;
+/// of the screen shows, the materials, the count of what drew each pixel,
+/// the spherical harmonics of the sky, the point and spot lights, the
+/// light grid, and the shadows of lights and the views of their maps.
+const FRAME_BUFFER_COUNT: u32 = 9;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
 /// depths, the images of the G-buffer and the scene colour, the depth
@@ -90,9 +92,9 @@ const FRAME_IMAGE_COUNT: u32 = 3 + GEOMETRY_IMAGE_COUNT as u32;
 /// Number of images a frame set samples: the sky prefiltered by roughness,
 /// the table of the environment BRDF, the sky seen from the camera, the
 /// haze between the camera and what it sees, the table of transmittance,
-/// the colour map of the moon, and the shadow maps of the fine cascades and
-/// of the far one.
-const FRAME_SAMPLED_COUNT: u32 = 8;
+/// the colour map of the moon, the shadow maps of the fine cascades and of
+/// the far one, and those of spot and of point lights.
+const FRAME_SAMPLED_COUNT: u32 = 10;
 
 /// Number of uniform buffers of a frame set: the values of the frame and
 /// those of its shadows.
@@ -125,7 +127,7 @@ pub(crate) const DRAW_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFla
 
 /// Every stage of the pipelines: the vertex stage is the stars', the
 /// compute stage the passes' of sky occlusion, which read the frame set and
-/// the geometry set too.
+/// the geometry set too, and the pass's that fills the light grid.
 const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw()
         | vk::ShaderStageFlags::TASK_EXT.as_raw()
@@ -134,8 +136,8 @@ const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
-/// The stages that read what the passes of sky occlusion read besides the
-/// fragment shaders: theirs.
+/// The stages that read what the passes of sky occlusion or the pass that
+/// fills the light grid read besides the fragment shaders: theirs.
 const FRAGMENT_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
@@ -146,7 +148,9 @@ const TASK_AND_MESH: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 );
 
 /// The stages that read the runs of a batch and the levels its instances
-/// showed: the task shaders, and the selection pass of the shadows.
+/// showed: the task shaders, and the selection pass of the shadows; and those
+/// that add to the counters: the task shaders, and the pass that fills the
+/// light grid.
 const TASK_AND_COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
@@ -167,6 +171,47 @@ pub(crate) struct GeometryTables {
     pub(crate) cluster_vertices: vk::Buffer,
     pub(crate) cluster_triangles: vk::Buffer,
     pub(crate) clusters: vk::Buffer,
+}
+
+/// The bindings of the set of each frame: its values, the G-buffer, the
+/// sky, the shadows, the lights and their shadows.
+fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
+    let storage = vk::DescriptorType::STORAGE_BUFFER;
+    let image = vk::DescriptorType::SAMPLED_IMAGE;
+    let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+    let fragment = vk::ShaderStageFlags::FRAGMENT;
+    let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+    vec![
+        binding(FRAME_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
+        binding(COUNTERS_BINDING, storage, 1, TASK_AND_COMPUTE),
+        binding(PYRAMID_BINDING, image, 1, vk::ShaderStageFlags::TASK_EXT),
+        binding(AIMED_BINDING, storage, 1, fragment),
+        binding(MATERIALS_BINDING, storage, 1, ALL_STAGES),
+        binding(GBUFFER_BASE_COLOUR_BINDING, image, 1, fragment),
+        binding(GBUFFER_NORMAL_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
+        binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
+        binding(SCENE_DEPTH_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
+        binding(SCENE_COLOUR_BINDING, image, 1, fragment),
+        binding(SKY_BINDING, sampled, 1, fragment),
+        binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
+        binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
+        binding(OVERDRAW_BINDING, storage, 1, fragment),
+        binding(SKY_VIEW_BINDING, sampled, 1, fragment),
+        binding(AERIAL_PERSPECTIVE_BINDING, sampled, 1, fragment),
+        binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
+        binding(TRANSMITTANCE_BINDING, sampled, 1, fragment),
+        binding(MOON_BINDING, sampled, 1, fragment),
+        binding(SHADOW_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
+        binding(CASCADES_BINDING, sampled, 1, fragment),
+        binding(FAR_CASCADE_BINDING, sampled, 1, fragment),
+        binding(SKY_VISIBILITY_BINDING, image, 1, fragment),
+        binding(LIGHTS_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
+        binding(LIGHT_GRID_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
+        binding(SPOT_SHADOWS_BINDING, sampled, 1, fragment),
+        binding(POINT_SHADOWS_BINDING, sampled, 1, fragment),
+        binding(LIGHT_SHADOWS_BINDING, storage, 1, fragment),
+        binding(LIGHT_VIEWS_BINDING, storage, 1, TASK_AND_MESH),
+    ]
 }
 
 /// One binding of a descriptor set layout.
@@ -376,6 +421,28 @@ impl ClusterPipeline {
         );
     }
 
+    /// Points a frame set to the point and spot lights of its frames. No
+    /// frame that uses the set may still be drawing.
+    pub(crate) fn write_lights(&self, set: vk::DescriptorSet, lights: vk::Buffer) {
+        self.write_buffer(
+            set,
+            LIGHTS_BINDING,
+            vk::DescriptorType::STORAGE_BUFFER,
+            lights,
+        );
+    }
+
+    /// Points a frame set to the light grid of its frames. No frame that
+    /// uses the set may still be drawing.
+    pub(crate) fn write_light_grid(&self, set: vk::DescriptorSet, cells: vk::Buffer) {
+        self.write_buffer(
+            set,
+            LIGHT_GRID_BINDING,
+            vk::DescriptorType::STORAGE_BUFFER,
+            cells,
+        );
+    }
+
     /// Creates the descriptor set of one frame in flight: its values, the
     /// counters its shaders add to, where the centre of the screen is
     /// reported and its materials. The pyramid of depths, the images the
@@ -494,6 +561,39 @@ impl ClusterPipeline {
             uniforms,
         );
         for (place, view) in [CASCADES_BINDING, FAR_CASCADE_BINDING]
+            .into_iter()
+            .zip(maps)
+        {
+            self.write_image(
+                set,
+                place,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(view)
+                    .image_layout(DEPTH_READ_LAYOUT),
+            );
+        }
+    }
+
+    /// Points a frame set to the shadows of the lights of its frames and the
+    /// views of their maps, and to the shadow maps of spots and of point
+    /// lights, `maps` in that order, read through `sampler`, a sampler that
+    /// compares. No frame that uses the set may still be drawing.
+    pub(crate) fn write_light_shadows(
+        &self,
+        set: vk::DescriptorSet,
+        (shadows, views): (vk::Buffer, vk::Buffer),
+        maps: [vk::ImageView; 2],
+        sampler: vk::Sampler,
+    ) {
+        for (place, buffer) in [
+            (LIGHT_SHADOWS_BINDING, shadows),
+            (LIGHT_VIEWS_BINDING, views),
+        ] {
+            self.write_buffer(set, place, vk::DescriptorType::STORAGE_BUFFER, buffer);
+        }
+        for (place, view) in [SPOT_SHADOWS_BINDING, POINT_SHADOWS_BINDING]
             .into_iter()
             .zip(maps)
         {
@@ -674,35 +774,7 @@ impl ClusterPipeline {
 
     fn create_set_layouts(&mut self) -> Result<(), RenderError> {
         let storage = vk::DescriptorType::STORAGE_BUFFER;
-        let image = vk::DescriptorType::SAMPLED_IMAGE;
-        let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
-        let fragment = vk::ShaderStageFlags::FRAGMENT;
-        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
-        let frame = [
-            binding(FRAME_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
-            binding(COUNTERS_BINDING, storage, 1, vk::ShaderStageFlags::TASK_EXT),
-            binding(PYRAMID_BINDING, image, 1, vk::ShaderStageFlags::TASK_EXT),
-            binding(AIMED_BINDING, storage, 1, fragment),
-            binding(MATERIALS_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
-            binding(GBUFFER_BASE_COLOUR_BINDING, image, 1, fragment),
-            binding(GBUFFER_NORMAL_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
-            binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
-            binding(SCENE_DEPTH_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
-            binding(SCENE_COLOUR_BINDING, image, 1, fragment),
-            binding(SKY_BINDING, sampled, 1, fragment),
-            binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
-            binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
-            binding(OVERDRAW_BINDING, storage, 1, fragment),
-            binding(SKY_VIEW_BINDING, sampled, 1, fragment),
-            binding(AERIAL_PERSPECTIVE_BINDING, sampled, 1, fragment),
-            binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
-            binding(TRANSMITTANCE_BINDING, sampled, 1, fragment),
-            binding(MOON_BINDING, sampled, 1, fragment),
-            binding(SHADOW_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
-            binding(CASCADES_BINDING, sampled, 1, fragment),
-            binding(FAR_CASCADE_BINDING, sampled, 1, fragment),
-            binding(SKY_VISIBILITY_BINDING, image, 1, fragment),
-        ];
+        let frame = frame_bindings();
         let mesh = vk::ShaderStageFlags::MESH_EXT;
         let mesh_and_compute = mesh | vk::ShaderStageFlags::COMPUTE;
         let geometry = [

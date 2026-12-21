@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use coriolis_core::content::{
-    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, MaterialFiles,
-    ModelCollision, ModelSettings, PlacedCollision, PlacedObject, material_file, read_map,
-    read_material,
+    ContentFolders, ContentPath, ContentProblem, DEFAULT_DETAIL, Disappearance, MapEntry,
+    MaterialFiles, ModelCollision, ModelSettings, PlacedCollision, PlacedLight, PlacedObject,
+    material_file, read_map, read_material,
 };
+use coriolis_core::data::DataError;
 use coriolis_core::encoded_texture::EncodedTexture;
 use coriolis_core::fingerprint::Fingerprint;
 use coriolis_core::image::Image;
@@ -48,6 +49,10 @@ pub struct PlacedModel {
     /// Whether this copy may stop being drawn when it looks small and far:
     /// its own setting, else its model's.
     pub disappears: Disappearance,
+    /// The lights this copy brings, in the world: those of its model's
+    /// settings as this copy overrides them. A light whose `glow` names a
+    /// material makes that material of this copy glow with it.
+    pub lights: Vec<PlacedLight>,
 }
 
 /// How a reader of a map makes the textures it hands over.
@@ -99,6 +104,10 @@ pub struct MapUpdate {
     /// What everything the map places now is collided against, in the
     /// order of `placed`.
     pub collisions: Vec<PlacedCollision>,
+    /// The lights the map places by hand, each a file of its folder, in the
+    /// order of their files. The lights the placed models bring are with
+    /// each of them in `placed`.
+    pub lights: Vec<PlacedLight>,
     /// What is wrong with the content, each with its file.
     pub problems: Vec<ContentProblem>,
     /// How long the reading took.
@@ -144,7 +153,7 @@ pub struct MapReader {
     /// The name of the map: its folder under the maps of the content.
     map: String,
     /// What each file of the map last placed when it could be read.
-    placements: BTreeMap<ContentPath, PlacedObject>,
+    placements: BTreeMap<ContentPath, MapEntry>,
     models: HashMap<ContentPath, HandedOver>,
     /// The textures handed over and still named by a material.
     textures: HashSet<TextureKey>,
@@ -255,8 +264,15 @@ impl MapReader {
 
         let mut placed_models = HashSet::new();
         let placements = std::mem::take(&mut self.placements);
-        self.read_settings(placements.values());
-        for (file, object) in &placements {
+        let objects = || {
+            placements.iter().filter_map(|(file, entry)| match entry {
+                MapEntry::Object(object) => Some((file, object)),
+                MapEntry::Light(_) => None,
+            })
+        };
+        self.read_settings(objects().map(|(_, object)| object));
+        update.lights = map_lights(placements.values());
+        for (file, object) in objects() {
             let Ok(model) = object.model_path() else {
                 continue;
             };
@@ -274,6 +290,7 @@ impl MapReader {
                 let world_from_local = object.world_from_local();
                 let settings = self.settings.get(&model);
                 let disappears = object.disappearance(settings);
+                let lights = copy_lights(file, object, settings, &mut update.problems);
                 update.placed.push(PlacedModel {
                     model: model.clone(),
                     world_from_local,
@@ -289,6 +306,7 @@ impl MapReader {
                         .or(settings.map(|settings| settings.fade))
                         .unwrap_or(true),
                     disappears,
+                    lights,
                 });
                 update.collisions.push(PlacedCollision {
                     model: model.clone(),
@@ -319,16 +337,16 @@ impl MapReader {
         problems.extend(map.problems);
         let mut placements = BTreeMap::new();
         for file in map.files {
-            match file.object {
-                Ok(object) => {
-                    placements.insert(file.file, object);
+            match file.entry {
+                Ok(entry) => {
+                    placements.insert(file.file, entry);
                 }
                 Err(error) => {
                     let kept = self.placements.get(&file.file).cloned();
-                    let consequence = if kept.is_some() {
-                        "the object stays where it was"
-                    } else {
-                        "it places nothing"
+                    let consequence = match kept {
+                        Some(MapEntry::Object(_)) => "the object stays where it was",
+                        Some(MapEntry::Light(_)) => "the light stays as it was",
+                        None => "it places nothing",
                     };
                     problems.push(ContentProblem::new(
                         file.file.as_str(),
@@ -702,4 +720,34 @@ fn fingerprint_of(
         },
     );
     Ok(fingerprint)
+}
+
+/// The lights the map places itself, in the order of their files.
+fn map_lights<'a>(entries: impl Iterator<Item = &'a MapEntry>) -> Vec<PlacedLight> {
+    entries
+        .filter_map(|entry| match entry {
+            MapEntry::Light(light) => Some(light.placed(Mat4::IDENTITY)),
+            MapEntry::Object(_) => None,
+        })
+        .collect()
+}
+
+/// The lights the copy of a model that `file` places brings, as the
+/// model's `settings` declare them and the copy changes them; none, with a
+/// problem added to `problems`, when the copy changes them wrongly.
+fn copy_lights(
+    file: &ContentPath,
+    object: &PlacedObject,
+    settings: Option<&ModelSettings>,
+    problems: &mut Vec<ContentProblem>,
+) -> Vec<PlacedLight> {
+    settings.map_or_else(Vec::new, |settings| {
+        object.placed_lights(settings).unwrap_or_else(|invalid| {
+            problems.push(ContentProblem::new(
+                file.as_str(),
+                &format!("{} (this copy brings no light)", DataError::from(invalid)),
+            ));
+            Vec::new()
+        })
+    })
 }

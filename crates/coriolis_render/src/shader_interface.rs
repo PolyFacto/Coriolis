@@ -72,6 +72,10 @@ shader_interface! {
         /// the shadows of the sun and the moon it reads, as Unreal's Shadow
         /// Cascades visualisation.
         VIEW_SHADOW_CASCADES = 16;
+        /// View mode: how many point and spot lights reach each pixel, as
+        /// Unreal's Light Complexity: black for none, then up its ramp of
+        /// colours to near white for many.
+        VIEW_LIGHT_COMPLEXITY = 17;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -135,6 +139,9 @@ shader_interface! {
         /// Number of colours of the overdraw view: the last stands for as
         /// many draws of a pixel as its place, or more.
         OVERDRAW_COLOURS = 6;
+        /// Number of colours of the light complexity view: the last stands
+        /// for as many lights reaching a pixel as its place, or more.
+        LIGHT_COMPLEXITY_COLOURS = 11;
         /// Side of the square of pixels a star's light is shared among, in
         /// pixels: the two by two pixels nearest its exact place, so that it
         /// glides from one pixel to the next as the sky turns.
@@ -195,9 +202,15 @@ shader_interface! {
         /// without a fragment shader: the runs of its list are neither cut
         /// out nor fading.
         DRAW_DEPTH_ONLY = 8;
-        /// Number of bits the cascade a shadow draw call draws into is
-        /// shifted by in its flags.
+        /// Number of bits the cascade a shadow draw call draws into, or the
+        /// view of a light among the views of the frame, is shifted by in
+        /// its flags.
         DRAW_CASCADE_SHIFT = 8;
+        /// Flag of a shadow draw call into the view of a point or spot
+        /// light: its runs are those the CPU listed for the view, every
+        /// level of detail of each instance, and the task shader keeps
+        /// those the camera's passes chose.
+        DRAW_LIGHT_VIEW = 16;
 
         /// Number of fine cascades of the shadows of the sun and the moon.
         FINE_CASCADE_COUNT = 4;
@@ -254,8 +267,14 @@ shader_interface! {
         COUNTER_OBJECTS_FADING = 14;
         /// Counter of the instances in view left out for looking small.
         COUNTER_OBJECTS_VANISHED = 15;
+        /// Counter of the most point and spot lights that touch one cell of
+        /// the light grid, those it has no room for included.
+        COUNTER_MOST_LIGHTS_IN_CELL = 16;
+        /// Counter of the lights left out of a cell of the light grid that
+        /// had no room for them, one per light and cell.
+        COUNTER_LIGHTS_LEFT_OUT = 17;
         /// Number of counters.
-        COUNTER_COUNT = 16;
+        COUNTER_COUNT = 18;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -321,6 +340,64 @@ shader_interface! {
         /// Binding of how much of the sky each pixel sees, from 0 to 1, which
         /// the passes of sky occlusion leave for the lighting pass.
         SKY_VISIBILITY_BINDING = 22;
+        /// Binding of the point and spot lights of the frame, those in view
+        /// alone, nearest first.
+        LIGHTS_BINDING = 23;
+        /// Binding of the light grid: for each cell, the number of lights
+        /// it lists, then their places among the lights of the frame, in
+        /// `LIGHT_CELL_WORDS` words per cell, the cells row by row, then
+        /// slice by slice.
+        LIGHT_GRID_BINDING = 24;
+        /// Binding of the shadow maps of spot lights, an array of depths
+        /// sampled with a comparison, one layer per map.
+        SPOT_SHADOWS_BINDING = 25;
+        /// Binding of the shadow maps of point lights, an array of cubes of
+        /// depths sampled with a comparison, one cube per map.
+        POINT_SHADOWS_BINDING = 26;
+        /// Binding of the shadows of the lights of the frame that cast one,
+        /// in the order their lights name them.
+        LIGHT_SHADOWS_BINDING = 27;
+        /// Binding of the views of the shadow maps of lights of the frame:
+        /// one for a spot, six for a point light.
+        LIGHT_VIEWS_BINDING = 28;
+
+        /// Side of the square of pixels of one tile of the light grid, as
+        /// Unreal's light grid.
+        LIGHT_TILE_PIXELS = 64;
+        /// Number of slices of depth of the light grid, as Unreal's.
+        LIGHT_GRID_SLICES = 32;
+        /// Most lights one cell of the light grid lists, as Unreal's: those
+        /// beyond are left out of it and counted.
+        MAX_LIGHTS_PER_CELL = 32;
+        /// Number of words of one cell of the light grid: the number of
+        /// lights it lists, then a place for each it may list.
+        LIGHT_CELL_WORDS = 33;
+        /// Most point and spot lights one frame draws: the nearest of
+        /// those in view; the others are left out of the frame and counted.
+        MAX_VISIBLE_LIGHTS = 1024;
+        /// Number of cells one group of the pass that fills the light grid
+        /// fills, one per thread.
+        LIGHT_GRID_GROUP_SIZE = 64;
+        /// Flag of a spot light: its light is held to a cone.
+        LIGHT_IS_SPOT = 1;
+        /// Most point and spot lights that cast a shadow in one frame, both
+        /// reserves together.
+        MAX_LIGHT_SHADOWS = 64;
+        /// Place of the shadow of a light that casts none in a frame: the
+        /// first place beyond the shadows of a frame.
+        NO_LIGHT_SHADOW = 64;
+        /// Number of views of the shadow map of a point light: the faces of
+        /// a cube, in Vulkan's order.
+        CUBE_FACE_COUNT = 6;
+        /// Most views of the shadow maps of lights one frame holds: six for
+        /// each light that casts a shadow.
+        MAX_LIGHT_VIEWS = 384;
+        /// Number of planes that bound the view of a shadow map of a light:
+        /// its four sides, its near plane and the attenuation radius.
+        LIGHT_VIEW_PLANE_COUNT = 6;
+        /// Flag of the shadow of a point light: its maps are the six faces
+        /// of a cube of the array of cubes.
+        LIGHT_SHADOW_IS_POINT = 1;
 
         /// Descriptor set of the geometry of every mesh, and the textures.
         GEOMETRY_SET = 1;
@@ -395,6 +472,12 @@ shader_interface! {
         /// Flag of a pass of the bloom that replaces what the bloom holds
         /// instead of adding to it.
         BLOOM_REPLACES = 1;
+        /// Flag of the halving that reads the picture: what it takes is
+        /// held to the ceiling of the bloom its constants give.
+        BLOOM_CEILED = 2;
+        /// Number of steps of a stop the eye comes to rest on, as
+        /// `exposure::settled_ev100`.
+        SETTLED_STEPS_PER_STOP = 64;
 
         /// Width of the table of transmittance: what crosses the air from
         /// any height in any direction.
@@ -619,8 +702,9 @@ shader_interface! {
         /// so that the brightest stay within what half floats hold: the
         /// exposure the picture is expected to be shown at.
         pre_exposure: float,
-        /// Unused.
-        padding_1: uint,
+        /// Number of point and spot lights of the frame; zero when there
+        /// are none, and the light grid is then not filled.
+        light_count: uint,
         /// Unused.
         padding_2: uint,
         /// The colour of the overdraw view for a pixel drawn as many times
@@ -637,6 +721,86 @@ shader_interface! {
         /// Takes a direction of the equatorial frame to the axes of the
         /// world: the turn of the sky.
         world_from_equatorial: float4x4,
+        /// Unit vector the camera looks along, in the axes of the world:
+        /// what the depth of the light grid is measured along. The last is
+        /// unused.
+        camera_forward: float4,
+        /// The rules of the light grid and of the falloff of point and spot
+        /// lights, of `light_grid.rs` and `shading.rs`: the depth at which
+        /// the first slice ends, in metres; how many slices span each
+        /// natural logarithm of depth beyond it; what is added to the square
+        /// of the distance to a light before dividing by it, in square
+        /// metres; an unused value.
+        light_grid: float4,
+        /// The colour of the light complexity view for a pixel reached by as
+        /// many lights as its place, the last for that many or more, in the
+        /// colours of the screen: the ramp of `shading.rs`.
+        light_complexity_ramp: [float4; 11],
+        /// How the shadows of point and spot lights are read: the depth
+        /// bias and the normal bias, in texels of each light's map, the
+        /// radius of the shadow filter in those texels, and an unused value.
+        light_shadow_biases: float4,
+    }
+
+    /// One point or spot light of a frame, as the light grid and the
+    /// passes that light surfaces read it: the rules of `shading.rs`.
+    struct LightRecord {
+        /// Where the light is relative to the camera, in the axes of the
+        /// world, in metres, then its attenuation radius, in metres.
+        position_radius: float4,
+        /// Its linear colour times its intensity, in candela, red, green
+        /// and blue. The last is unused.
+        intensity: float4,
+        /// For a spot, the unit vector it points along, then the cosine of
+        /// its outer half angle.
+        direction_cone: float4,
+        /// For a spot, one over the difference between the cosines of its
+        /// inner and outer half angles.
+        cone_scale: float,
+        /// Flags of the light.
+        flags: uint,
+        /// Place of its shadow among the shadows of the lights of the
+        /// frame, or `NO_LIGHT_SHADOW` when it casts none.
+        shadow: uint,
+        /// Unused.
+        padding_1: uint,
+    }
+
+    /// The shadow of one point or spot light of a frame, as the passes that
+    /// light surfaces read it: the rules of `light_shadows.rs`.
+    struct LightShadowRecord {
+        /// For a spot, takes a position relative to the camera, in the axes
+        /// of the world, to the clip space of its map: across and down from
+        /// -1 to 1, the distance of the near plane as depth and the depth
+        /// ahead of the light as w. Unused for a point light.
+        clip_from_camera_relative: float4x4,
+        /// The distance of the near plane of its maps, in metres; the size
+        /// of one of their texels per metre of depth ahead of the light;
+        /// their texels along each side; an unused value.
+        projection: float4,
+        /// The layer of its map among the maps of spots, or of its cube
+        /// among the cubes of point lights.
+        layer: uint,
+        /// Flags of the shadow.
+        flags: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+    }
+
+    /// One view of a shadow map of a light, as the passes that draw it
+    /// read it: the rules of `light_shadows.rs`.
+    struct LightViewRecord {
+        /// Takes a position relative to the camera, in the axes of the
+        /// world, to the clip space of the view, as
+        /// `LightShadowRecord::clip_from_camera_relative`.
+        clip_from_camera_relative: float4x4,
+        /// The planes that bound what the view sees, each a unit vector
+        /// that points inside, then the distance of the camera from it:
+        /// its four sides, its near plane, and its far plane at the
+        /// attenuation radius.
+        planes: [float4; 6],
     }
 
     /// What the passes that draw the shadows of the sun and the moon and
@@ -811,8 +975,9 @@ shader_interface! {
         /// Where the mesh's origin is in the world, then the largest of
         /// the scales along the three axes.
         translation_scale: float4,
-        /// Linear colour multiplied with the base colour of its material.
-        tint: float4,
+        /// Linear colour multiplied with the base colour of its material,
+        /// then what multiplies the light its material emits.
+        tint_emissive: float4,
         /// Centre, then radius, of a ball that contains the mesh, in the
         /// mesh's own space.
         bounds: float4,
@@ -906,9 +1071,9 @@ shader_interface! {
         /// Its black clip, white clip, and the scales of its toe and of its
         /// shoulder.
         film_clips: float4,
-        /// The base of the exposure in EV100, how many stops the eye adapts
-        /// on each side of it, and how fast, in stops per second, it follows
-        /// a picture that gets brighter and one that gets darker.
+        /// The base of the exposure in EV100; how many stops the eye adapts
+        /// to light above it and to darkness below it; how fast it follows a
+        /// picture that gets brighter, in stops per second.
         exposure: float4,
         /// The shares, 0 to 1, of the darkest pixels below which and above
         /// which the eye does not measure; the seconds since the previous
@@ -920,23 +1085,25 @@ shader_interface! {
         /// the one it names; the EV100 of the lowest end of the histogram;
         /// the stops one of its bins spans.
         meter: float4,
-        /// 1 when the eye starts at the base, without adapting: in the
-        /// first frame, and in every frame that asks for it; 0 when it
-        /// adapts.
-        starts_at_base: uint,
+        /// How fast the eye follows a picture that gets darker, in stops per
+        /// second.
+        speed_down: float,
+        /// 1 when the eye settles at once where it comes to rest on the
+        /// picture: in the first frame, and in every frame that asks for
+        /// it; 0 when it adapts at its speeds.
+        eye_settles: uint,
         /// 1 when the view shows light, which is exposed, bloomed and tone
         /// mapped; 0 for the views of data, shown as they are.
         shows_light: uint,
         /// Unused.
-        padding_0: uint,
-        /// Unused.
-        padding_1: uint,
+        padding: uint,
     }
 
     /// Values of one pass of the bloom, or of the histogram.
     struct PostConstants {
         /// For a halving, the size of a texel of the source in coordinates
-        /// of 0 to 1; for a blur, the step between two texels it reads in
+        /// of 0 to 1, then, for the one that reads the picture, the ceiling
+        /// of the light it takes; for a blur, the step between two texels it reads in
         /// those coordinates, then its standard deviation in texels; for a
         /// combination, its weight last.
         sampling: float4,

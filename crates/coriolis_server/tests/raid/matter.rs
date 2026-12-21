@@ -63,6 +63,8 @@ impl Rules for Recorder {
         self.0.lock().unwrap().extend_from_slice(hits);
     }
 
+    fn switch_lights(&mut self, _raid: &mut RaidControl<'_>) {}
+
     fn status(&self, _player: CharacterId) -> Vec<u8> {
         Vec::new()
     }

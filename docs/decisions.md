@@ -916,6 +916,7 @@ Reason: decided by the owner on the preparation's recommendation. It costs almos
 
 A base exposure follows the light of the sky and makes up only part of the night, by one setting, the darkness of night; around it the eye adapts by about ±2 stops. Unreal's filmic tone mapping and Standard bloom without threshold. These values are a set of tuning values the server sends to every client.
 Reason: decided by the owner while planning step 9. A single range as Unreal's Min and Max EV100 either lets a room brighten as by day and night turn grey, or makes night pitch black; two stages keep both rules of the questionnaire, that night stays night and a dark interior stays dark.
+Amended on 2026-12-21: the eye adapts far towards light and little towards darkness, and measures the lit part of the picture at night (below, "The eye adapts far to light and little to darkness").
 
 ## 2026-12-20 — A far shadow cascade over the sight lines
 
@@ -981,6 +982,7 @@ Reason: set with the owner on the gallery once exposure gave nits a meaning. 100
 
 The bloom stays as Unreal's Standard bloom without threshold and without a ceiling on what feeds it. At night an emissive of a hundred nits veils the whole picture, as a lit screen dazzles on a moonless night.
 Reason: the owner judged it the normal physical behaviour and kept it for now. A ceiling on what feeds the bloom, and a setting by which a material's emissive follows the eye as Unreal's EyeAdaptationInverse, are open questions in `rendering.md`, to decide before flashlights exist.
+Replaced on 2026-12-21 by "The bloom is held below a ceiling" (below).
 
 ## 2026-12-20 — The planet's ground stays under the horizon
 
@@ -1001,3 +1003,38 @@ Reason: the owner saw steps on the edges of shadows in game. The temporal anti-a
 
 The few rays per pixel of sky occlusion are smoothed by a blur that depth and normals stop, so a wall is not mixed with the floor, built in the second branch of step 9 rather than left to the temporal anti-aliasing of the fourth. The rays of a pixel stay the same from frame to frame so that the result does not crawl, and the blur stays under the temporal anti-aliasing later, as Unreal's denoisers do.
 Reason: chosen by the owner on the assistant's recommendation, so that the rooms are judged in the second branch without grain, at a cost of a fraction of a millisecond.
+
+## 2026-12-21 — The server switches the lights
+
+A light may name a switch; the server keeps every switch the game sets, on or off with an intensity, and tells every client, as it tells the clock. A client never switches a light. The game decides in a required method of its rules, `Rules::switch_lights`, which the game's repository must add.
+Reason: decided by the owner while planning the third branch of step 9. Whether a lamp is lit is information every player must share: a lamp lit for one player and out for another would show one of them what the other cannot see.
+
+## 2026-12-21 — A spot spreads its lumens over its cone, as Unreal's
+
+A spot light's intensity is its lumens over the solid angle of its outer cone, lm / (2π (1 − cos θ)) candela; a point light's over the whole sphere, lm / 4π.
+Reason: found against Unreal's documentation while planning the third branch, after the owner had approved a plan that spread a spot's lumens over the sphere as a point light's. Unreal's spot lights work so, and a light set in Unreal then gives the same light here; a narrower spot of the same lumens is brighter along its axis, as a real one.
+
+## 2026-12-21 — A light may make a material of its model glow with it
+
+A light declared in a model's settings may name one of the model's materials (`glow`); the emissive of that material follows the light's switch, at the same share, dark when it is out. The share is a multiplier of each drawn instance, so the acceleration structure of the scene is not built again when a lamp is switched.
+Reason: decided by the owner while planning the third branch. A lantern whose bulb stays lit when its light is out reads as a mistake; in Unreal it takes a Blueprint to tie them, here the settings file does.
+
+## 2026-12-21 — The night look of lights is corrected in a conversation of its own
+
+Seen in the third branch's views: under the exposure of a night, what a light falls on burns white and the emissive of lamps veils the picture through the bloom. The owner first left it to the end of step 9, then, after seeing it again in game and the assistant's measurements, asked for the fix in a conversation of its own, prepared by `docs/plans/step-9-night-exposure.md`.
+Reason: the owner's choice on 2026-12-21. The cause is mostly the exposure, not the lights: the lights of the third branch cannot be judged at night until it is fixed. A conversation of its own keeps the work out of a conversation about to be compacted.
+
+## 2026-12-21 — The eye adapts far to light and little to darkness
+
+Around the base of the exposure, the eye adapts up to 12 stops towards light, which darkens the picture, and up to 2 stops towards darkness, which brightens it (`light_adaptation_stops` and `dark_adaptation_stops` of `data/lighting.ron`, as Unreal's Max and Min EV100 set from the base). Above dusk it measures the picture as Unreal's histogram by default, leaving out the darkest 10 % and the brightest 10 %; as night falls, between `dusk_ev100` and `night_ev100` (0, about the end of twilight), its measure moves gradually to the lit part of the picture, leaving out the darkest 70 % and the brightest 2 %. These values remain the server's.
+Reason: decided by the owner on 2026-12-21 while planning the fix of the night look. A street lamp's pool of light wants 10 to 13 stops more than the base of a moonless night: with ±2 stops it burnt white. Far towards light, a lit place reads among dark ones; little towards darkness, a place without light stays dark and night stays night. At night half of a street is black façades and sky, which pulled the measure down even with a wide range; measured on its lit part only at night, dusk and day keep the measure the owner validated. A player in a dark alley sees a lit street well and the alley darker still; one under a lamp sees little in the shadows around.
+
+## 2026-12-21 — The bloom is held below a ceiling
+
+What feeds the bloom is held to a ceiling, `ceiling_stops` of `data/lighting.ron` (4 stops above the white of the exposed picture, sixteen times it, to tune): below it light spreads in proportion to its brightness as Unreal's Standard bloom, above it no more, its colour kept. The ceiling follows the eye, so it applies to what looks dazzling at any hour.
+Reason: decided by the owner on 2026-12-21. Once the exposure is right the halos of the lamps are acceptable, but a very strong emissive still veiled a dark picture (the material gallery's emissive model in the `searchlight` view). Unreal's Standard bloom has no ceiling; this one is a safety beyond it, so that no emissive, nor a lamp shone at the eye, veils the whole screen whatever an artist sets: unbounded glare is also a matter of fairness between players.
+
+## 2026-12-21 — Reference images are drawn with the eye settled
+
+Every reference view is drawn with the eye settled at once where it comes to rest on the view, within its range and without its speeds, instead of frozen at the base; the first frame of a game settles the same way.
+Reason: decided by the owner on 2026-12-21. Frozen at the base, every night view showed worse than what a player sees once used to the place; settling at once keeps two drawings of a view identical, since it depends only on the picture; the eye rests on steps of a 64th of a stop, so that a few pixels drawn otherwise do not move it. One rule for every view, rather than a line between night and day views that dusk would fall on.

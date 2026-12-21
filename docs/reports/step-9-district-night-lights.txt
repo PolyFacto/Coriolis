@@ -1,0 +1,53 @@
+Coriolis flight report
+
+Flight: data/flights/district.ron (6168 frames)
+Scene: district
+Engine build: Coriolis 0.1.0
+Renderer: clusters of triangles through mesh shaders, culled by the graphics card when out of view, facing away or hidden behind what the previous frame showed, in two passes around a pyramid of depths, each object at the level of detail the graphics card chose for it, cross-faded from one level to the next, small distant objects left out; deferred: the standard material written to a G-buffer, then lit once per pixel by the sun, the moon, the computed sky and the point and spot lights its cell of a clustered light grid lists, the nearest of those that cast shadowed by a map of their own, a cube for a point light, the scenery's shadow of an immobile light kept until something changes and what moves drawn over a copy each frame, the brighter of the sun and the moon shadowed by four fine cascades and a far one drawn over four frames, its casters chosen by the graphics card, and by contact shadows, the sky darkened by how much of it each pixel sees, traced by hardware ray tracing at half resolution and smoothed by a blur that depth and normals stop, leaves lit from behind too, seen through the haze of the atmosphere; then glass, one draw per object from the farthest to the nearest, filtering what is behind it; then exposed around a base that follows the light, the eye adapting within its range, with Unreal's Standard bloom and filmic tone mapping (step 9)
+Graphics card: NVIDIA GeForce RTX 4070 Ti
+Driver: NVIDIA 616.92
+Resolution: 1920 x 1080
+World time: 2026-08-21 22:00 (local solar time)
+Presentation: not waiting for the display
+
+Frame time, mean: 2.182 ms
+Frame time, worst: 5.715 ms
+Frame time, worst without the slowest 1 %: 3.181 ms
+Video memory, peak: 386.4 MiB
+Objects in the scene: 5194
+Clusters in the scene: 170731
+Triangles in the scene: 13686364
+Objects left after culling: mean 468, peak 2397
+Clusters culled, out of view: mean 21965, peak 35655
+Clusters culled, facing away: mean 61, peak 555
+Clusters culled, hidden: mean 9694, peak 21287
+Clusters drawn: mean 3465, peak 17085
+Triangles drawn: mean 163194, peak 811581
+Objects drawn at level of detail 0: mean 22, peak 49
+Objects drawn at level of detail 1: mean 1, peak 4
+Objects drawn at level of detail 2: mean 13, peak 60
+Objects drawn at level of detail 3: mean 224, peak 993
+Objects drawn at level of detail 4: mean 208, peak 1382
+Objects fading between two levels: mean 20, peak 180
+Objects left out as too small: mean 8, peak 58
+(Counted by the graphics card and read back a few frames late: the first view of
+the flight stands in for its last few.)
+Draw calls: mean 22, peak 22
+Point and spot lights in the scene, immobile: mean 96, peak 96
+Point and spot lights in the scene, moving: mean 0, peak 0
+Point and spot lights in view: mean 43, peak 96
+Point and spot lights in view left out of a full frame: mean 0, peak 0
+Most lights touching one cell of the light grid: mean 7, peak 12
+Lights left out of full cells of the light grid: mean 0, peak 0
+Priority lights in view: mean 0, peak 0
+Priority lights in view with a shadow: mean 0, peak 0
+Other lights in view that cast a shadow: mean 43, peak 96
+Other lights in view with a shadow: mean 8, peak 8
+Other lights in view left without a shadow: mean 35, peak 88
+Kept shadows of immobile lights reused: mean 8, peak 8
+Kept shadows of immobile lights drawn again: mean 0, peak 3
+Shadows of the sun and the moon on the graphics card, mean: 0.486 ms (of which the far cascade 0.046 ms)
+Shadows of point and spot lights on the graphics card, mean: 0.001 ms
+Sky occlusion on the graphics card, mean: 0.355 ms
+Top-level acceleration structure on the graphics card, mean: 0.000 ms
+Light grid on the graphics card, mean: 0.025 ms

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use coriolis_core::image::Image;
 use coriolis_import::TexturePace;
-use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Frame, Picture, Renderer};
+use coriolis_render::{DebugView, DetailSettings, DeviceInfo, Eye, Frame, Picture, Renderer};
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
 use coriolis_sim::character::MovementIntent;
@@ -60,6 +60,7 @@ impl Clock {
             });
         stage.follow_scene(mode)?;
         stage.list_other_characters(now);
+        stage.list_moving_lights(now);
         Ok(())
     }
 }
@@ -94,19 +95,21 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
 }
 
 /// Draws one view after the warm-up of a replay, and gives its picture.
-/// Objects change level at once and the eye stays at the base of the
-/// exposure: a fade or an adaptation would still be under way after
-/// warm-up frames drawn without waiting for the display, and two drawings
-/// of the same view would differ.
+/// Objects change level at once and the eye settles at once where it comes
+/// to rest on the view: a fade or an adaptation at its speeds would still be
+/// under way after warm-up frames drawn without waiting for the display, and
+/// two drawings of the same view would differ. Settled, the eye shows what a
+/// player sees once used to the place.
 fn draw(
     stage: &mut Stage,
     clock: &mut Clock,
-    view: &ReferenceView,
+    (view, searchlight_point): (&ReferenceView, f32),
 ) -> Result<Image, ReferenceError> {
+    stage.hold_lights(view.time, searchlight_point);
     for _ in 0..=WARM_UP_FRAMES {
         clock.step(stage, view.mode)?;
         let frame = frame_of(
-            &stage.moving,
+            (&stage.moving, &stage.moving_lights),
             view.position,
             view.angles,
             &[],
@@ -120,7 +123,7 @@ fn draw(
         stage.renderer.draw(Frame {
             view: view.mode,
             picture: Picture {
-                eye_adapts: false,
+                eye: Eye::Settles,
                 ..frame.picture
             },
             ..frame
@@ -130,10 +133,11 @@ fn draw(
 }
 
 /// Draws `views` without a window, each scene loaded once on a server
-/// of its own whose targets stand at `target_points`.
+/// of its own whose targets stand at `target_points`, the searchlight of
+/// the firing lane at `searchlight_point` of its rail.
 pub(crate) fn draw_views(
     views: &[&ReferenceView],
-    target_points: &[f32],
+    (target_points, searchlight_point): (&[f32], f32),
 ) -> Result<Drawn, ReferenceError> {
     let mut scenes: Vec<SampleScene> = Vec::new();
     for view in views {
@@ -170,7 +174,7 @@ pub(crate) fn draw_views(
             pictures.push((
                 place,
                 view.name.clone(),
-                draw(&mut stage, &mut clock, view)?,
+                draw(&mut stage, &mut clock, (view, searchlight_point))?,
             ));
         }
     }

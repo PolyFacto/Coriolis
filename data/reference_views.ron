@@ -16,11 +16,17 @@
     // one), as a share of its track: 0 where it starts, 1 where it turns
     // back. In game they keep moving.
     target_points: [0.0, 0.3, 0.7],
+    // Where the searchlight of the firing lane stands still in the
+    // pictures, as a share of its rail: 0 where it starts, 5 m beyond the
+    // firing line, 1 where it turns back, 105 m beyond. In game it runs to
+    // and fro. At 0.1 it lights the still target from behind and above.
+    searchlight_point: 0.1,
     // Each view: its name, which names its image; the scene; what the scene
     // is drawn as (lit, as in game, or one of the views of the debug panel:
     // clusters, objects, lods, surfaces, base_colour, world_normal,
     // roughness, metal, occlusion, emissive, lighting_only, unlit,
-    // texel_density, layers, overdraw, sky_occlusion); where the eye
+    // texel_density, layers, overdraw, sky_occlusion, shadow_cascades,
+    // light_complexity); where the eye
     // is, in metres (X east, Y north, Z up); where it looks, yaw and pitch
     // in radians (yaw 0 looks north, yaw above 0 turns west, pitch below 0
     // looks down); the date and the hour of the world it shows, the local
@@ -68,15 +74,29 @@
         (name: "dawn", scene: "district", mode: "lit", position: (-30.0, -60.0, 30.0), yaw: -2.32, pitch: -0.25, date: (year: 2026, month: 12, day: 20), hour: 8.5),
         // A quarter of an hour after sunset in winter, over the roofs towards
         // where the sun went down: the glow of the horizon under a darkening
-        // sky. The street lamps come with step 9's lights.
+        // sky, the street lamps lit.
         (name: "dusk", scene: "district", mode: "lit", position: (40.0, 60.0, 35.0), yaw: 2.22, pitch: 0.05, date: (year: 2026, month: 12, day: 20), hour: 16.2),
         // Night under a full moon 50 degrees high in the east, over the
         // roofs: the moon, the stars when a catalogue is installed, and the
-        // district lit by the moon alone.
+        // district lit by the moon and its street lamps.
         (name: "night", scene: "district", mode: "lit", position: (-40.0, 0.0, 20.0), yaw: -1.919, pitch: 0.45, date: (year: 2026, month: 12, day: 23), hour: 21.0),
         // Inside a room of the district by day, facing its window, the sun
         // outside: what the eye adapts to between the bright street and the
         // walls of the room.
         (name: "room_by_day", scene: "district", mode: "lit", position: (24.3, 53.3, 8.26), yaw: 3.3, pitch: -0.1, date: (year: 2026, month: 8, day: 21), hour: 13.7),
+        // The firing lane on a night without moon, from the firing line: the
+        // searchlight held above the lane, its beam on the still target and
+        // the shadow it casts down the lane, a light that moves and keeps its
+        // shadow as a priority.
+        (name: "searchlight", scene: "test_ground", mode: "lit", position: (0.0, 14.7, 1.7), yaw: 0.0, pitch: -0.05, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        // The district on a night without moon, under its street lamps: the
+        // street of the view `street`, then the sight line of `avenue`.
+        // Pools of light on the ground, the façades between them dark.
+        (name: "street_night", scene: "district", mode: "lit", position: (45.0, 0.0, 2.0), yaw: 1.5708, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        (name: "avenue_night", scene: "district", mode: "lit", position: (0.0, -142.0, 1.7), yaw: 0.0, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
+        // The room of the test ground on a night without moon, looking south
+        // at its two wall lamps, the second following the switch of the
+        // street lamps: a room lit only by its lamps.
+        (name: "room_night", scene: "test_ground", mode: "lit", position: (0.0, 3.5, 1.7), yaw: 3.1416, pitch: 0.0, date: (year: 2027, month: 1, day: 8), hour: 22.0),
     ],
 )

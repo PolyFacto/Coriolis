@@ -152,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 32] = [
+const STAGES: [ShaderStage; 33] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -332,6 +332,12 @@ const STAGES: [ShaderStage; 32] = [
         entry_point: "upsample_main",
         kind: "compute",
         output: "sky_upsample.comp.spv",
+    },
+    ShaderStage {
+        source: "light_culling.slang",
+        entry_point: "light_grid_main",
+        kind: "compute",
+        output: "light_grid.comp.spv",
     },
     ShaderStage {
         source: "lines.slang",

@@ -4,7 +4,8 @@
 //! into clusters of triangles, and lets the graphics card decide which
 //! clusters are worth drawing. It draws them deferred: each surface with
 //! its material into a G-buffer, then lit once per pixel by the sun, the
-//! moon and the sky of a computed atmosphere, the sky darkened by how much
+//! moon, the sky of a computed atmosphere and the point and spot lights a
+//! clustered grid lists for its cell, the sky darkened by how much
 //! of it each pixel sees through rays traced by the graphics card, seen
 //! through its haze, then
 //! brought to the screen through exposure, bloom and Unreal's filmic tone
@@ -33,6 +34,10 @@ mod gbuffer;
 mod gpu;
 mod image_target;
 mod interface;
+pub mod light_grid;
+mod light_shadow_maps;
+pub mod light_shadows;
+pub mod lights;
 mod line_pipeline;
 mod material;
 pub mod occlusion;
@@ -56,15 +61,19 @@ pub use cascades::{ShadowResolutions, ShadowSettings};
 pub use celestial::{CelestialSphere, Star};
 pub use error::RenderError;
 pub use exposure::{
-    BloomBlur, BloomSettings, ExposureFigures, ExposureSettings, MAX_BLOOM_BLURS, Picture,
+    BloomBlur, BloomSettings, ExposureFigures, ExposureSettings, Eye, MAX_BLOOM_BLURS, Picture,
 };
 pub use gpu::DeviceInfo;
+pub use light_shadows::{LightShadowFigures, LightShadowSettings};
+pub use lights::{
+    Light, LightFigures, LightGridFigures, LightKey, LightPlacement, LightShadow, LightShape,
+};
 pub use material::{LayeredMaterial, Look, Material, MaterialMap, Transmission};
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
     FrameFigures, Line, Pacing, Renderer, SurfaceSize,
 };
-pub use scene::{Instance, LevelSettings, MeshHandle, TextureHandle};
+pub use scene::{EMISSIVE_AS_MATERIAL, Instance, LevelSettings, MeshHandle, TextureHandle};
 pub use sky_occlusion::SkyOcclusionSettings;
 pub use timing::PassTimes;
 pub use vanishing::Vanishing;

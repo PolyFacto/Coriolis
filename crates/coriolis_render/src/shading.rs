@@ -15,7 +15,7 @@ use std::f32::consts::{PI, TAU};
 
 use coriolis_core::math::{Vec2, Vec3};
 
-use crate::interface::OVERDRAW_COLOURS;
+use crate::interface::{LIGHT_COMPLEXITY_COLOURS, OVERDRAW_COLOURS};
 
 /// Roughness below which highlights are clamped, so that a mirror still
 /// has a finite highlight from the sun.
@@ -776,6 +776,65 @@ pub fn overdraw_colour(count: u32) -> Vec3 {
     OVERDRAW_RAMP[usize::try_from(count).map_or(last, |count| count.min(last))]
 }
 
+/// What is added to the square of the distance to a point or spot light
+/// before dividing by it, in square metres: Unreal's one square centimetre,
+/// which keeps the light of a surface at the light finite.
+pub const LIGHT_DISTANCE_BIAS: f32 = 1e-4;
+
+/// The illuminance a point or spot light of one candela gives at a distance
+/// whose square is `distance_squared`, in lux, as Unreal's inverse-square
+/// falloff: one over the square of the distance, windowed so that it reaches
+/// zero at the attenuation radius `radius`,
+/// `saturate(1 - (d / r)^4)^2 / (d^2 + LIGHT_DISTANCE_BIAS)`. Nothing at
+/// the radius and beyond it.
+#[must_use]
+pub fn distance_falloff(distance_squared: f32, radius: f32) -> f32 {
+    let ratio_squared = distance_squared / (radius * radius);
+    let window = (1.0 - ratio_squared * ratio_squared).clamp(0.0, 1.0);
+    window * window / (distance_squared + LIGHT_DISTANCE_BIAS)
+}
+
+/// The share of the light of a spot that leaves it at an angle of cosine
+/// `cos_angle` from where it points, as Unreal's:
+/// `saturate((cos_angle - cos_outer) * cone_scale)^2`, `cone_scale` being
+/// one over the difference between the cosines of the inner and the outer
+/// half angles. All of it inside the inner angle, nothing beyond the outer.
+#[must_use]
+pub fn spot_cone(cos_angle: f32, cos_outer: f32, cone_scale: f32) -> f32 {
+    let share = ((cos_angle - cos_outer) * cone_scale).clamp(0.0, 1.0);
+    share * share
+}
+
+/// Number of colours of the light complexity view.
+pub const LIGHT_COMPLEXITY_RAMP_STEPS: usize = LIGHT_COMPLEXITY_COLOURS as usize;
+
+/// The colours of the light complexity view, on the screen, for a pixel
+/// reached by as many point and spot lights as the place of the colour, the
+/// last for that many or more: Unreal's `LightComplexityColors` of
+/// `BaseEngine.ini`, from black for none through blue, green, yellow, orange
+/// and red to near white.
+pub const LIGHT_COMPLEXITY_RAMP: [Vec3; LIGHT_COMPLEXITY_RAMP_STEPS] = [
+    Vec3::ZERO,
+    Vec3::new(0.0, 0.0, 0.4),
+    Vec3::new(0.0, 0.3, 1.0),
+    Vec3::new(0.0, 0.7, 0.4),
+    Vec3::new(0.0, 1.0, 0.0),
+    Vec3::new(0.8, 0.8, 0.0),
+    Vec3::new(1.0, 0.3, 0.0),
+    Vec3::new(0.7, 0.0, 0.0),
+    Vec3::new(0.5, 0.0, 0.5),
+    Vec3::new(0.7, 0.3, 0.7),
+    Vec3::new(1.0, 0.9, 0.9),
+];
+
+/// The colour of the light complexity view for a pixel reached by `count`
+/// lights.
+#[must_use]
+pub fn light_complexity_colour(count: u32) -> Vec3 {
+    let last = LIGHT_COMPLEXITY_RAMP_STEPS - 1;
+    LIGHT_COMPLEXITY_RAMP[usize::try_from(count).map_or(last, |count| count.min(last))]
+}
+
 /// Point `index` of a Hammersley set of `count` points in the unit square.
 pub(crate) fn hammersley(index: u32, count: u32) -> Vec2 {
     let radical_inverse = as_f32(index.reverse_bits() >> (u32::BITS - RADICAL_INVERSE_BITS))
@@ -991,6 +1050,76 @@ mod tests {
         let brightness = |colour: Vec3| colour.element_sum();
         assert!(brightness(OVERDRAW_RAMP[1]) < brightness(OVERDRAW_RAMP[3]));
         assert!(brightness(OVERDRAW_RAMP[4]) < brightness(OVERDRAW_RAMP[5]));
+    }
+
+    #[test]
+    fn the_light_complexity_view_goes_from_black_to_near_white() {
+        assert_eq!(light_complexity_colour(0), Vec3::ZERO);
+        assert_eq!(light_complexity_colour(4), Vec3::new(0.0, 1.0, 0.0));
+        let last = LIGHT_COMPLEXITY_RAMP[LIGHT_COMPLEXITY_RAMP_STEPS - 1];
+        assert_eq!(light_complexity_colour(10), last);
+        assert_eq!(light_complexity_colour(u32::MAX), last);
+        assert!(last.min_element() > 0.8);
+    }
+
+    #[test]
+    fn the_falloff_of_a_light_is_the_inverse_square_well_inside_its_radius() {
+        let radius = 100.0;
+        for distance in [0.5_f32, 1.0, 2.0, 5.0] {
+            let falloff = distance_falloff(distance * distance, radius);
+            let inverse_square = 1.0 / (distance * distance);
+            assert!(
+                (falloff / inverse_square - 1.0).abs() < 1e-3,
+                "{distance}: {falloff} against {inverse_square}"
+            );
+        }
+        // Twice as far, a quarter of the light.
+        let ratio = distance_falloff(4.0, radius) / distance_falloff(16.0, radius);
+        assert!((ratio - 4.0).abs() < 1e-2, "{ratio}");
+        // At the light itself, finite: one over the bias.
+        assert!((distance_falloff(0.0, radius) - 1.0 / LIGHT_DISTANCE_BIAS).abs() < 1.0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "beyond its radius a light adds exactly nothing"
+    )]
+    fn the_falloff_of_a_light_reaches_nothing_at_its_radius_and_beyond() {
+        let radius = 3.0;
+        assert_eq!(distance_falloff(radius * radius, radius), 0.0);
+        assert_eq!(distance_falloff(4.0 * radius * radius, radius), 0.0);
+        assert_eq!(distance_falloff(1e6, radius), 0.0);
+        // It falls all the way, without a step.
+        let mut previous = f32::INFINITY;
+        for step in 0..=300 {
+            #[expect(clippy::cast_precision_loss, reason = "a small count")]
+            let distance = radius * step as f32 / 300.0;
+            let falloff = distance_falloff(distance * distance, radius);
+            assert!(falloff <= previous && falloff >= 0.0, "{distance}");
+            previous = falloff;
+        }
+        assert!(distance_falloff((0.99 * radius).powi(2), radius) < 1e-3);
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "beyond its outer angle a spot adds exactly nothing"
+    )]
+    fn a_spot_gives_all_its_light_inside_its_inner_angle_and_none_beyond_its_outer() {
+        let (inner, outer) = (0.3_f32, 0.5_f32);
+        let scale = 1.0 / (inner.cos() - outer.cos());
+        for angle in [0.0_f32, 0.1, 0.29, 0.3] {
+            assert!((spot_cone(angle.cos(), outer.cos(), scale) - 1.0).abs() < 1e-5);
+        }
+        for angle in [0.5_f32, 0.51, 1.0, 2.0, PI] {
+            assert_eq!(spot_cone(angle.cos(), outer.cos(), scale), 0.0, "{angle}");
+        }
+        // In between, a smooth fall.
+        let middle = spot_cone(0.4_f32.cos(), outer.cos(), scale);
+        assert!(middle > 0.0 && middle < 1.0, "{middle}");
+        assert!(spot_cone(0.35_f32.cos(), outer.cos(), scale) > middle);
     }
 
     #[test]

@@ -12,7 +12,8 @@ mod test_ground;
 
 pub use district::{
     Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel, Pane,
-    PlacedObject,
+    PlacedObject, STREET_LAMP_GLOW, STREET_LAMP_SWITCH, STREET_LAMPS_SUN_ALTITUDE,
+    street_lamp_glow_nits, street_lamps_lit,
 };
 pub use materials::{
     GeneratedMaterial, GeneratedTextures, TEXTURE_SIZE, layered_wall_textures, sample_textures,
@@ -21,5 +22,6 @@ pub use materials::{
 pub use prototype_texture::prototype_grid_texture;
 pub use scene::SampleScene;
 pub use test_ground::{
-    Block, BlockKind, START_POINT_COUNT, TargetPace, TargetTrack, TestGround, TestPanel, TestPlate,
+    Block, BlockKind, START_POINT_COUNT, SpotRail, TargetPace, TargetTrack, TestGround, TestPanel,
+    TestPlate,
 };

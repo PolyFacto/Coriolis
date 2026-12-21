@@ -14,8 +14,11 @@ use coriolis_core::math::Vec3;
 use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
-use coriolis_render::{DebugView, ExposureFigures, FrameFigures, PassTimes};
+use coriolis_render::{
+    DebugView, ExposureFigures, FrameFigures, LightFigures, LightShadowFigures, PassTimes,
+};
 use coriolis_samples::SampleScene;
+use coriolis_sim::LightSwitches;
 use coriolis_sim::character::{CharacterState, Locomotion, Stance};
 use coriolis_sim::clock::WorldTime;
 use coriolis_sim::projectile::{Passage, PassageKind};
@@ -226,6 +229,8 @@ pub(crate) struct PanelInfo<'a> {
     pub(crate) lighting_values: Option<ServerValues<'a>>,
     /// The moment of the world, once the server told its clock.
     pub(crate) world_time: Option<WorldTime>,
+    /// The switches of the lights, as the server last told them.
+    pub(crate) light_switches: &'a LightSwitches,
     /// Where the imported content of the scene stands, once it is read.
     pub(crate) content: Option<&'a ContentStatus>,
     /// What the scene is made of where the centre of the screen aims.
@@ -250,20 +255,48 @@ pub(crate) struct SurfaceInfo<'a> {
     pub(crate) matches_server: Option<bool>,
 }
 
-/// What the panel says of the world's clock.
-fn world_time_text(time: Option<WorldTime>) -> String {
-    let Some(WorldTime { date, hour }) = time else {
-        return "World clock: not received from the server yet".to_owned();
-    };
+/// A moment of the world as the panel and the reports write it: its date,
+/// then its hour and minute of local solar time.
+pub(crate) fn clock_text(WorldTime { date, hour }: WorldTime) -> String {
+    let (hours, minutes) = hours_and_minutes(hour);
+    format!(
+        "{:04}-{:02}-{:02} {hours:02}:{minutes:02}",
+        date.year, date.month, date.day,
+    )
+}
+
+/// The whole hours and the whole minutes past them of an hour of the day.
+pub(crate) fn hours_and_minutes(hour: f64) -> (f64, f64) {
     let minutes = (hour * MINUTES_PER_HOUR).floor();
     let whole_hours = (minutes / MINUTES_PER_HOUR).floor();
-    format!(
-        "World clock: {:04}-{:02}-{:02} {whole_hours:02}:{:02} (local solar time)",
-        date.year,
-        date.month,
-        date.day,
-        minutes - whole_hours * MINUTES_PER_HOUR,
+    (whole_hours, minutes - whole_hours * MINUTES_PER_HOUR)
+}
+
+/// What the panel says of the world's clock.
+fn world_time_text(time: Option<WorldTime>) -> String {
+    time.map_or_else(
+        || "World clock: not received from the server yet".to_owned(),
+        |time| format!("World clock: {} (local solar time)", clock_text(time)),
     )
+}
+
+/// What the panel says of the switches of the lights: each by its name,
+/// off, or on at the share of their brightness its lights shine with.
+fn light_switches_text(switches: &LightSwitches) -> String {
+    if switches.is_empty() {
+        return "Light switches: none set by the server".to_owned();
+    }
+    let states: Vec<String> = switches
+        .iter()
+        .map(|(name, switch)| {
+            if switch.on {
+                format!("{name} on at {:.0} %", switch.intensity * PERCENT)
+            } else {
+                format!("{name} off")
+            }
+        })
+        .collect();
+    format!("Light switches: {}", states.join(", "))
 }
 
 /// What the panel says of the surface aimed at.
@@ -777,8 +810,48 @@ fn exposure_text(exposure: &ExposureFigures) -> String {
 fn passes_text(times: &PassTimes) -> String {
     format!(
         "Graphics card over the last second: shadows {:.2} ms (far cascade {:.2} ms), \
-         sky occlusion {:.2} ms, top-level structure {:.2} ms",
-        times.shadows, times.far_cascade, times.sky_occlusion, times.top_level
+         shadows of lights {:.2} ms, sky occlusion {:.2} ms, top-level structure {:.2} ms, \
+         light grid {:.2} ms",
+        times.shadows,
+        times.far_cascade,
+        times.light_shadows,
+        times.sky_occlusion,
+        times.top_level,
+        times.light_grid
+    )
+}
+
+/// What the panel says of the point and spot lights of a frame: how many
+/// the scene has, how many are in view, and how many the frame and the
+/// cells of the light grid had no room for. What the graphics card counted
+/// is missing from the first frames drawn with the panel open.
+fn lights_text(lights: &LightFigures) -> String {
+    let grid = lights.grid.map_or_else(String::new, |grid| {
+        format!(
+            ", at most {} in one cell, {} left out of full cells",
+            grid.most_in_cell, grid.left_out_of_cells
+        )
+    });
+    format!(
+        "Lights: {} immobile, {} moving, {} in view, {} left out of the frame{grid}",
+        lights.immobile, lights.moving, lights.visible, lights.left_out
+    )
+}
+
+/// What the panel says of the shadows of point and spot lights: how many
+/// lights in view of each reserve cast one, and how many kept shadows the
+/// frame read as they were or drew again.
+fn light_shadows_text(shadows: &LightShadowFigures) -> String {
+    format!(
+        "Shadows of lights: {} of {} priority lights in view, {} of {} other lights that cast \
+         ({} without), kept shadows {} reused, {} drawn again",
+        shadows.priority_shadowed,
+        shadows.priority_in_view,
+        shadows.others_shadowed,
+        shadows.others_in_view,
+        shadows.others_unshadowed,
+        shadows.kept_reused,
+        shadows.kept_redrawn
     )
 }
 
@@ -819,6 +892,8 @@ fn show_rendering(
     for line in figures_text(&figures.frame) {
         ui.label(line);
     }
+    ui.label(lights_text(&figures.frame.lights));
+    ui.label(light_shadows_text(&figures.frame.lights.shadows));
     if let Some(times) = &pass_times {
         ui.label(passes_text(times));
     }
@@ -883,6 +958,7 @@ pub(crate) fn show(
             show_values(ui, "Visibility", info.visibility_values.as_ref());
             show_values(ui, "Lighting", info.lighting_values.as_ref());
             ui.label(world_time_text(info.world_time));
+            ui.label(light_switches_text(info.light_switches));
             show_data_file(ui, &info.settings_file);
             show_content(ui, info.content);
             show_surface(ui, &info.surface);
@@ -912,11 +988,36 @@ pub(crate) fn show(
 
 #[cfg(test)]
 mod tests {
+    use coriolis_sim::LightSwitch;
     use coriolis_sim::character::StanceState;
 
     use super::*;
 
     const TOLERANCE: f32 = 1e-3;
+
+    #[test]
+    fn the_switches_of_the_lights_are_listed_by_name() {
+        let mut switches = LightSwitches::new();
+        assert_eq!(
+            light_switches_text(&switches),
+            "Light switches: none set by the server"
+        );
+        switches.set("street_lamps", LightSwitch::ON).unwrap();
+        switches.set("porch", LightSwitch::OFF).unwrap();
+        switches
+            .set(
+                "hall",
+                LightSwitch {
+                    on: true,
+                    intensity: 0.25,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            light_switches_text(&switches),
+            "Light switches: hall on at 25 %, porch off, street_lamps on at 100 %"
+        );
+    }
 
     #[test]
     fn there_is_nothing_to_report_before_the_first_frame() {
@@ -945,6 +1046,8 @@ mod tests {
             far_cascade: shadows / 4.0,
             sky_occlusion: 0.3,
             top_level: 0.0,
+            light_grid: 0.05,
+            light_shadows: 0.4,
         };
         stats.record(Duration::from_millis(900));
         stats.note_passes(Some(times(4.0)));
@@ -966,7 +1069,8 @@ mod tests {
         assert_eq!(
             passes_text(&mean),
             "Graphics card over the last second: shadows 2.00 ms (far cascade 0.50 ms), \
-             sky occlusion 0.30 ms, top-level structure 0.00 ms"
+             shadows of lights 0.40 ms, sky occlusion 0.30 ms, top-level structure 0.00 ms, \
+             light grid 0.05 ms"
         );
     }
 
@@ -1013,6 +1117,7 @@ mod tests {
             aimed_instance: None,
             exposure: None,
             pass_times: None,
+            lights: LightFigures::default(),
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");
@@ -1042,6 +1147,41 @@ mod tests {
             ]
         );
         assert_eq!(levels_text(&[0; 8]), "Levels of detail: 0 at 0");
+        frame.lights = LightFigures {
+            immobile: 40,
+            moving: 2,
+            visible: 12,
+            left_out: 0,
+            grid: None,
+            shadows: LightShadowFigures::default(),
+        };
+        assert_eq!(
+            lights_text(&frame.lights),
+            "Lights: 40 immobile, 2 moving, 12 in view, 0 left out of the frame"
+        );
+        frame.lights.grid = Some(coriolis_render::LightGridFigures {
+            most_in_cell: 5,
+            left_out_of_cells: 0,
+        });
+        assert_eq!(
+            lights_text(&frame.lights),
+            "Lights: 40 immobile, 2 moving, 12 in view, 0 left out of the frame, \
+             at most 5 in one cell, 0 left out of full cells"
+        );
+        frame.lights.shadows = LightShadowFigures {
+            priority_in_view: 1,
+            priority_shadowed: 1,
+            others_in_view: 11,
+            others_shadowed: 8,
+            others_unshadowed: 3,
+            kept_reused: 7,
+            kept_redrawn: 1,
+        };
+        assert_eq!(
+            light_shadows_text(&frame.lights.shadows),
+            "Shadows of lights: 1 of 1 priority lights in view, 8 of 11 other lights that cast \
+             (3 without), kept shadows 7 reused, 1 drawn again"
+        );
         let memory = memory_text(&DrawnFigures {
             frame,
             memory_in_use: 64 * 1_048_576,

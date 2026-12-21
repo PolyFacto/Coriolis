@@ -19,15 +19,15 @@ use crate::buffer::Buffer;
 use crate::cluster_pipeline::FULLSCREEN_SHADER;
 use crate::error::RenderError;
 use crate::exposure::{
-    BlurPass, ExposureFigures, FilmCurve, Picture, REFLECTED_METER_SCALE, SATURATION_RATIO,
-    UNREAL_FILM, base_ev100, blur_passes, exposure_of, histogram_start, measured_shares,
-    shader_matrix, stops_per_bin,
+    BlurPass, ExposureFigures, Eye, FilmCurve, Picture, REFLECTED_METER_SCALE, SATURATION_RATIO,
+    UNREAL_FILM, base_ev100, bloom_ceiling, blur_passes, exposure_of, histogram_start,
+    measured_shares, shader_matrix, stops_per_bin,
 };
 use crate::gpu::Gpu;
 use crate::interface::{
-    BLOOM_BINDING, BLOOM_GROUP_SIDE, BLOOM_LEVELS, BLOOM_REPLACES, EXPOSURE_BINDING, ExposureState,
-    HISTOGRAM_BINDING, HISTOGRAM_BINS, HISTOGRAM_GROUP_SIDE, POST_SET, POST_SOURCE_BINDING,
-    POST_TARGET_BINDING, POST_UNIFORMS_BINDING, PostConstants, PostUniforms,
+    BLOOM_BINDING, BLOOM_CEILED, BLOOM_GROUP_SIDE, BLOOM_LEVELS, BLOOM_REPLACES, EXPOSURE_BINDING,
+    ExposureState, HISTOGRAM_BINDING, HISTOGRAM_BINS, HISTOGRAM_GROUP_SIDE, POST_SET,
+    POST_SOURCE_BINDING, POST_TARGET_BINDING, POST_UNIFORMS_BINDING, PostConstants, PostUniforms,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, SHADER_ENTRY_POINT, ShaderModule, Shape,
@@ -478,6 +478,9 @@ pub(crate) struct Post {
     film: FilmCurve,
     /// The blurs of the bloom of the frame being prepared.
     passes: Vec<BlurPass>,
+    /// The ceiling of the light that feeds the bloom of the frame being
+    /// prepared, in exposed luminance.
+    bloom_ceiling: f32,
     pipelines: PostPipelines,
 }
 
@@ -536,6 +539,7 @@ impl Post {
             has_history: false,
             film: FilmCurve::new(&UNREAL_FILM),
             passes: Vec::new(),
+            bloom_ceiling: 0.0,
             pipelines,
         })
     }
@@ -796,8 +800,9 @@ impl Post {
 
     /// Writes the values of the passes of a slot's frame, drawn as
     /// `picture` says, and gives its pre-exposure: the exposure of the
-    /// latest frame read back, or the base when the eye starts there. A view
-    /// that does not show light holds the eye where it is.
+    /// latest frame read back, or the base in the first frame, where the eye
+    /// settles at once. A view that does not show light holds the eye where
+    /// it is.
     pub(crate) fn prepare(
         &mut self,
         slot: usize,
@@ -813,13 +818,14 @@ impl Post {
         self.last_frame = Some(now);
         let settings = &picture.exposure;
         let base = base_ev100(picture.illuminance_lux, settings);
-        let starts_at_base = !picture.eye_adapts || !self.has_history;
+        let has_history = self.has_history;
         self.has_history = true;
         let pre_exposure = match self.latest {
-            Some(latest) if !starts_at_base => exposure_of(latest.ev100),
+            Some(latest) if has_history => exposure_of(latest.ev100),
             _ => exposure_of(base),
         };
-        let (low_share, high_share) = measured_shares(settings);
+        let eye_settles = !has_history || (shows_light && picture.eye == Eye::Settles);
+        let (low_share, high_share) = measured_shares(picture.illuminance_lux, settings);
         let uniforms = PostUniforms {
             working_from_srgb: shader_matrix(self.film.working_from_srgb),
             srgb_from_working: shader_matrix(self.film.srgb_from_working),
@@ -827,9 +833,9 @@ impl Post {
             film_clips: self.film.clips,
             exposure: [
                 base,
-                settings.adaptation_stops,
+                settings.light_adaptation_stops,
+                settings.dark_adaptation_stops,
                 settings.speed_up,
-                settings.speed_down,
             ],
             measure: [
                 low_share,
@@ -843,11 +849,12 @@ impl Post {
                 histogram_start(base),
                 stops_per_bin(),
             ],
-            starts_at_base: u32::from(starts_at_base),
+            speed_down: settings.speed_down,
+            eye_settles: u32::from(eye_settles),
             shows_light: u32::from(shows_light),
-            padding_0: 0,
-            padding_1: 0,
+            padding: 0,
         };
+        self.bloom_ceiling = bloom_ceiling(&picture.bloom);
         self.passes = self.targets.as_ref().map_or_else(Vec::new, |targets| {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -911,15 +918,25 @@ impl Post {
             1,
         );
         let mut source = targets.extent;
-        for (sets, size) in targets.level_sets.iter().zip(&targets.level_sizes) {
+        for (level, (sets, size)) in targets
+            .level_sets
+            .iter()
+            .zip(&targets.level_sizes)
+            .enumerate()
+        {
             self.dispatch_level(
                 commands,
                 self.pipelines.downsample,
                 sets.halving,
                 *size,
-                [texel_of(source.width), texel_of(source.height), 0.0, 0.0],
+                [
+                    texel_of(source.width),
+                    texel_of(source.height),
+                    self.bloom_ceiling,
+                    0.0,
+                ],
                 0,
-                0,
+                if level == 0 { BLOOM_CEILED } else { 0 },
             );
             self.compute_barrier(commands);
             source = *size;

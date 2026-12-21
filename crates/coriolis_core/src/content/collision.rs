@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::bytes::{ByteError, ByteReader, ByteWriter};
 use crate::content::{
     CacheKind, ContentFolders, ContentPath, ContentProblem, Dependency, Disappearance,
-    FileFingerprints, LocateError, MaterialFiles, ModelSettings, find_model_source,
+    FileFingerprints, LocateError, MapEntry, MaterialFiles, ModelSettings, find_model_source,
     read_cache_file, read_map,
 };
 use crate::fingerprint::Fingerprint;
@@ -567,9 +567,11 @@ pub fn load_map_collisions(
         HashMap::new();
     let mut settings: HashMap<ContentPath, Option<ModelSettings>> = HashMap::new();
     let mut placed = Vec::with_capacity(files.files.len());
-    for file in files.files {
-        let object = match file.object {
-            Ok(object) => object,
+    // A light collides with nothing, whether its file can be read or not.
+    for file in files.files.into_iter().filter(|file| !file.places_light) {
+        let object = match file.entry {
+            Ok(MapEntry::Object(object)) => object,
+            Ok(MapEntry::Light(_)) => continue,
             Err(error) => {
                 problems.push(ContentProblem::new(file.file.as_str(), &error));
                 continue;

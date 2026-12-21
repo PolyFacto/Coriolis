@@ -1,0 +1,27 @@
+// The settings of the model SM_WallLamp, made by the assistant in Blender
+// 4.5: a wall lamp with an enamelled cone shade on an arm. Its origin is
+// where it is fixed to the wall, the wall being the plane Y = 0 of the
+// model, the lamp standing out towards -Y and hanging its shade 0.32 m from
+// the wall. Every copy of it brings the light below, as a Blueprint holding
+// a mesh and a spot light.
+(
+    lights: [
+        (
+            // The name a placed copy uses to change this light.
+            name: Some("bulb"),
+            // A spot pointed straight down out of the shade: its cone stops
+            // short of the rim of the shade, about 63 degrees out from the
+            // bulb, so the shade casts no hard edge of its own.
+            shape: Spot(inner_angle: 35.0, outer_angle: 60.0),
+            // The centre of the bulb, from the model's origin.
+            position: (0.0, -0.32, -0.08),
+            // A house bulb of about 40 W.
+            lumens: 600.0,
+            colour: Temperature(2700.0),
+            // The test ground's room is 10 m wide.
+            attenuation_radius: 6.0,
+            // The bulb glows with the light: dark when the light is out.
+            glow: Some("M_WallLamp_Bulb"),
+        ),
+    ],
+)

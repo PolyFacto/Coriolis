@@ -161,5 +161,15 @@
         // kilometres: at 4096 a texel is about half a metre and takes
         // 64 MiB.
         far_shadow_resolution: 4096,
+        // Texels along each side of the shadow map of each spot light that
+        // casts a shadow (see lights in lighting.ron for how many do), as
+        // Unreal's shadow resolution of a light. Higher is sharper and takes
+        // more video memory: 1024 takes 4 MiB per map. A power of two from
+        // 128 to 4096. Quality changes only how sharp the shadows of lights
+        // are, never how many lights cast one.
+        spot_shadow_resolution: 1024,
+        // The same for each of the six faces of the shadow map of each point
+        // light that casts a shadow: 512 takes 6 MiB per light.
+        point_shadow_resolution: 512,
     ),
 )

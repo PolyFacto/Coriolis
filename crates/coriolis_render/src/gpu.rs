@@ -663,6 +663,22 @@ fn describe_device(instance: &ash::Instance, device: vk::PhysicalDevice) -> Devi
     }
 }
 
+/// Whether a device has the features of Vulkan 1.0 the renderer cannot do
+/// without, besides those of the 64-bit atomics.
+fn has_required_core_features(features: &vk::PhysicalDeviceFeatures) -> bool {
+    [
+        // Textures are compressed in BC5 and BC7 at import.
+        features.texture_compression_bc,
+        // Glass filters what is behind it colour by colour: its fragment
+        // shader gives the light to add and what to multiply the picture by.
+        features.dual_src_blend,
+        // The shadow maps of point lights are an array of cubes.
+        features.image_cube_array,
+    ]
+    .into_iter()
+    .all(|feature| feature == vk::TRUE)
+}
+
 /// Checks that a graphics card offers everything the renderer relies on:
 /// presenting to the window's `surface` when there is one, drawing into
 /// an image it can copy from when there is none.
@@ -694,11 +710,7 @@ fn evaluate_physical_device(
         )
     };
     let has_anisotropy = features.features.sampler_anisotropy == vk::TRUE;
-    // Textures are compressed in BC5 and BC7 at import.
-    let has_block_compression = features.features.texture_compression_bc == vk::TRUE;
-    // Glass filters what is behind it colour by colour: its fragment
-    // shader gives the light to add and what to multiply the picture by.
-    let has_dual_source_blending = features.features.dual_src_blend == vk::TRUE;
+    let has_core_features = has_required_core_features(&features.features);
     // The fragment shaders keep the nearest surface at the centre of the
     // screen by a 64-bit atomic maximum.
     let has_64_bit_atomics = features.features.shader_int64 == vk::TRUE
@@ -727,10 +739,9 @@ fn evaluate_physical_device(
     };
     if properties.api_version < REQUIRED_API_VERSION
         || !(has_dynamic_rendering
-            && has_block_compression
+            && has_core_features
             && has_texture_arrays
             && has_64_bit_atomics
-            && has_dual_source_blending
             && has_output
             && has_formats)
     {
@@ -861,7 +872,8 @@ fn create_device(
         .texture_compression_bc(true)
         .shader_int64(true)
         .fragment_stores_and_atomics(true)
-        .dual_src_blend(true);
+        .dual_src_blend(true)
+        .image_cube_array(true);
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
         .shader_buffer_int64_atomics(true)
         .runtime_descriptor_array(true)
