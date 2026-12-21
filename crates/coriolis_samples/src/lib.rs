@@ -24,6 +24,6 @@ pub use materials::{
 pub use prototype_texture::prototype_grid_texture;
 pub use scene::SampleScene;
 pub use test_ground::{
-    Block, BlockKind, START_POINT_COUNT, SpotRail, TargetPace, TargetTrack, TestGround, TestPanel,
-    TestPlate,
+    Block, BlockKind, FloorPoint, LeakRooms, START_POINT_COUNT, Shutter, ShutterCycle, SpotRail,
+    TargetPace, TargetTrack, TestGround, TestPanel, TestPlate,
 };

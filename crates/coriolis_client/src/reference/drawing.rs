@@ -16,7 +16,7 @@ use coriolis_server::TargetMotion;
 use coriolis_sim::character::MovementIntent;
 
 use super::ReferenceError;
-use super::views::ReferenceView;
+use super::views::{HeldPoints, ReferenceView};
 use crate::app::{ClientError, Smoothing, frame_of, replay_size};
 use crate::arguments::ServerChoice;
 use crate::flight::WARM_UP_FRAMES;
@@ -115,6 +115,9 @@ pub(crate) struct Drawer {
     /// Where the searchlight of the firing lane is held, as a share of its
     /// rail.
     searchlight_point: f32,
+    /// How far the shutter of the pair of rooms is held closed at the start
+    /// of each view, from 0 open to 1 closed.
+    shutter_point: f32,
     /// Where the other characters are held since the view started, once
     /// its first frame placed them.
     held: Option<Vec<Instance>>,
@@ -122,13 +125,23 @@ pub(crate) struct Drawer {
 
 impl Drawer {
     /// Starts drawing `view` afresh: the lights held at its moment, the
-    /// temporal anti-aliasing without history and at the first frame of its
-    /// cycle, the other characters to be held where the next frame places
-    /// them, on [`HELD_PLACEMENT_GRID`].
+    /// shutter of the pair of rooms held where the file of the views says,
+    /// the temporal anti-aliasing without history and at the first frame of
+    /// its cycle, the other characters to be held where the next frame
+    /// places them, on [`HELD_PLACEMENT_GRID`].
     pub(crate) fn start(&mut self, view: &ReferenceView) {
         self.stage.hold_lights(view.time, self.searchlight_point);
+        self.hold_shutter(self.shutter_point);
         self.stage.renderer.restart_history();
         self.held = None;
+    }
+
+    /// Holds the shutter of the test ground's pair of rooms `share` closed,
+    /// from 0 open to 1 closed, from the next frame drawn on, until it is
+    /// held elsewhere or the next view starts: a measure that opens or
+    /// closes it between two frames sees how fast the light follows.
+    pub(crate) fn hold_shutter(&mut self, share: f32) {
+        self.stage.hold_shutter(share);
     }
 
     /// Draws one frame of `view` from `position`, looking along `angles`,
@@ -150,6 +163,7 @@ impl Drawer {
             .held
             .get_or_insert_with(|| stage.moving.iter().map(on_held_grid).collect());
         stage.moving.clone_from(placed);
+        stage.place_shutter(Instant::now());
         let frame = frame_of(
             (&stage.moving, &stage.moving_lights),
             position,
@@ -214,12 +228,13 @@ fn placed_on_grid(placement: Mat4) -> Mat4 {
 }
 
 /// Goes through `views` without a window, each scene loaded once on a
-/// server of its own whose targets stand at `target_points`, the
-/// searchlight of the firing lane at `searchlight_point` of its rail, and
-/// gives what `visit` made of each view, in the order of `views`.
+/// server of its own whose targets stand where `held` says, the
+/// searchlight of the firing lane and the shutter of the pair of rooms
+/// too, and gives what `visit` made of each view, in the order of
+/// `views`.
 pub(crate) fn visit_views<T>(
     views: &[&ReferenceView],
-    (target_points, searchlight_point): (&[f32], f32),
+    held: HeldPoints<'_>,
     mut visit: impl FnMut(&mut Drawer, &ReferenceView) -> Result<T, ReferenceError>,
 ) -> Result<Drawn<T>, ReferenceError> {
     let mut scenes: Vec<SampleScene> = Vec::new();
@@ -236,7 +251,7 @@ pub(crate) fn visit_views<T>(
         let stage = Stage::open(
             renderer,
             ServerChoice::Internal(Some(scene)),
-            &TargetMotion::Held(target_points.to_vec()),
+            &TargetMotion::Held(held.targets.to_vec()),
             // Fast compressions would make two drawings of a view differ.
             Some(TexturePace::HighAtOnce),
         )?;
@@ -245,7 +260,8 @@ pub(crate) fn visit_views<T>(
             clock: Clock {
                 last_frame: Instant::now(),
             },
-            searchlight_point,
+            searchlight_point: held.searchlight,
+            shutter_point: held.shutter,
             held: None,
         };
         let started = Instant::now();
@@ -276,9 +292,9 @@ pub(crate) fn visit_views<T>(
 /// the warm-up of a replay, the temporal anti-aliasing on.
 pub(crate) fn draw_views(
     views: &[&ReferenceView],
-    points: (&[f32], f32),
+    held: HeldPoints<'_>,
 ) -> Result<Drawn<Image>, ReferenceError> {
-    visit_views(views, points, |drawer, view| {
+    visit_views(views, held, |drawer, view| {
         drawer.settle(view, Smoothing::On)?;
         drawer.picture()
     })

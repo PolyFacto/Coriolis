@@ -53,6 +53,9 @@ struct ViewsRecord {
     /// Where the searchlight of the firing lane is held, as a share of its
     /// rail.
     searchlight_point: f32,
+    /// How far the shutter of the test ground's pair of rooms is held
+    /// closed, from 0 open to 1 closed.
+    shutter_point: f32,
     /// The views, in the order they are drawn and shown.
     views: Vec<ViewRecord>,
 }
@@ -137,6 +140,11 @@ impl Record for ViewsRecord {
             (first..=last).contains(&self.searchlight_point),
             "searchlight_point",
             "be a share of its rail, from 0 at its start to 1 at its far end",
+        )?;
+        require(
+            (first..=last).contains(&self.shutter_point),
+            "shutter_point",
+            "be how far the shutter is closed, from 0 open to 1 closed",
         )
     }
 }
@@ -182,6 +190,23 @@ pub(crate) struct ReferenceViews {
     /// Where the searchlight of the firing lane is held, as a share of its
     /// rail.
     pub(crate) searchlight_point: f32,
+    /// How far the shutter of the test ground's pair of rooms is held
+    /// closed, from 0 open to 1 closed.
+    pub(crate) shutter_point: f32,
+}
+
+/// Where what moves on the test ground stands still in the pictures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HeldPoints<'a> {
+    /// Where each target of the firing lane is held, in the order of the
+    /// lane, as a share of its track.
+    pub(crate) targets: &'a [f32],
+    /// Where the searchlight of the firing lane is held, as a share of its
+    /// rail.
+    pub(crate) searchlight: f32,
+    /// How far the shutter of the pair of rooms is held closed, from 0 open
+    /// to 1 closed.
+    pub(crate) shutter: f32,
 }
 
 impl ReferenceViews {
@@ -213,6 +238,16 @@ impl ReferenceViews {
             },
             target_points: record.target_points,
             searchlight_point: record.searchlight_point,
+            shutter_point: record.shutter_point,
+        }
+    }
+
+    /// Where what moves on the test ground is held in the pictures.
+    pub(crate) fn held_points(&self) -> HeldPoints<'_> {
+        HeldPoints {
+            targets: &self.target_points,
+            searchlight: self.searchlight_point,
+            shutter: self.shutter_point,
         }
     }
 
@@ -260,6 +295,8 @@ impl ReferenceViews {
 mod tests {
     use coriolis_core::content::MapSettings;
     use coriolis_core::data::{DataError, parse_record};
+    use coriolis_core::solid::Solid;
+    use coriolis_samples::TestGround;
     use coriolis_sim::astronomy::sky_bodies;
 
     use super::*;
@@ -279,9 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_views_are_twenty_three_views_of_both_scenes_without_tolerance() {
+    fn the_shipped_views_are_twenty_four_views_of_both_scenes_without_tolerance() {
         let views = read(SHIPPED).unwrap();
-        assert_eq!(views.views.len(), 23);
+        assert_eq!(views.views.len(), 24);
         assert_eq!(views.thresholds, Thresholds::default());
         for scene in SampleScene::ALL {
             assert!(
@@ -461,6 +498,116 @@ mod tests {
             let mut text = SHIPPED.to_owned();
             text.replace_range(start..end, point);
             assert_eq!(refused_field(&text), Some("searchlight_point"), "{point}");
+        }
+    }
+
+    #[test]
+    fn a_shutter_point_outside_its_travel_is_refused() {
+        let views = read(SHIPPED).unwrap();
+        assert!((0.0..=1.0).contains(&views.shutter_point));
+        assert!((views.held_points().shutter - views.shutter_point).abs() < f32::EPSILON);
+        let start = SHIPPED.find("shutter_point: ").unwrap();
+        let end = start + SHIPPED[start..].find(',').unwrap();
+        for point in ["shutter_point: 1.5", "shutter_point: -0.1"] {
+            let mut text = SHIPPED.to_owned();
+            text.replace_range(start..end, point);
+            assert_eq!(refused_field(&text), Some("shutter_point"), "{point}");
+        }
+    }
+
+    /// Whether a ray from `from` along `direction` meets something the
+    /// test ground collides with.
+    fn meets_the_test_ground(ground: &TestGround, from: Vec3, direction: Vec3) -> bool {
+        ground.solids().any(|solid| {
+            solid
+                .solid
+                .line_span(from, direction)
+                .is_some_and(|(_, leaves)| leaves > 0.0)
+        })
+    }
+
+    #[test]
+    fn the_leak_rooms_are_seen_from_the_dark_doorway_while_the_sun_comes_in_through_the_bay() {
+        const EYE_HEIGHT: f32 = 1.7;
+        // How far inside the lit room's walls the sunlit floor lies.
+        const WELL_INSIDE: f32 = 0.4;
+        const PATCH_STEPS: u16 = 4;
+        let views = read(SHIPPED).unwrap();
+        let leak = view(&views, "leak_rooms");
+        assert_eq!(leak.scene, SampleScene::TestGround);
+        assert_eq!(leak.mode, DebugView::Lit);
+        assert_eq!(leak.time, FIXED_AFTERNOON);
+        assert_eq!(
+            views.views.last().map(|last| last.name.as_str()),
+            Some("leak_rooms")
+        );
+        let ground = TestGround::generate();
+        let rooms = ground.leak_rooms();
+        // The eye stands in the doorway of the dark room.
+        let doorway = rooms.doorway;
+        let eye = leak.position;
+        assert!((eye.z - EYE_HEIGHT).abs() < 1e-4);
+        assert!(eye.x > doorway.min().x && eye.x < doorway.max().x);
+        assert!(eye.y >= doorway.min().y && eye.y <= doorway.max().y);
+        // It looks at the foot of the common wall, at its middle.
+        let foot = Vec3::new(rooms.common_wall.max().x, rooms.common_wall.center().y, 0.0);
+        let aim = leak.angles.forward().angle_between(foot - eye).to_degrees();
+        assert!(aim < 1.0, "{aim}");
+        // The sun, about 46 degrees high in the south-west, comes in
+        // through the bay and lights a patch of the lit room's floor well
+        // inside its walls; the open shutter leaves it be, the closed one
+        // stops it.
+        let test_ground: MapSettings =
+            parse_record(include_str!("../../../../content/maps/test_ground.ron")).unwrap();
+        let sun = sky_bodies(leak.time.date, leak.time.hour, &test_ground).direction_to_sun;
+        let height = sun.z.asin().to_degrees();
+        assert!((44.0..50.0).contains(&height), "{height}");
+        assert!(sun.x < 0.0 && sun.y < 0.0, "{sun}");
+        let shutter = ground.shutter();
+        let (open, closed) = (shutter.panel_at(0.0), shutter.panel_at(1.0));
+        let bay = rooms.bay;
+        let room = rooms.lit_room;
+        let mut lit = 0;
+        for across in 0..=PATCH_STEPS {
+            for up in 0..PATCH_STEPS {
+                let share = |step: u16| (f32::from(step) + 0.5) / f32::from(PATCH_STEPS + 1);
+                // Through the middle of the thickness of the wall.
+                let through = Vec3::new(
+                    bay.min().x + bay.size().x * share(across),
+                    bay.center().y,
+                    bay.size().z * share(up),
+                );
+                let floor = through - sun * (through.z / sun.z);
+                let inside = floor.x > room.min().x + WELL_INSIDE
+                    && floor.x < room.max().x - WELL_INSIDE
+                    && floor.y > room.min().y + WELL_INSIDE
+                    && floor.y < room.max().y - WELL_INSIDE;
+                if !inside {
+                    continue;
+                }
+                lit += 1;
+                let above = floor + Vec3::Z * 1e-3;
+                assert!(!meets_the_test_ground(&ground, above, sun), "{floor}");
+                assert!(Solid::Box(open).line_span(above, sun).is_none(), "{floor}");
+                assert!(
+                    Solid::Box(closed).line_span(above, sun).is_some(),
+                    "{floor}"
+                );
+            }
+        }
+        // At least half of the bay lights the floor well inside the room.
+        assert!(2 * lit >= (PATCH_STEPS + 1) * PATCH_STEPS, "{lit}");
+        // No sun on the floor of the dark room.
+        for x in 0..=PATCH_STEPS {
+            for y in 0..=PATCH_STEPS {
+                let share = |step: u16| f32::from(step) / f32::from(PATCH_STEPS);
+                let floor = Vec3::new(
+                    rooms.dark_room.min().x + rooms.dark_room.size().x * share(x),
+                    rooms.dark_room.min().y + rooms.dark_room.size().y * share(y),
+                    1e-3,
+                );
+                assert!(meets_the_test_ground(&ground, floor, sun), "{floor}");
+            }
         }
     }
 

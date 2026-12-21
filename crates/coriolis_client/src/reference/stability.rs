@@ -583,11 +583,9 @@ pub(crate) fn measure(views: &ReferenceViews) -> Result<(), ReferenceError> {
         folder,
     };
     let chosen = measure.named_views()?;
-    let drawn = visit_views(
-        &chosen,
-        (&views.target_points, views.searchlight_point),
-        |drawer, view| measure.view(drawer, view),
-    )?;
+    let drawn = visit_views(&chosen, views.held_points(), |drawer, view| {
+        measure.view(drawer, view)
+    })?;
     let text = report_text(
         &measure.record,
         &drawn.views,

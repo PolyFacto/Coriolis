@@ -19,7 +19,7 @@ use coriolis_render::{
 };
 use coriolis_samples::{
     BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, STREET_LAMP_GLOW,
-    SampleScene, SpotRail, TestGround, prototype_grid_texture, street_lamp_glow_nits,
+    SampleScene, Shutter, SpotRail, TestGround, prototype_grid_texture, street_lamp_glow_nits,
 };
 use coriolis_sim::HitZonesTuning;
 use coriolis_sim::collision::{Capsule, PlacedCapsule};
@@ -467,9 +467,46 @@ pub(crate) struct LoadedScene {
     pub(crate) lights: Vec<PlacedLight>,
     /// The searchlight that runs along its rail, on the test ground.
     pub(crate) searchlight: Option<SpotRail>,
+    /// The shutter of the bay of the pair of rooms, on the test ground.
+    pub(crate) shutter: Option<DrawnShutter>,
     /// Its first start point, where the scene is seen from while there is
     /// no character to follow.
     pub(crate) first_start: Vec3,
+}
+
+/// The shutter of the test ground and what draws it where it stands closed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DrawnShutter {
+    /// Where it slides and when.
+    pub(crate) shutter: Shutter,
+    /// What draws it closed: moved along by [`Shutter::placed_at`].
+    pub(crate) closed: Instance,
+}
+
+impl DrawnShutter {
+    /// What draws it when it is `share` closed, from 0 open to 1 closed.
+    pub(crate) fn instance_at(&self, share: f32) -> Instance {
+        Instance {
+            world_from_local: self.shutter.placed_at(share),
+            ..self.closed.clone()
+        }
+    }
+}
+
+/// Gives the renderer the shutter of the test ground, whole as what moves
+/// always is, in the look of the walls it slides along.
+fn upload_shutter(
+    renderer: &mut Renderer,
+    materials: &SceneMaterials,
+) -> Result<DrawnShutter, ClientError> {
+    let shutter = TestGround::generate().shutter();
+    let closed = scenery_instance(
+        add_mesh(renderer, &shutter.mesh()?)?,
+        materials.grid,
+        appearance_of(BlockKind::Structure).tint,
+        Mat4::IDENTITY,
+    );
+    Ok(DrawnShutter { shutter, closed })
 }
 
 /// Cuts a mesh into clusters and gives it to the renderer whole, without
@@ -538,8 +575,13 @@ pub(crate) fn load(
         SampleScene::TestGround => test_ground(renderer, materials)?,
         SampleScene::District => district(renderer, materials)?,
     };
-    let searchlight =
-        (scene == SampleScene::TestGround).then(|| TestGround::generate().spot_rail());
+    let (searchlight, shutter) = match scene {
+        SampleScene::TestGround => (
+            Some(TestGround::generate().spot_rail()),
+            Some(upload_shutter(renderer, materials)?),
+        ),
+        SampleScene::District => (None, None),
+    };
     tracing::info!(
         "the meshes of {scene} were built, given their levels of detail and cut into clusters \
          in {:.0} ms",
@@ -555,6 +597,7 @@ pub(crate) fn load(
         scenery,
         lights,
         searchlight,
+        shutter,
         first_start: first_position(&start_points),
     })
 }

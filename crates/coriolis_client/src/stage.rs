@@ -28,7 +28,7 @@ use crate::content::{SceneContent, SceneryComparison, generated_scenery, surface
 use crate::game::Game;
 use crate::internal_server::InternalServer;
 use crate::lights::{DeclaredLight, LightSource, drawn_lights};
-use crate::scene::{self, DrawnPlayer, Generated, PlayerMeshes, SceneMaterials};
+use crate::scene::{self, DrawnPlayer, DrawnShutter, Generated, PlayerMeshes, SceneMaterials};
 use crate::settings::{BUILT_IN_SETTINGS, ClientSettings, SETTINGS_FILE};
 use crate::sky::{self, FIXED_AFTERNOON, SceneLight};
 
@@ -123,8 +123,8 @@ struct HeldLights {
 /// The renderer, the game and the scene it is played in.
 pub(crate) struct Stage {
     pub(crate) renderer: Renderer,
-    /// What draws the other players, placed anew each frame. The scene
-    /// itself is in the renderer.
+    /// What draws what moves, placed anew each frame: the other players and
+    /// the shutter of the test ground. The scene itself is in the renderer.
     pub(crate) moving: Vec<Instance>,
     /// The lights that move, placed anew each frame: the immobile ones are
     /// in the renderer.
@@ -133,6 +133,13 @@ pub(crate) struct Stage {
     scene_lights: Vec<PlacedLight>,
     /// The searchlight of the test ground, on the test ground.
     searchlight: Option<SpotRail>,
+    /// The shutter of the bay of the test ground's pair of rooms, on the
+    /// test ground.
+    shutter: Option<DrawnShutter>,
+    /// How far the client holds the shutter closed, from 0 open to 1
+    /// closed, whatever the server's time says; none while it follows the
+    /// server.
+    held_shutter: Option<f32>,
     /// The immobile lights last given to the renderer.
     immobile_lights: Vec<Light>,
     /// The mobile lights the scene and its map declare, as bright as the
@@ -249,6 +256,8 @@ impl Stage {
             moving_lights: Vec::new(),
             scene_lights: Vec::new(),
             searchlight: None,
+            shutter: None,
+            held_shutter: None,
             immobile_lights: Vec::new(),
             declared_moving: Vec::new(),
             shown_switches: LightSwitches::new(),
@@ -413,6 +422,7 @@ impl Stage {
         self.scene_instances = loaded.instances;
         self.scene_lights = loaded.lights;
         self.searchlight = loaded.searchlight;
+        self.shutter = loaded.shutter;
         // What glows was given as declared, before any switch.
         self.shown_switches = LightSwitches::new();
         self.drawn_materials = self
@@ -478,6 +488,31 @@ impl Stage {
         });
     }
 
+    /// Holds the shutter of the test ground `share` closed, from 0 open to
+    /// 1 closed, from the next frame on, whatever the server's time says:
+    /// what the reference images are drawn with, and how a measure opens
+    /// and closes it frame by frame.
+    pub(crate) fn hold_shutter(&mut self, share: f32) {
+        self.held_shutter = Some(share);
+    }
+
+    /// Adds to what moves `now` the shutter of the test ground, where the
+    /// server's time puts it along its cycle, or where the client holds
+    /// it. Nothing before the server's first snapshot while it is not held.
+    pub(crate) fn place_shutter(&mut self, now: Instant) {
+        let Some(drawn) = &self.shutter else {
+            return;
+        };
+        let share = match self.held_shutter {
+            Some(share) => share,
+            None => match self.game.server_seconds(now) {
+                Some(seconds) => drawn.shutter.share_at(seconds),
+                None => return,
+            },
+        };
+        self.moving.push(drawn.instance_at(share));
+    }
+
     /// Gives the renderer the immobile lights of the scene and of its map
     /// when they changed, as bright as the switches say, and keeps the
     /// mobile ones they declare for the frames to come.
@@ -533,6 +568,13 @@ impl Stage {
             Some(content) => content.material_at(place),
             None => self.drawn_materials.get(place).map(String::as_str),
         }
+    }
+
+    /// Lists what moves `now`: the other characters, then the shutter of
+    /// the test ground.
+    pub(crate) fn list_what_moves(&mut self, now: Instant) {
+        self.list_other_characters(now);
+        self.place_shutter(now);
     }
 
     /// Lists what draws the other characters: their hit zones, once the
