@@ -8,6 +8,8 @@
 // - Surface: roughness, metal, an unused channel, then the shading model.
 // - Subsurface: for foliage, the linear colour it lights up in from behind,
 //   stored as sRGB by the image.
+// - Motion: the offset on screen from where the surface is to where it was
+//   in the previous frame, as `motion.slang` works it out.
 // - Scene colour: the light emitted, in high dynamic range, to which the
 //   lighting pass adds the light reflected.
 

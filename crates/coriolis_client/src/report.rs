@@ -454,13 +454,15 @@ fn passes_text(times: Option<&PassTimes>) -> String {
          Shadows of point and spot lights on the graphics card, mean: {:.3} ms\n\
          Sky occlusion on the graphics card, mean: {:.3} ms\n\
          Top-level acceleration structure on the graphics card, mean: {:.3} ms\n\
-         Light grid on the graphics card, mean: {:.3} ms\n",
+         Light grid on the graphics card, mean: {:.3} ms\n\
+         Temporal anti-aliasing on the graphics card, mean: {:.3} ms\n",
         times.shadows,
         times.far_cascade,
         times.light_shadows,
         times.sky_occlusion,
         times.top_level,
         times.light_grid,
+        times.temporal_aa,
     )
 }
 
@@ -530,6 +532,7 @@ mod tests {
                         top_level: if number % 2 == 0 { 0.2 } else { 0.0 },
                         light_grid: 0.04,
                         light_shadows: 0.25,
+                        temporal_aa: 0.12,
                     }),
                     lights: LightFigures {
                         immobile: 12,
@@ -680,6 +683,7 @@ mod tests {
             "Top-level acceleration structure on the graphics card, mean: 0.100 ms",
             "Light grid on the graphics card, mean: 0.040 ms",
             "Shadows of point and spot lights on the graphics card, mean: 0.250 ms",
+            "Temporal anti-aliasing on the graphics card, mean: 0.120 ms",
             "Point and spot lights in the scene, immobile: mean 12, peak 12",
             "Point and spot lights in the scene, moving: mean 0, peak 1",
             "Point and spot lights in view: mean 6, peak 6",

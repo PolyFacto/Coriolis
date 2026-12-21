@@ -52,6 +52,7 @@ mod sky;
 pub mod sky_occlusion;
 mod swapchain;
 pub mod temporal;
+pub mod temporal_aa;
 mod texture;
 pub mod timing;
 mod transparency;

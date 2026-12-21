@@ -99,13 +99,16 @@ fn load(stage: &mut Stage, clock: &mut Clock, scene: SampleScene) -> Result<(), 
 /// to rest on the view: a fade or an adaptation at its speeds would still be
 /// under way after warm-up frames drawn without waiting for the display, and
 /// two drawings of the same view would differ. Settled, the eye shows what a
-/// player sees once used to the place.
+/// player sees once used to the place. The temporal anti-aliasing starts
+/// afresh on each view, so that its history and the shift of the camera are
+/// the same at the last frame of every drawing.
 fn draw(
     stage: &mut Stage,
     clock: &mut Clock,
     (view, searchlight_point): (&ReferenceView, f32),
 ) -> Result<Image, ReferenceError> {
     stage.hold_lights(view.time, searchlight_point);
+    stage.renderer.restart_history();
     for _ in 0..=WARM_UP_FRAMES {
         clock.step(stage, view.mode)?;
         let frame = frame_of(

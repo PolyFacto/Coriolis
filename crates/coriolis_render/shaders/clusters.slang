@@ -66,11 +66,13 @@
 [[vk::binding(RUNS_BINDING, BATCH_SET)]] StructuredBuffer<RunRecord> runs;
 [[vk::binding(VISIBILITY_BINDING, BATCH_SET)]] RWStructuredBuffer<uint> visibility;
 [[vk::binding(LEVELS_BINDING, BATCH_SET)]] RWStructuredBuffer<uint> levels;
+[[vk::binding(MOTIONS_BINDING, BATCH_SET)]] StructuredBuffer<MotionRecord> motions;
 
 [[vk::push_constant]] ConstantBuffer<DrawConstants> draw;
 
 #include "lighting.slang"
 #include "atmosphere.slang"
+#include "motion.slang"
 
 // Number of bits a corner of a triangle takes in the word that packs three.
 static const uint CORNER_BITS = 8;
@@ -118,10 +120,6 @@ float3 to_viewpoint_relative(InstanceRecord instance, float3 local)
     float3 origin = instance.translation_scale.xyz - frame.culling_position.xyz;
     return origin + to_world_axes(instance, local);
 }
-
-// What takes a normalised screen coordinate, from -1 to 1, to a share of
-// the screen, from 0 to 1: a scale, then an offset.
-static const float2 NDC_TO_SHARE = float2(0.5, 0.5);
 
 // The farthest depth one texel of a level of the pyramid holds.
 float farthest_depth(uint2 texel, uint level)
@@ -966,8 +964,24 @@ struct GBufferOutput
     float4 normal : SV_Target1;
     float4 surface : SV_Target2;
     float4 subsurface : SV_Target3;
-    float4 emitted : SV_Target4;
+    float4 motion : SV_Target4;
+    float4 emitted : SV_Target5;
 };
+
+// The motion of the surface of an instance seen at `input`, from where it
+// is to where it was in the previous frame: an instance that moves is taken
+// back to where it was placed then.
+float2 surface_motion(VertexOutput input)
+{
+    float3 previous = input.relative_position;
+    if ((draw.flags & DRAW_MOVES) != 0)
+    {
+        MotionRecord motion = motions[input.instance];
+        previous = motion.x_axis.xyz * previous.x + motion.y_axis.xyz * previous.y
+            + motion.z_axis.xyz * previous.z + motion.offset.xyz;
+    }
+    return screen_motion(input.clip_position.xy, mul(frame.previous_clip_from_camera_relative, float4(previous, 1.0)));
+}
 
 // What the pass of what is seen through writes: the light it adds, and
 // what the light from behind is multiplied by, colour by colour.
@@ -1142,6 +1156,7 @@ GBufferOutput fragment_main(VertexOutput input, bool is_front : SV_IsFrontFace)
     output.base_colour_occlusion = float4(colour, ambient_occlusion);
     output.normal = float4(encode_normal(normal * facing), 0.0);
     output.surface = float4(roughness, metal, 0.0, encode_shading_model(shading_model));
+    output.motion = float4(surface_motion(input), 0.0, 0.0);
     return output;
 }
 
