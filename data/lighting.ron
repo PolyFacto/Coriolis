@@ -221,7 +221,7 @@
     // light it gathered. Each pixel reads the eight probes around it, each
     // weighed by whether it sees the pixel, so that light does not leak
     // through a wall. Beyond the last grid, the sky's light as before,
-    // with no bounce. Lamps do not bounce yet. The "indirect_light" view
+    // with no bounce. The "indirect_light" view
     // mode shows the light of the probes alone, and the "probes" view mode
     // each probe as a small ball.
     indirect_light: (
@@ -266,6 +266,16 @@
         // of a wall; too much lets light through a thin wall.
         normal_bias: 0.2,
         view_bias: 0.2,
+        // What bounces besides the sun, the moon and the sky, each false to
+        // compare the picture and measure its cost: the point and spot
+        // lights, and the surfaces that glow (a neon, a screen, a lit
+        // window), which then light what is around them softly, without a
+        // sharp shadow, as emissive materials with Lumen.
+        bounces: (lamps: true, emissive: true),
+        // Whether shiny surfaces reflect what the probes see around them,
+        // as Reflection Captures that would update by themselves: a blur of
+        // the right colours. false reflects the sky alone, darkened indoors.
+        reflections: true,
     ),
     // The temporal anti-aliasing, as Unreal's Temporal AA: each frame is
     // drawn from a point shifted by less than a pixel, and the picture keeps

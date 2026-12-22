@@ -289,6 +289,25 @@ pub struct IndirectLightTuning {
     /// camera, as a share of the spacing of the grid it reads, as DDGI's
     /// Probe View Bias: from 0 to 1, against leaks as the normal bias.
     pub view_bias: f32,
+    /// What bounces besides the sun, the moon and the sky.
+    pub bounces: ProbeBounces,
+    /// Whether shiny surfaces reflect what the probes see around them, as
+    /// Unreal's Reflection Captures that would update by themselves: false
+    /// reflects the sky alone, darkened by how little of it the probes find
+    /// at the surface, to compare.
+    pub reflections: bool,
+}
+
+/// What lights a scene through the probes besides the sun, the moon and the
+/// sky: each switched off to compare the picture and measure its cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeBounces {
+    /// Whether the light of point and spot lights bounces.
+    pub lamps: bool,
+    /// Whether surfaces that glow light what is around them, as emissive
+    /// materials with Lumen.
+    pub emissive: bool,
 }
 
 impl IndirectLightTuning {
@@ -846,7 +865,8 @@ mod tests {
             depth_threshold: 0.03, normal_threshold: 30.0, history_frames: 16),
         indirect_light: (enabled: true, grid_probes: (24, 24, 12),
             spacings: [1.0, 3.0, 9.0, 27.0], rays_per_probe: 128, rays_per_frame: 500000,
-            reaction_time: 1.0, ray_distance: 1000.0, normal_bias: 0.2, view_bias: 0.3),
+            reaction_time: 1.0, ray_distance: 1000.0, normal_bias: 0.2, view_bias: 0.3,
+            bounces: (lamps: true, emissive: false), reflections: true),
         shadows: (cascade_ends: (4.0, 15.0, 50.0, 150.0), far_distance: 1000.0, far_interval: 4,
             depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
         lights: (priority_shadows: 16, nearest_shadows: 8, depth_bias: 0.5, normal_bias: 1.25,
@@ -889,6 +909,11 @@ mod tests {
                 ray_distance: 1000.0,
                 normal_bias: 0.2,
                 view_bias: 0.3,
+                bounces: ProbeBounces {
+                    lamps: true,
+                    emissive: false,
+                },
+                reflections: true,
             }
         );
         let exposure = values.exposure;
@@ -1516,7 +1541,8 @@ mod tests {
                 history_frames: 1),
             indirect_light: (enabled: false, grid_probes: (4, 4, 4), spacings: [1000.0],
                 rays_per_probe: 16, rays_per_frame: 16, reaction_time: 10.0,
-                ray_distance: 10000.0, normal_bias: 0.0, view_bias: 1.0),
+                ray_distance: 10000.0, normal_bias: 0.0, view_bias: 1.0,
+                bounces: (lamps: false, emissive: false), reflections: false),
             shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,
                 depth_bias: 0.0, normal_bias: 0.0, filter_radius: 0.0,
                 contact_length: 0.0),

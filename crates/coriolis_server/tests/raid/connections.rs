@@ -195,7 +195,7 @@ fn a_client_of_an_earlier_step_is_refused() {
     /// history of sky occlusion (fix of the shadows of step 9), and before
     /// they held the probes of indirect light and the switch of sky
     /// occlusion (step 10, first branch).
-    const EARLIER_PROTOCOLS: [u16; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    const EARLIER_PROTOCOLS: [u16; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let mut raid = Raid::new("version_earlier");
     for protocol in EARLIER_PROTOCOLS {
         let mut old = raid.connection(ConnectionSettings {

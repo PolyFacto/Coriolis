@@ -13,8 +13,8 @@ use coriolis_import::decode_png;
 use coriolis_render::{
     AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, Eye,
     IndirectLightSettings, LightShadowSettings, MAX_BLOOM_BLURS, PROBE_GRID_LIMIT,
-    PROBE_RAYS_LIMIT, PROBE_RAYS_PER_FRAME_LIMIT, PROBES_PER_AXIS_LIMIT, Picture, Renderer,
-    ShadowSettings, SkyLights, SkyOcclusionSettings, Star, TemporalAaSettings,
+    PROBE_RAYS_LIMIT, PROBE_RAYS_PER_FRAME_LIMIT, PROBES_PER_AXIS_LIMIT, Picture, ProbeSources,
+    Renderer, ShadowSettings, SkyLights, SkyOcclusionSettings, Star, TemporalAaSettings,
     horizontal_illuminance,
 };
 use coriolis_sim::astronomy::sky_bodies;
@@ -155,6 +155,11 @@ fn indirect_light_settings(tuning: &IndirectLightTuning) -> IndirectLightSetting
         ray_distance: tuning.ray_distance,
         normal_bias: tuning.normal_bias,
         view_bias: tuning.view_bias,
+        sources: ProbeSources {
+            lamps: tuning.bounces.lamps,
+            emissive: tuning.bounces.emissive,
+        },
+        reflections: tuning.reflections,
         settles: false,
     }
 }
@@ -372,6 +377,14 @@ mod tests {
         assert_eq!(light.indirect_light.ray_distance, indirect.ray_distance);
         assert_eq!(light.indirect_light.normal_bias, indirect.normal_bias);
         assert_eq!(light.indirect_light.view_bias, indirect.view_bias);
+        assert_eq!(
+            light.indirect_light.sources,
+            ProbeSources {
+                lamps: indirect.bounces.lamps,
+                emissive: indirect.bounces.emissive,
+            }
+        );
+        assert_eq!(light.indirect_light.reflections, indirect.reflections);
         assert!(!light.indirect_light.settles);
         assert_eq!(light.shadows.far_distance, 800.0);
         assert_eq!(light.shadows.contact_length, 0.0);

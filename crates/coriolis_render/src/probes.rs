@@ -58,8 +58,8 @@ use crate::interface::{
     PROBE_FIXED_RAY_DIVISOR, PROBE_GRID_SHIFT, PROBE_GROUP_SIZE, PROBE_IRRADIANCE_SIDE,
     PROBE_IRRADIANCE_TARGET_BINDING, PROBE_OFF, PROBE_RAYS_BINDING, PROBE_RECORDS_TARGET_BINDING,
     PROBE_SAMPLES_BINDING, PROBE_SCENE_BINDING, PROBE_SET, PROBE_SURFACES_BINDING,
-    PROBE_UPDATE_GROUP_SIDE, PROBE_UPDATES_BINDING, PROBE_WAITING, PROBES_ENABLED, PROBES_SETTLE,
-    ProbeRecord, ProbeUniforms,
+    PROBE_UPDATE_GROUP_SIDE, PROBE_UPDATES_BINDING, PROBE_WAITING, PROBES_EMISSIVE, PROBES_ENABLED,
+    PROBES_LAMPS, PROBES_REFLECTIONS, PROBES_SETTLE, ProbeRecord, ProbeUniforms,
 };
 use crate::pipeline::create_compute_pipeline;
 use crate::renderer::FRAMES_IN_FLIGHT;
@@ -252,10 +252,24 @@ pub struct IndirectLightSettings {
     pub normal_bias: f32,
     /// How far it is pushed towards the camera, as the same share.
     pub view_bias: f32,
+    /// What bounces besides the sun, the moon and the sky.
+    pub sources: ProbeSources,
+    /// Whether shiny surfaces reflect what the probes see around them.
+    pub reflections: bool,
     /// Whether every update weighs the same share whatever the time, as the
     /// reference images need to come out the same in every drawing;
     /// otherwise the light follows changes in the reaction time.
     pub settles: bool,
+}
+
+/// What lights a scene through the probes besides the sun, the moon and the
+/// sky.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeSources {
+    /// Whether the light of point and spot lights bounces.
+    pub lamps: bool,
+    /// Whether surfaces that glow light what is around them.
+    pub emissive: bool,
 }
 
 impl IndirectLightSettings {
@@ -836,6 +850,15 @@ pub(crate) fn probe_uniforms(
     }
     if settings.settles {
         flags |= PROBES_SETTLE;
+    }
+    if settings.sources.lamps {
+        flags |= PROBES_LAMPS;
+    }
+    if settings.sources.emissive {
+        flags |= PROBES_EMISSIVE;
+    }
+    if settings.reflections {
+        flags |= PROBES_REFLECTIONS;
     }
     ProbeUniforms {
         grid_origins,
@@ -1670,6 +1693,11 @@ pub(crate) fn lighting_file_settings() -> IndirectLightSettings {
         ray_distance: 1000.0,
         normal_bias: 0.2,
         view_bias: 0.2,
+        sources: ProbeSources {
+            lamps: true,
+            emissive: true,
+        },
+        reflections: true,
         settles: false,
     }
 }
@@ -2120,13 +2148,21 @@ mod tests {
             ),
             (4, 128, 3906)
         );
-        assert_eq!(values.flags, PROBES_ENABLED);
+        assert_eq!(
+            values.flags,
+            PROBES_ENABLED | PROBES_LAMPS | PROBES_EMISSIVE | PROBES_REFLECTIONS
+        );
         assert_eq!(values.sample_count, 1);
         assert!(near(values.sample_normals[0], [0.0, 0.0, 1.0, 0.0]));
         assert!((values.now - 12.5).abs() < TOLERANCE);
         let settling = IndirectLightSettings {
             enabled: false,
             settles: true,
+            sources: ProbeSources {
+                lamps: false,
+                emissive: false,
+            },
+            reflections: false,
             ..settings
         };
         assert_eq!(

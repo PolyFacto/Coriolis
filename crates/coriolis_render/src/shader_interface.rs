@@ -666,6 +666,14 @@ shader_interface! {
         /// Flag of a frame whose probes settle: each update weighs at least
         /// a fixed share, whatever the time, as the reference images need.
         PROBES_SETTLE = 2;
+        /// Flag of a frame whose point and spot lights bounce through the
+        /// probes.
+        PROBES_LAMPS = 4;
+        /// Flag of a frame whose glowing surfaces light what is around them
+        /// through the probes.
+        PROBES_EMISSIVE = 8;
+        /// Flag of a frame whose shiny surfaces reflect what the probes see.
+        PROBES_REFLECTIONS = 16;
         /// Most points whose light of the probes a frame measures.
         MAX_PROBE_SAMPLES = 8;
         /// Descriptor set of the passes of the probes, after the frame set

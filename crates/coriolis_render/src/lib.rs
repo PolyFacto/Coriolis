@@ -76,7 +76,7 @@ pub use material::{LayeredMaterial, Look, Material, MaterialMap, Transmission};
 pub use probes::{
     IndirectLightFigures, IndirectLightSettings, PROBE_GRID_LIMIT, PROBE_RAYS_LIMIT,
     PROBE_RAYS_PER_FRAME_LIMIT, PROBE_SAMPLE_LIMIT, PROBES_PER_AXIS_LIMIT, ProbeReading,
-    ProbeSample,
+    ProbeSample, ProbeSources,
 };
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
