@@ -449,7 +449,7 @@ impl SceneContent {
                         material,
                         tint,
                         emissive: emissive_of(glow.as_ref(), switches),
-                        emissive_bounces: glow.is_none(),
+                        emissive_bounces: glow.as_ref().is_none_or(Glow::bounces),
                         world_from_local: object.world_from_local,
                         levels: LevelSettings {
                             detail: object.detail,
@@ -764,7 +764,7 @@ pub(crate) fn surface_instances(
             }
             None => Instance {
                 emissive: emissive_of(generated.glow.as_ref(), switches),
-                emissive_bounces: generated.glow.is_none(),
+                emissive_bounces: generated.glow.as_ref().is_none_or(Glow::bounces),
                 ..generated.instance.clone()
             },
         };

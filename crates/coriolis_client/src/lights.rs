@@ -159,6 +159,12 @@ impl Glow {
         }
     }
 
+    /// Whether the glow lights what is around it: only where no light
+    /// already does it.
+    pub(crate) fn bounces(&self) -> bool {
+        self.source == GlowSource::Alone
+    }
+
     /// The glow of the material named `material` on a copy whose lights
     /// are `lights`: that of the first light that names it, none when no
     /// light does.
@@ -267,11 +273,8 @@ mod tests {
     #[test]
     fn what_glows_without_a_light_follows_its_switch_and_is_dark_before_it_is_set() {
         let window = Glow::alone("porch");
-        assert_eq!(window.source, GlowSource::Alone);
-        assert_eq!(
-            Glow::of(&declared()[1].light.settings).source,
-            GlowSource::Light
-        );
+        assert!(window.bounces());
+        assert!(!Glow::of(&declared()[1].light.settings).bounces());
         let mut switches = LightSwitches::new();
         assert!(window.emissive(&switches).abs() < f32::EPSILON);
         switches.set("porch", LightSwitch::ON).unwrap();
