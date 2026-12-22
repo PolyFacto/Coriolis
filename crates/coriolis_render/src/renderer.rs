@@ -43,8 +43,8 @@ use crate::interface::{
     MaterialRecord, MotionRecord, RunRecord, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE,
     VIEW_INDIRECT_LIGHT, VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY, VIEW_LIGHTING_ONLY, VIEW_LIT,
     VIEW_LODS, VIEW_METAL, VIEW_MOTION_VECTORS, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW,
-    VIEW_ROUGHNESS, VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT,
-    VIEW_WORLD_NORMAL,
+    VIEW_REFLECTIONS, VIEW_ROUGHNESS, VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY,
+    VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
 use crate::light_grid::{FIRST_SLICE_END, LightGrid, slices_per_log};
 use crate::light_shadow_maps::{Casters, LightShadowFrame, LightShadowMaps};
@@ -160,7 +160,9 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            around the camera, updated by hardware ray tracing within a \
                            ceiling of rays a frame, darkened at contact by how much of the \
                            sky each pixel sees within a metre, traced at half resolution and \
-                           smoothed by a blur that depth and normals stop, leaves lit from \
+                           smoothed by a blur that depth and normals stop, the reflections of \
+                           what is around read from the same probes, a blur of the surfaces \
+                           they see and the sky where they see it open, leaves lit from \
                            behind too, seen through the haze of the atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it; then smoothed over \
                            time, each frame drawn from a camera shifted by a fraction of a \
@@ -458,6 +460,10 @@ pub enum DebugView {
     /// Illumination view: where a room is lit by the sky through its
     /// windows and by the floor the sun lands on, and where light leaks.
     IndirectLight,
+    /// What each surface reflects from around it alone, of the sky and of
+    /// what the probes of indirect light see, blurred by its roughness,
+    /// before the surface dims or tints it, as Unreal's Reflections view.
+    Reflections,
     /// The scene lit, each probe of indirect light drawn as a small sphere
     /// lit by what it receives, as Unreal's visualisation of a Volumetric
     /// Lightmap: its rim red, green, blue or yellow by its grid, from the
@@ -482,6 +488,7 @@ impl DebugView {
             | Self::Layers
             | Self::ShadowCascades
             | Self::IndirectLight
+            | Self::Reflections
             | Self::Probes => true,
             Self::BaseColour
             | Self::WorldNormal
@@ -498,7 +505,7 @@ impl DebugView {
     }
 
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -520,6 +527,7 @@ impl DebugView {
         Self::LightComplexity,
         Self::MotionVectors,
         Self::IndirectLight,
+        Self::Reflections,
         Self::Probes,
     ];
 
@@ -548,6 +556,7 @@ impl DebugView {
             Self::LightComplexity => "light_complexity",
             Self::MotionVectors => "motion_vectors",
             Self::IndirectLight => "indirect_light",
+            Self::Reflections => "reflections",
             Self::Probes => "probes",
         }
     }
@@ -581,6 +590,7 @@ impl DebugView {
             Self::LightComplexity => VIEW_LIGHT_COMPLEXITY,
             Self::MotionVectors => VIEW_MOTION_VECTORS,
             Self::IndirectLight => VIEW_INDIRECT_LIGHT,
+            Self::Reflections => VIEW_REFLECTIONS,
         }
     }
 }
@@ -4208,6 +4218,7 @@ mod tests {
                 VIEW_LIGHT_COMPLEXITY,
                 VIEW_MOTION_VECTORS,
                 VIEW_INDIRECT_LIGHT,
+                VIEW_REFLECTIONS,
                 VIEW_LIT
             ]
         );
@@ -4299,6 +4310,11 @@ mod tests {
             Some(DebugView::IndirectLight)
         );
         assert!(DebugView::IndirectLight.shows_light());
+        assert_eq!(
+            DebugView::from_name("reflections"),
+            Some(DebugView::Reflections)
+        );
+        assert!(DebugView::Reflections.shows_light());
         assert_eq!(DebugView::from_name("probes"), Some(DebugView::Probes));
         assert_eq!(DebugView::ALL.last(), Some(&DebugView::Probes));
         // The view of the normals is named after the axes it is drawn in.
@@ -4458,6 +4474,12 @@ mod tests {
     /// Brightness of the pixel of `picture` where `point`, relative to
     /// the camera, lands through `clip`: the sum of its three channels.
     fn brightness_at(picture: &Image, clip: Mat4, point: Vec3) -> u32 {
+        colour_at(picture, clip, point).into_iter().sum()
+    }
+
+    /// Red, green and blue of the pixel of `picture` where `point`, relative
+    /// to the camera, lands through `clip`.
+    fn colour_at(picture: &Image, clip: Mat4, point: Vec3) -> [u32; 3] {
         let projected = clip * point.extend(1.0);
         let ndc = projected.truncate() / projected.w;
         let share = (ndc.truncate() + Vec2::ONE) * 0.5;
@@ -4471,10 +4493,7 @@ mod tests {
             (share.y * pixels_as_f32(picture.height())) as usize,
         );
         let start = (row * picture.width() as usize + column) * 4;
-        picture.pixels()[start..start + 3]
-            .iter()
-            .map(|channel| u32::from(*channel))
-            .sum()
+        [0, 1, 2].map(|channel| u32::from(picture.pixels()[start + channel]))
     }
 
     /// The share of the light of the open ground the floor of a closed room
@@ -4826,6 +4845,193 @@ mod tests {
         let [unlit, _] = night_room_light(&[], Some((nits, false)));
         assert!(lit > LEAST_BOUNCED_NITS, "{lit}");
         assert!(unlit <= lit * CLOSED_ROOM_SHARE, "{unlit}, {lit} bouncing");
+    }
+
+    /// The walls, the floor and the roof of a closed room 4 m by 4 m and 3 m
+    /// high inside.
+    const CLOSED_ROOM_BOXES: [(Vec3, Vec3); 6] = [
+        (Vec3::new(-2.2, -2.2, -0.2), Vec3::new(2.2, 2.2, 0.0)),
+        (Vec3::new(-2.2, -2.2, 3.0), Vec3::new(2.2, 2.2, 3.2)),
+        (Vec3::new(-2.2, -2.2, 0.0), Vec3::new(-2.0, 2.2, 3.0)),
+        (Vec3::new(2.0, -2.2, 0.0), Vec3::new(2.2, 2.2, 3.0)),
+        (Vec3::new(-2.0, 2.0, 0.0), Vec3::new(2.0, 2.2, 3.0)),
+        (Vec3::new(-2.0, -2.2, 0.0), Vec3::new(2.0, -2.0, 3.0)),
+    ];
+
+    /// A material that only glows, at `emissive_nits`.
+    fn glowing(emissive_nits: Vec3) -> Material {
+        Material {
+            emissive_nits,
+            ..Material::plain(Vec3::ZERO)
+        }
+    }
+
+    /// Where the metal crate of [`crate_reflections`] is seen from: level with
+    /// it from the south, its left side reflecting the west and its right side
+    /// the east; and above it, its top reflecting the sky.
+    const LEVEL_WITH_CRATE: Vec3 = Vec3::new(0.0, -1.8, 0.0);
+    const ABOVE_CRATE: Vec3 = Vec3::new(0.0, -1.2, 1.5);
+
+    /// What a metal crate of `roughness` turned by 45° reflects on its left
+    /// side, its right side and its top, seen from `from` its centre: the
+    /// colours of the view of reflections, once the probes have settled.
+    /// Around it, `surroundings`, each made of
+    /// boxes of one material, under a sun high in the south.
+    fn crate_reflections(
+        surroundings: &[(&[(Vec3, Vec3)], Material)],
+        roughness: f32,
+        indirect_light: IndirectLightSettings,
+        from: Vec3,
+    ) -> [[u32; 3]; 3] {
+        const HALF_SIDE: f32 = 0.35;
+        const HEIGHT: f32 = 1.4;
+        let size = SurfaceSize {
+            width: 320,
+            height: 240,
+        };
+        let mut renderer = Renderer::without_window(size).unwrap();
+        let mut scene: Vec<Instance> = surroundings
+            .iter()
+            .map(|(boxes, material)| Instance {
+                material: (*material).into(),
+                ..grey(boxes_mesh(&mut renderer, boxes))
+            })
+            .collect();
+        let half = Vec3::splat(HALF_SIDE);
+        let mesh = boxes_mesh(&mut renderer, &[(-half, half)]);
+        scene.push(Instance {
+            material: Material {
+                metal: 1.0,
+                roughness,
+                // Black, so that the probes see around it and not it; the
+                // view shows what it reflects before its colour.
+                ..Material::plain(Vec3::ZERO)
+            }
+            .into(),
+            world_from_local: Mat4::from_translation(Vec3::Z * HEIGHT)
+                * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4),
+            ..grey(mesh)
+        });
+        renderer.set_scene(&scene).unwrap();
+        let camera = Camera {
+            position: Vec3::Z * HEIGHT + from,
+            forward: -from.normalize(),
+            vertical_fov: 1.0,
+        };
+        for _ in 0..PROBE_SETTLING_FRAMES {
+            let mut frame = Frame {
+                indirect_light: indirect_light.settling(),
+                view: DebugView::Reflections,
+                ..frame(camera)
+            };
+            // Exposed for the day outside, whatever the picture holds.
+            frame.picture.illuminance_lux = SUN_LUX;
+            frame.picture.exposure.light_adaptation_stops = 0.0;
+            frame.picture.exposure.dark_adaptation_stops = 0.0;
+            frame.sky.sun.direction = Vec3::new(0.0, -1.0, 1.2);
+            renderer.draw(frame).unwrap();
+        }
+        let picture = renderer.picture().unwrap();
+        let clip = clip_from_camera_relative(
+            &camera,
+            vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+        );
+        // The middle of each side of the crate.
+        let middle = HALF_SIDE * std::f32::consts::FRAC_1_SQRT_2;
+        [
+            Vec3::new(-middle, -middle, 0.0),
+            Vec3::new(middle, -middle, 0.0),
+            Vec3::Z * HALF_SIDE,
+        ]
+        .map(|point| colour_at(&picture, clip, point - from))
+    }
+
+    /// The most a channel of a pixel, of 255, may differ where two pictures
+    /// should show the same.
+    const PICTURE_TOLERANCE: u32 = 6;
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_smooth_metal_reflects_a_coloured_panel_on_the_side_that_faces_it() {
+        let panel = [(Vec3::new(1.9, -1.0, 0.4), Vec3::new(2.0, 1.0, 2.4))];
+        let [west, east, _] = crate_reflections(
+            &[
+                (&CLOSED_ROOM_BOXES, Material::plain(Vec3::splat(0.5))),
+                (&panel, glowing(Vec3::new(8000.0, 400.0, 400.0))),
+            ],
+            0.1,
+            crate::probes::lighting_file_settings(),
+            LEVEL_WITH_CRATE,
+        );
+        assert!(east[0] > 2 * east[1].max(1), "{east:?} east");
+        assert!(east[0] > west[0] + 30, "{east:?} east, {west:?} west");
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_metal_in_a_closed_dark_room_reflects_nothing_of_the_sky_outside() {
+        for roughness in [0.1, 0.5, 0.9] {
+            let sides = crate_reflections(
+                &[(&CLOSED_ROOM_BOXES, Material::plain(Vec3::splat(0.5)))],
+                roughness,
+                crate::probes::lighting_file_settings(),
+                LEVEL_WITH_CRATE,
+            );
+            for channel in sides[..2].as_flattened() {
+                assert!(*channel <= 1, "{sides:?} at {roughness}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn outdoors_a_metal_reflects_the_sky_as_it_does_without_the_probes() {
+        // Black, or a rough metal would reflect some of the sunlit ground.
+        let ground = [(Vec3::new(-50.0, -50.0, -0.2), Vec3::new(50.0, 50.0, 0.0))];
+        for roughness in [0.1, 0.5, 0.9] {
+            let [[.., with], [.., without]] = [true, false].map(|enabled| {
+                crate_reflections(
+                    &[(&ground, Material::plain(Vec3::ZERO))],
+                    roughness,
+                    IndirectLightSettings {
+                        enabled,
+                        ..crate::probes::lighting_file_settings()
+                    },
+                    ABOVE_CRATE,
+                )
+            });
+            for (with, without) in with.iter().zip(&without) {
+                assert!(
+                    with.abs_diff(*without) <= PICTURE_TOLERANCE,
+                    "{with} with, {without} without at {roughness}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn in_a_uniform_room_a_smooth_and_a_rough_metal_are_as_bright() {
+        let room = [(&CLOSED_ROOM_BOXES[..], glowing(Vec3::splat(8000.0)))];
+        let settings = crate::probes::lighting_file_settings();
+        let smooth = crate_reflections(&room, 0.1, settings, LEVEL_WITH_CRATE);
+        for roughness in [0.5, 0.9] {
+            let rough = crate_reflections(&room, roughness, settings, LEVEL_WITH_CRATE);
+            for (smooth, rough) in smooth[..2]
+                .as_flattened()
+                .iter()
+                .zip(rough[..2].as_flattened())
+            {
+                assert!(*smooth > 30, "{smooth}");
+                assert!(
+                    smooth.abs_diff(*rough) <= 2 * PICTURE_TOLERANCE,
+                    "{smooth} smooth, {rough} at {roughness}"
+                );
+            }
+        }
     }
 
     #[test]

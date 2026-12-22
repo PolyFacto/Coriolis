@@ -14,6 +14,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::error::RenderError;
 use crate::gbuffer::{BASE_COLOUR_FORMAT, NORMAL_FORMAT, SCENE_COLOUR_FORMAT, SURFACE_FORMAT};
 use crate::interface::{CLUSTERS_PER_RUN, MAX_CLUSTER_TRIANGLES, MAX_CLUSTER_VERTICES};
+use crate::probes::{OPEN_SKY_FORMAT, SEEN_FORMAT};
 use crate::sky_occlusion::{BLURRED_FORMAT, GUIDE_FORMAT, TRACED_FORMAT, VISIBILITY_FORMAT};
 use crate::temporal_aa::VARIANCE_FORMAT;
 
@@ -59,7 +60,7 @@ pub(crate) const IMAGE_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 /// What the renderer does with each format it draws into or samples
 /// whatever the window, and what the graphics card must allow for it.
-const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 18] = [
+const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 20] = [
     // Shaders read the depth buffer to build the pyramid of depths and to
     // light the scene.
     (
@@ -114,21 +115,24 @@ const REQUIRED_FORMATS: [(vk::Format, vk::FormatFeatureFlags); 18] = [
     (TRACED_FORMAT, SKY_OCCLUSION_FEATURES),
     (BLURRED_FORMAT, SKY_OCCLUSION_FEATURES),
     (VISIBILITY_FORMAT, SKY_OCCLUSION_FEATURES),
+    // The probes of indirect light write what they see for reflections, and
+    // the passes that light surfaces read it filtered.
+    (SEEN_FORMAT, FILTERED_STORAGE_FEATURES),
+    (OPEN_SKY_FORMAT, FILTERED_STORAGE_FEATURES),
     // The temporal anti-aliasing writes the variance of each pixel and for
     // how many frames it stood still, and the next frame reads them filtered.
-    (
-        VARIANCE_FORMAT,
-        vk::FormatFeatureFlags::from_raw(
-            SKY_OCCLUSION_FEATURES.as_raw()
-                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR.as_raw(),
-        ),
-    ),
+    (VARIANCE_FORMAT, FILTERED_STORAGE_FEATURES),
 ];
 
 /// What an image of sky occlusion is used for: written by a compute pass,
 /// read by the next.
 const SKY_OCCLUSION_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
     vk::FormatFeatureFlags::STORAGE_IMAGE.as_raw() | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw(),
+);
+
+/// What an image a compute pass writes and others read filtered is used for.
+const FILTERED_STORAGE_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+    SKY_OCCLUSION_FEATURES.as_raw() | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR.as_raw(),
 );
 
 /// Device extensions hardware ray tracing needs: the acceleration
@@ -685,6 +689,9 @@ fn has_required_core_features(features: &vk::PhysicalDeviceFeatures) -> bool {
         features.dual_src_blend,
         // The shadow maps of point lights are an array of cubes.
         features.image_cube_array,
+        // Compute passes write images of one or two channels and of three
+        // small floats.
+        features.shader_storage_image_extended_formats,
     ]
     .into_iter()
     .all(|feature| feature == vk::TRUE)
@@ -884,7 +891,8 @@ fn create_device(
         .shader_int64(true)
         .fragment_stores_and_atomics(true)
         .dual_src_blend(true)
-        .image_cube_array(true);
+        .image_cube_array(true)
+        .shader_storage_image_extended_formats(true);
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
         .shader_buffer_int64_atomics(true)
         .runtime_descriptor_array(true)

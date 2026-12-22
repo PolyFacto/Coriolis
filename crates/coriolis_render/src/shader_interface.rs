@@ -83,6 +83,10 @@ shader_interface! {
         /// View mode: the light the probes of indirect light give alone, on
         /// a white surface, as Unreal's Lumen Global Illumination view.
         VIEW_INDIRECT_LIGHT = 19;
+        /// View mode: what each surface reflects from around it alone, of
+        /// the sky and of what the probes of indirect light see, before the
+        /// surface dims or tints it, as Unreal's Reflections view.
+        VIEW_REFLECTIONS = 20;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -393,6 +397,12 @@ shader_interface! {
         PROBE_DISTANCE_BINDING = 32;
         /// Binding of the records of the probes.
         PROBE_RECORDS_BINDING = 33;
+        /// Binding of the octahedral maps of the light of the surfaces each
+        /// probe sees, for reflections, one layer per grid and height.
+        PROBE_SEEN_BINDING = 34;
+        /// Binding of the octahedral maps of the share of open sky each
+        /// probe sees, likewise.
+        PROBE_OPEN_SKY_BINDING = 35;
 
         /// Side of the square of pixels of one tile of the light grid, as
         /// Unreal's light grid.
@@ -638,8 +648,8 @@ shader_interface! {
         /// Number of texels along each side of the octahedral map of the
         /// light a probe receives, its border left out.
         PROBE_IRRADIANCE_SIDE = 8;
-        /// Number of texels along each side of the octahedral map of how
-        /// far a probe sees, its border left out.
+        /// Number of texels along each side of the octahedral maps of how
+        /// far a probe sees and of what it sees there, their border left out.
         PROBE_DISTANCE_SIDE = 16;
         /// Number of texels of the border around each octahedral map, which
         /// repeats the texels across its edge so that filtering wraps.
@@ -710,6 +720,12 @@ shader_interface! {
         PROBE_LAMPS_BINDING = 10;
         /// Binding of the cells around the camera that list them.
         PROBE_LAMP_CELLS_BINDING = 11;
+        /// Binding of the maps of the light of the surfaces each probe sees,
+        /// written.
+        PROBE_SEEN_TARGET_BINDING = 12;
+        /// Binding of the maps of the share of open sky each probe sees,
+        /// written.
+        PROBE_OPEN_SKY_TARGET_BINDING = 13;
         /// Number of nested grids of cells that list them.
         LAMP_GRID_COUNT = 3;
         /// Number of cells of a grid across X and across Y.

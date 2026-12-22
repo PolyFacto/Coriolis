@@ -57,10 +57,11 @@ use crate::interface::{
     PROBE_BORDER, PROBE_CORNERS_BINDING, PROBE_DISTANCE_SIDE, PROBE_DISTANCE_TARGET_BINDING,
     PROBE_FIXED_RAY_DIVISOR, PROBE_GLOWS_BINDING, PROBE_GRID_SHIFT, PROBE_GROUP_SIZE,
     PROBE_IRRADIANCE_SIDE, PROBE_IRRADIANCE_TARGET_BINDING, PROBE_LAMP_CELLS_BINDING,
-    PROBE_LAMPS_BINDING, PROBE_OFF, PROBE_RAYS_BINDING, PROBE_RECORDS_TARGET_BINDING,
-    PROBE_SAMPLES_BINDING, PROBE_SCENE_BINDING, PROBE_SET, PROBE_SURFACES_BINDING,
-    PROBE_UPDATE_GROUP_SIDE, PROBE_UPDATES_BINDING, PROBE_WAITING, PROBES_EMISSIVE, PROBES_ENABLED,
-    PROBES_REFLECTIONS, PROBES_SETTLE, ProbeRecord, ProbeUniforms,
+    PROBE_LAMPS_BINDING, PROBE_OFF, PROBE_OPEN_SKY_TARGET_BINDING, PROBE_RAYS_BINDING,
+    PROBE_RECORDS_TARGET_BINDING, PROBE_SAMPLES_BINDING, PROBE_SCENE_BINDING,
+    PROBE_SEEN_TARGET_BINDING, PROBE_SET, PROBE_SURFACES_BINDING, PROBE_UPDATE_GROUP_SIDE,
+    PROBE_UPDATES_BINDING, PROBE_WAITING, PROBES_EMISSIVE, PROBES_ENABLED, PROBES_REFLECTIONS,
+    PROBES_SETTLE, ProbeRecord, ProbeUniforms,
 };
 use crate::pipeline::create_compute_pipeline;
 use crate::probe_lamps::{BouncingLamps, LAMP_CELL_COUNT, ProbeLamps, lamp_grids};
@@ -134,6 +135,13 @@ const IRRADIANCE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Format of the maps of distances: how far, then its square, half floats.
 const DISTANCE_FORMAT: vk::Format = vk::Format::R16G16_SFLOAT;
 
+/// Format of the maps of the light of the surfaces a probe sees: three small
+/// floats in 32 bits, enough for a blurry reflection.
+pub(crate) const SEEN_FORMAT: vk::Format = vk::Format::B10G11R11_UFLOAT_PACK32;
+
+/// Format of the maps of the share of open sky a probe sees.
+pub(crate) const OPEN_SKY_FORMAT: vk::Format = vk::Format::R8_UNORM;
+
 /// Layout the maps stay in: the passes write them and read them, and the
 /// passes that light surfaces read them.
 pub(crate) const PROBE_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
@@ -163,6 +171,10 @@ const SET_COUNT: usize = 3;
 /// Bytes of a ray as the trace pass leaves it: the light it brings, then
 /// how far it went.
 const RAY_BYTES: usize = size_of::<[f32; 4]>();
+
+/// Bytes of a texel of the maps of the surfaces a probe sees, and of open sky.
+const SEEN_TEXEL_BYTES: u64 = 4;
+const OPEN_SKY_TEXEL_BYTES: u64 = 1;
 
 /// Vertices of the square each probe is drawn on in the view of the probes,
 /// as `SQUARE_CORNERS` of `shaders/probe_view.slang`: two triangles.
@@ -217,6 +229,133 @@ pub const BACKFACE_DISTANCE_SHARE: f32 = 0.2;
 /// of the rays of a probe meet it, and each would make the probe flicker: it
 /// lights through a light of its own.
 pub const MAX_BOUNCED_EMISSION: f32 = 32_000.0;
+
+/// The brightest light the maps of the surfaces a probe sees hold, in nits:
+/// the most each colour of [`SEEN_FORMAT`] holds.
+pub const MAX_SEEN_LIGHT: f32 = 64_512.0;
+
+/// The bits after the first of red, green and blue in [`SEEN_FORMAT`].
+pub const SEEN_MANTISSA_BITS: [i32; 3] = [6, 6, 5];
+
+/// The smallest exponent of [`SEEN_FORMAT`]: below it, its steps stay even.
+pub const SEEN_LEAST_EXPONENT: i32 = -14;
+
+/// The steps of [`OPEN_SKY_FORMAT`] from no sky to open sky.
+pub const OPEN_SKY_STEPS: f32 = 255.0;
+
+/// How sharply the weight of a ray in a texel of the maps of distances and
+/// of what a probe sees falls as it turns from the direction of the texel.
+pub const DISTANCE_SHARPNESS: f32 = 50.0;
+
+/// The roughness up to which a surface reflects what the probes see as
+/// sharp as they hold it: about that whose reflection is as blurry.
+pub const REFLECTION_SHARP: f32 = 0.45;
+
+/// The roughness from which a surface reflects the light the probes give
+/// it, blurred over half the sphere: it then reads nothing more of them. On
+/// the owner's PC, 0.9 took about 0.05 ms more over the district.
+pub const REFLECTION_WIDE: f32 = 0.75;
+
+/// The share of what a probe receives under which the light of the surfaces
+/// fades out of it: it is what is left once the light of the sky, known only
+/// roughly, is taken off, and under the open sky nothing but the error is.
+pub const LEAST_SURFACE_SHARE: f32 = 0.1;
+
+/// The least cosine between the normal of a surface and where it reads what
+/// the probes see: about how far the blur of their maps reaches.
+pub const LEAST_REFLECTION_COSINE: f32 = 0.2;
+
+/// `light` as the maps of the surfaces a probe sees hold it, held to
+/// [`MAX_SEEN_LIGHT`] with its colour kept, each colour rounded up or down by
+/// chance, `chances` from 0 to 1: rounded one way, the small share of a new
+/// light an update brings would be lost and the map would never reach it.
+/// The rule of `kept_light` in `shaders/probes.slang`.
+#[must_use]
+pub fn kept_light(light: Vec3, chances: Vec3) -> Vec3 {
+    let most = light.max_element();
+    let held = if most > MAX_SEEN_LIGHT {
+        light * (MAX_SEEN_LIGHT / most)
+    } else {
+        light
+    };
+    let least = 2.0_f32.powi(SEEN_LEAST_EXPONENT);
+    let kept = |place: usize| {
+        let exponent = held[place].max(least).log2().floor();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the whole exponent of a float"
+        )]
+        let step = 2.0_f32.powi(exponent as i32 - SEEN_MANTISSA_BITS[place]);
+        ((held[place] / step + chances[place]).floor() * step).min(MAX_SEEN_LIGHT)
+    };
+    Vec3::new(kept(0), kept(1), kept(2))
+}
+
+/// The same for the share of open sky a probe sees, `chance` from 0 to 1.
+/// The rule of `kept_open_sky` in `shaders/probes.slang`.
+#[must_use]
+pub fn kept_open_sky(open_sky: f32, chance: f32) -> f32 {
+    ((open_sky * OPEN_SKY_STEPS + chance).floor() / OPEN_SKY_STEPS).clamp(0.0, 1.0)
+}
+
+/// The share of an update that takes `share` in a probe that a texel of the
+/// maps of what it sees takes, when its `count` turning rays weigh `weight`
+/// there: more where more of them pass near the direction of the texel, so
+/// that one far from all of them keeps what better placed rays brought, and
+/// the same on the whole. The rule of `texel_share` in
+/// `shaders/probes.slang`.
+#[must_use]
+pub fn texel_share(share: f32, weight: f32, count: u16) -> f32 {
+    let usual = f32::from(count) / (2.0 * (DISTANCE_SHARPNESS + 1.0));
+    1.0 - (1.0 - share).powf(weight / usual)
+}
+
+/// How far a surface of roughness `roughness` goes from what the probes see,
+/// 0, to the light they receive, 1, for its reflection.
+#[must_use]
+pub fn reflection_roughness(roughness: f32) -> f32 {
+    ((roughness - REFLECTION_SHARP) / (REFLECTION_WIDE - REFLECTION_SHARP)).clamp(0.0, 1.0)
+}
+
+/// Where a surface of unit `normal` that reflects along unit `direction` reads
+/// what the probes see: no nearer to its own plane than
+/// [`LEAST_REFLECTION_COSINE`], or the blur of the maps would take in the
+/// surface itself, which it cannot reflect. The rule of `lifted_reflection` in
+/// `shaders/lighting.slang`.
+#[must_use]
+pub fn lifted_reflection(direction: Vec3, normal: Vec3) -> Vec3 {
+    let lift = (LEAST_REFLECTION_COSINE - direction.dot(normal)).max(0.0);
+    (direction + normal * lift).normalize()
+}
+
+/// What the probes give along the reflection of a surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReflectedLight {
+    /// The light of the surfaces they see that way.
+    pub seen: Vec3,
+    /// The share of open sky they see that way.
+    pub open_sky: f32,
+    /// The light they give the surface, the sky's included.
+    pub wide: Vec3,
+    /// The share of it that comes from the sky.
+    pub wide_sky: f32,
+}
+
+/// The reflection of a surface of roughness `roughness` the probes give, from
+/// `probes`, `sky` the sky prefiltered by that roughness that way and
+/// `sky_light` the light the whole open sky would give the surface: the surfaces, then
+/// the sky for the share of it that is seen; towards rough surfaces, the
+/// light the probes give the surface, its part of sky changed for the prefiltered sky,
+/// so that under the open sky a surface reflects the sky as it is whatever
+/// its roughness. The rule of `indirect_light` in `shaders/lighting.slang`.
+#[must_use]
+pub fn reflected(probes: &ReflectedLight, roughness: f32, sky: Vec3, sky_light: Vec3) -> Vec3 {
+    let sharp = probes.seen + sky * probes.open_sky;
+    let surfaces = (probes.wide - sky_light * probes.wide_sky).max(Vec3::ZERO);
+    let kept = ((1.0 - probes.wide_sky) / LEAST_SURFACE_SHARE).clamp(0.0, 1.0);
+    let wide = surfaces * kept + sky * probes.wide_sky;
+    sharp.lerp(wide, reflection_roughness(roughness))
+}
 
 /// Light `emitted` by a surface, in nits, held to
 /// [`MAX_BOUNCED_EMISSION`], its colour kept. The rule of `held_emission` in
@@ -709,8 +848,8 @@ pub fn relocated(offset: Vec3, rays: &[ProbeRay], spacing: f32, reach: f32) -> P
 
 /// How much of the reflection of the sky a surface of unit `normal` sees,
 /// from 0 to 1: the share of the light of the open sky, `open_sky`, that
-/// the light `irradiance` the probes give it holds, by luminance. Until
-/// reflections are traced, a surface the probes find in the dark reflects
+/// the light `irradiance` the probes give it holds, by luminance: while
+/// the probes give no reflection, a surface they find in the dark reflects
 /// as little of the sky. The rule of `sky_reflection_share` in
 /// `shaders/indirect_light.slang`.
 #[must_use]
@@ -969,6 +1108,10 @@ struct Held {
     irradiance: GpuImage,
     /// The maps of distances of every probe.
     distance: GpuImage,
+    /// The maps of the light of the surfaces every probe sees.
+    seen: GpuImage,
+    /// The maps of the share of open sky every probe sees.
+    open_sky: GpuImage,
     /// The records of every probe.
     records: Buffer,
     /// The rays the probes of a frame cast.
@@ -988,7 +1131,7 @@ impl Held {
         let irradiance_texel = size_of::<[u16; 4]>() as u64;
         let distance_texel = size_of::<[u16; 2]>() as u64;
         texels(IRRADIANCE_TILE) * irradiance_texel
-            + texels(DISTANCE_TILE) * distance_texel
+            + texels(DISTANCE_TILE) * (distance_texel + SEEN_TEXEL_BYTES + OPEN_SKY_TEXEL_BYTES)
             + u64::from(self.shape.total()) * size_of::<ProbeRecord>() as u64
             + u64::from(self.shape.rays_per_frame) * RAY_BYTES as u64
             + (self.updates.len() * update_list_bytes(self.shape)) as u64
@@ -1047,6 +1190,9 @@ pub(crate) struct Probes {
     held: Held,
     lamps: ProbeLamps,
     schedule: ProbeSchedule,
+    /// Whether the last frame kept what the probes see for reflections: when
+    /// they come back, the maps are of another time.
+    keeps_seen: bool,
     /// Whether the next frame clears the records first, so that every probe
     /// starts afresh.
     restarts: bool,
@@ -1057,9 +1203,12 @@ pub(crate) struct Probes {
 pub(crate) struct ProbeViews {
     /// The values of the frame of each slot.
     pub(crate) uniforms: [vk::Buffer; FRAMES_IN_FLIGHT],
-    /// The maps of light and of distances, in [`PROBE_LAYOUT`].
+    /// The maps of light, of distances, of the surfaces seen and of the
+    /// open sky seen, in [`PROBE_LAYOUT`].
     pub(crate) irradiance: vk::ImageView,
     pub(crate) distance: vk::ImageView,
+    pub(crate) seen: vk::ImageView,
+    pub(crate) open_sky: vk::ImageView,
     /// The records of the probes.
     pub(crate) records: vk::Buffer,
 }
@@ -1096,6 +1245,7 @@ impl Probes {
             held,
             lamps: ProbeLamps::new(gpu)?,
             schedule: ProbeSchedule::default(),
+            keeps_seen: false,
             restarts: true,
         };
         probes.create_pipelines(pipeline.frame_set_layout(), pipeline.geometry_set_layout())?;
@@ -1115,6 +1265,8 @@ impl Probes {
             uniforms,
             irradiance: self.held.irradiance.view(),
             distance: self.held.distance.view(),
+            seen: self.held.seen.view(),
+            open_sky: self.held.open_sky.view(),
             records: self.held.records.handle(),
         }
     }
@@ -1163,6 +1315,12 @@ impl Probes {
         } else {
             None
         };
+        if settings.enabled {
+            if settings.reflections && !self.keeps_seen {
+                self.restart();
+            }
+            self.keeps_seen = settings.reflections;
+        }
         let settings = IndirectLightSettings {
             grid_probes: shape.probes,
             grid_count: shape.grid_count as usize,
@@ -1313,6 +1471,8 @@ impl Probes {
             binding(PROBE_GLOWS_BINDING, storage),
             binding(PROBE_LAMPS_BINDING, storage),
             binding(PROBE_LAMP_CELLS_BINDING, storage),
+            binding(PROBE_SEEN_TARGET_BINDING, image),
+            binding(PROBE_OPEN_SKY_TARGET_BINDING, image),
         ];
         let set_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let device = &self.gpu.device;
@@ -1341,8 +1501,9 @@ impl Probes {
         /// the updates, the records, the samples, the glows, the lamps and
         /// their cells.
         const BUFFERS_PER_SET: u32 = 9;
-        /// Storage images of a set: the maps of light and of distances.
-        const IMAGES_PER_SET: u32 = 2;
+        /// Storage images of a set: the maps of light, of distances, of the
+        /// surfaces seen and of the open sky seen.
+        const IMAGES_PER_SET: u32 = 4;
         let frame_count = self.slots.len();
         let set_count = u32::try_from(frame_count).map_err(|_| RenderError::ResourceTooLarge)?;
         let pool_sizes = [
@@ -1390,6 +1551,10 @@ impl Probes {
             target(self.held.irradiance.view()),
             target(self.held.distance.view()),
         );
+        let (seen, open_sky) = (
+            target(self.held.seen.view()),
+            target(self.held.open_sky.view()),
+        );
         let (rays, records) = (
             whole(self.held.rays.handle()),
             whole(self.held.records.handle()),
@@ -1423,6 +1588,8 @@ impl Probes {
                 buffer(PROBE_LAMP_CELLS_BINDING, &cells),
                 image(PROBE_IRRADIANCE_TARGET_BINDING, &irradiance),
                 image(PROBE_DISTANCE_TARGET_BINDING, &distance),
+                image(PROBE_SEEN_TARGET_BINDING, &seen),
+                image(PROBE_OPEN_SKY_TARGET_BINDING, &open_sky),
             ];
             // SAFETY: the sets, the buffers and the views belong to this
             // device, the bindings have these types in the layout of the
@@ -1647,6 +1814,8 @@ fn hold(gpu: &Arc<Gpu>, upload_pool: vk::CommandPool, shape: Shape) -> Result<He
         shape,
         irradiance: map("probe light", IRRADIANCE_FORMAT, IRRADIANCE_TILE)?,
         distance: map("probe distances", DISTANCE_FORMAT, DISTANCE_TILE)?,
+        seen: map("probe surfaces seen", SEEN_FORMAT, DISTANCE_TILE)?,
+        open_sky: map("probe open sky", OPEN_SKY_FORMAT, DISTANCE_TILE)?,
         records: Buffer::new(
             gpu,
             "probe records",
@@ -1669,7 +1838,7 @@ fn hold(gpu: &Arc<Gpu>, upload_pool: vk::CommandPool, shape: Shape) -> Result<He
     let whole = [subresource_range(vk::ImageAspectFlags::COLOR, 0, 1)];
     let nothing = vk::ClearColorValue { float32: [0.0; 4] };
     gpu.run_commands(upload_pool, |commands| {
-        for image in [&held.irradiance, &held.distance] {
+        for image in [&held.irradiance, &held.distance, &held.seen, &held.open_sky] {
             change_layout(
                 device,
                 commands,
@@ -2175,6 +2344,127 @@ mod tests {
         assert!((sky_share(sky * 0.1, sky) - 0.1).abs() < TOLERANCE);
         assert!((sky_share(sky * 3.0, sky) - 1.0).abs() < TOLERANCE);
         assert!((sky_share(Vec3::ONE, Vec3::ZERO) - 1.0).abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn the_maps_of_what_a_probe_sees_hold_a_light_as_it_is_or_a_step_away() {
+        // A light the format holds exactly is never moved by chance.
+        let exact = Vec3::new(1.5, 1024.0, 0.75);
+        for chance in [0.0, 0.5, 0.999] {
+            assert_eq!(kept_light(exact, Vec3::splat(chance)), exact);
+        }
+        // Any other goes to one of its two neighbours, by chance.
+        let light = Vec3::splat(100.4);
+        assert_eq!(
+            kept_light(light, Vec3::ZERO),
+            Vec3::new(100.0, 100.0, 100.0)
+        );
+        assert_eq!(
+            kept_light(light, Vec3::splat(0.9)),
+            Vec3::new(101.0, 101.0, 102.0)
+        );
+        // The darkest fall on the even steps under the least exponent.
+        assert_eq!(kept_light(Vec3::splat(1e-9), Vec3::ZERO), Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_light_too_bright_for_the_maps_is_held_and_keeps_its_colour() {
+        let sunlit = Vec3::new(4.0, 2.0, 1.0) * MAX_SEEN_LIGHT;
+        let kept = kept_light(sunlit, Vec3::splat(0.999));
+        assert_eq!(kept, Vec3::new(1.0, 0.5, 0.25) * MAX_SEEN_LIGHT);
+    }
+
+    #[test]
+    fn a_small_share_of_a_new_light_reaches_the_maps_whole_on_the_whole() {
+        const UPDATES: u32 = 4000;
+        const SHARE: f32 = 0.02;
+        for target in [0.3, 100.4, 2000.0] {
+            let (mut light, mut open_sky) = (Vec3::ZERO, 0.0);
+            let (mut light_sum, mut sky_sum) = (Vec3::ZERO, 0.0);
+            for update in 0..UPDATES {
+                let chance = mixed_bits(update);
+                let second = mixed_bits(chance);
+                let third = mixed_bits(second);
+                let chances = Vec3::new(unit_share(chance), unit_share(second), unit_share(third));
+                light = kept_light(light.lerp(Vec3::splat(target), SHARE), chances);
+                open_sky = kept_open_sky(open_sky + (0.3 - open_sky) * SHARE, chances.x);
+                if update >= UPDATES / 2 {
+                    light_sum += light;
+                    sky_sum += open_sky;
+                }
+            }
+            #[expect(clippy::cast_precision_loss, reason = "a small count")]
+            let mean = 2.0 / UPDATES as f32;
+            let light = light_sum * mean / target;
+            assert!((light - Vec3::ONE).abs().max_element() < 0.02, "{light}");
+            assert!((sky_sum * mean - 0.3).abs() < 0.01, "{}", sky_sum * mean);
+        }
+    }
+
+    #[test]
+    fn a_texel_no_ray_passes_near_keeps_what_it_holds() {
+        const RAYS: u16 = 96;
+        let usual = f32::from(RAYS) / (2.0 * (DISTANCE_SHARPNESS + 1.0));
+        assert!(texel_share(0.1, 0.0, RAYS).abs() < TOLERANCE);
+        assert!((texel_share(0.1, usual, RAYS) - 0.1).abs() < TOLERANCE);
+        assert!(texel_share(0.1, usual * 3.0, RAYS) < 0.3);
+        assert!((texel_share(1.0, usual, RAYS) - 1.0).abs() < TOLERANCE);
+    }
+
+    #[test]
+    fn a_surface_never_reads_the_probes_along_its_own_plane() {
+        let normal = Vec3::Z;
+        let steep = Vec3::new(1.0, 0.0, 1.0).normalize();
+        assert!((lifted_reflection(steep, normal) - steep).length() < TOLERANCE);
+        let lifted = lifted_reflection(Vec3::X, normal);
+        assert!(lifted.z > LEAST_REFLECTION_COSINE * 0.9, "{lifted}");
+    }
+
+    #[test]
+    fn under_the_open_sky_a_surface_reflects_the_sky_whatever_its_roughness() {
+        let (sky, sky_light) = (Vec3::new(800.0, 1000.0, 1500.0), Vec3::splat(900.0));
+        let outdoors = ReflectedLight {
+            seen: Vec3::ZERO,
+            open_sky: 1.0,
+            wide: sky_light,
+            wide_sky: 1.0,
+        };
+        for roughness in [0.0, 0.3, 0.5, 0.7, 1.0] {
+            let light = reflected(&outdoors, roughness, sky, sky_light);
+            assert!((light - sky).length() < 0.01, "{light} at {roughness}");
+        }
+    }
+
+    #[test]
+    fn in_a_closed_room_the_sky_is_not_reflected_and_every_roughness_is_as_bright() {
+        let room = Vec3::new(10.0, 8.0, 5.0);
+        let sky = Vec3::splat(5000.0);
+        for light in [Vec3::ZERO, room] {
+            let inside = ReflectedLight {
+                seen: light,
+                open_sky: 0.0,
+                wide: light,
+                wide_sky: 0.0,
+            };
+            for roughness in [0.0, 0.3, 0.5, 0.7, 1.0] {
+                let reflection = reflected(&inside, roughness, sky, sky * 0.5);
+                assert!((reflection - light).length() < 1e-3, "{reflection}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sky_darker_that_way_than_around_never_makes_a_reflection_negative() {
+        let probes = ReflectedLight {
+            seen: Vec3::ZERO,
+            open_sky: 0.0,
+            wide: Vec3::splat(1.0),
+            wide_sky: 1.0,
+        };
+        assert_eq!(
+            reflected(&probes, 1.0, Vec3::ZERO, Vec3::splat(100.0)),
+            Vec3::ZERO
+        );
     }
 
     #[test]

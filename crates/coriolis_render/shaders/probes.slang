@@ -18,6 +18,7 @@
 //   meets nothing brings the light of the sky; one that meets the back of
 //   a surface brings nothing and says so;
 // - the update pass mixes the rays of each of those probes into its maps,
+//   of the light it receives, of how far it sees and of what it sees there,
 //   weighing them more the faster light must follow, and moves a probe
 //   that stands too near a surface, or inside something, clear of it, or
 //   turns it off when it cannot;
@@ -38,6 +39,8 @@
 [[vk::binding(PROBE_IRRADIANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_irradiance;
 [[vk::binding(PROBE_DISTANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_distance;
 [[vk::binding(PROBE_RECORDS_BINDING, FRAME_SET)]] StructuredBuffer<ProbeRecord> probe_records;
+[[vk::binding(PROBE_SEEN_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_seen;
+[[vk::binding(PROBE_OPEN_SKY_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_open_sky;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(TEXTURES_BINDING, GEOMETRY_SET)]] Sampler2D textures[];
@@ -54,6 +57,10 @@
 [[vk::binding(PROBE_GLOWS_BINDING, PROBE_SET)]] StructuredBuffer<float> glows;
 [[vk::binding(PROBE_LAMPS_BINDING, PROBE_SET)]] StructuredBuffer<LightRecord> lamps;
 [[vk::binding(PROBE_LAMP_CELLS_BINDING, PROBE_SET)]] RWStructuredBuffer<uint> lamp_cells;
+[[vk::binding(PROBE_SEEN_TARGET_BINDING, PROBE_SET)]] [[vk::image_format("r11f_g11f_b10f")]]
+RWTexture2DArray<float3> seen_target;
+[[vk::binding(PROBE_OPEN_SKY_TARGET_BINDING, PROBE_SET)]] [[vk::image_format("r8")]]
+RWTexture2DArray<float> open_sky_target;
 
 #include "tracing.slang"
 #include "indirect_light.slang"
@@ -94,6 +101,23 @@ static const float MIN_VERTEX_NORMAL = 1e-6;
 // How sharply the weight of a ray in a texel of the map of distances falls
 // as it turns from the direction of the texel, as RTXGI's.
 static const float DISTANCE_SHARPNESS = 50.0;
+
+// The brightest light the maps of the surfaces a probe sees hold, in nits,
+// as `probes::MAX_SEEN_LIGHT`.
+static const float MAX_SEEN_LIGHT = 64512.0;
+
+// The bits after the first of red, green and blue in the format of those
+// maps, and its smallest exponent, as `probes::SEEN_MANTISSA_BITS` and
+// `probes::SEEN_LEAST_EXPONENT`.
+static const float3 SEEN_MANTISSA_BITS = float3(6.0, 6.0, 5.0);
+static const float SEEN_LEAST_EXPONENT = -14.0;
+
+// Smallest weight of the rays of a texel its mean is taken over.
+static const float MIN_SEEN_WEIGHT = 1e-20;
+
+// The steps of the map of open sky from none to all, as
+// `probes::OPEN_SKY_STEPS`.
+static const float OPEN_SKY_STEPS = 255.0;
 
 // The share of how far a ray went to the back of a surface that the map of
 // distances keeps, as `probes::BACKFACE_DISTANCE_SHARE`: a probe behind a
@@ -505,6 +529,12 @@ void trace_main(uint3 thread : SV_DispatchThreadID)
 groupshared float4 group_rays[MAX_PROBE_RAYS];
 groupshared float3 group_directions[MAX_PROBE_RAYS];
 
+// What each brings to the maps of what the probe sees: the light of the
+// surface it met, or none and 1 when it met the sky; and whether it brings
+// light at all, 1 or 0, worked out once for all the texels.
+groupshared float4 group_seen[MAX_PROBE_RAYS];
+groupshared float group_brings_light[MAX_PROBE_RAYS];
+
 // The texel of the inside of a map of `side` texels a texel of its tile,
 // its border included and counted from -1, repeats, as
 // `probes::mirrored_texel`: the border repeats the texels across the edge
@@ -533,6 +563,48 @@ int2 mirrored_texel(int2 texel, int side)
 float3 texel_direction(int2 texel, int side)
 {
     return octahedral_direction((float2(texel) + 0.5) / float(side) * 2.0 - 1.0);
+}
+
+// Whether a ray that went `distance` met nothing and brings the sky.
+bool met_sky(float distance)
+{
+    return distance >= probe_uniforms.anchor.w;
+}
+
+// Whether a ray brings light to the probe: the back of a surface brings none
+// and is left out rather than darkening the probe; so is a ray whose light
+// could not be worked out, which would spoil every probe that reads it.
+bool brings_light(float4 ray)
+{
+    return ray.w >= 0.0 && all(isfinite(ray.rgb));
+}
+
+// The share of an update that takes `share` in a probe that a texel whose
+// `count` rays weigh `weight` takes, as `probes::texel_share`: more where
+// more of them pass near its direction, the same on the whole.
+float texel_share(float share, float weight, uint count)
+{
+    float usual = float(count) / (2.0 * (DISTANCE_SHARPNESS + 1.0));
+    return 1.0 - pow(1.0 - share, weight / usual);
+}
+
+// `light` as the maps of the surfaces a probe sees hold it, each colour
+// rounded up or down by chance, `chances` from 0 to 1, as
+// `probes::kept_light`: rounded one way, a small share of a new light would
+// be lost at each update and the map would never reach it.
+float3 kept_light(float3 light, float3 chances)
+{
+    float most = max(light.r, max(light.g, light.b));
+    float3 held = most > MAX_SEEN_LIGHT ? light * (MAX_SEEN_LIGHT / most) : light;
+    float3 exponent = max(floor(log2(max(held, exp2(SEEN_LEAST_EXPONENT)))), SEEN_LEAST_EXPONENT);
+    float3 step = exp2(exponent - SEEN_MANTISSA_BITS);
+    return min(floor(held / step + chances) * step, MAX_SEEN_LIGHT);
+}
+
+// The same for the share of open sky, as `probes::kept_open_sky`.
+float kept_open_sky(float open_sky, float chance)
+{
+    return saturate(floor(open_sky * OPEN_SKY_STEPS + chance) / OPEN_SKY_STEPS);
 }
 
 // The share of each update in what a probe holds, as
@@ -654,6 +726,10 @@ void update_main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint
     {
         group_rays[ray] = rays[entry_index * count + ray];
         group_directions[ray] = probe_ray_direction(ray, count, place, record.update_count);
+        bool is_lit = brings_light(group_rays[ray]);
+        bool is_sky = met_sky(group_rays[ray].w);
+        group_seen[ray] = is_lit ? float4(is_sky ? float3(0.0) : group_rays[ray].rgb, is_sky ? 1.0 : 0.0) : float4(0.0);
+        group_brings_light[ray] = is_lit ? 1.0 : 0.0;
     }
     GroupMemoryBarrierWithGroupSync();
     float share = update_share(record);
@@ -668,15 +744,23 @@ void update_main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint
     float reach = spacing * CELL_DIAGONAL * DISTANCE_REACH;
     float2 moments = float2(0.0);
     float distance_weights = 0.0;
+    float4 seen = float4(0.0);
+    float seen_weights = 0.0;
     // The fixed rays only place the probe: the maps are made of the others,
     // which turn and so cover every direction over the updates.
     uint steady = fixed_ray_count(count);
+    bool keeps_seen = (probe_uniforms.flags & PROBES_REFLECTIONS) != 0;
     for (uint ray = steady; ray < count; ray++)
     {
         float weight = pow(saturate(dot(distance_direction, group_directions[ray])), DISTANCE_SHARPNESS);
         float distance = kept_distance(group_rays[ray].w, reach);
         moments += weight * float2(distance, distance * distance);
         distance_weights += weight;
+        if (keeps_seen)
+        {
+            seen += weight * group_seen[ray];
+            seen_weights += weight * group_brings_light[ray];
+        }
     }
     int3 distance_target_texel = int3(tile_origin(slot, PROBE_DISTANCE_SIDE) + tile_texel, layer);
     if (distance_weights > 0.0)
@@ -686,32 +770,50 @@ void update_main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint
         distance_target[distance_target_texel] = record.update_count == 0 ? mean : lerp(previous, mean, share);
     }
 
+    // The maps of what the probe sees, for reflections, by the same weights:
+    // the light of the surfaces, and apart from it the share of open sky,
+    // which the surfaces that reflect it read sharper than a probe holds it.
+    if (keeps_seen)
+    {
+        bool starts = record.update_count == 0;
+        float taken = starts ? 1.0 : texel_share(share, seen_weights, count - steady);
+        float weights = max(seen_weights, MIN_SEEN_WEIGHT);
+        // The border takes the chances of the texel it repeats.
+        uint chance = mixed_bits(place ^ mixed_bits(record.update_count
+            ^ mixed_bits(uint(distance_texel.x + distance_texel.y * int(PROBE_DISTANCE_SIDE)))));
+        uint second = mixed_bits(chance);
+        uint third = mixed_bits(second);
+        float3 light = lerp(seen_target[distance_target_texel], seen.rgb / weights, taken);
+        float sky = lerp(open_sky_target[distance_target_texel], seen.a / weights, taken);
+        seen_target[distance_target_texel] =
+            kept_light(light, float3(unit_share(chance), unit_share(second), unit_share(third)));
+        open_sky_target[distance_target_texel] = kept_open_sky(sky, unit_share(mixed_bits(third)));
+    }
+
     // The map of light: the threads of the smaller tile.
     uint irradiance_tile = PROBE_IRRADIANCE_SIDE + 2 * PROBE_BORDER;
     if (all(thread.xy < irradiance_tile))
     {
         int2 irradiance_texel = mirrored_texel(tile_texel - int(PROBE_BORDER), PROBE_IRRADIANCE_SIDE);
         float3 irradiance_direction = texel_direction(irradiance_texel, PROBE_IRRADIANCE_SIDE);
-        float3 light = float3(0.0);
+        // The light, and the share of it that comes from the sky.
+        float4 light = float4(0.0);
         float light_weights = 0.0;
         for (uint ray = steady; ray < count; ray++)
         {
-            // The back of a surface brings no light: it is left out rather
-            // than darkening the probe; so is a ray whose light could not be
-            // worked out, which would spoil every probe that reads it.
-            if (group_rays[ray].w < 0.0 || !all(isfinite(group_rays[ray].rgb)))
+            if (!brings_light(group_rays[ray]))
             {
                 continue;
             }
             float weight = saturate(dot(irradiance_direction, group_directions[ray]));
-            light += weight * group_rays[ray].rgb;
+            light += weight * float4(group_rays[ray].rgb, met_sky(group_rays[ray].w) ? 1.0 : 0.0);
             light_weights += weight;
         }
         int3 irradiance_target_texel = int3(tile_origin(slot, PROBE_IRRADIANCE_SIDE) + tile_texel, layer);
         if (light_weights > 0.0)
         {
             float4 previous = irradiance_target[irradiance_target_texel];
-            float4 mean = float4(light / light_weights, 1.0);
+            float4 mean = light / light_weights;
             bool starts = record.update_count == 0 || !all(isfinite(previous));
             irradiance_target[irradiance_target_texel] = starts ? mean : lerp(previous, mean, share);
         }
@@ -734,6 +836,8 @@ void sample_main(uint3 thread : SV_DispatchThreadID)
     }
     float3 position = probe_uniforms.sample_positions[sample].xyz;
     float3 normal = probe_uniforms.sample_normals[sample].xyz;
-    float4 probes = probe_light(position, normal, normal);
-    samples[sample] = float4(absolute_indirect_irradiance(position, normal, normal), probes.a);
+    float left;
+    ProbeSum probes = probe_light(position, normal, normal, no_reflection(), left);
+    float3 sky_light = sky_irradiance(normal) / frame.pre_exposure;
+    samples[sample] = float4(probes.light + sky_light * left, 1.0 - left);
 }

@@ -14,6 +14,8 @@
 [[vk::binding(PROBE_IRRADIANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_irradiance;
 [[vk::binding(PROBE_DISTANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_distance;
 [[vk::binding(PROBE_RECORDS_BINDING, FRAME_SET)]] StructuredBuffer<ProbeRecord> probe_records;
+[[vk::binding(PROBE_SEEN_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_seen;
+[[vk::binding(PROBE_OPEN_SKY_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_open_sky;
 
 #include "indirect_light.slang"
 

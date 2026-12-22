@@ -24,10 +24,11 @@ use crate::interface::{
     INSTANCES_BINDING, LEVELS_BINDING, LIGHT_GRID_BINDING, LIGHT_SHADOWS_BINDING,
     LIGHT_VIEWS_BINDING, LIGHTS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING,
     MOTIONS_BINDING, OVERDRAW_BINDING, POINT_SHADOWS_BINDING, PROBE_DISTANCE_BINDING,
-    PROBE_IRRADIANCE_BINDING, PROBE_RECORDS_BINDING, PROBE_UNIFORMS_BINDING, PYRAMID_BINDING,
-    RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SHADOW_UNIFORMS_BINDING, SKY_BINDING,
-    SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, SKY_VISIBILITY_BINDING, SPOT_SHADOWS_BINDING,
-    TEXTURES_BINDING, TRANSMITTANCE_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
+    PROBE_IRRADIANCE_BINDING, PROBE_OPEN_SKY_BINDING, PROBE_RECORDS_BINDING, PROBE_SEEN_BINDING,
+    PROBE_UNIFORMS_BINDING, PYRAMID_BINDING, RUNS_BINDING, SCENE_COLOUR_BINDING,
+    SCENE_DEPTH_BINDING, SHADOW_UNIFORMS_BINDING, SKY_BINDING, SKY_IRRADIANCE_BINDING,
+    SKY_VIEW_BINDING, SKY_VISIBILITY_BINDING, SPOT_SHADOWS_BINDING, TEXTURES_BINDING,
+    TRANSMITTANCE_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
 };
 use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
@@ -103,9 +104,10 @@ const FRAME_IMAGE_COUNT: u32 = 3 + GEOMETRY_IMAGE_COUNT as u32;
 /// the table of the environment BRDF, the sky seen from the camera, the
 /// haze between the camera and what it sees, the table of transmittance,
 /// the colour map of the moon, the shadow maps of the fine cascades and of
-/// the far one, those of spot and of point lights, and the maps of light
-/// and of distances of the probes of indirect light.
-const FRAME_SAMPLED_COUNT: u32 = 12;
+/// the far one, those of spot and of point lights, and the maps of light,
+/// of distances, of the surfaces seen and of the open sky seen of the probes
+/// of indirect light.
+const FRAME_SAMPLED_COUNT: u32 = 14;
 
 /// Number of uniform buffers of a frame set: the values of the frame, those
 /// of its shadows and those of its probes of indirect light.
@@ -228,6 +230,8 @@ fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         binding(PROBE_IRRADIANCE_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
         binding(PROBE_DISTANCE_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
         binding(PROBE_RECORDS_BINDING, storage, 1, ALL_STAGES),
+        binding(PROBE_SEEN_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
+        binding(PROBE_OPEN_SKY_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
     ]
 }
 
@@ -457,6 +461,8 @@ impl ClusterPipeline {
         for (place, view) in [
             (PROBE_IRRADIANCE_BINDING, views.irradiance),
             (PROBE_DISTANCE_BINDING, views.distance),
+            (PROBE_SEEN_BINDING, views.seen),
+            (PROBE_OPEN_SKY_BINDING, views.open_sky),
         ] {
             self.write_image(
                 set,

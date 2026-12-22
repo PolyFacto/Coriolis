@@ -6,7 +6,7 @@
 // pixel reflects, as Unreal's Default Lit: from the sun and the moon,
 // Lambert diffuse and GGX specular, and from the sky and what bounces, the
 // light the probes of indirect light give as ambient light and the
-// prefiltered reflection of the sky, both darkened by ambient occlusion and
+// reflection of what they see and of the prefiltered sky, both darkened by ambient occlusion and
 // by the sky the pixel sees close around it, which `sky_occlusion.slang`
 // traced, neither of which darkens the sun nor the moon. Foliage adds the light it lets through from behind, as Unreal's Two
 // Sided Foliage. The sun and the moon are held back by the shadows of
@@ -46,6 +46,8 @@
 [[vk::binding(PROBE_IRRADIANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_irradiance;
 [[vk::binding(PROBE_DISTANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_distance;
 [[vk::binding(PROBE_RECORDS_BINDING, FRAME_SET)]] StructuredBuffer<ProbeRecord> probe_records;
+[[vk::binding(PROBE_SEEN_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_seen;
+[[vk::binding(PROBE_OPEN_SKY_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_open_sky;
 
 #include "lighting.slang"
 #include "atmosphere.slang"
@@ -179,6 +181,18 @@ LightingOutput lighting_main(float4 position : SV_Position)
         is_light = true;
         break;
     }
+    case VIEW_REFLECTIONS:
+    {
+        float3 relative = camera_relative(ndc, scene_depth.Load(texel));
+        Surface surface;
+        surface.base_colour = base_colour_occlusion.rgb;
+        surface.metal = stored_surface.g;
+        surface.roughness = stored_surface.r;
+        surface.normal = decode_normal(stored_normal);
+        shown = indirect_light(frame.camera_position.xyz + relative, surface, -normalize(relative)).reflection;
+        is_light = true;
+        break;
+    }
     case VIEW_LIGHT_COMPLEXITY:
     {
         uint reaching = lights_reaching(camera_relative(ndc, scene_depth.Load(texel)), position.xy);
@@ -212,8 +226,8 @@ LightingOutput lighting_main(float4 position : SV_Position)
         // shadow it.
         float contact = contact_shadow(scene_depth, relative, position.xy);
         float3 world_position = frame.camera_position.xyz + relative;
-        float3 irradiance = indirect_irradiance(world_position, surface.normal, to_viewer);
-        shown = reflected_light(surface, sky_occlusion, to_viewer, light_visibility(cascades * contact), irradiance);
+        IndirectLight indirect = indirect_light(world_position, surface, to_viewer);
+        shown = reflected_light(surface, sky_occlusion, to_viewer, light_visibility(cascades * contact), indirect);
         bool is_leaf = shading_model == SHADING_MODEL_TWO_SIDED_FOLIAGE;
         float3 subsurface = is_leaf ? gbuffer_subsurface.Load(texel).rgb : float3(0.0);
         if (is_leaf)

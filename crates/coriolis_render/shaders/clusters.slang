@@ -59,6 +59,8 @@
 [[vk::binding(PROBE_IRRADIANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_irradiance;
 [[vk::binding(PROBE_DISTANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_distance;
 [[vk::binding(PROBE_RECORDS_BINDING, FRAME_SET)]] StructuredBuffer<ProbeRecord> probe_records;
+[[vk::binding(PROBE_SEEN_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_seen;
+[[vk::binding(PROBE_OPEN_SKY_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_open_sky;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(CLUSTER_VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<uint> cluster_vertices;
@@ -1203,15 +1205,15 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         // Clean glass, as most of a pane is, skips the light of its dirt.
         float3 relative = input.relative_position;
         float2 pixel = input.clip_position.xy;
-        float3 irradiance = indirect_irradiance(frame.camera_position.xyz + relative, normal, to_viewer);
+        IndirectLight indirect = indirect_light(frame.camera_position.xyz + relative, covered, to_viewer);
         dirt = coverage > 0.0
-            ? reflected_light(covered, surface.occlusion, to_viewer, visibility, irradiance)
+            ? reflected_light(covered, surface.occlusion, to_viewer, visibility, indirect)
                 + point_lights(covered, to_viewer, relative, pixel, false, float3(0.0))
             : float3(0.0);
         Surface pane = covered;
         pane.base_colour = tint * clear_opacity;
         pane.metal = 0.0;
-        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility, irradiance)
+        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility, indirect)
             + point_lights(pane, to_viewer, relative, pixel, false, float3(0.0));
     }
     else

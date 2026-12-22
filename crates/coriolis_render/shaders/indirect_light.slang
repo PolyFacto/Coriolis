@@ -12,8 +12,9 @@
 //
 // The file that includes this one declares `frame`, the values of the
 // frame, `sky_harmonics`, the spherical harmonics of the sky,
-// `probe_uniforms`, the values of the probes, `probe_irradiance` and
-// `probe_distance`, their maps, and `probe_records`, their records.
+// `probe_uniforms`, the values of the probes, `probe_irradiance`,
+// `probe_distance`, `probe_seen` and `probe_open_sky`, their maps, and
+// `probe_records`, their records.
 // What it returns is not pre-exposed, unless it says so.
 //
 // The rules are those of `probes.rs`, where they are tested.
@@ -248,10 +249,74 @@ float crushed(float weight)
         : weight;
 }
 
-// The light the probes of grid `grid` give a white Lambert surface of unit
-// `normal` at `position`, seen towards `to_viewer`: none where none of
-// them sees it, so that what the probes do not see stays dark.
-float3 grid_light(uint grid, float3 position, float3 normal, float3 to_viewer)
+// What a point reads of the probes besides its light, for its reflection:
+// nothing unless `is_read`; otherwise what they see along unit `direction`,
+// unless `roughness`, as `probes::reflection_roughness`, is 1: a surface that
+// rough reflects the light they give it.
+struct ReflectionRead
+{
+    bool is_read;
+    float3 direction;
+    float roughness;
+};
+
+// The reading of a point that reflects nothing.
+ReflectionRead no_reflection()
+{
+    return { false, float3(0.0), 0.0 };
+}
+
+// What the probes give a point, not pre-exposed: the light a white Lambert
+// surface there reflects and the share of the directions it comes from that
+// are open sky; the light of the surfaces they see along its reflection and
+// the share of open sky there.
+struct ProbeSum
+{
+    float3 light;
+    float light_sky;
+    float3 seen;
+    float open_sky;
+};
+
+// Nothing.
+ProbeSum no_probe_sum()
+{
+    return { float3(0.0), 0.0, float3(0.0), 0.0 };
+}
+
+// `sum` with `share` of `added`.
+ProbeSum added_share(ProbeSum sum, ProbeSum added, float share)
+{
+    return {
+        sum.light + added.light * share,
+        sum.light_sky + added.light_sky * share,
+        sum.seen + added.seen * share,
+        sum.open_sky + added.open_sky * share,
+    };
+}
+
+// What the probe at `slot` of grid `grid` holds for a surface of unit
+// `normal` that reads `reflection`.
+ProbeSum probe_held(uint grid, uint slot, float3 normal, ReflectionRead reflection)
+{
+    ProbeSum held = no_probe_sum();
+    float4 light = probe_irradiance.SampleLevel(atlas_point(grid, slot, normal, PROBE_IRRADIANCE_SIDE), 0.0);
+    held.light = light.rgb;
+    held.light_sky = light.a;
+    if (reflection.is_read && reflection.roughness < 1.0)
+    {
+        float3 point = atlas_point(grid, slot, reflection.direction, PROBE_DISTANCE_SIDE);
+        held.seen = probe_seen.SampleLevel(point, 0.0).rgb;
+        held.open_sky = probe_open_sky.SampleLevel(point, 0.0).r;
+    }
+    return held;
+}
+
+// What the probes of grid `grid` give a surface of unit `normal` at
+// `position`, seen towards `to_viewer`, that reads `reflection`: nothing
+// where none of them sees it, so that what the probes do not see stays
+// dark.
+ProbeSum grid_light(uint grid, float3 position, float3 normal, float3 to_viewer, ReflectionRead reflection)
 {
     float spacing = grid_spacing(grid);
     float3 biased = position
@@ -259,7 +324,7 @@ float3 grid_light(uint grid, float3 position, float3 normal, float3 to_viewer)
     float3 local = lattice_coordinates(grid, biased);
     int3 base = int3(floor(local));
     float3 along = local - float3(base);
-    float3 sum = float3(0.0);
+    ProbeSum sum = no_probe_sum();
     float weight_sum = 0.0;
     for (uint corner = 0; corner < CELL_CORNERS; corner++)
     {
@@ -280,11 +345,10 @@ float3 grid_light(uint grid, float3 position, float3 normal, float3 to_viewer)
         float3 trilinear = lerp(1.0 - along, along, float3(step));
         float weight = crushed(max(wrap_weight(to_probe, normal) * visibility_weight(distance, moments), 0.0));
         weight *= trilinear.x * trilinear.y * trilinear.z;
-        float3 light = probe_irradiance.SampleLevel(atlas_point(grid, slot, normal, PROBE_IRRADIANCE_SIDE), 0.0).rgb;
-        sum += light * weight;
+        sum = added_share(sum, probe_held(grid, slot, normal, reflection), weight);
         weight_sum += weight;
     }
-    return weight_sum > PROBE_MIN_WEIGHT_SUM ? sum / weight_sum : float3(0.0);
+    return added_share(no_probe_sum(), sum, weight_sum > PROBE_MIN_WEIGHT_SUM ? 1.0 / weight_sum : 0.0);
 }
 
 // How far `position` stands inside grid `grid`, in its cells, from the
@@ -298,18 +362,19 @@ float grid_margin(uint grid, float3 position)
     return min(margins.x, min(margins.y, margins.z));
 }
 
-// The light the probes give a white Lambert surface of unit `normal` at
-// `position` in the world, seen towards `to_viewer`, not pre-exposed, and
-// the share of it they give: each grid that holds the point gives its
+// What the probes give a surface of unit `normal` at `position` in the
+// world, seen towards `to_viewer`, that reads `reflection`; `left` is the
+// share of it they do not give: each grid that holds the point gives its
 // share, the finest first, blended into the next near its edges, dark
 // where none of its probes sees the point; the sky's harmonics give the
 // rest, beyond the last grid. A point no probe of a grid that holds it
 // sees, as one hidden inside a wall or a closed room, is not lit by the
 // open sky: the light would leak in.
-float4 probe_light(float3 position, float3 normal, float3 to_viewer)
+ProbeSum probe_light(
+    float3 position, float3 normal, float3 to_viewer, ReflectionRead reflection, out float left)
 {
-    float3 light = float3(0.0);
-    float left = 1.0;
+    ProbeSum sum = no_probe_sum();
+    left = 1.0;
     for (uint grid = 0; grid < probe_uniforms.grid_count && left > 0.0; grid++)
     {
         float margin = grid_margin(grid, position);
@@ -317,12 +382,11 @@ float4 probe_light(float3 position, float3 normal, float3 to_viewer)
         {
             continue;
         }
-        float3 grid_value = grid_light(grid, position, normal, to_viewer);
         float share = saturate(margin / PROBE_BLEND_CELLS) * left;
-        light += grid_value * share;
+        sum = added_share(sum, grid_light(grid, position, normal, to_viewer, reflection), share);
         left -= share;
     }
-    return float4(light, 1.0 - left);
+    return sum;
 }
 
 // The light the sky and what bounces give a white Lambert surface of unit
@@ -336,8 +400,9 @@ float3 absolute_indirect_irradiance(float3 position, float3 normal, float3 to_vi
     {
         return sky_light;
     }
-    float4 probes = probe_light(position, normal, to_viewer);
-    return probes.rgb + sky_light * (1.0 - probes.a);
+    float left;
+    ProbeSum probes = probe_light(position, normal, to_viewer, no_reflection(), left);
+    return probes.light + sky_light * left;
 }
 
 // The same, pre-exposed, as the passes that light surfaces add it.
@@ -348,9 +413,9 @@ float3 indirect_irradiance(float3 position, float3 normal, float3 to_viewer)
 
 // How much of the reflection of the sky a surface of unit `normal` that
 // receives `irradiance` of indirect light sees, from 0 to 1: the share of
-// the light of the open sky that reaches it, as `probes::sky_share`. Until
-// reflections are traced, a surface the probes find in the dark reflects
-// as little of the sky.
+// the light of the open sky that reaches it, as `probes::sky_share`: while
+// the probes give no reflection, a surface they find in the dark reflects as
+// little of the sky.
 float sky_reflection_share(float3 normal, float3 irradiance)
 {
     float open_sky = dot(sky_irradiance(normal), LUMINANCE_WEIGHTS);
