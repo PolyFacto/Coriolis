@@ -69,6 +69,11 @@ const REPLAY_RESOLUTION: PhysicalSize<u32> = PhysicalSize::new(1920, 1080);
 /// so that two replays light alike.
 const REPLAYED_SEARCHLIGHT: f32 = 0.0;
 
+/// How far the shutter of the test ground is held closed while a flight is
+/// replayed, from 0 open to 1 closed: open and still, so that two replays
+/// draw alike.
+const REPLAYED_SHUTTER: f32 = 0.0;
+
 /// Vertical field of view of the camera, in radians.
 const VERTICAL_FOV: f32 = 60.0_f32.to_radians();
 
@@ -969,6 +974,7 @@ impl Session {
         let drawn_as = self.drawn_view();
         let time = self.replay.as_ref().map_or(FIXED_AFTERNOON, |run| run.time);
         self.stage.hold_lights(time, REPLAYED_SEARCHLIGHT);
+        self.stage.hold_shutter(REPLAYED_SHUTTER);
         let figures = self.stage.renderer.draw(Frame {
             view: drawn_as,
             counts_culling: true,
@@ -1026,7 +1032,7 @@ impl Session {
 
         let advance = self.exchange_with_server(frame_time, now);
         self.follow_scene()?;
-        self.stage.list_other_characters(now);
+        self.stage.list_what_moves(now);
         self.stage.list_moving_lights(now);
 
         // A replay starts once there is a scene to fly through.
@@ -1258,6 +1264,8 @@ pub(crate) fn frame_of<'a>(
         celestial: light.celestial,
         picture: light.picture,
         sky_occlusion: light.sky_occlusion,
+        indirect_light: light.indirect_light,
+        probe_samples: &[],
         shadows: light.shadows,
         light_shadows: light.light_shadows,
         moving,

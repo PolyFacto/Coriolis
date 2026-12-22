@@ -152,7 +152,7 @@ struct ShaderStage {
 }
 
 /// Every shader stage the renderer embeds.
-const STAGES: [ShaderStage; 35] = [
+const STAGES: [ShaderStage; 41] = [
     ShaderStage {
         source: "clusters.slang",
         entry_point: "task_main",
@@ -332,6 +332,42 @@ const STAGES: [ShaderStage; 35] = [
         entry_point: "upsample_main",
         kind: "compute",
         output: "sky_upsample.comp.spv",
+    },
+    ShaderStage {
+        source: "probes.slang",
+        entry_point: "scroll_main",
+        kind: "compute",
+        output: "probe_scroll.comp.spv",
+    },
+    ShaderStage {
+        source: "probes.slang",
+        entry_point: "trace_main",
+        kind: "compute",
+        output: "probe_trace.comp.spv",
+    },
+    ShaderStage {
+        source: "probes.slang",
+        entry_point: "update_main",
+        kind: "compute",
+        output: "probe_update.comp.spv",
+    },
+    ShaderStage {
+        source: "probes.slang",
+        entry_point: "sample_main",
+        kind: "compute",
+        output: "probe_sample.comp.spv",
+    },
+    ShaderStage {
+        source: "probe_view.slang",
+        entry_point: "probe_vertex_main",
+        kind: "vertex",
+        output: "probe_view.vert.spv",
+    },
+    ShaderStage {
+        source: "probe_view.slang",
+        entry_point: "probe_fragment_main",
+        kind: "fragment",
+        output: "probe_view.frag.spv",
     },
     ShaderStage {
         source: "temporal_aa.slang",

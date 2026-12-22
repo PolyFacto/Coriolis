@@ -24,6 +24,14 @@
 //! wire mesh runs south, and south of it an overhead line of three cables
 //! runs west to east between two tall poles: thin things, seen against the
 //! ground and the sky, that anti-aliasing is judged on.
+//!
+//! In the south-east corner of the ground stand two rooms side by side
+//! that measure how much light leaks through a wall: they share one wall
+//! and one slab. The west one is open to the afternoon sun by a wide bay in
+//! its south wall, which a shutter closes and opens again on a cycle; the
+//! east one is closed, entered through a bent corridor that lets in neither
+//! the sun nor a straight view of the sky. Every wall of theirs is a closed
+//! volume 20 cm thick.
 
 use coriolis_core::content::{LightColour, LightSettings, LightShape, Mobility, PlacedLight};
 use coriolis_core::math::{Aabb, Mat4, StartPoint, Vec3, ViewAngles};
@@ -365,6 +373,57 @@ const LINE_POLES: [(f32, f32); 2] = [(-34.0, -30.0), (-2.0, -30.0)];
 /// it, losing on average what the wires it may meet cost.
 const WIRE_MESH_SURFACE: &str = "wire_mesh";
 
+/// West and south outer faces of the pair of rooms that measure light
+/// leaking through a wall, along X and Y: in the south-east corner of the
+/// ground, behind the views of the firing lane, the gallery and the
+/// movement course, with open ground south of its bay for the sun of the
+/// afternoon to come through.
+const LEAK_ROOMS_CORNER: (f32, f32) = (19.5, -32.0);
+
+/// Side of each room of the pair, inside its walls. They are as high as
+/// the room of the test ground.
+const LEAK_ROOM_SIZE: f32 = 6.0;
+
+/// How far east of the west wall of the lit room its bay begins: the sun
+/// of the afternoon, from the south-west, then falls through it onto the
+/// floor clear of the common wall.
+const BAY_WEST_OFFSET: f32 = 0.5;
+
+/// Width and height of the bay of the lit room, which opens from the floor.
+const BAY_SIZE: (f32, f32) = (4.0, 2.2);
+
+/// Lengths of the two legs of the bent corridor into the dark room, inside
+/// its walls: the first runs north from the outer face of the room's wall,
+/// the second east from the side of the first, open at its far end. No
+/// straight line from the room through its door reaches that end.
+const BENT_CORRIDOR_LEGS: (f32, f32) = (3.5, 3.0);
+
+/// How far from the common wall of the pair of rooms the points at its
+/// foot lie, on either side.
+const WALL_FOOT_DISTANCE: f32 = 0.3;
+
+/// Thickness of the shutter of the bay.
+const SHUTTER_THICKNESS: f32 = 0.1;
+
+/// Gap between the shutter and the wall it slides along.
+const SHUTTER_GAP: f32 = 0.02;
+
+/// How far the closed shutter reaches beyond either side and the top of
+/// the bay, so that no light passes at its edges.
+const SHUTTER_OVERLAP: f32 = 0.2;
+
+/// Seconds the shutter stays open, at the start of its cycle.
+const SHUTTER_OPEN_SECONDS: f64 = 5.0;
+
+/// Seconds the shutter takes to slide shut.
+const SHUTTER_CLOSING_SECONDS: f64 = 0.5;
+
+/// Seconds the shutter stays closed.
+const SHUTTER_CLOSED_SECONDS: f64 = 5.0;
+
+/// Seconds the shutter takes to slide open again, at the end of its cycle.
+const SHUTTER_OPENING_SECONDS: f64 = 0.5;
+
 /// What a block of the test ground stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
@@ -489,6 +548,149 @@ impl SpotRail {
     }
 }
 
+/// A point of a floor where light is measured: where it lies and the
+/// unit normal of the floor there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorPoint {
+    /// Where it lies, on the floor, in metres.
+    pub position: Vec3,
+    /// The unit normal of the floor: up.
+    pub normal: Vec3,
+}
+
+/// The pair of rooms of the test ground that measures how much light
+/// leaks through a wall: two rooms side by side, west and east, sharing
+/// one wall 20 cm thick under one slab 20 cm thick. The west one is lit,
+/// open to the afternoon sun by a bay in its south wall; the east one is
+/// dark, entered through a bent corridor from its north wall that lets in
+/// neither the sun nor a straight view of the sky. A test of how light
+/// is carried, not of a rule of the game.
+///
+/// Everything is in the world, in metres; the floors are the ground, at
+/// height 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeakRooms {
+    /// Inside the lit room, from its floor to its ceiling.
+    pub lit_room: Aabb,
+    /// Inside the dark room, from its floor to its ceiling.
+    pub dark_room: Aabb,
+    /// The wall the rooms share, floor to ceiling.
+    pub common_wall: Aabb,
+    /// The opening of the bay of the lit room, through the thickness of
+    /// its south wall.
+    pub bay: Aabb,
+    /// The opening of the door of the dark room, through the thickness of
+    /// its north wall.
+    pub doorway: Aabb,
+    /// The middle of the floor of the lit room.
+    pub lit_centre: FloorPoint,
+    /// The middle of the floor of the dark room.
+    pub dark_centre: FloorPoint,
+    /// A point of the floor of the dark room 0.3 m from the foot of the
+    /// common wall, at the middle of that wall: where light leaking
+    /// through it would show first.
+    pub dark_wall_foot: FloorPoint,
+    /// The point matching [`LeakRooms::dark_wall_foot`] on the other side
+    /// of the common wall, on the floor of the lit room.
+    pub lit_wall_foot: FloorPoint,
+}
+
+/// How long each part of the cycle of the shutter lasts, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShutterCycle {
+    /// Open, at rest, at the start of the cycle.
+    pub open: f64,
+    /// Sliding shut.
+    pub closing: f64,
+    /// Closed, at rest.
+    pub closed: f64,
+    /// Sliding open again.
+    pub opening: f64,
+}
+
+impl ShutterCycle {
+    /// The length of the whole cycle, in seconds.
+    #[must_use]
+    pub fn length(self) -> f64 {
+        self.open + self.closing + self.closed + self.opening
+    }
+}
+
+/// The shutter of the bay of the lit room of [`LeakRooms`]: a panel that
+/// slides along the outside of the wall over the bay and back on a cycle,
+/// so that how fast light follows an opening is measured without
+/// destruction. Like the searchlight, it is placed by the server's time,
+/// the same for every client; it is drawn and stops light, but nothing
+/// collides with it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shutter {
+    /// The panel where it stands closed, over the bay.
+    pub closed: Aabb,
+    /// How far it slides from where it stands closed to where it stands
+    /// open, beside the bay.
+    pub travel: Vec3,
+    /// How long it stays open, slides, stays closed and slides back.
+    pub cycle: ShutterCycle,
+}
+
+impl Shutter {
+    /// How far it is closed `seconds` after it started: 0 open, 1 closed,
+    /// in between while it slides, at a steady speed.
+    #[must_use]
+    pub fn share_at(&self, seconds: f64) -> f32 {
+        let ShutterCycle {
+            open,
+            closing,
+            closed,
+            opening,
+        } = self.cycle;
+        let time = seconds.rem_euclid(self.cycle.length());
+        let share = if time < open {
+            0.0
+        } else if time < open + closing {
+            (time - open) / closing
+        } else if time < open + closing + closed {
+            1.0
+        } else {
+            1.0 - (time - open - closing - closed) / opening
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a share from 0 to 1 needs no more than an f32"
+        )]
+        let share = share as f32;
+        share
+    }
+
+    /// Where its mesh, [`Shutter::mesh`], is moved to when it is `share`
+    /// closed, from 0 open to 1 closed.
+    #[must_use]
+    pub fn placed_at(&self, share: f32) -> Mat4 {
+        Mat4::from_translation(self.offset_at(share))
+    }
+
+    /// The panel when it is `share` closed, from 0 open to 1 closed.
+    #[must_use]
+    pub fn panel_at(&self, share: f32) -> Aabb {
+        let offset = self.offset_at(share);
+        Aabb::from_corners(self.closed.min() + offset, self.closed.max() + offset)
+    }
+
+    /// The panel as a mesh, where it stands closed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a box needs more vertices than a mesh can index.
+    pub fn mesh(&self) -> Result<Mesh, MeshTooLarge> {
+        Mesh::from_solids([Solid::Box(self.closed)])
+    }
+
+    /// How far from where it stands closed it is when `share` closed.
+    fn offset_at(&self, share: f32) -> Vec3 {
+        self.travel * (1.0 - share.clamp(0.0, 1.0))
+    }
+}
+
 /// One solid piece of the test ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Block {
@@ -570,6 +772,7 @@ impl TestGround {
         ground.add_climb_walls();
         ground.add_low_passages();
         ground.add_ramps();
+        ground.add_leak_rooms();
         ground
     }
 
@@ -763,6 +966,42 @@ impl TestGround {
             from: Vec3::new(0.0, lane_start() + near, SPOT_RAIL_HEIGHT),
             to: Vec3::new(0.0, lane_start() + far, SPOT_RAIL_HEIGHT),
             speed: SPOT_RAIL_SPEED,
+        }
+    }
+
+    /// The pair of rooms that measures light leaking through a wall.
+    #[must_use]
+    pub fn leak_rooms(&self) -> LeakRooms {
+        leak_rooms_layout()
+    }
+
+    /// The shutter of the bay of the lit room of the pair.
+    #[must_use]
+    pub fn shutter(&self) -> Shutter {
+        let bay = leak_rooms_layout().bay;
+        let outside = bay.min().y - SHUTTER_GAP;
+        let closed = Aabb::from_corners(
+            Vec3::new(
+                bay.min().x - SHUTTER_OVERLAP,
+                outside - SHUTTER_THICKNESS,
+                0.0,
+            ),
+            Vec3::new(
+                bay.max().x + SHUTTER_OVERLAP,
+                outside,
+                bay.max().z + SHUTTER_OVERLAP,
+            ),
+        );
+        Shutter {
+            closed,
+            // Eastwards, along the dark room's south wall, by its own width.
+            travel: Vec3::X * closed.size().x,
+            cycle: ShutterCycle {
+                open: SHUTTER_OPEN_SECONDS,
+                closing: SHUTTER_CLOSING_SECONDS,
+                closed: SHUTTER_CLOSED_SECONDS,
+                opening: SHUTTER_OPENING_SECONDS,
+            },
         }
     }
 
@@ -1195,6 +1434,168 @@ impl TestGround {
             Vec3::new(east, half + ramp_run(STEEP_RAMP_SLOPE), PLATFORM_HEIGHT),
             Heading::South,
         );
+    }
+}
+
+impl TestGround {
+    /// The pair of rooms that measures light leaking through a wall: their
+    /// walls, the slab over both and the bent corridor into the dark one.
+    /// The west and east walls cover the corners; the common wall runs
+    /// between the south and north walls.
+    fn add_leak_rooms(&mut self) {
+        let LeakRooms {
+            lit_room,
+            dark_room,
+            common_wall,
+            bay,
+            doorway,
+            ..
+        } = leak_rooms_layout();
+        let (west, east) = (lit_room.min().x, dark_room.max().x);
+        let (south, north) = (lit_room.min().y, lit_room.max().y);
+        let (thickness, height) = (WALL_THICKNESS, ROOM_HEIGHT);
+        let mut wall = |(x_from, y_from, z_from): (f32, f32, f32), (x_to, y_to, z_to)| {
+            self.add(
+                BlockKind::Structure,
+                Vec3::new(x_from, y_from, z_from),
+                Vec3::new(x_to, y_to, z_to),
+            );
+        };
+        wall(
+            (west - thickness, south - thickness, 0.0),
+            (west, north + thickness, height),
+        );
+        wall(
+            (east, south - thickness, 0.0),
+            (east + thickness, north + thickness, height),
+        );
+        wall(common_wall.min().into(), common_wall.max().into());
+        // The south wall, with the bay and the lintel above it.
+        wall((west, south - thickness, 0.0), (bay.min().x, south, height));
+        wall((bay.max().x, south - thickness, 0.0), (east, south, height));
+        wall(
+            (bay.min().x, south - thickness, bay.max().z),
+            (bay.max().x, south, height),
+        );
+        // The north wall, with the door of the dark room and its lintel.
+        wall(
+            (west, north, 0.0),
+            (doorway.min().x, north + thickness, height),
+        );
+        wall(
+            (doorway.max().x, north, 0.0),
+            (east, north + thickness, height),
+        );
+        wall(
+            (doorway.min().x, north, DOOR_HEIGHT),
+            (doorway.max().x, north + thickness, height),
+        );
+        wall(
+            (west - thickness, south - thickness, height),
+            (east + thickness, north + thickness, height + SLAB_THICKNESS),
+        );
+        self.add_bent_corridor(doorway);
+    }
+
+    /// The corridor into the dark room from its door, `doorway`: a first
+    /// leg north, a second east from its side, open at its end, both
+    /// roofed.
+    fn add_bent_corridor(&mut self, doorway: Aabb) {
+        let (first, second) = BENT_CORRIDOR_LEGS;
+        let (half_width, thickness) = (CORRIDOR_HALF_WIDTH, WALL_THICKNESS);
+        let (height, roof) = (CORRIDOR_HEIGHT, CORRIDOR_HEIGHT + SLAB_THICKNESS);
+        let middle = doorway.center().x;
+        let start = doorway.max().y;
+        // The inner face of the north wall of both legs.
+        let far = start + first;
+        // The inner face of the south wall of the second leg.
+        let turn = far - 2.0 * half_width;
+        let (west, east) = (middle - half_width, middle + half_width);
+        let end = east + second;
+        let pieces = [
+            // The west wall of the first leg, round the corner.
+            (
+                (west - thickness, start, 0.0),
+                (west, far + thickness, height),
+            ),
+            // The north wall of both legs.
+            ((west, far, 0.0), (end, far + thickness, height)),
+            // The east wall of the first leg, up to the second.
+            (
+                (east, start, 0.0),
+                (east + thickness, turn - thickness, height),
+            ),
+            // The south wall of the second leg.
+            ((east, turn - thickness, 0.0), (end, turn, height)),
+            // The roof of the first leg, then of the second.
+            (
+                (west - thickness, start, height),
+                (east + thickness, far + thickness, roof),
+            ),
+            (
+                (east + thickness, turn - thickness, height),
+                (end, far + thickness, roof),
+            ),
+        ];
+        for ((x_from, y_from, z_from), (x_to, y_to, z_to)) in pieces {
+            self.add(
+                BlockKind::Structure,
+                Vec3::new(x_from, y_from, z_from),
+                Vec3::new(x_to, y_to, z_to),
+            );
+        }
+    }
+}
+
+/// Where the pair of rooms that measures light leaking through a wall
+/// stands, and where light is measured in it.
+fn leak_rooms_layout() -> LeakRooms {
+    let (west_face, south_face) = LEAK_ROOMS_CORNER;
+    let thickness = WALL_THICKNESS;
+    let (west, south) = (west_face + thickness, south_face + thickness);
+    let north = south + LEAK_ROOM_SIZE;
+    let room_from = |west: f32| {
+        Aabb::from_corners(
+            Vec3::new(west, south, 0.0),
+            Vec3::new(west + LEAK_ROOM_SIZE, north, ROOM_HEIGHT),
+        )
+    };
+    let lit_room = room_from(west);
+    let dark_room = room_from(lit_room.max().x + thickness);
+    let common_wall = Aabb::from_corners(
+        Vec3::new(lit_room.max().x, south, 0.0),
+        Vec3::new(dark_room.min().x, north, ROOM_HEIGHT),
+    );
+    let (bay_width, bay_height) = BAY_SIZE;
+    let bay_west = west + BAY_WEST_OFFSET;
+    let bay = Aabb::from_corners(
+        Vec3::new(bay_west, south_face, 0.0),
+        Vec3::new(bay_west + bay_width, south, bay_height),
+    );
+    let door_middle = dark_room.center().x;
+    let doorway = Aabb::from_corners(
+        Vec3::new(door_middle - DOOR_HALF_WIDTH, north, 0.0),
+        Vec3::new(
+            door_middle + DOOR_HALF_WIDTH,
+            north + thickness,
+            DOOR_HEIGHT,
+        ),
+    );
+    let middle = lit_room.center().y;
+    let on_floor = |x: f32| FloorPoint {
+        position: Vec3::new(x, middle, 0.0),
+        normal: Vec3::Z,
+    };
+    LeakRooms {
+        lit_room,
+        dark_room,
+        common_wall,
+        bay,
+        doorway,
+        lit_centre: on_floor(lit_room.center().x),
+        dark_centre: on_floor(dark_room.center().x),
+        dark_wall_foot: on_floor(common_wall.max().x + WALL_FOOT_DISTANCE),
+        lit_wall_foot: on_floor(common_wall.min().x - WALL_FOOT_DISTANCE),
     }
 }
 
@@ -1871,5 +2272,381 @@ mod tests {
         // poles at their levels of detail.
         let whole: Vec<bool> = fittings.iter().map(|fitting| fitting.whole).collect();
         assert_eq!(whole, [true, false, false, true]);
+    }
+
+    /// Whether `point` lies inside `bounds`, at least `margin` from
+    /// each of its faces.
+    fn holds(bounds: Aabb, point: Vec3, margin: f32) -> bool {
+        (bounds.min() + Vec3::splat(margin)).cmple(point).all()
+            && point.cmple(bounds.max() - Vec3::splat(margin)).all()
+    }
+
+    /// The box around the pair of rooms, its corridor and its shutter
+    /// wherever it slides.
+    fn leak_rooms_bounds(ground: &TestGround) -> Aabb {
+        let rooms = ground.leak_rooms();
+        let shutter = ground.shutter();
+        let parts = ground
+            .blocks()
+            .iter()
+            .map(|block| block.solid.bounds())
+            .filter(|bounds| {
+                bounds.overlaps(Aabb::from_corners(
+                    rooms.lit_room.min() - Vec3::new(1.0, 1.0, 0.0),
+                    rooms.dark_room.max() + Vec3::new(1.0, 5.0, 1.0),
+                ))
+            })
+            .chain([shutter.panel_at(0.0), shutter.panel_at(1.0)]);
+        let (low, high) = parts.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), part| {
+            (low.min(part.min()), high.max(part.max()))
+        });
+        Aabb::from_corners(low, high)
+    }
+
+    /// The blocks of the pair of rooms.
+    fn leak_room_blocks(ground: &TestGround) -> Vec<Aabb> {
+        let bounds = leak_rooms_bounds(ground);
+        ground
+            .blocks()
+            .iter()
+            .filter(|block| block.kind != BlockKind::Ground)
+            .map(|block| block.solid.bounds())
+            .filter(|block| block.overlaps(bounds))
+            .collect()
+    }
+
+    #[test]
+    fn the_leak_rooms_share_one_wall_under_one_slab_and_every_wall_is_twenty_centimetres_thick() {
+        let ground = TestGround::generate();
+        let rooms = ground.leak_rooms();
+        for room in [rooms.lit_room, rooms.dark_room] {
+            assert!(
+                room.size().abs_diff_eq(Vec3::new(6.0, 6.0, 3.0), TOLERANCE),
+                "{room:?}"
+            );
+            assert!(room.min().z.abs() < TOLERANCE);
+        }
+        // Side by side, west and east, one wall 20 cm thick between them.
+        let wall = rooms.common_wall;
+        assert!((wall.size().x - 0.2).abs() < TOLERANCE);
+        assert!((wall.min().x - rooms.lit_room.max().x).abs() < TOLERANCE);
+        assert!((wall.max().x - rooms.dark_room.min().x).abs() < TOLERANCE);
+        assert!((rooms.lit_room.min().y - rooms.dark_room.min().y).abs() < TOLERANCE);
+        let blocks = leak_room_blocks(&ground);
+        assert!(blocks.contains(&wall));
+        // Walls and slabs are closed volumes 20 cm thick, never a plane.
+        for block in &blocks {
+            assert!(block.size().min_element() > 0.2 - TOLERANCE, "{block:?}");
+        }
+        // One slab 20 cm thick covers both rooms and the common wall.
+        let slabs: Vec<&Aabb> = blocks
+            .iter()
+            .filter(|block| (block.min().z - ROOM_HEIGHT).abs() < TOLERANCE)
+            .collect();
+        assert_eq!(slabs.len(), 1);
+        let slab = slabs[0];
+        assert!((slab.size().z - 0.2).abs() < TOLERANCE);
+        assert!(
+            slab.min()
+                .truncate()
+                .cmple(rooms.lit_room.min().truncate())
+                .all()
+        );
+        assert!(
+            slab.max()
+                .truncate()
+                .cmpge(rooms.dark_room.max().truncate())
+                .all()
+        );
+        // The bay: about 4 m by 2.2 m, from the floor, in the south wall.
+        let bay = rooms.bay;
+        assert!((bay.size().x - 4.0).abs() < TOLERANCE && (bay.size().z - 2.2).abs() < TOLERANCE);
+        assert!((bay.max().y - rooms.lit_room.min().y).abs() < TOLERANCE);
+        assert!(bay.min().x > rooms.lit_room.min().x && bay.max().x < rooms.lit_room.max().x);
+        // Nothing stands in the bay or in the doorway.
+        for opening in [bay, rooms.doorway] {
+            assert!(
+                blocks.iter().all(|block| !block.overlaps(opening)),
+                "{opening:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_measure_points_lie_on_the_floors_where_their_names_say() {
+        let ground = TestGround::generate();
+        let rooms = ground.leak_rooms();
+        let wall = rooms.common_wall;
+        for (point, room) in [
+            (rooms.lit_centre, rooms.lit_room),
+            (rooms.dark_centre, rooms.dark_room),
+            (rooms.lit_wall_foot, rooms.lit_room),
+            (rooms.dark_wall_foot, rooms.dark_room),
+        ] {
+            assert_eq!(point.normal, Vec3::Z);
+            assert!(point.position.z.abs() < TOLERANCE);
+            assert!(
+                holds(room, point.position + Vec3::Z * 0.1, 0.05),
+                "{point:?}"
+            );
+            // Halfway along the common wall.
+            assert!((point.position.y - wall.center().y).abs() < TOLERANCE);
+            // Nothing stands on it.
+            let above = point.position + Vec3::Z * 0.01;
+            assert!(
+                ground.blocks().iter().all(|block| {
+                    let bounds = block.solid.bounds();
+                    !holds(bounds, above, 0.0)
+                }),
+                "{point:?}"
+            );
+        }
+        assert!((rooms.lit_centre.position.x - rooms.lit_room.center().x).abs() < TOLERANCE);
+        assert!((rooms.dark_centre.position.x - rooms.dark_room.center().x).abs() < TOLERANCE);
+        assert!((rooms.dark_wall_foot.position.x - wall.max().x - 0.3).abs() < TOLERANCE);
+        assert!((wall.min().x - rooms.lit_wall_foot.position.x - 0.3).abs() < TOLERANCE);
+    }
+
+    /// Unit directions over the sky, from the horizon to the zenith.
+    fn sky_directions() -> Vec<Vec3> {
+        const STEPS_AROUND: u16 = 72;
+        const STEPS_UP: u16 = 18;
+        let mut directions = vec![Vec3::Z];
+        for around in 0..STEPS_AROUND {
+            let azimuth = f32::from(around) / f32::from(STEPS_AROUND) * std::f32::consts::TAU;
+            for up in 0..STEPS_UP {
+                let height = f32::from(up) / f32::from(STEPS_UP) * std::f32::consts::FRAC_PI_2;
+                directions.push(Vec3::new(
+                    azimuth.cos() * height.cos(),
+                    azimuth.sin() * height.cos(),
+                    height.sin(),
+                ));
+            }
+        }
+        directions
+    }
+
+    /// Whether a ray from `from` along `direction` meets a block within
+    /// a kilometre.
+    fn meets_a_block(ground: &TestGround, from: Vec3, direction: Vec3) -> bool {
+        const REACH: f32 = 1_000.0;
+        ground.blocks().iter().any(|block| {
+            block
+                .solid
+                .line_span(from, direction)
+                .is_some_and(|(enters, leaves)| enters < REACH && leaves > 0.0)
+        })
+    }
+
+    /// Points spread through a room, above its floor and below its
+    /// ceiling.
+    fn points_in(room: Aabb) -> Vec<Vec3> {
+        const MARGIN: f32 = 0.1;
+        const SHARES: [f32; 3] = [0.0, 0.5, 1.0];
+        let low = room.min() + Vec3::splat(MARGIN);
+        let span = room.size() - Vec3::splat(2.0 * MARGIN);
+        let mut points = Vec::new();
+        for x in SHARES {
+            for y in SHARES {
+                for z in [0.0, 1.0] {
+                    points.push(low + span * Vec3::new(x, y, z));
+                }
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn the_dark_room_sees_no_sky_and_the_lit_one_sees_it_through_its_bay() {
+        let ground = TestGround::generate();
+        let rooms = ground.leak_rooms();
+        let directions = sky_directions();
+        for point in points_in(rooms.dark_room) {
+            for direction in &directions {
+                assert!(
+                    meets_a_block(&ground, point, *direction),
+                    "{point} sees the sky along {direction}"
+                );
+            }
+        }
+        // Nor from the middle of its doorway, looking in or out.
+        let threshold = rooms.doorway.center();
+        for direction in &directions {
+            assert!(meets_a_block(&ground, threshold, *direction), "{direction}");
+        }
+        // The lit room sees the sky, through its bay only.
+        let mut escapes = 0;
+        for point in points_in(rooms.lit_room) {
+            for direction in &directions {
+                if !meets_a_block(&ground, point, *direction) {
+                    escapes += 1;
+                    let span = Solid::Box(rooms.bay).line_span(point, *direction);
+                    assert!(
+                        span.is_some_and(|(_, leaves)| leaves > 0.0),
+                        "{point} {direction}"
+                    );
+                }
+            }
+        }
+        assert!(escapes > 0);
+    }
+
+    #[test]
+    fn the_shutter_stays_open_slides_shut_stays_closed_and_slides_open() {
+        let shutter = TestGround::generate().shutter();
+        let cycle = shutter.cycle;
+        assert_eq!(
+            cycle,
+            ShutterCycle {
+                open: 5.0,
+                closing: 0.5,
+                closed: 5.0,
+                opening: 0.5,
+            }
+        );
+        let length = cycle.length();
+        for (seconds, share) in [
+            (0.0, 0.0),
+            (4.9, 0.0),
+            (5.25, 0.5),
+            (5.5, 1.0),
+            (10.4, 1.0),
+            (10.75, 0.5),
+            (length, 0.0),
+            (length + 5.25, 0.5),
+            (-0.25, 0.5),
+        ] {
+            assert!(
+                (shutter.share_at(seconds) - share).abs() < 1e-4,
+                "{seconds}: {}",
+                shutter.share_at(seconds)
+            );
+        }
+        // Open, it stands where it is drawn when placed open; closed, its
+        // mesh where it was built.
+        assert_eq!(shutter.placed_at(1.0), Mat4::IDENTITY);
+        let open = shutter.panel_at(0.0);
+        assert!(
+            shutter
+                .placed_at(0.0)
+                .transform_point3(shutter.closed.min())
+                .abs_diff_eq(open.min(), TOLERANCE)
+        );
+        assert!(
+            bounds_of(&shutter.mesh().unwrap())
+                .min()
+                .abs_diff_eq(shutter.closed.min(), TOLERANCE)
+        );
+    }
+
+    #[test]
+    fn closed_the_shutter_covers_the_bay_beyond_its_edges_and_open_leaves_it_clear() {
+        const STEPS: u16 = 8;
+        let ground = TestGround::generate();
+        let (rooms, shutter) = (ground.leak_rooms(), ground.shutter());
+        let bay = rooms.bay;
+        let closed = shutter.panel_at(1.0);
+        // Over the bay and 20 cm beyond each side and its top, in front of
+        // the wall without touching it.
+        assert!(closed.min().x <= bay.min().x - 0.2 + TOLERANCE);
+        assert!(closed.max().x >= bay.max().x + 0.2 - TOLERANCE);
+        assert!(closed.max().z >= bay.max().z + 0.2 - TOLERANCE);
+        assert!(closed.min().z.abs() < TOLERANCE);
+        assert!(closed.max().y < bay.min().y);
+        // From anywhere in the outer face of the bay, every way out to the
+        // sky within 60 degrees of straight out meets the closed panel.
+        let directions: Vec<Vec3> = sky_directions()
+            .into_iter()
+            .filter(|direction| direction.angle_between(Vec3::NEG_Y) <= 60.0_f32.to_radians())
+            .collect();
+        assert!(!directions.is_empty());
+        for across in 0..=STEPS {
+            for up in 1..=STEPS {
+                let share = |step: u16| f32::from(step) / f32::from(STEPS);
+                let point = Vec3::new(
+                    bay.min().x + bay.size().x * share(across),
+                    bay.min().y,
+                    bay.size().z * share(up),
+                );
+                for direction in &directions {
+                    let span = Solid::Box(closed).line_span(point, *direction);
+                    assert!(
+                        span.is_some_and(|(_, leaves)| leaves > 0.0),
+                        "{point} {direction}"
+                    );
+                }
+            }
+        }
+        // Open, it stands beside the bay, along the dark room's wall.
+        let open = shutter.panel_at(0.0);
+        assert!(open.min().x >= bay.max().x);
+        assert!(open.max().x <= rooms.dark_room.max().x);
+        // Wherever it slides it meets no block.
+        let swept = Aabb::from_corners(closed.min(), open.max());
+        for block in ground.blocks() {
+            assert!(!block.solid.bounds().overlaps(swept), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn the_leak_rooms_stand_clear_of_everything_else_on_the_test_ground() {
+        const CLEARANCE: f32 = 5.0;
+        // Around the origin of a model the map places, which none of them
+        // outgrows.
+        const MODEL_REACH: f32 = 10.0;
+        let ground = TestGround::generate();
+        let pair = leak_rooms_bounds(&ground);
+        let around = Aabb::from_corners(
+            pair.min() - Vec3::new(CLEARANCE, CLEARANCE, 0.0),
+            pair.max() + Vec3::new(CLEARANCE, CLEARANCE, 0.0),
+        );
+        // On the ground, with room to walk round it.
+        let floor = blocks_of(&ground, BlockKind::Ground)[0];
+        assert!(floor.min().x < pair.min().x - 1.5 && floor.max().x > pair.max().x + 1.5);
+        assert!(floor.min().y < pair.min().y - 1.5 && floor.max().y > pair.max().y + 1.5);
+        // No other block, fitting, way of a target, rail or start point
+        // nearby.
+        let own = leak_room_blocks(&ground);
+        for block in ground.blocks() {
+            let bounds = block.solid.bounds();
+            if block.kind != BlockKind::Ground && !own.contains(&bounds) {
+                assert!(!bounds.overlaps(around), "{block:?}");
+            }
+        }
+        for fitting in ground.fittings().unwrap() {
+            assert!(!bounds_of(&fitting.mesh).overlaps(around));
+        }
+        let rail = ground.spot_rail();
+        let tracks = ground.target_tracks();
+        let ways = tracks
+            .iter()
+            .flat_map(|track| [track.from, track.to])
+            .chain([rail.from, rail.to])
+            .chain(
+                ground
+                    .start_points()
+                    .into_iter()
+                    .map(|start| start.position),
+            );
+        for point in ways {
+            assert!(
+                !holds(around, point.with_z(around.center().z), 0.0),
+                "{point}"
+            );
+        }
+        // Nor any model the map of the test ground places.
+        let content = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content");
+        let map = coriolis_core::content::read_map(&content, "test_ground");
+        assert!(!map.files.is_empty());
+        for file in &map.files {
+            if let Ok(coriolis_core::content::MapEntry::Object(object)) = &file.entry {
+                let (x, y, _) = object.position;
+                let reach = Aabb::from_corners(
+                    Vec3::new(x - MODEL_REACH, y - MODEL_REACH, pair.min().z),
+                    Vec3::new(x + MODEL_REACH, y + MODEL_REACH, pair.max().z),
+                );
+                assert!(!reach.overlaps(pair), "{:?}", file.file);
+            }
+        }
     }
 }

@@ -21,6 +21,10 @@
     // firing line, 1 where it turns back, 105 m beyond. In game it runs to
     // and fro. At 0.1 it lights the still target from behind and above.
     searchlight_point: 0.1,
+    // How far the shutter of the bay of the test ground's pair of rooms is
+    // held closed in the pictures: 0 open, beside the bay, 1 closed over
+    // it. In game it closes and opens again on a cycle of 11 s.
+    shutter_point: 0.0,
     // Each view: its name, which names its image; the scene; what the scene
     // is drawn as (lit, as in game, or one of the views of the debug panel:
     // clusters, objects, lods, surfaces, base_colour, world_normal,
@@ -113,5 +117,11 @@
         // across by the same grazing sun, and their long shadow over the
         // ground: edges diagonal on the screen.
         (name: "low_sun_stairs", scene: "test_ground", mode: "lit", position: (33.0, 2.0, 1.7), yaw: 0.3, pitch: -0.15, date: (year: 2026, month: 8, day: 21), hour: 18.1),
+        // The pair of rooms in the south-east corner of the test ground, at
+        // the hour of the other views of daylight, the sun entering the bay
+        // of the west room: from the doorway of the dark east room, eyes at
+        // 1.7 m, looking down at the foot of the wall the two rooms share,
+        // where light leaking through it would glow.
+        (name: "leak_rooms", scene: "test_ground", mode: "lit", position: (28.9, -25.7, 1.7), yaw: 2.373, pitch: -0.376, date: (year: 2026, month: 8, day: 21), hour: 13.7),
     ],
 )

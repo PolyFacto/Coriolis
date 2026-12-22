@@ -1,11 +1,11 @@
 //! The values of exposure, bloom, the shadows of the sun, the moon and the
-//! lights, sky occlusion and the temporal anti-aliasing; and the switches of
-//! the lights.
+//! lights, sky occlusion, the indirect light of the probes and the temporal
+//! anti-aliasing; and the switches of the lights.
 //!
 //! How bright the picture is made, how much the brightest light spreads, how
-//! far shadows reach and how dark the sky leaves an interior decide what a
-//! player can see in the dark, through glare, in the shade of a distant
-//! building and in a room, and how clearly a distant player shows when
+//! far shadows reach, how dark the sky leaves an interior and how much light
+//! bounces into it decide what a player can see in the dark, through glare,
+//! in the shade of a distant building and in a room, and how clearly a distant player shows when
 //! moving, so these are the server's values, sent to its
 //! clients as the other tuning values are: nobody sees better than the
 //! others. The renderer applies them.
@@ -50,6 +50,34 @@ pub const MAX_SKY_HISTORY_FRAMES: u32 = 240;
 /// Widest angle between the normals of two pixels the blur may mix, in
 /// degrees: a surface and the one facing it.
 const MAX_NORMAL_THRESHOLD_DEGREES: f32 = 180.0;
+
+/// Fewest probes a grid of indirect light may hold along each axis: the
+/// eight probes around a point and a cell to scroll into on either side.
+pub const MIN_GRID_PROBES_PER_AXIS: u32 = 4;
+/// Most probes a grid of indirect light may hold along each axis.
+pub const MAX_GRID_PROBES_PER_AXIS: u32 = 64;
+/// Most probes one grid of indirect light may hold in all: the product of
+/// its three axes, which sets the size of its maps on the graphics card.
+pub const MAX_PROBES_PER_GRID: u32 = 32_768;
+/// Most nested grids of probes, as the cascades of a DDGI volume.
+pub const MAX_PROBE_GRIDS: usize = 4;
+/// Widest spacing between neighbouring probes, in metres: wider, a probe
+/// stands for a whole block of buildings.
+pub const MAX_PROBE_SPACING: f32 = 1000.0;
+/// Fewest rays a probe casts each time it is updated: fewer, its light is
+/// mostly grain.
+pub const MIN_RAYS_PER_PROBE: u32 = 16;
+/// Most rays a probe casts each time it is updated, as RTXGI's ceiling.
+pub const MAX_RAYS_PER_PROBE: u32 = 256;
+/// Most rays all grids of probes may cast in one frame: four times a
+/// million, past which the probes alone would take a frame.
+pub const MAX_PROBE_RAYS_PER_FRAME: u32 = 4_194_304;
+/// Longest time the light of a probe may take to reach 90 % of a change, in
+/// seconds: longer, a door opened lights the room long after.
+pub const MAX_PROBE_REACTION_TIME: f32 = 10.0;
+/// Farthest a probe ray may look, in metres: the far cascade of the
+/// shadows reaches 1 km, and nothing beyond 10 km hides the sky.
+pub const MAX_PROBE_RAY_DISTANCE: f32 = 10_000.0;
 
 /// Number of fine cascades of the shadows of the sun and the moon, as
 /// Unreal's Dynamic Shadow Cascades; the far cascade comes beyond them.
@@ -172,12 +200,19 @@ pub struct BloomTuning {
     pub blurs: Vec<BloomBlur>,
 }
 
-/// How much of the sky each pixel sees is worked out, in the role of
-/// Unreal's Distance Field Ambient Occlusion: rays traced from each pixel,
-/// then a blur that depth and normals stop.
+/// How much of the sky each pixel sees close around it is worked out, in
+/// the role of Lumen's Short Range Ambient Occlusion (Unreal's Distance
+/// Field Ambient Occlusion with a short Occlusion Max Distance): rays traced
+/// from each pixel, then a blur that depth and normals stop. Since the
+/// probes of indirect light carry the sky's light and its occlusion by
+/// walls at large, it gives only the detail of contact: a corner, under a
+/// table, behind a crate.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkyOcclusionTuning {
+    /// Whether sky occlusion is worked out at all: false, every pixel sees
+    /// the whole sky. Kept to compare the picture with and without it.
+    pub enabled: bool,
     /// Rays each traced pixel casts, from 1 to [`MAX_SKY_RAYS_PER_PIXEL`].
     pub rays_per_pixel: u32,
     /// How far a ray looks, in metres, as Unreal's Occlusion Max Distance:
@@ -202,6 +237,126 @@ pub struct SkyOcclusionTuning {
     /// is smoother on still and moving surfaces alike, but the sky a
     /// surface sees takes longer to follow a change (a door opened).
     pub history_frames: u32,
+}
+
+/// How the light of the sun, the moon and the sky bounces, gathered by
+/// probes, as NVIDIA RTXGI's Dynamic Diffuse Global Illumination (DDGI) or
+/// Unreal's Lumen without its screen traces: nested grids of probes around
+/// the camera, the finest first, each probe casting rays by hardware ray
+/// tracing and keeping the light it gathers on its maps; each pixel reads
+/// the eight probes around it, each weighed by whether it sees the pixel,
+/// so that light does not leak through a wall.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndirectLightTuning {
+    /// Whether the probes light the scene: false gives the sky's light as
+    /// in step 9 instead (its harmonics times sky occlusion), to compare
+    /// and to measure what the probes cost.
+    pub enabled: bool,
+    /// Probes of each grid across X, across Y and high (Z is up), as the
+    /// Probe Counts of a DDGI volume: each from
+    /// [`MIN_GRID_PROBES_PER_AXIS`] to [`MAX_GRID_PROBES_PER_AXIS`], their
+    /// product at most [`MAX_PROBES_PER_GRID`].
+    pub grid_probes: [u32; 3],
+    /// Metres between neighbouring probes of each grid, the finest grid
+    /// first, as the Probe Spacing of each volume of a DDGI cascade: from 1
+    /// to [`MAX_PROBE_GRIDS`] grids, each spacing above 0, at most
+    /// [`MAX_PROBE_SPACING`] and strictly larger than the one before.
+    pub spacings: Vec<f32>,
+    /// Rays a probe casts each time it is updated, as DDGI's Probe Num
+    /// Rays, from [`MIN_RAYS_PER_PROBE`] to [`MAX_RAYS_PER_PROBE`]: more,
+    /// less grain at a cost.
+    pub rays_per_probe: u32,
+    /// Ceiling of the rays all grids cast in one frame, the nearest grid
+    /// updated most often, from [`Self::rays_per_probe`] to
+    /// [`MAX_PROBE_RAYS_PER_FRAME`]: what bounds the cost of the probes.
+    pub rays_per_frame: u32,
+    /// Seconds the light of a probe takes to reach 90 % of a change, as
+    /// DDGI's Probe Hysteresis expressed as a time: above 0 and at most
+    /// [`MAX_PROBE_REACTION_TIME`]. Shorter follows a door opened sooner
+    /// but shows more grain.
+    pub reaction_time: f32,
+    /// How far a probe ray looks, in metres, as DDGI's Probe Max Ray
+    /// Distance: what it meets nothing within takes the sky's light. Above
+    /// 0 and at most [`MAX_PROBE_RAY_DISTANCE`].
+    pub ray_distance: f32,
+    /// How far the point that reads the probes is pushed along its normal,
+    /// as a share of the spacing of the grid it reads, as DDGI's Probe
+    /// Normal Bias: from 0 to 1. More keeps light from leaking under a wall,
+    /// too much lets a thin wall be crossed.
+    pub normal_bias: f32,
+    /// How far the point that reads the probes is pushed towards the
+    /// camera, as a share of the spacing of the grid it reads, as DDGI's
+    /// Probe View Bias: from 0 to 1, against leaks as the normal bias.
+    pub view_bias: f32,
+}
+
+impl IndirectLightTuning {
+    /// Checks the values, each refused with its name under `indirect_light`.
+    fn validate(&self) -> Result<(), InvalidValue> {
+        for probes in self.grid_probes {
+            require(
+                (MIN_GRID_PROBES_PER_AXIS..=MAX_GRID_PROBES_PER_AXIS).contains(&probes),
+                "indirect_light.grid_probes",
+                &format!(
+                    "be from {MIN_GRID_PROBES_PER_AXIS} to {MAX_GRID_PROBES_PER_AXIS} along each axis"
+                ),
+            )?;
+        }
+        let total: u64 = self.grid_probes.iter().copied().map(u64::from).product();
+        require(
+            total <= u64::from(MAX_PROBES_PER_GRID),
+            "indirect_light.grid_probes",
+            &format!("hold at most {MAX_PROBES_PER_GRID} probes in all"),
+        )?;
+        require(
+            (1..=MAX_PROBE_GRIDS).contains(&self.spacings.len()),
+            "indirect_light.spacings",
+            &format!("hold from 1 to {MAX_PROBE_GRIDS} grids"),
+        )?;
+        let mut previous = 0.0;
+        for &spacing in &self.spacings {
+            require(
+                spacing > previous && spacing <= MAX_PROBE_SPACING,
+                "indirect_light.spacings",
+                &format!(
+                    "be above 0, each larger than the one before and at most {MAX_PROBE_SPACING} metres"
+                ),
+            )?;
+            previous = spacing;
+        }
+        require(
+            (MIN_RAYS_PER_PROBE..=MAX_RAYS_PER_PROBE).contains(&self.rays_per_probe),
+            "indirect_light.rays_per_probe",
+            &format!("be from {MIN_RAYS_PER_PROBE} to {MAX_RAYS_PER_PROBE}"),
+        )?;
+        require(
+            (self.rays_per_probe..=MAX_PROBE_RAYS_PER_FRAME).contains(&self.rays_per_frame),
+            "indirect_light.rays_per_frame",
+            &format!("be from rays_per_probe to {MAX_PROBE_RAYS_PER_FRAME}"),
+        )?;
+        require(
+            self.reaction_time > 0.0 && self.reaction_time <= MAX_PROBE_REACTION_TIME,
+            "indirect_light.reaction_time",
+            &format!("be above 0 and at most {MAX_PROBE_REACTION_TIME} seconds"),
+        )?;
+        require(
+            self.ray_distance > 0.0 && self.ray_distance <= MAX_PROBE_RAY_DISTANCE,
+            "indirect_light.ray_distance",
+            &format!("be above 0 and at most {MAX_PROBE_RAY_DISTANCE} metres"),
+        )?;
+        for (bias, field) in [
+            (self.normal_bias, "indirect_light.normal_bias"),
+            (self.view_bias, "indirect_light.view_bias"),
+        ] {
+            require(
+                (0.0..=1.0).contains(&bias),
+                field,
+                "be between 0 and 1, a share of the spacing of the grid",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// How the temporal anti-aliasing mixes each frame with the ones before
@@ -338,8 +493,8 @@ pub struct LocalLightTuning {
     pub filter_radius: f32,
 }
 
-/// The values of exposure, bloom, shadows, sky occlusion and the temporal
-/// anti-aliasing.
+/// The values of exposure, bloom, shadows, sky occlusion, indirect light
+/// and the temporal anti-aliasing.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LightingTuning {
@@ -353,6 +508,9 @@ pub struct LightingTuning {
     pub lights: LocalLightTuning,
     /// How much of the sky each pixel sees is worked out.
     pub sky_occlusion: SkyOcclusionTuning,
+    /// How the light of the sun, the moon and the sky bounces, through
+    /// probes.
+    pub indirect_light: IndirectLightTuning,
     /// How each frame is mixed with the ones before it.
     pub temporal_aa: TemporalAaTuning,
 }
@@ -552,6 +710,7 @@ impl Record for LightingTuning {
             "sky_occlusion.history_frames",
             &format!("be from 1, no history, to {MAX_SKY_HISTORY_FRAMES}"),
         )?;
+        self.indirect_light.validate()?;
         self.shadows.validate()?;
         self.lights.validate()?;
         self.temporal_aa.validate()
@@ -683,8 +842,11 @@ mod tests {
             (size: 0.3, weight: 0.3465), (size: 1.0, weight: 0.138), (size: 2.0, weight: 0.1176),
             (size: 10.0, weight: 0.066), (size: 30.0, weight: 0.066), (size: 64.0, weight: 0.061),
         ]),
-        sky_occlusion: (rays_per_pixel: 2, max_distance: 10.0, blur_radius: 4,
+        sky_occlusion: (enabled: true, rays_per_pixel: 2, max_distance: 10.0, blur_radius: 4,
             depth_threshold: 0.03, normal_threshold: 30.0, history_frames: 16),
+        indirect_light: (enabled: true, grid_probes: (24, 24, 12),
+            spacings: [1.0, 3.0, 9.0, 27.0], rays_per_probe: 128, rays_per_frame: 500000,
+            reaction_time: 1.0, ray_distance: 1000.0, normal_bias: 0.2, view_bias: 0.3),
         shadows: (cascade_ends: (4.0, 15.0, 50.0, 150.0), far_distance: 1000.0, far_interval: 4,
             depth_bias: 1.0, normal_bias: 1.5, filter_radius: 2.0, contact_length: 0.25),
         lights: (priority_shadows: 16, nearest_shadows: 8, depth_bias: 0.5, normal_bias: 1.25,
@@ -706,12 +868,27 @@ mod tests {
         assert_eq!(
             values.sky_occlusion,
             SkyOcclusionTuning {
+                enabled: true,
                 rays_per_pixel: 2,
                 max_distance: 10.0,
                 blur_radius: 4,
                 depth_threshold: 0.03,
                 normal_threshold: 30.0,
                 history_frames: 16,
+            }
+        );
+        assert_eq!(
+            values.indirect_light,
+            IndirectLightTuning {
+                enabled: true,
+                grid_probes: [24, 24, 12],
+                spacings: vec![1.0, 3.0, 9.0, 27.0],
+                rays_per_probe: 128,
+                rays_per_frame: 500_000,
+                reaction_time: 1.0,
+                ray_distance: 1000.0,
+                normal_bias: 0.2,
+                view_bias: 0.3,
             }
         );
         let exposure = values.exposure;
@@ -991,6 +1168,173 @@ mod tests {
     }
 
     #[test]
+    fn indirect_light_grids_out_of_range_are_refused_with_the_name_of_the_field() {
+        assert_refused(&[
+            (
+                "grid_probes: (24, 24, 12)",
+                "grid_probes: (3, 24, 12)",
+                "indirect_light.grid_probes",
+            ),
+            (
+                "grid_probes: (24, 24, 12)",
+                "grid_probes: (24, 65, 12)",
+                "indirect_light.grid_probes",
+            ),
+            (
+                "grid_probes: (24, 24, 12)",
+                "grid_probes: (64, 64, 9)",
+                "indirect_light.grid_probes",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: []",
+                "indirect_light.spacings",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [1.0, 3.0, 9.0, 27.0, 81.0]",
+                "indirect_light.spacings",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [1.0, 3.0, 3.0, 27.0]",
+                "indirect_light.spacings",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [1.0, 9.0, 3.0, 27.0]",
+                "indirect_light.spacings",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [0.0, 3.0, 9.0, 27.0]",
+                "indirect_light.spacings",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [1.0, 3.0, 9.0, 1001.0]",
+                "indirect_light.spacings",
+            ),
+            (
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [1.0, NaN, 9.0, 27.0]",
+                "indirect_light.spacings",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn indirect_light_rays_time_and_biases_out_of_range_are_refused_with_their_names() {
+        assert_refused(&[
+            (
+                "rays_per_probe: 128",
+                "rays_per_probe: 15",
+                "indirect_light.rays_per_probe",
+            ),
+            (
+                "rays_per_probe: 128",
+                "rays_per_probe: 257",
+                "indirect_light.rays_per_probe",
+            ),
+            (
+                "rays_per_frame: 500000",
+                "rays_per_frame: 127",
+                "indirect_light.rays_per_frame",
+            ),
+            (
+                "rays_per_frame: 500000",
+                "rays_per_frame: 4194305",
+                "indirect_light.rays_per_frame",
+            ),
+            (
+                "reaction_time: 1.0",
+                "reaction_time: 0.0",
+                "indirect_light.reaction_time",
+            ),
+            (
+                "reaction_time: 1.0",
+                "reaction_time: 10.5",
+                "indirect_light.reaction_time",
+            ),
+            (
+                "reaction_time: 1.0",
+                "reaction_time: NaN",
+                "indirect_light.reaction_time",
+            ),
+            (
+                "ray_distance: 1000.0",
+                "ray_distance: 0.0",
+                "indirect_light.ray_distance",
+            ),
+            (
+                "ray_distance: 1000.0",
+                "ray_distance: 10001.0",
+                "indirect_light.ray_distance",
+            ),
+            (
+                "normal_bias: 0.2",
+                "normal_bias: -0.1",
+                "indirect_light.normal_bias",
+            ),
+            (
+                "normal_bias: 0.2",
+                "normal_bias: 1.5",
+                "indirect_light.normal_bias",
+            ),
+            (
+                "view_bias: 0.3",
+                "view_bias: -0.1",
+                "indirect_light.view_bias",
+            ),
+            (
+                "view_bias: 0.3",
+                "view_bias: NaN",
+                "indirect_light.view_bias",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn indirect_light_at_its_largest_limits_is_accepted() {
+        let largest = VALUES
+            .replace("grid_probes: (24, 24, 12)", "grid_probes: (64, 32, 16)")
+            .replace(
+                "spacings: [1.0, 3.0, 9.0, 27.0]",
+                "spacings: [10.0, 100.0, 500.0, 1000.0]",
+            )
+            .replace("rays_per_probe: 128", "rays_per_probe: 256")
+            .replace("rays_per_frame: 500000", "rays_per_frame: 4194304")
+            .replace("normal_bias: 0.2", "normal_bias: 1.0")
+            .replace("view_bias: 0.3", "view_bias: 0.0");
+        let values: LightingTuning = parse_record(&largest).unwrap();
+        let light = values.indirect_light;
+        assert_eq!(
+            light.grid_probes.iter().product::<u32>(),
+            MAX_PROBES_PER_GRID
+        );
+        assert_eq!(light.spacings.len(), MAX_PROBE_GRIDS);
+        assert_eq!(light.rays_per_probe, MAX_RAYS_PER_PROBE);
+        assert_eq!(light.rays_per_frame, MAX_PROBE_RAYS_PER_FRAME);
+        // Every probe along the longest axis, the others shorter.
+        let longest = VALUES.replace("grid_probes: (24, 24, 12)", "grid_probes: (64, 8, 64)");
+        assert!(parse_record::<LightingTuning>(&longest).is_ok());
+        // A frame may update a single probe.
+        let fewest = VALUES
+            .replace("rays_per_probe: 128", "rays_per_probe: 16")
+            .replace("rays_per_frame: 500000", "rays_per_frame: 16");
+        assert!(parse_record::<LightingTuning>(&fewest).is_ok());
+    }
+
+    #[test]
+    fn values_without_indirect_light_are_refused() {
+        let start = VALUES.find("indirect_light:").unwrap();
+        let end = VALUES[start..].find("shadows:").unwrap() + start;
+        let without = format!("{}{}", &VALUES[..start], &VALUES[end..]);
+        assert!(!without.contains("grid_probes"));
+        assert!(parse_record::<LightingTuning>(&without).is_err());
+    }
+
+    #[test]
     fn shadows_out_of_range_are_refused_with_the_name_of_the_field() {
         assert_refused(&[
             ("(4.0, 15.0,", "(0.0, 15.0,", "shadows.cascade_ends"),
@@ -1167,8 +1511,12 @@ mod tests {
                 speed_up: 3.0, speed_down: 1.0, low_percent: 0.0, high_percent: 100.0,
                 night_low_percent: 0.0, night_high_percent: 100.0),
             bloom: (intensity: 1.0, size_scale: 0.0, ceiling_stops: 0.0, blurs: []),
-            sky_occlusion: (rays_per_pixel: 1, max_distance: 100.0, blur_radius: 0,
-                depth_threshold: 1.0, normal_threshold: 180.0, history_frames: 1),
+            sky_occlusion: (enabled: false, rays_per_pixel: 1, max_distance: 100.0,
+                blur_radius: 0, depth_threshold: 1.0, normal_threshold: 180.0,
+                history_frames: 1),
+            indirect_light: (enabled: false, grid_probes: (4, 4, 4), spacings: [1000.0],
+                rays_per_probe: 16, rays_per_frame: 16, reaction_time: 10.0,
+                ray_distance: 10000.0, normal_bias: 0.0, view_bias: 1.0),
             shadows: (cascade_ends: (1.0, 2.0, 3.0, 4.0), far_distance: 5.0, far_interval: 1,
                 depth_bias: 0.0, normal_bias: 0.0, filter_radius: 0.0,
                 contact_length: 0.0),

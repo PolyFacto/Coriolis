@@ -10,7 +10,9 @@
 //! What a ray meets is what the geometry passes draw, but for glass, which
 //! is left out: it hides no sky. Surfaces cut out by their alpha are tested
 //! as the geometry passes test them, by the passes that trace rays; the
-//! instances that move are traced whole.
+//! instances that move are traced whole. Every instance names its surface:
+//! its material and the corners of the triangles of its mesh, from which a
+//! ray that meets it finds where on the surface it is and what colour.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -138,90 +140,109 @@ pub(crate) fn traced_mesh(geometry: &Geometry, mesh: MeshHandle) -> Option<Trace
 pub(crate) struct TracedInstance {
     pub(crate) mesh: MeshHandle,
     pub(crate) world_from_local: Mat4,
-    /// For an instance cut out by its alpha, its place in the table of
-    /// such instances, which the shaders read; none for one traced whole.
-    pub(crate) cutout: Option<u32>,
+    /// The place of its material in the table of the frame.
+    pub(crate) material: u32,
+    /// Whether it is cut out by its alpha, which the shaders then test hit
+    /// by hit; otherwise it is opaque.
+    pub(crate) is_cut_out: bool,
 }
 
-/// An instance cut out by its alpha, as the shaders read it: its material,
-/// then the place of the first corner of its mesh among the traced corners.
-pub(crate) type CutoutRecord = [u32; 2];
+/// A surface the rays meet, as the shaders read it: the material of its
+/// instance, then the place of the first corner of its mesh among the
+/// traced corners.
+pub(crate) type SurfaceRecord = [u32; 2];
 
 /// What the rays meet of a scene: the instances that enter the top-level
-/// structure, the instances cut out by their alpha, and the corners of the
-/// triangles of their meshes.
+/// structure.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct TracedScene {
     pub(crate) instances: Vec<TracedInstance>,
-    pub(crate) cutouts: Vec<CutoutRecord>,
-    /// Three places among the vertices of every mesh per traced triangle
-    /// of each mesh cut out, one mesh after the other.
-    pub(crate) corners: Vec<u32>,
 }
 
 impl TracedScene {
     /// What the rays meet of the scene `instances`, whose records the
     /// renderer drew up with `materials`: glass is left out, and the
-    /// instances whose material is cut out by its alpha are listed with the
-    /// corners of their meshes.
+    /// instances whose material is cut out by its alpha are marked so.
     pub(crate) fn new(
-        geometry: &Geometry,
         instances: &[Instance],
         records: &[InstanceRecord],
         materials: &[MaterialRecord],
-    ) -> Result<Self, RenderError> {
-        let mut scene = Self::default();
-        // Where the corners of each mesh cut out start, by its place.
-        let mut first_corners: HashMap<usize, u32> = HashMap::new();
-        for (instance, record) in instances.iter().zip(records) {
-            if instance.material.is_transparent() {
-                continue;
-            }
-            let flags = materials
-                .get(record.material as usize)
-                .map_or(0, |material| material.flags);
-            let cutout = if flags & MATERIAL_CUTOUT == 0 {
-                None
-            } else {
-                let first_corner = if let Some(first) = first_corners.get(&instance.mesh.place()) {
-                    *first
-                } else {
-                    let traced =
-                        traced_mesh(geometry, instance.mesh).ok_or(RenderError::UnknownHandle)?;
-                    let first = place_of(scene.corners.len())?;
-                    scene.corners.extend(
-                        traced
-                            .indices
-                            .iter()
-                            .map(|index| index + traced.first_vertex),
-                    );
-                    first_corners.insert(instance.mesh.place(), first);
-                    first
-                };
-                scene.cutouts.push([record.material, first_corner]);
-                Some(place_of(scene.cutouts.len() - 1)?)
-            };
-            scene.instances.push(TracedInstance {
-                mesh: instance.mesh,
-                world_from_local: instance.world_from_local,
-                cutout,
-            });
-        }
-        Ok(scene)
+    ) -> Self {
+        let instances = instances
+            .iter()
+            .zip(records)
+            .filter(|(instance, _)| !instance.material.is_transparent())
+            .map(|(instance, record)| {
+                let flags = materials
+                    .get(record.material as usize)
+                    .map_or(0, |material| material.flags);
+                TracedInstance {
+                    mesh: instance.mesh,
+                    world_from_local: instance.world_from_local,
+                    material: record.material,
+                    is_cut_out: flags & MATERIAL_CUTOUT != 0,
+                }
+            })
+            .collect();
+        Self { instances }
     }
 }
 
-/// The instances that move in a frame as the rays meet them: whole, glass
+/// The instances that move in a frame as the rays meet them, `records`
+/// those the renderer drew up for them in the same order: whole, glass
 /// left out.
-pub(crate) fn moving_traced(instances: &[Instance]) -> impl Iterator<Item = TracedInstance> + '_ {
+pub(crate) fn moving_traced<'a>(
+    instances: &'a [Instance],
+    records: &'a [InstanceRecord],
+) -> impl Iterator<Item = TracedInstance> + 'a {
     instances
         .iter()
-        .filter(|instance| !instance.material.is_transparent())
-        .map(|instance| TracedInstance {
+        .zip(records)
+        .filter(|(instance, _)| !instance.material.is_transparent())
+        .map(|(instance, record)| TracedInstance {
             mesh: instance.mesh,
             world_from_local: instance.world_from_local,
-            cutout: None,
+            material: record.material,
+            is_cut_out: false,
         })
+}
+
+/// The corners of the traced triangles of meshes, one mesh after the other,
+/// and where those of each mesh start.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TracedCorners {
+    /// Three places among the vertices of every mesh per traced triangle.
+    pub(crate) corners: Vec<u32>,
+    /// Where the corners of each mesh start among them, by the place of its
+    /// mesh.
+    pub(crate) first_corners: HashMap<usize, u32>,
+}
+
+impl TracedCorners {
+    /// Adds the corners of `mesh`, traced as `traced`, unless it has them.
+    pub(crate) fn add(&mut self, mesh: MeshHandle, traced: &TracedMesh) -> Result<(), RenderError> {
+        if self.first_corners.contains_key(&mesh.place()) {
+            return Ok(());
+        }
+        let first = place_of(self.corners.len())?;
+        self.corners.extend(
+            traced
+                .indices
+                .iter()
+                .map(|index| index + traced.first_vertex),
+        );
+        self.first_corners.insert(mesh.place(), first);
+        Ok(())
+    }
+
+    /// The surface the shaders read for `traced`.
+    pub(crate) fn surface(&self, traced: &TracedInstance) -> Result<SurfaceRecord, RenderError> {
+        let first = self
+            .first_corners
+            .get(&traced.mesh.place())
+            .ok_or(RenderError::UnknownHandle)?;
+        Ok([traced.material, *first])
+    }
 }
 
 /// One instance of a top-level structure, as Vulkan's
@@ -252,9 +273,13 @@ const LOW_BITS_MASK: u32 = (1 << HIGH_BYTE_SHIFT) - 1;
 impl TopLevelInstance {
     /// The instance of `traced`, whose bottom-level structure is at
     /// `structure`, placed relative to `anchor`, from which the shaders
-    /// trace: an instance cut out by its alpha is tested hit by hit, the
-    /// others are opaque.
-    pub(crate) fn new(traced: &TracedInstance, structure: u64, anchor: Vec3) -> Self {
+    /// trace, its custom index the place of its surface: an instance cut
+    /// out by its alpha is tested hit by hit, the others are opaque.
+    pub(crate) fn new(
+        traced: &TracedInstance,
+        (structure, surface): (u64, u32),
+        anchor: Vec3,
+    ) -> Self {
         let matrix = traced.world_from_local;
         let translation = matrix.w_axis.truncate() - anchor;
         let mut transform = [0.0; 12];
@@ -264,14 +289,15 @@ impl TopLevelInstance {
             values[2] = matrix.z_axis[row];
             values[3] = translation[row];
         }
-        let (custom_index, flags) = match traced.cutout {
-            Some(place) => (place, vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE),
-            None => (0, vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE),
+        let flags = if traced.is_cut_out {
+            vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE
+        } else {
+            vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE
         };
         let flags = flags | vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE;
         Self {
             transform,
-            custom_index_and_mask: custom_index & LOW_BITS_MASK
+            custom_index_and_mask: surface & LOW_BITS_MASK
                 | u32::from(EVERY_RAY) << HIGH_BYTE_SHIFT,
             offset_and_flags: flags.as_raw() << HIGH_BYTE_SHIFT,
             structure,
@@ -748,6 +774,11 @@ fn top_level_work(
 struct TopLevel {
     /// The instances, written by the CPU when they change.
     instances: Buffer,
+    /// The surfaces the instances name, by their custom index, written by
+    /// the CPU when they change.
+    surfaces: Buffer,
+    /// What `surfaces` holds.
+    written_surfaces: Vec<SurfaceRecord>,
     structure: Structure,
     scratch: Buffer,
     /// Most instances it holds.
@@ -769,6 +800,12 @@ impl TopLevel {
             capacity.max(1) as usize * size_of::<TopLevelInstance>(),
             vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let surfaces = Buffer::cpu_writable(
+            gpu,
+            "traced surfaces",
+            capacity.max(1) as usize * size_of::<SurfaceRecord>(),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let geometry = instances_geometry(instances.device_address());
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -801,6 +838,8 @@ impl TopLevel {
         )?;
         Ok(Self {
             instances,
+            surfaces,
+            written_surfaces: Vec::new(),
             structure,
             scratch,
             capacity,
@@ -847,10 +886,16 @@ pub(crate) struct Acceleration {
     bottom_levels: HashMap<usize, (MeshHandle, Structure)>,
     /// What the rays meet of the scene.
     scene: TracedScene,
-    /// The table of the instances cut out, and the corners of their meshes;
-    /// a word each when there are none, which no instance names.
-    cutouts: Buffer,
+    /// The corners of the meshes of every bottom-level structure, and where
+    /// those of each mesh start.
+    traced_corners: TracedCorners,
+    /// The same in graphics memory; a word when there are none, which no
+    /// instance names.
     corners: Buffer,
+    /// Counts the changes of what the shaders that trace rays are bound to:
+    /// the corners, or the structures of the frames in flight and their
+    /// surfaces.
+    generation: u64,
     /// One per frame in flight.
     top_levels: Vec<TopLevel>,
     /// Most instances that move in a frame.
@@ -860,14 +905,15 @@ pub(crate) struct Acceleration {
 impl Acceleration {
     /// Creates the structures of an empty scene, for every frame in flight.
     pub(crate) fn new(gpu: &Arc<Gpu>, upload_pool: vk::CommandPool) -> Result<Self, RenderError> {
-        let scene = TracedScene::default();
-        let (cutouts, corners) = upload_cutouts(gpu, upload_pool, &scene)?;
+        let traced_corners = TracedCorners::default();
+        let corners = upload_corners(gpu, upload_pool, &traced_corners)?;
         let mut acceleration = Self {
             gpu: Arc::clone(gpu),
             bottom_levels: HashMap::new(),
-            scene,
-            cutouts,
+            scene: TracedScene::default(),
+            traced_corners,
             corners,
+            generation: 0,
             top_levels: Vec::with_capacity(FRAMES_IN_FLIGHT),
             moving_capacity: MAX_MOVING_INSTANCES,
         };
@@ -892,9 +938,19 @@ impl Acceleration {
         records: &[InstanceRecord],
         materials: &[MaterialRecord],
     ) -> Result<(), RenderError> {
+        let kept = self.bottom_levels.len();
         self.bottom_levels
             .retain(|_, (mesh, _)| geometry.holds(*mesh));
-        let scene = TracedScene::new(geometry, instances, records, materials)?;
+        if self.bottom_levels.len() < kept {
+            // The corners of the meshes forgotten go with them.
+            let mut traced_corners = TracedCorners::default();
+            for (mesh, _) in self.bottom_levels.values() {
+                let traced = traced_mesh(geometry, *mesh).ok_or(RenderError::UnknownHandle)?;
+                traced_corners.add(*mesh, &traced)?;
+            }
+            self.replace_corners(upload_pool, traced_corners)?;
+        }
+        let scene = TracedScene::new(instances, records, materials);
         if scene == self.scene {
             return Ok(());
         }
@@ -904,17 +960,44 @@ impl Acceleration {
              the others are glass",
             self.scene.instances.len(),
             instances.len(),
-            self.scene.cutouts.len(),
+            self.scene
+                .instances
+                .iter()
+                .filter(|traced| traced.is_cut_out)
+                .count(),
         );
-        (self.cutouts, self.corners) = upload_cutouts(&self.gpu, upload_pool, &self.scene)?;
         let capacity = place_of(self.scene.instances.len() + self.moving_capacity)?;
         if self.top_levels.iter().any(|top| top.capacity < capacity) {
             for top in &mut self.top_levels {
                 *top = TopLevel::new(&self.gpu, capacity)?;
             }
+            self.generation += 1;
         }
         self.forget_top_levels();
         Ok(())
+    }
+
+    /// Puts `traced_corners` in the place of the corners, in graphics memory
+    /// too, once every frame in flight is done with the ones it replaces.
+    fn replace_corners(
+        &mut self,
+        upload_pool: vk::CommandPool,
+        traced_corners: TracedCorners,
+    ) -> Result<(), RenderError> {
+        // SAFETY: the device is alive. Waiting makes it safe to replace the
+        // table the frames in flight trace with.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        self.corners = upload_corners(&self.gpu, upload_pool, &traced_corners)?;
+        self.traced_corners = traced_corners;
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Counts the changes of what the shaders that trace rays are bound to:
+    /// when it moved since they were last bound, every frame in flight is
+    /// done and they are to be bound again through [`Acceleration::traced`].
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Has every top-level structure built anew by the next frame of its
@@ -935,12 +1018,12 @@ impl Acceleration {
         moving: &[Instance],
     ) -> Result<(), RenderError> {
         let mut missing: Vec<MeshHandle> = Vec::new();
-        let needed = self
-            .scene
-            .instances
-            .iter()
-            .map(|traced| traced.mesh)
-            .chain(moving_traced(moving).map(|traced| traced.mesh));
+        let needed = self.scene.instances.iter().map(|traced| traced.mesh).chain(
+            moving
+                .iter()
+                .filter(|instance| !instance.material.is_transparent())
+                .map(|instance| instance.mesh),
+        );
         for mesh in needed {
             if !self.bottom_levels.contains_key(&mesh.place()) && !missing.contains(&mesh) {
                 missing.push(mesh);
@@ -964,6 +1047,11 @@ impl Acceleration {
                 self.bottom_levels.insert(mesh.place(), (mesh, structure));
             }
         }
+        let mut traced_corners = self.traced_corners.clone();
+        for (mesh, traced) in &meshes {
+            traced_corners.add(*mesh, traced)?;
+        }
+        self.replace_corners(upload_pool, traced_corners)?;
         self.forget_top_levels();
         #[expect(
             clippy::cast_precision_loss,
@@ -984,29 +1072,39 @@ impl Acceleration {
 
     /// Works out what the frame of `slot` does with its top-level structure,
     /// and writes its instances when it changes them: those of the scene,
-    /// then those of `moving`, all placed relative to the anchor of the
-    /// camera at `camera`. The GPU must be done with the slot's last frame,
-    /// and [`Acceleration::prepare`] must have seen `moving`.
+    /// then those of `moving`, whose records the renderer drew up as
+    /// `moving_records`, all placed relative to the anchor of the camera at
+    /// `camera`; and the surfaces they name when those change. The GPU must
+    /// be done with the slot's last frame, and [`Acceleration::prepare`]
+    /// must have seen `moving`.
     pub(crate) fn write_instances(
         &mut self,
         slot: usize,
         camera: Vec3,
-        moving: &[Instance],
+        (moving, moving_records): (&[Instance], &[InstanceRecord]),
     ) -> Result<(), RenderError> {
         let anchor = anchor_of(camera);
-        let mut records = Vec::with_capacity(self.scene.instances.len() + moving.len());
+        let count = self.scene.instances.len() + moving.len();
+        let mut records = Vec::with_capacity(count);
+        let mut surfaces = Vec::with_capacity(count);
         for traced in self
             .scene
             .instances
             .iter()
             .copied()
-            .chain(moving_traced(moving))
+            .chain(moving_traced(moving, moving_records))
         {
             let (_, structure) = self
                 .bottom_levels
                 .get(&traced.mesh.place())
                 .ok_or(RenderError::UnknownHandle)?;
-            records.push(TopLevelInstance::new(&traced, structure.address, anchor));
+            let surface = place_of(surfaces.len())?;
+            surfaces.push(self.traced_corners.surface(&traced)?);
+            records.push(TopLevelInstance::new(
+                &traced,
+                (structure.address, surface),
+                anchor,
+            ));
         }
         let top = self
             .top_levels
@@ -1014,6 +1112,12 @@ impl Acceleration {
             .ok_or(RenderError::Vulkan(vk::Result::ERROR_UNKNOWN))?;
         if place_of(records.len())? > top.capacity {
             return Err(RenderError::TooManyMovingInstances);
+        }
+        if surfaces != top.written_surfaces {
+            if !surfaces.is_empty() {
+                top.surfaces.write(bytemuck::cast_slice(&surfaces))?;
+            }
+            top.written_surfaces = surfaces;
         }
         top.camera_offset = camera - anchor;
         top.work = top_level_work(top.built.as_ref(), anchor, &records);
@@ -1111,52 +1215,41 @@ impl Acceleration {
         let top = self.top_levels.get(slot)?;
         Some(TracedBindings {
             scene: top.structure.handle,
-            cutouts: self.cutouts.handle(),
+            surfaces: top.surfaces.handle(),
             corners: self.corners.handle(),
         })
     }
 }
 
 /// What the shaders that trace rays read: the top-level structure of a
-/// frame, the instances cut out and the corners of their meshes.
+/// frame, the surfaces its instances name and the corners of their meshes.
 #[derive(Clone, Copy)]
 pub(crate) struct TracedBindings {
     pub(crate) scene: vk::AccelerationStructureKHR,
-    pub(crate) cutouts: vk::Buffer,
+    pub(crate) surfaces: vk::Buffer,
     pub(crate) corners: vk::Buffer,
 }
 
-/// Copies the table of the instances cut out and the corners of their
-/// meshes to graphics memory, a word each when there are none.
-fn upload_cutouts(
+/// Copies the corners of `traced_corners` to graphics memory, a word when
+/// there are none.
+fn upload_corners(
     gpu: &Arc<Gpu>,
     upload_pool: vk::CommandPool,
-    scene: &TracedScene,
-) -> Result<(Buffer, Buffer), RenderError> {
-    let none = [0_u32; 2];
-    let cutouts: &[u32] = if scene.cutouts.is_empty() {
+    traced_corners: &TracedCorners,
+) -> Result<Buffer, RenderError> {
+    let none = [0_u32];
+    let corners: &[u32] = if traced_corners.corners.is_empty() {
         &none
     } else {
-        bytemuck::cast_slice(&scene.cutouts)
+        &traced_corners.corners
     };
-    let corners: &[u32] = if scene.corners.is_empty() {
-        &none
-    } else {
-        &scene.corners
-    };
-    let table = |name, words: &[u32]| {
-        Buffer::device_local(
-            gpu,
-            upload_pool,
-            name,
-            bytemuck::cast_slice(words),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-        )
-    };
-    Ok((
-        table("traced cutouts", cutouts)?,
-        table("traced corners", corners)?,
-    ))
+    Buffer::device_local(
+        gpu,
+        upload_pool,
+        "traced corners",
+        bytemuck::cast_slice(corners),
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+    )
 }
 
 #[cfg(test)]
@@ -1290,35 +1383,51 @@ mod tests {
             |_| true,
         )
         .unwrap();
-        let traced =
-            TracedScene::new(&geometry, &instances, &batch.instances, materials.records()).unwrap();
+        let traced = TracedScene::new(&instances, &batch.instances, materials.records());
         (geometry, instances, traced)
     }
 
     #[test]
-    fn glass_is_left_out_of_the_traced_scene_and_cut_out_surfaces_are_listed() {
+    fn glass_is_left_out_of_the_traced_scene_and_cut_out_surfaces_are_marked() {
         let (geometry, instances, traced) = scene();
-        let kept: Vec<Option<u32>> = traced
+        let cut_out: Vec<bool> = traced
             .instances
             .iter()
-            .map(|instance| instance.cutout)
+            .map(|instance| instance.is_cut_out)
             .collect();
-        assert_eq!(kept, [None, Some(0), Some(1), None]);
+        assert_eq!(cut_out, [false, true, true, false]);
         assert_eq!(
             traced.instances[1].world_from_local,
             instances[2].world_from_local
         );
-        // Both leaves read the corners of the one barrel, its material the
-        // leaf's.
-        assert_eq!(traced.cutouts[0], traced.cutouts[1]);
+        // Both leaves name the leaf's material, the barrel another.
+        assert_eq!(traced.instances[1].material, traced.instances[2].material);
+        assert_ne!(traced.instances[1].material, traced.instances[3].material);
+        // Every surface reads the corners of its mesh, the leaves those of
+        // the one barrel.
+        let mut corners = TracedCorners::default();
+        for instance in &traced.instances {
+            let mesh = traced_mesh(&geometry, instance.mesh).unwrap();
+            corners.add(instance.mesh, &mesh).unwrap();
+        }
+        let skip = traced_mesh(&geometry, instances[0].mesh).unwrap();
         let barrel = traced_mesh(&geometry, instances[2].mesh).unwrap();
-        let corners: Vec<u32> = barrel
+        let expected: Vec<u32> = skip
             .indices
             .iter()
-            .map(|index| index + barrel.first_vertex)
+            .map(|index| index + skip.first_vertex)
+            .chain(
+                barrel
+                    .indices
+                    .iter()
+                    .map(|index| index + barrel.first_vertex),
+            )
             .collect();
-        assert_eq!(traced.corners, corners);
-        assert_eq!(traced.cutouts[0][1], 0);
+        assert_eq!(corners.corners, expected);
+        let leaves = [1, 2].map(|place| corners.surface(&traced.instances[place]).unwrap());
+        assert_eq!(leaves[0], leaves[1]);
+        assert_eq!(leaves[0][1], place_of(skip.indices.len()).unwrap());
+        assert_eq!(corners.surface(&traced.instances[0]).unwrap()[1], 0);
     }
 
     #[test]
@@ -1337,22 +1446,30 @@ mod tests {
             |_| true,
         )
         .unwrap();
-        let changed =
-            TracedScene::new(&geometry, &instances, &batch.instances, materials.records()).unwrap();
+        let changed = TracedScene::new(&instances, &batch.instances, materials.records());
         assert_eq!(changed, traced);
         // A move is another scene.
         instances[0].world_from_local = Mat4::from_translation(Vec3::Z);
-        let moved =
-            TracedScene::new(&geometry, &instances, &batch.instances, materials.records()).unwrap();
+        let moved = TracedScene::new(&instances, &batch.instances, materials.records());
         assert_ne!(moved, traced);
     }
 
     #[test]
     fn what_moves_is_traced_whole_and_glass_left_out() {
-        let (_, instances, _) = scene();
-        let moving: Vec<TracedInstance> = moving_traced(&instances).collect();
+        let (geometry, instances, _) = scene();
+        let mut materials = MaterialTable::default();
+        let batch = Batch::new(
+            &geometry,
+            &instances,
+            BatchKind::Moving,
+            &mut materials,
+            |_| true,
+        )
+        .unwrap();
+        let moving: Vec<TracedInstance> = moving_traced(&instances, &batch.instances).collect();
         assert_eq!(moving.len(), instances.len() - 1);
-        assert!(moving.iter().all(|instance| instance.cutout.is_none()));
+        assert!(moving.iter().all(|instance| !instance.is_cut_out));
+        assert_eq!(moving[1].material, batch.instances[2].material);
     }
 
     #[test]
@@ -1366,9 +1483,10 @@ mod tests {
         let traced = TracedInstance {
             mesh: scene().1[0].mesh,
             world_from_local,
-            cutout: None,
+            material: 3,
+            is_cut_out: false,
         };
-        let record = TopLevelInstance::new(&traced, 0xABCD_0000, anchor);
+        let record = TopLevelInstance::new(&traced, (0xABCD_0000, 5), anchor);
         let point = Vec3::new(0.3, -0.7, 1.1);
         let rows: Vec<&[f32]> = record.transform.chunks_exact(4).collect();
         let moved: Vec<f32> = rows
@@ -1378,6 +1496,7 @@ mod tests {
         let expected = world_from_local.transform_point3(point) - anchor;
         assert!((Vec3::from_slice(&moved) - expected).length() < 1e-4);
         assert_eq!(record.structure, 0xABCD_0000);
+        assert_eq!(record.custom_index_and_mask & LOW_BITS_MASK, 5);
         assert_eq!(
             record.custom_index_and_mask >> HIGH_BYTE_SHIFT,
             u32::from(EVERY_RAY)
@@ -1390,10 +1509,10 @@ mod tests {
 
         let leaf = TopLevelInstance::new(
             &TracedInstance {
-                cutout: Some(7),
+                is_cut_out: true,
                 ..traced
             },
-            0,
+            (0, 7),
             anchor,
         );
         assert_eq!(leaf.custom_index_and_mask & LOW_BITS_MASK, 7);
@@ -1430,9 +1549,10 @@ mod tests {
                         f32::from(u16::try_from(place).unwrap()),
                         0.0,
                     )),
-                    cutout: None,
+                    material: 0,
+                    is_cut_out: false,
                 };
-                TopLevelInstance::new(&traced, 0x1000, Vec3::ZERO)
+                TopLevelInstance::new(&traced, (0x1000, 0), Vec3::ZERO)
             })
             .collect()
     }

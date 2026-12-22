@@ -453,15 +453,19 @@ fn passes_text(times: Option<&PassTimes>) -> String {
          (of which the far cascade {:.3} ms)\n\
          Shadows of point and spot lights on the graphics card, mean: {:.3} ms\n\
          Sky occlusion on the graphics card, mean: {:.3} ms\n\
+         Probes of indirect light on the graphics card, mean: {:.3} ms\n\
          Top-level acceleration structure on the graphics card, mean: {:.3} ms\n\
          Light grid on the graphics card, mean: {:.3} ms\n\
+         Lighting pass on the graphics card, mean: {:.3} ms\n\
          Temporal anti-aliasing on the graphics card, mean: {:.3} ms\n",
         times.shadows,
         times.far_cascade,
         times.light_shadows,
         times.sky_occlusion,
+        times.probes,
         times.top_level,
         times.light_grid,
+        times.lighting,
         times.temporal_aa,
     )
 }
@@ -495,7 +499,7 @@ pub(crate) fn write_report(setting: &Setting, figures: &Figures) -> Result<PathB
 
 #[cfg(test)]
 mod tests {
-    use coriolis_render::FrameFigures;
+    use coriolis_render::{FrameFigures, IndirectLightFigures};
 
     use super::*;
 
@@ -533,6 +537,8 @@ mod tests {
                         light_grid: 0.04,
                         light_shadows: 0.25,
                         temporal_aa: 0.12,
+                        probes: 0.5,
+                        lighting: 0.08,
                     }),
                     lights: LightFigures {
                         immobile: 12,
@@ -553,6 +559,7 @@ mod tests {
                             kept_redrawn: 1 - u64::from(number % 2),
                         },
                     },
+                    indirect_light: IndirectLightFigures::default(),
                 },
                 memory: u64::from(number) * 1_048_576,
             })
@@ -680,6 +687,8 @@ mod tests {
             "Shadows of the sun and the moon on the graphics card, mean: 1.005 ms \
              (of which the far cascade 0.201 ms)",
             "Sky occlusion on the graphics card, mean: 0.300 ms",
+            "Probes of indirect light on the graphics card, mean: 0.500 ms",
+            "Lighting pass on the graphics card, mean: 0.080 ms",
             "Top-level acceleration structure on the graphics card, mean: 0.100 ms",
             "Light grid on the graphics card, mean: 0.040 ms",
             "Shadows of point and spot lights on the graphics card, mean: 0.250 ms",

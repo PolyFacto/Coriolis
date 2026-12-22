@@ -1,9 +1,10 @@
 // How bright the picture is made, how much the brightest light spreads, how
-// far the sun, the moon and the lights cast shadows and how dark the sky
-// leaves an interior. What a player can see in the dark, through glare, in the shade of
-// a distant building and in a room depends on them, so they are the server's
-// values, sent to its clients: nobody sees better than the others. Saving
-// this file applies it to the running server and its clients.
+// far the sun, the moon and the lights cast shadows, how dark the sky
+// leaves an interior and how much light bounces into it. What a player can
+// see in the dark, through glare, in the shade of a distant building and in
+// a room depends on them, so they are the server's values, sent to its
+// clients: nobody sees better than the others. Saving this file applies it
+// to the running server and its clients.
 (
     // Exposure, as Unreal's Auto Exposure Histogram, in two stages: a base
     // that follows the light of the sky, then the adaptation of the eye
@@ -159,26 +160,34 @@
         // most 8.
         filter_radius: 2.0,
     ),
-    // Sky occlusion, in the role of Unreal's Distance Field Ambient
-    // Occlusion: how much of the sky each pixel sees, which darkens the
+    // Sky occlusion, in the role of Lumen's Short Range Ambient Occlusion:
+    // how much of the sky each pixel sees close around it, which darkens the
     // light of the sky (its ambient light and its reflection) but never the
-    // sun's nor the moon's. A room gets the sky through its windows and
-    // darkens towards its back; a covered passage is dark. Each pixel casts
-    // rays by hardware ray tracing over the half of the sky its surface
-    // faces, then a blur smooths the grain without crossing the edges of
-    // objects. Glass hides no sky. The "sky_occlusion" view mode shows it in
-    // grey, white where the whole sky is seen.
+    // sun's nor the moon's. The probes of indirect light (below) carry the
+    // sky's light and its occlusion by walls at large, the back of a room or
+    // a covered passage; this only adds the detail of contact the probes are
+    // too far apart for: a corner, under a table, behind a crate. Each pixel
+    // casts short rays by hardware ray tracing over the half of the sky its
+    // surface faces, then a blur smooths the grain without crossing the
+    // edges of objects. Glass hides no sky. The "sky_occlusion" view mode
+    // shows it in grey, white where the whole sky is seen.
     sky_occlusion: (
+        // Whether sky occlusion is worked out at all: false, every pixel
+        // sees the whole sky, to compare the picture with and without the
+        // detail of contact.
+        enabled: true,
         // Rays each pixel casts, from 1 to 16, traced at half the resolution
         // of the screen: more rays, less grain before the blur, at a cost.
-        // With 4, the rays and the blur take about a third of a millisecond
-        // at 1920x1080 on a GeForce RTX 4070 Ti.
+        // With 4, the rays and the blur took about a third of a millisecond
+        // at 1920x1080 on a GeForce RTX 4070 Ti when they looked 10 m away.
         rays_per_pixel: 4,
         // How far a ray looks, in metres, as Unreal's Occlusion Max
-        // Distance (10 by default there): what is farther hides no sky. A
-        // longer distance darkens wide courtyards and streets; a shorter one
-        // leaves the back of a deep room lit. At most 100.
-        max_distance: 10.0,
+        // Distance: what is farther hides no sky. 1 m keeps it to contact
+        // (a corner, the foot of a wall, under a table), as Lumen's short
+        // range occlusion; longer darkens what the probes already darken,
+        // twice. Set it back to 10, with indirect_light switched off, to
+        // see the light of step 9. Above 0, at most 100.
+        max_distance: 1.0,
         // How far the blur reaches, in pixels of the half resolution image
         // on each side, at most 16: wider is smoother but softer. 0 shows
         // the rays as traced, grain and all. 6 is 12 pixels of the screen.
@@ -197,9 +206,66 @@
         // second at 60 frames a second, the cycle the rays turn over. A
         // pixel keeps what it gathered while it shows the same surface (by
         // the two thresholds above) and starts afresh where something moved
-        // away from it. More is smoother, still and moving, but the darkness
-        // of a room follows a door opened more slowly. From 1, none, to 240.
+        // away from it. More is smoother, still and moving, but the shade
+        // of contact follows a crate moved more slowly. From 1, none, to
+        // 240.
         history_frames: 16,
+    ),
+    // Indirect light, as NVIDIA RTXGI's DDGI probes, or what Lumen's
+    // global illumination gives in Unreal: the light of the sun, the moon
+    // and the sky that bounces off walls, floors and ceilings into rooms,
+    // under arcades and into shade. Probes stand on regular grids around
+    // the camera, nested from fine to coarse; each casts rays by hardware
+    // ray tracing, lights what they meet by the sun, the moon and the
+    // probes themselves (so light bounces more than once) and keeps the
+    // light it gathered. Each pixel reads the eight probes around it, each
+    // weighed by whether it sees the pixel, so that light does not leak
+    // through a wall. Beyond the last grid, the sky's light as before,
+    // with no bounce. Lamps do not bounce yet. The "indirect_light" view
+    // mode shows the light of the probes alone, and the "probes" view mode
+    // each probe as a small ball.
+    indirect_light: (
+        // Whether the probes light the scene: false gives the sky's light
+        // as in step 9 instead (its ambient light darkened by sky
+        // occlusion), to compare and to measure what the probes cost.
+        enabled: true,
+        // Probes of each grid across, along both horizontal axes, and high,
+        // as a DDGI volume's Probe Counts: each from 4 to 64, and at most
+        // 32768 in all. More reaches farther at the same spacing, at a
+        // cost in memory and rays.
+        grid_probes: (32, 32, 12),
+        // Metres between neighbouring probes of each grid, the finest grid
+        // first, as a volume's Probe Spacing, one to four grids each wider
+        // than the one before. With 32 probes across, 1 m covers 32 m
+        // around the camera, the size of a few rooms, and 27 m covers 864
+        // m. Closer probes follow the shape of a room more finely; a wall
+        // thinner than the finest spacing may still leak a little.
+        spacings: [1.0, 3.0, 9.0, 27.0],
+        // Rays a probe casts each time it is updated, as DDGI's Probe Num
+        // Rays, from 16 to 256: more, less grain in the light of a room,
+        // at a cost.
+        rays_per_probe: 128,
+        // The ceiling of rays all grids cast in a frame, the nearest grid
+        // updated most often, up to 4194304: what holds the cost of the
+        // probes, measured against a budget of 1 ms. Less updates the
+        // probes less often, so the light follows a change more slowly.
+        rays_per_frame: 500000,
+        // Seconds the light of a probe takes to reach 90 % of a change, as
+        // DDGI's Probe Hysteresis told as a time: a shutter opened on a
+        // dark room lights it within about this. Shorter follows sooner but
+        // shows more grain and flicker. Above 0, at most 10.
+        reaction_time: 1.0,
+        // How far a probe ray looks, in metres, as DDGI's Probe Max Ray
+        // Distance: what a ray meets nothing within takes the sky's light.
+        // Above 0, at most 10000.
+        ray_distance: 1000.0,
+        // How far the point that reads the probes is pushed off its
+        // surface, along its normal and towards the camera, as a share of
+        // the spacing of the grid it reads, as DDGI's Normal Bias and View
+        // Bias: each from 0 to 1. More keeps light from leaking at the foot
+        // of a wall; too much lets light through a thin wall.
+        normal_bias: 0.2,
+        view_bias: 0.2,
     ),
     // The temporal anti-aliasing, as Unreal's Temporal AA: each frame is
     // drawn from a point shifted by less than a pixel, and the picture keeps

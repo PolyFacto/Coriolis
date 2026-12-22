@@ -45,11 +45,11 @@ use crate::error::RenderError;
 use crate::gpu::Gpu;
 use crate::interface::{
     FRAME_SET, GEOMETRY_SET, SKY_BLUR_DOWN, SKY_HISTORY_RESTARTS, SKY_OCCLUSION_BLURRED_BINDING,
-    SKY_OCCLUSION_CORNERS_BINDING, SKY_OCCLUSION_CUTOUTS_BINDING, SKY_OCCLUSION_GROUP_SIDE,
-    SKY_OCCLUSION_GUIDE_BINDING, SKY_OCCLUSION_HISTORY_BINDING,
-    SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING, SKY_OCCLUSION_RESOLUTION_SHIFT,
-    SKY_OCCLUSION_SCENE_BINDING, SKY_OCCLUSION_SET, SKY_OCCLUSION_TRACED_BINDING,
-    SKY_OCCLUSION_VISIBILITY_BINDING, SKY_RAY_TILE_SIDE, SkyOcclusionConstants,
+    SKY_OCCLUSION_CORNERS_BINDING, SKY_OCCLUSION_GROUP_SIDE, SKY_OCCLUSION_GUIDE_BINDING,
+    SKY_OCCLUSION_HISTORY_BINDING, SKY_OCCLUSION_PREVIOUS_GUIDE_BINDING,
+    SKY_OCCLUSION_RESOLUTION_SHIFT, SKY_OCCLUSION_SCENE_BINDING, SKY_OCCLUSION_SET,
+    SKY_OCCLUSION_SURFACES_BINDING, SKY_OCCLUSION_TRACED_BINDING, SKY_OCCLUSION_VISIBILITY_BINDING,
+    SKY_RAY_TILE_SIDE, SkyOcclusionConstants,
 };
 use crate::pipeline::{create_compute_pipeline, size_as_u32};
 use crate::projection::pixels_as_f32;
@@ -162,6 +162,8 @@ const SET_COUNT: usize = 3;
 /// dark an interior is matters for fairness.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SkyOcclusionSettings {
+    /// Whether it is traced; off, every pixel sees the whole sky.
+    pub enabled: bool,
     /// Rays each traced pixel casts.
     pub rays_per_pixel: u32,
     /// How far a ray looks, in metres: what it meets farther than that
@@ -600,7 +602,7 @@ impl SkyOcclusion {
                 vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
             ),
             binding(
-                SKY_OCCLUSION_CUTOUTS_BINDING,
+                SKY_OCCLUSION_SURFACES_BINDING,
                 vk::DescriptorType::STORAGE_BUFFER,
             ),
             binding(
@@ -643,7 +645,7 @@ impl SkyOcclusion {
         /// Storage images of a set: the guide, the traced, the blurred, the
         /// visibility, the previous guide and the history.
         const IMAGES_PER_SET: u32 = 6;
-        /// Storage buffers of a set: the cutouts and the corners.
+        /// Storage buffers of a set: the surfaces and the corners.
         const BUFFERS_PER_SET: u32 = 2;
         let set_count = u32::try_from(frame_count).map_err(|_| RenderError::ResourceTooLarge)?;
         let pool_sizes = [
@@ -688,7 +690,7 @@ impl SkyOcclusion {
                 .buffer(buffer)
                 .range(vk::WHOLE_SIZE)]
         };
-        let (cutouts, corners) = (buffer(traced.cutouts), buffer(traced.corners));
+        let (surfaces, corners) = (buffer(traced.surfaces), buffer(traced.corners));
         let mut scene_write = vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(SKY_OCCLUSION_SCENE_BINDING)
@@ -699,9 +701,9 @@ impl SkyOcclusion {
             scene_write,
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
-                .dst_binding(SKY_OCCLUSION_CUTOUTS_BINDING)
+                .dst_binding(SKY_OCCLUSION_SURFACES_BINDING)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&cutouts),
+                .buffer_info(&surfaces),
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(SKY_OCCLUSION_CORNERS_BINDING)
@@ -865,7 +867,7 @@ impl SkyOcclusion {
     /// previous frame when the frame keeps what that frame gathered: they
     /// leave how much of the sky each pixel sees for the lighting pass.
     /// Without `geometry_set`, before any mesh exists, every pixel sees the
-    /// whole sky.
+    /// whole sky, as it does while sky occlusion is off.
     pub(crate) fn record(
         &self,
         commands: vk::CommandBuffer,
@@ -884,7 +886,7 @@ impl SkyOcclusion {
         let device = &self.gpu.device;
         // What the previous frame read is written again.
         self.barrier(commands, READERS, vk::AccessFlags::SHADER_READ);
-        let Some(geometry_set) = geometry_set else {
+        let Some(geometry_set) = geometry_set.filter(|_| settings.enabled) else {
             let whole_sky = vk::ClearColorValue { float32: [1.0; 4] };
             // SAFETY: the command buffer is being recorded outside a
             // rendering scope, and the image was created for transfers and
@@ -1115,6 +1117,7 @@ mod tests {
 
     fn settings() -> SkyOcclusionSettings {
         SkyOcclusionSettings {
+            enabled: true,
             rays_per_pixel: 2,
             max_distance: 10.0,
             blur_radius: 4,

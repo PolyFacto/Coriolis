@@ -15,7 +15,8 @@ use coriolis_net::{
     Compensation, Hit, LinkConditions, LinkStats, PlayerId, ServerStats, ShotOutcome,
 };
 use coriolis_render::{
-    DebugView, ExposureFigures, FrameFigures, LightFigures, LightShadowFigures, PassTimes,
+    DebugView, ExposureFigures, FrameFigures, IndirectLightFigures, LightFigures,
+    LightShadowFigures, PassTimes,
 };
 use coriolis_samples::SampleScene;
 use coriolis_sim::LightSwitches;
@@ -810,15 +811,36 @@ fn exposure_text(exposure: &ExposureFigures) -> String {
 fn passes_text(times: &PassTimes) -> String {
     format!(
         "Graphics card over the last second: shadows {:.2} ms (far cascade {:.2} ms), \
-         shadows of lights {:.2} ms, sky occlusion {:.2} ms, top-level structure {:.2} ms, \
-         light grid {:.2} ms, temporal anti-aliasing {:.2} ms",
+         shadows of lights {:.2} ms, sky occlusion {:.2} ms, probes {:.2} ms, \
+         top-level structure {:.2} ms, light grid {:.2} ms, lighting {:.2} ms, \
+         temporal anti-aliasing {:.2} ms",
         times.shadows,
         times.far_cascade,
         times.light_shadows,
         times.sky_occlusion,
+        times.probes,
         times.top_level,
         times.light_grid,
+        times.lighting,
         times.temporal_aa
+    )
+}
+
+/// What the panel says of the probes of indirect light of a frame: how
+/// many there are, how many it updated, how many stand inside something or
+/// wait for their first update, and the graphics memory they hold. What the
+/// graphics card counted is missing from the first frames drawn with the
+/// panel open.
+fn indirect_light_text(probes: &IndirectLightFigures) -> String {
+    let counted = match (probes.off, probes.waiting) {
+        (Some(off), Some(waiting)) => format!(", {off} inside something, {waiting} waiting"),
+        _ => String::new(),
+    };
+    format!(
+        "Probes: {} in every grid, {} updated{counted}, {:.1} MiB",
+        probes.probes,
+        probes.updated,
+        mebibytes(probes.video_memory)
     )
 }
 
@@ -895,6 +917,7 @@ fn show_rendering(
     }
     ui.label(lights_text(&figures.frame.lights));
     ui.label(light_shadows_text(&figures.frame.lights.shadows));
+    ui.label(indirect_light_text(&figures.frame.indirect_light));
     if let Some(times) = &pass_times {
         ui.label(passes_text(times));
     }
@@ -1050,6 +1073,8 @@ mod tests {
             light_grid: 0.05,
             light_shadows: 0.4,
             temporal_aa: 0.15,
+            probes: 0.6,
+            lighting: 0.25,
         };
         stats.record(Duration::from_millis(900));
         stats.note_passes(Some(times(4.0)));
@@ -1071,8 +1096,9 @@ mod tests {
         assert_eq!(
             passes_text(&mean),
             "Graphics card over the last second: shadows 2.00 ms (far cascade 0.50 ms), \
-             shadows of lights 0.40 ms, sky occlusion 0.30 ms, top-level structure 0.00 ms, \
-             light grid 0.05 ms, temporal anti-aliasing 0.15 ms"
+             shadows of lights 0.40 ms, sky occlusion 0.30 ms, probes 0.60 ms, \
+             top-level structure 0.00 ms, light grid 0.05 ms, lighting 0.25 ms, \
+             temporal anti-aliasing 0.15 ms"
         );
     }
 
@@ -1093,6 +1119,26 @@ mod tests {
         stats.record(Duration::from_secs(3));
         assert_eq!(stats.worst(), Some(Duration::from_secs(3)));
         assert_eq!(stats.average(), Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn the_probes_are_counted_once_the_graphics_card_counted_them() {
+        let mut probes = IndirectLightFigures {
+            probes: 27_648,
+            updated: 3906,
+            video_memory: 3 * 1_048_576,
+            ..IndirectLightFigures::default()
+        };
+        assert_eq!(
+            indirect_light_text(&probes),
+            "Probes: 27648 in every grid, 3906 updated, 3.0 MiB"
+        );
+        probes.off = Some(120);
+        probes.waiting = Some(0);
+        assert_eq!(
+            indirect_light_text(&probes),
+            "Probes: 27648 in every grid, 3906 updated, 120 inside something, 0 waiting, 3.0 MiB"
+        );
     }
 
     #[test]
@@ -1120,6 +1166,7 @@ mod tests {
             exposure: None,
             pass_times: None,
             lights: LightFigures::default(),
+            indirect_light: IndirectLightFigures::default(),
         };
         let lines = figures_text(&frame);
         assert_eq!(lines[0], "Objects: 5078 in the scene");

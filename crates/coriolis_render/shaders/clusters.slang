@@ -55,6 +55,10 @@
 [[vk::binding(SKY_VIEW_BINDING, FRAME_SET)]] Sampler2D<float4> sky_view_table;
 [[vk::binding(AERIAL_PERSPECTIVE_BINDING, FRAME_SET)]] Sampler3D<float4> aerial_perspective;
 [[vk::binding(SKY_IRRADIANCE_BINDING, FRAME_SET)]] StructuredBuffer<float4> sky_harmonics;
+[[vk::binding(PROBE_UNIFORMS_BINDING, FRAME_SET)]] ConstantBuffer<ProbeUniforms> probe_uniforms;
+[[vk::binding(PROBE_IRRADIANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_irradiance;
+[[vk::binding(PROBE_DISTANCE_BINDING, FRAME_SET)]] Sampler2DArray<float4> probe_distance;
+[[vk::binding(PROBE_RECORDS_BINDING, FRAME_SET)]] StructuredBuffer<ProbeRecord> probe_records;
 
 [[vk::binding(VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<VertexRecord> vertices;
 [[vk::binding(CLUSTER_VERTICES_BINDING, GEOMETRY_SET)]] StructuredBuffer<uint> cluster_vertices;
@@ -70,6 +74,7 @@
 
 [[vk::push_constant]] ConstantBuffer<DrawConstants> draw;
 
+#include "materials.slang"
 #include "lighting.slang"
 #include "atmosphere.slang"
 #include "motion.slang"
@@ -535,19 +540,6 @@ void task_main(uint3 group : SV_GroupID)
 // Number of bits of a 32-bit word.
 static const uint WORD_BITS = 32;
 
-// The colour painted on a vertex: red, green, blue and alpha, each an
-// unsigned normalised value, red in the lowest bits.
-float4 unpack_colour(uint packed)
-{
-    uint mask = (1u << COLOUR_CHANNEL_BITS) - 1;
-    uint4 channels = uint4(
-        packed & mask,
-        (packed >> COLOUR_CHANNEL_BITS) & mask,
-        (packed >> (2 * COLOUR_CHANNEL_BITS)) & mask,
-        packed >> (3 * COLOUR_CHANNEL_BITS));
-    return float4(channels) / float(mask);
-}
-
 // The tangent packed in a vertex: three signed normalised components, then
 // the sign that orients the third axis of the surface.
 float4 unpack_tangent(uint packed)
@@ -718,14 +710,6 @@ bool is_arriving_pixel(float2 position, float share)
     uint2 cell = uint2(position) % DITHER_SIDE;
     uint place = DITHER_ORDER[cell.y * DITHER_SIDE + cell.x] ^ temporal_rank(frame.temporal_index);
     return (float(place) + 0.5) / float(DITHER_SIDE * DITHER_SIDE) < share;
-}
-
-// The texture coordinates a map of a material is read at: the second ones
-// when the material's flag `second_uv` says so, else the first ones times
-// the material's tiling.
-float2 map_uv(MaterialRecord material, uint second_uv, float4 uvs)
-{
-    return (material.flags & second_uv) != 0 ? uvs.zw : uvs.xy * material.tiling.xy;
 }
 
 // A map of a material at its texture coordinates, or `absent` when the
@@ -1219,14 +1203,15 @@ TransparentOutput transparent_main(VertexOutput input, bool is_front : SV_IsFron
         // Clean glass, as most of a pane is, skips the light of its dirt.
         float3 relative = input.relative_position;
         float2 pixel = input.clip_position.xy;
+        float3 irradiance = indirect_irradiance(frame.camera_position.xyz + relative, normal, to_viewer);
         dirt = coverage > 0.0
-            ? reflected_light(covered, surface.occlusion, to_viewer, visibility)
+            ? reflected_light(covered, surface.occlusion, to_viewer, visibility, irradiance)
                 + point_lights(covered, to_viewer, relative, pixel, false, float3(0.0))
             : float3(0.0);
         Surface pane = covered;
         pane.base_colour = tint * clear_opacity;
         pane.metal = 0.0;
-        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility)
+        clear = reflected_light(pane, surface.occlusion, to_viewer, visibility, irradiance)
             + point_lights(pane, to_viewer, relative, pixel, false, float3(0.0));
     }
     else

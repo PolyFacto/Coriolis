@@ -36,11 +36,12 @@ use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
     COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_LIGHTS_LEFT_OUT,
     COUNTER_MOST_LIGHTS_IN_CELL, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
-    COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
-    DRAW_KEEPS_LEVELS, DRAW_MOVES, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms,
-    GEOMETRY_SET, InstanceRecord, LightRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES,
-    MaterialRecord, MotionRecord, RunRecord, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE,
-    VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY, VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL,
+    COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_PROBES_OFF, COUNTER_PROBES_WAITING,
+    COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY, DRAW_KEEPS_LEVELS, DRAW_MOVES, DRAW_REMEMBERS,
+    DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET, InstanceRecord, LightRecord,
+    MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, MotionRecord, RunRecord,
+    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_INDIRECT_LIGHT, VIEW_LAYERS,
+    VIEW_LIGHT_COMPLEXITY, VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL,
     VIEW_MOTION_VECTORS, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
     VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
 };
@@ -53,6 +54,9 @@ use crate::material::MaterialTable;
 use crate::occlusion::{GridSize, ScreenProjection};
 use crate::pipeline::FAR_DEPTH;
 use crate::post::{Post, SCENE_COLOUR_TO_POST};
+use crate::probes::{
+    IndirectLightFigures, IndirectLightSettings, ProbeSample, ProbeViews, ProbeWork, Probes,
+};
 use crate::projection::{clip_from_view, pixels_as_f32, view_from_camera_relative_world};
 use crate::scene::{
     Batch, BatchKind, Geometry, Instance, MISSING_TEXTURE, MeshHandle, TextureHandle, Totals,
@@ -148,11 +152,13 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            over a copy each frame, the brighter of the sun and the moon \
                            shadowed by four fine \
                            cascades and a far one drawn over four frames, its casters chosen \
-                           by the graphics card, and by contact shadows, the sky darkened by \
-                           how much of it each pixel sees, traced by hardware ray tracing at \
-                           half resolution and smoothed by a blur that depth and normals \
-                           stop, leaves lit from behind too, seen through the haze of the \
-                           atmosphere; then glass, one draw per object from the farthest \
+                           by the graphics card, and by contact shadows, the light of the \
+                           sky and what it bounces off read from four nested grids of probes \
+                           around the camera, updated by hardware ray tracing within a \
+                           ceiling of rays a frame, darkened at contact by how much of the \
+                           sky each pixel sees within a metre, traced at half resolution and \
+                           smoothed by a blur that depth and normals stop, leaves lit from \
+                           behind too, seen through the haze of the atmosphere; then glass, one draw per object from the farthest \
                            to the nearest, filtering what is behind it; then smoothed over \
                            time, each frame drawn from a camera shifted by a fraction of a \
                            pixel along a cycle of 16 and mixed with the frames before it, \
@@ -163,7 +169,7 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            base that follows the light, the eye adapting far towards light \
                            and little towards darkness and measuring the lit part of the \
                            picture at night, with Unreal's Standard bloom held below a \
-                           ceiling and filmic tone mapping (step 9)";
+                           ceiling and filmic tone mapping (step 10, first branch)";
 
 /// Number of texels along each side of the table of the environment BRDF.
 const ENVIRONMENT_BRDF_SIZE: u32 = 32;
@@ -212,12 +218,13 @@ const REMEMBERED_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
     vk::AccessFlags::SHADER_READ.as_raw() | vk::AccessFlags::SHADER_WRITE.as_raw(),
 );
 
-/// Swapchain image just acquired, about to be drawn to.
+/// Swapchain image just acquired, about to be drawn to by a pass that
+/// loads what it holds (`begin_fullscreen`).
 const TARGET_TO_DRAWABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::empty(),
-    destination_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    destination_access: ATTACHMENT_LOADED_AND_WRITTEN,
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
     destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
 };
@@ -232,13 +239,20 @@ const TARGET_TO_PRESENTABLE: LayoutChange = LayoutChange {
     destination_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
 };
 
+/// Accesses of a pass that loads a colour attachment and writes it, as
+/// every pass begun by `begin_fullscreen` does.
+const ATTACHMENT_LOADED_AND_WRITTEN: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw(),
+);
+
 /// Image of a renderer without a window, about to be drawn to: its
 /// previous picture is discarded once any copy of it is done.
 const IMAGE_TO_DRAWABLE: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::UNDEFINED,
     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::empty(),
-    destination_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+    destination_access: ATTACHMENT_LOADED_AND_WRITTEN,
     source_stage: vk::PipelineStageFlags::TRANSFER,
     destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
 };
@@ -290,23 +304,25 @@ const SCENE_COLOUR_TO_BLENDED: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     source_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-    destination_access: vk::AccessFlags::from_raw(
-        vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
-            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw(),
-    ),
+    destination_access: ATTACHMENT_LOADED_AND_WRITTEN,
     source_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
     destination_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
 };
 
 /// Depth buffer the geometry passes left, about to be read by the lighting
-/// pass.
+/// pass, then tested, never written, by the stars and what is seen through.
 const DEPTH_TO_LIGHTING: LayoutChange = LayoutChange {
     old_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     new_layout: DEPTH_READ_LAYOUT,
     source_access: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-    destination_access: vk::AccessFlags::SHADER_READ,
+    destination_access: vk::AccessFlags::from_raw(
+        vk::AccessFlags::SHADER_READ.as_raw()
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw(),
+    ),
     source_stage: DEPTH_STAGES,
-    destination_stage: LIGHTING_READERS,
+    destination_stage: vk::PipelineStageFlags::from_raw(
+        LIGHTING_READERS.as_raw() | DEPTH_STAGES.as_raw(),
+    ),
 };
 
 /// Depth buffer the lighting pass and the temporal anti-aliasing read,
@@ -434,6 +450,16 @@ pub enum DebugView {
     /// sky moves by the turn of the camera. Drawn without the temporal
     /// anti-aliasing.
     MotionVectors,
+    /// The light of the sky and of what bounces alone, as the probes of
+    /// indirect light give it to a white surface, as Unreal's Lumen Global
+    /// Illumination view: where a room is lit by the sky through its
+    /// windows and by the floor the sun lands on, and where light leaks.
+    IndirectLight,
+    /// The scene lit, each probe of indirect light drawn as a small sphere
+    /// lit by what it receives, as Unreal's visualisation of a Volumetric
+    /// Lightmap: its rim red, green, blue or yellow by its grid, from the
+    /// finest; magenta for a probe turned off, inside something.
+    Probes,
 }
 
 impl DebugView {
@@ -451,7 +477,9 @@ impl DebugView {
             | Self::Emissive
             | Self::LightingOnly
             | Self::Layers
-            | Self::ShadowCascades => true,
+            | Self::ShadowCascades
+            | Self::IndirectLight
+            | Self::Probes => true,
             Self::BaseColour
             | Self::WorldNormal
             | Self::Roughness
@@ -467,7 +495,7 @@ impl DebugView {
     }
 
     /// Every view, in the order a list shows them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Lit,
         Self::Clusters,
         Self::Objects,
@@ -488,6 +516,8 @@ impl DebugView {
         Self::ShadowCascades,
         Self::LightComplexity,
         Self::MotionVectors,
+        Self::IndirectLight,
+        Self::Probes,
     ];
 
     /// The name of the view in the debug panel and in data files.
@@ -514,6 +544,8 @@ impl DebugView {
             Self::ShadowCascades => "shadow_cascades",
             Self::LightComplexity => "light_complexity",
             Self::MotionVectors => "motion_vectors",
+            Self::IndirectLight => "indirect_light",
+            Self::Probes => "probes",
         }
     }
 
@@ -526,7 +558,7 @@ impl DebugView {
     /// The view as the shaders name it.
     fn mode(self) -> u32 {
         match self {
-            Self::Lit | Self::Surfaces => VIEW_LIT,
+            Self::Lit | Self::Surfaces | Self::Probes => VIEW_LIT,
             Self::Clusters => VIEW_CLUSTERS,
             Self::Objects => VIEW_OBJECTS,
             Self::Lods => VIEW_LODS,
@@ -545,6 +577,7 @@ impl DebugView {
             Self::ShadowCascades => VIEW_SHADOW_CASCADES,
             Self::LightComplexity => VIEW_LIGHT_COMPLEXITY,
             Self::MotionVectors => VIEW_MOTION_VECTORS,
+            Self::IndirectLight => VIEW_INDIRECT_LIGHT,
         }
     }
 }
@@ -608,6 +641,9 @@ pub struct FrameFigures {
     pub pass_times: Option<PassTimes>,
     /// The point and spot lights of the frame and what became of them.
     pub lights: LightFigures,
+    /// What became of the probes of indirect light; what the graphics
+    /// card counted and measured is read back like the counts.
+    pub indirect_light: IndirectLightFigures,
 }
 
 /// Where the scene is seen from.
@@ -671,6 +707,11 @@ pub struct Frame<'a> {
     pub picture: Picture,
     /// How much of the sky each pixel sees is traced and smoothed.
     pub sky_occlusion: SkyOcclusionSettings,
+    /// How the probes of indirect light are placed, traced and mixed.
+    pub indirect_light: IndirectLightSettings,
+    /// The points whose light of the probes the frame measures, at most
+    /// [`crate::PROBE_SAMPLE_LIMIT`]; those past it are left out.
+    pub probe_samples: &'a [ProbeSample],
     /// The instances that move: they are placed anew each frame.
     pub moving: &'a [Instance],
     /// The point and spot lights that move, or that the program places
@@ -1045,6 +1086,8 @@ impl FrameSlot {
             most_in_cell: read(COUNTER_MOST_LIGHTS_IN_CELL),
             left_out_of_cells: read(COUNTER_LIGHTS_LEFT_OUT),
         });
+        figures.indirect_light.off = Some(read(COUNTER_PROBES_OFF));
+        figures.indirect_light.waiting = Some(read(COUNTER_PROBES_WAITING));
         figures.pass_times = self.timer.read()?;
         Ok(Some(figures))
     }
@@ -1151,6 +1194,10 @@ struct FrameResources {
     /// How far the camera moved since the previous frame, when sky
     /// occlusion keeps the history that frame left.
     sky_history: Option<Vec3>,
+    /// What the passes of the probes of indirect light do.
+    probes: ProbeWork,
+    /// Whether the frame draws the probes over the scene.
+    shows_probes: bool,
     /// What it draws into the shadow maps.
     shadows: ShadowPass,
     /// Number of the point and spot lights it draws.
@@ -1207,6 +1254,27 @@ impl Surface {
         let last = GEOMETRY_IMAGE_COUNT - 1;
         (self.geometry_images[last], self.geometry_views[last])
     }
+}
+
+/// The sky, the plain map of the moon and the table of the environment
+/// BRDF, written in the frame sets of `frames`. Blocks until the copies
+/// are done.
+fn create_environment(
+    gpu: &Arc<Gpu>,
+    upload_pool: vk::CommandPool,
+    pipeline: &ClusterPipeline,
+    frames: &[FrameSlot],
+) -> Result<(Sky, GpuImage, GpuImage), RenderError> {
+    let environment_brdf = upload_environment_brdf(gpu, upload_pool)?;
+    let frame_uniforms: Vec<vk::Buffer> =
+        frames.iter().map(|slot| slot.uniforms.handle()).collect();
+    let sky = Sky::new(gpu, upload_pool, &frame_uniforms)?;
+    let moon_map = upload_plain_moon_map(gpu, upload_pool)?;
+    for slot in frames {
+        pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
+        pipeline.write_moon(slot.frame_set, moon_map.view());
+    }
+    Ok((sky, moon_map, environment_brdf))
 }
 
 /// Builds the table of the environment BRDF and copies it to graphics
@@ -1375,6 +1443,11 @@ pub struct Renderer {
     acceleration: Acceleration,
     /// The passes that work out how much of the sky each pixel sees.
     sky_occlusion: SkyOcclusion,
+    /// The probes of indirect light.
+    probes: Probes,
+    /// What the passes that trace rays were last bound to, as
+    /// [`Acceleration::generation`] counts it.
+    traced_generation: u64,
     /// The passes of the temporal anti-aliasing and their history.
     temporal_aa: TemporalAa,
     /// The shadows of the sun and the moon.
@@ -1471,17 +1544,12 @@ impl Renderer {
         let frames = (0..FRAMES_IN_FLIGHT)
             .map(|_| FrameSlot::new(&gpu, &pipeline))
             .collect::<Result<Vec<_>, _>>()?;
-        let environment_brdf = upload_environment_brdf(&gpu, upload_pool.handle)?;
-        let frame_uniforms: Vec<vk::Buffer> =
-            frames.iter().map(|slot| slot.uniforms.handle()).collect();
-        let sky = Sky::new(&gpu, upload_pool.handle, &frame_uniforms)?;
-        let moon_map = upload_plain_moon_map(&gpu, upload_pool.handle)?;
-        for slot in &frames {
-            pipeline.write_environment(slot.frame_set, sky.views(), environment_brdf.view());
-            pipeline.write_moon(slot.frame_set, moon_map.view());
-        }
+        let (sky, moon_map, environment_brdf) =
+            create_environment(&gpu, upload_pool.handle, &pipeline, &frames)?;
         let acceleration = Acceleration::new(&gpu, upload_pool.handle)?;
         let sky_occlusion = SkyOcclusion::new(&gpu, &pipeline, &acceleration)?;
+        let probes = Probes::new(&gpu, upload_pool.handle, &pipeline, &acceleration)?;
+        write_probe_views(&pipeline, &frames, &probes.views());
         let temporal_aa = TemporalAa::new(&gpu, pipeline.frame_set_layout())?;
         let shadows = ShadowMaps::new(&gpu, &pipeline, &frame_sets(&frames))?;
         let light_shadows = LightShadowMaps::new(
@@ -1520,8 +1588,10 @@ impl Renderer {
             texel_density_target: DEFAULT_TEXEL_DENSITY_TARGET,
             overlay_textures_to_free: Vec::new(),
             post,
+            traced_generation: acceleration.generation(),
             acceleration,
             sky_occlusion,
+            probes,
             temporal_aa,
             shadows,
             light_grid,
@@ -1908,7 +1978,7 @@ impl Renderer {
             &batch.instances,
             materials.records(),
         )?;
-        self.sky_occlusion.trace_through(&self.acceleration);
+        self.trace_through();
         self.light_shadows
             .set_scene(Casters::of(&batch, &materials));
         self.scene_materials = materials;
@@ -1997,6 +2067,9 @@ impl Renderer {
         };
         self.acceleration
             .prepare(&self.geometry, self.upload_pool.handle, frame.moving)?;
+        if self.acceleration.generation() != self.traced_generation {
+            self.trace_through();
+        }
 
         // Whatever may be refused is worked out before the frame is begun.
         let mut moving_materials = MaterialTable::starting_at(self.scene_materials.end()?);
@@ -2050,8 +2123,11 @@ impl Renderer {
 
         let slot_index = self.next_frame;
         self.reclaim_slot(slot_index)?;
-        self.acceleration
-            .write_instances(slot_index, frame.camera.position, frame.moving)?;
+        self.acceleration.write_instances(
+            slot_index,
+            frame.camera.position,
+            (frame.moving, &content.moving.instances),
+        )?;
         let Some(destination) = self.destination(slot_index)? else {
             return Ok(FrameFigures::default());
         };
@@ -2060,7 +2136,7 @@ impl Renderer {
             slot_index,
             surface,
             destination,
-            resources,
+            &resources,
             &transparent,
             &frame,
         )?;
@@ -2084,12 +2160,45 @@ impl Renderer {
         })
     }
 
+    /// Works out what the probes of indirect light do in the frame of slot
+    /// `index`, whose top-level structure is written, and points every
+    /// frame set to what they hold anew when the frame asks for probes of
+    /// another shape.
+    fn prepare_probes(
+        &mut self,
+        index: usize,
+        frame: &Frame<'_>,
+        content: &FrameContent,
+    ) -> Result<ProbeWork, RenderError> {
+        let camera = frame.camera.position;
+        let anchor = camera - self.acceleration.camera_offset(index);
+        let (work, replaced) = self.probes.prepare(
+            (index, self.upload_pool.handle),
+            &frame.indirect_light,
+            (camera, anchor, content.now),
+            frame.probe_samples,
+        )?;
+        if let Some(views) = replaced {
+            write_probe_views(&self.pipeline, &self.frames, &views);
+        }
+        Ok(work)
+    }
+
     /// Starts the temporal anti-aliasing afresh: the next frame keeps
     /// nothing of those before it and is the first of the cycle of the
     /// shifts of the camera, so that a still picture drawn again the same
     /// number of frames after a restart comes out the same to the pixel.
     pub fn restart_history(&mut self) {
         self.temporal_aa.restart();
+        self.probes.restart();
+    }
+
+    /// Points the passes that trace rays to what the structures of the
+    /// acceleration hold now. No frame may still be drawing.
+    fn trace_through(&mut self) {
+        self.sky_occlusion.trace_through(&self.acceleration);
+        self.probes.trace_through(&self.acceleration);
+        self.traced_generation = self.acceleration.generation();
     }
 
     /// The slot of one frame in flight.
@@ -2108,7 +2217,14 @@ impl Renderer {
         unsafe {
             self.gpu.device.wait_for_fences(&[drawn], true, u64::MAX)?;
         };
-        if let Some(counted) = self.slot(index)?.take_counted()? {
+        if let Some(mut counted) = self.slot(index)?.take_counted()? {
+            let probe_counts = (
+                counted.indirect_light.off.unwrap_or(0),
+                counted.indirect_light.waiting.unwrap_or(0),
+            );
+            if let Some(probes) = self.probes.take_figures(index, probe_counts)? {
+                counted.indirect_light = probes;
+            }
             self.counted = counted;
         }
         self.post.reclaim(index)?;
@@ -2249,6 +2365,17 @@ impl Renderer {
         ))
     }
 
+    /// The materials of a frame: those of the scene, then those of the
+    /// instances that move.
+    fn frame_materials(&self, content: &FrameContent) -> Vec<MaterialRecord> {
+        self.scene_materials
+            .records()
+            .iter()
+            .chain(content.moving_materials.records())
+            .copied()
+            .collect()
+    }
+
     /// Copies what a frame draws to its slot, and says what drawing it
     /// takes, with the draw calls of what is seen through, from the
     /// farthest to the nearest. The GPU must be done with the slot's last
@@ -2283,15 +2410,14 @@ impl Renderer {
             })
             .collect();
         let (light_count, light_figures) = self.prepare_lights(index, frame, content)?;
+        let probes = self.prepare_probes(index, frame, content)?;
+        let probe_figures = self.probes.figures(probes);
+        if frame.counts_culling {
+            self.probes.await_figures(index, probes);
+        }
         let uniforms = self.prepare_uniforms(index, frame, content, light_count)?;
         let shadows = self.prepare_shadows(index, frame, content)?;
-        let materials: Vec<MaterialRecord> = self
-            .scene_materials
-            .records()
-            .iter()
-            .chain(content.moving_materials.records())
-            .copied()
-            .collect();
+        let materials = self.frame_materials(content);
         let aimed_scene = AimedScene {
             generation: self.scene_generation,
             objects: scene_totals.objects,
@@ -2337,6 +2463,8 @@ impl Renderer {
             shows_overdraw: frame.view == DebugView::Overdraw,
             sky_occlusion: frame.sky_occlusion,
             sky_history: content.motion.kept_camera_motion(),
+            probes,
+            shows_probes: frame.view == DebugView::Probes && frame.indirect_light.enabled,
             shadows,
             light_count,
             slot: index,
@@ -2352,6 +2480,7 @@ impl Renderer {
             clusters: scene_totals.clusters + moving.totals.clusters,
             triangles: scene_totals.triangles + moving.totals.triangles,
             lights: light_figures,
+            indirect_light: probe_figures,
             ..FrameFigures::default()
         };
         slot.awaited = frame.counts_culling.then_some(figures);
@@ -2441,7 +2570,7 @@ impl Renderer {
         slot_index: usize,
         surface: Surface,
         destination: Destination,
-        resources: FrameResources,
+        resources: &FrameResources,
         transparent: &[TransparentDraw],
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
@@ -2464,6 +2593,15 @@ impl Renderer {
         self.mark(commands, resources, Mark::TopLevelStart);
         self.acceleration.record_build(commands, slot_index)?;
         self.mark(commands, resources, Mark::TopLevelEnd);
+        let geometry_set = self.geometry_buffers.as_ref().map(|_| self.geometry_set);
+        self.mark(commands, resources, Mark::ProbesStart);
+        self.probes.record(
+            commands,
+            slot_index,
+            (resources.frame_set, geometry_set),
+            resources.probes,
+        )?;
+        self.mark(commands, resources, Mark::ProbesEnd);
         self.record_frame(
             commands,
             destination,
@@ -2692,7 +2830,7 @@ impl Renderer {
         commands: vk::CommandBuffer,
         destination: Destination,
         surface: Surface,
-        resources: FrameResources,
+        resources: &FrameResources,
         transparent: &[TransparentDraw],
         frame: &Frame<'_>,
     ) -> Result<(), RenderError> {
@@ -2747,7 +2885,12 @@ impl Renderer {
         self.record_shadows(commands, resources);
 
         self.record_lighting(commands, &surface, resources)?;
-        self.record_transparent(commands, &surface, resources.frame_set, transparent);
+        self.record_transparent(
+            commands,
+            &surface,
+            (resources.frame_set, resources.shows_probes),
+            transparent,
+        );
         // Every mark is written, so that a frame without the temporal
         // anti-aliasing is timed too.
         self.mark(commands, resources, Mark::TemporalAaStart);
@@ -2807,7 +2950,7 @@ impl Renderer {
         &self,
         commands: vk::CommandBuffer,
         surface: &Surface,
-        resources: FrameResources,
+        resources: &FrameResources,
     ) -> Result<(), RenderError> {
         let frame_set = resources.frame_set;
         let device = &self.gpu.device;
@@ -2849,6 +2992,7 @@ impl Renderer {
             ),
         )?;
         self.mark(commands, resources, Mark::SkyOcclusionEnd);
+        self.mark(commands, resources, Mark::LightingStart);
         self.record_fullscreen(
             commands,
             surface.extent,
@@ -2859,10 +3003,40 @@ impl Renderer {
         );
         // SAFETY: rendering was begun by `record_fullscreen` just above.
         unsafe { device.cmd_end_rendering(commands) };
+        self.mark(commands, resources, Mark::LightingEnd);
         Ok(())
     }
 
-    /// Records the drawing of the stars, then of what is seen through, over
+    /// Records a draw of `vertex_count` vertices through `pipeline`, which
+    /// reads the frame's set, `frame_set`, and no other. The command buffer
+    /// must be inside a rendering scope, with the vertex buffers the
+    /// pipeline reads bound.
+    fn record_frame_draw(
+        &self,
+        commands: vk::CommandBuffer,
+        (pipeline, frame_set): (vk::Pipeline, vk::DescriptorSet),
+        vertex_count: u32,
+    ) {
+        let device = &self.gpu.device;
+        // SAFETY: the command buffer is inside a rendering scope, as this
+        // function requires, with the vertex buffers the pipeline reads
+        // bound; the frame's set belongs to the pipeline's layout.
+        unsafe {
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.layout(),
+                FRAME_SET,
+                &[frame_set],
+                &[],
+            );
+            device.cmd_draw(commands, vertex_count, 1, 0, 0);
+        }
+    }
+
+    /// Records the drawing of the stars, of the probes when the frame shows
+    /// them, then of what is seen through, over
     /// the lit scene colour, one draw call per transparent instance in the
     /// order given, tested against the depth buffer the lighting pass read,
     /// which stays as it is; then leaves the scene colour to be read. The
@@ -2872,14 +3046,14 @@ impl Renderer {
         &self,
         commands: vk::CommandBuffer,
         surface: &Surface,
-        frame_set: vk::DescriptorSet,
+        (frame_set, shows_probes): (vk::DescriptorSet, bool),
         transparent: &[TransparentDraw],
     ) {
         let device = &self.gpu.device;
         let color_range = subresource_range(vk::ImageAspectFlags::COLOR, 0, 1);
         let (scene_colour_image, scene_colour_view) = surface.scene_colour();
         let stars = self.stars.as_ref().map(Buffer::handle);
-        if !transparent.is_empty() || stars.is_some() {
+        if !transparent.is_empty() || stars.is_some() || shows_probes {
             change_layout(
                 device,
                 commands,
@@ -2914,21 +3088,19 @@ impl Renderer {
                 device.cmd_begin_rendering(commands, &rendering_info);
                 self.set_viewport(commands, surface.extent);
                 if let Some(stars) = stars {
-                    device.cmd_bind_pipeline(
-                        commands,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline.stars(),
-                    );
-                    device.cmd_bind_descriptor_sets(
-                        commands,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline.layout(),
-                        FRAME_SET,
-                        &[frame_set],
-                        &[],
-                    );
                     device.cmd_bind_vertex_buffers(commands, 0, &[stars], &[0]);
-                    device.cmd_draw(commands, self.star_count, 1, 0, 0);
+                    self.record_frame_draw(
+                        commands,
+                        (self.pipeline.stars(), frame_set),
+                        self.star_count,
+                    );
+                }
+                if shows_probes {
+                    self.record_frame_draw(
+                        commands,
+                        (self.pipeline.probe_view(), frame_set),
+                        self.probes.view_vertex_count(),
+                    );
                 }
                 device.cmd_bind_pipeline(
                     commands,
@@ -3193,7 +3365,7 @@ impl Renderer {
 
     /// Records the clearing of the counters of the frame, when it counts.
     /// The command buffer must be outside a rendering scope.
-    fn record_counter_clear(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+    fn record_counter_clear(&self, commands: vk::CommandBuffer, resources: &FrameResources) {
         let device = &self.gpu.device;
         if let Some((counters, _)) = resources.counters {
             // SAFETY: the command buffer is being recorded outside a
@@ -3225,7 +3397,7 @@ impl Renderer {
     fn record_counter_copy(
         &self,
         commands: vk::CommandBuffer,
-        resources: FrameResources,
+        resources: &FrameResources,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
         if let Some((counters, counted)) = resources.counters {
@@ -3257,7 +3429,7 @@ impl Renderer {
 
     /// Records the clearing of what the centre of the screen shows. The
     /// command buffer must be outside a rendering scope.
-    fn record_aimed_clear(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+    fn record_aimed_clear(&self, commands: vk::CommandBuffer, resources: &FrameResources) {
         let device = &self.gpu.device;
         // SAFETY: the command buffer is being recorded outside a rendering
         // scope, and the buffer may be the target of a transfer. The
@@ -3283,7 +3455,7 @@ impl Renderer {
     fn record_aimed_copy(
         &self,
         commands: vk::CommandBuffer,
-        resources: FrameResources,
+        resources: &FrameResources,
     ) -> Result<(), RenderError> {
         let device = &self.gpu.device;
         let (aimed, aimed_read) = resources.aimed;
@@ -3317,7 +3489,7 @@ impl Renderer {
         &self,
         commands: vk::CommandBuffer,
         extent: vk::Extent2D,
-        resources: FrameResources,
+        resources: &FrameResources,
         pass: Pass,
     ) {
         let device = &self.gpu.device;
@@ -3387,7 +3559,7 @@ impl Renderer {
     /// Records the drawing of the shadow maps of the frame: the opaque runs
     /// of every batch, the scene first, into each cascade drawn. Glass,
     /// whose runs come after, casts nothing. The command buffer must be outside a rendering scope.
-    fn record_shadows(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+    fn record_shadows(&self, commands: vk::CommandBuffer, resources: &FrameResources) {
         let batches = resources.batches.map(|batch| {
             batch.map(|batch| ShadowBatch {
                 set: batch.set,
@@ -3414,7 +3586,7 @@ impl Renderer {
 
     /// Records the timestamp of `mark` in a frame that times its passes,
     /// as every frame that counts does.
-    fn mark(&self, commands: vk::CommandBuffer, resources: FrameResources, mark: Mark) {
+    fn mark(&self, commands: vk::CommandBuffer, resources: &FrameResources, mark: Mark) {
         if resources.counters.is_some()
             && let Some(slot) = self.frames.get(resources.slot)
         {
@@ -3477,7 +3649,7 @@ impl Renderer {
 
     /// Records the drawing of the debug lines of the frame. The viewport set
     /// for the present pass still applies.
-    fn record_lines(&self, commands: vk::CommandBuffer, resources: FrameResources) {
+    fn record_lines(&self, commands: vk::CommandBuffer, resources: &FrameResources) {
         if resources.line_vertex_count == 0 {
             return;
         }
@@ -3726,6 +3898,15 @@ fn frame_sets(frames: &[FrameSlot]) -> Vec<vk::DescriptorSet> {
     frames.iter().map(|slot| slot.frame_set).collect()
 }
 
+/// Points the set of each frame in flight to what the probes of indirect
+/// light hold, and to the values of its own frames. No frame may still be
+/// drawing.
+fn write_probe_views(pipeline: &ClusterPipeline, frames: &[FrameSlot], views: &ProbeViews) {
+    for (slot, uniforms) in frames.iter().zip(views.uniforms) {
+        pipeline.write_probes(slot.frame_set, uniforms, views);
+    }
+}
+
 /// The ends of the lines of a frame, placed relative to the camera so that
 /// precision does not degrade far from the world origin.
 fn line_vertices(lines: &[Line], camera_position: Vec3) -> Result<Vec<LineVertex>, RenderError> {
@@ -3830,13 +4011,21 @@ mod tests {
             counts_culling: true,
             freezes_culling: false,
             sky_occlusion: SkyOcclusionSettings {
+                enabled: true,
                 rays_per_pixel: 2,
-                max_distance: 10.0,
+                max_distance: 1.0,
                 blur_radius: 4,
                 depth_threshold: 0.03,
                 normal_threshold_degrees: 30.0,
                 history_frames: 16,
             },
+            // Off, so that a still picture stays still: the probes follow
+            // the clock. The tests of the probes turn them on.
+            indirect_light: IndirectLightSettings {
+                enabled: false,
+                ..crate::probes::lighting_file_settings()
+            },
+            probe_samples: &[],
             temporal_aa: None,
         }
     }
@@ -4008,7 +4197,9 @@ mod tests {
                 VIEW_SKY_OCCLUSION,
                 VIEW_SHADOW_CASCADES,
                 VIEW_LIGHT_COMPLEXITY,
-                VIEW_MOTION_VECTORS
+                VIEW_MOTION_VECTORS,
+                VIEW_INDIRECT_LIGHT,
+                VIEW_LIT
             ]
         );
     }
@@ -4093,8 +4284,14 @@ mod tests {
             DebugView::from_name("motion_vectors"),
             Some(DebugView::MotionVectors)
         );
-        assert_eq!(DebugView::ALL.last(), Some(&DebugView::MotionVectors));
         assert!(!DebugView::MotionVectors.shows_light());
+        assert_eq!(
+            DebugView::from_name("indirect_light"),
+            Some(DebugView::IndirectLight)
+        );
+        assert!(DebugView::IndirectLight.shows_light());
+        assert_eq!(DebugView::from_name("probes"), Some(DebugView::Probes));
+        assert_eq!(DebugView::ALL.last(), Some(&DebugView::Probes));
         // The view of the normals is named after the axes it is drawn in.
         assert_eq!(DebugView::from_name("normal"), None);
         assert_eq!(
@@ -4269,6 +4466,226 @@ mod tests {
             .iter()
             .map(|channel| u32::from(*channel))
             .sum()
+    }
+
+    /// The share of the light of the open ground the floor of a closed room
+    /// may get from the probes: none, but for what rounding leaves.
+    const CLOSED_ROOM_SHARE: f32 = 1e-3;
+
+    /// The share of the light of the open ground the floor of a room open to
+    /// the sun by a doorway gets at least from the probes.
+    const OPEN_ROOM_SHARE: f32 = 0.02;
+
+    /// How many times its reaction time the light of the probes may take to
+    /// go nine tenths of the way to a change in a room: light that bounces
+    /// more than once goes through the history of the probes at each
+    /// bounce, so a room follows later than a single probe. On the owner's
+    /// PC the room of these tests took about 2.0 reaction times, the lit
+    /// room of the test ground 1.6 (step 10, open at the stop point).
+    const REACTION_ALLOWANCE: f32 = 2.5;
+
+    /// The share of the way to a change the reaction is measured to.
+    const REACTION_SHARE: f32 = 0.9;
+
+    /// How many reaction times the light is left to follow a change before
+    /// and after it is measured.
+    const FOLLOWING_REACTIONS: f32 = 4.0;
+
+    /// Frames the probes settle in before a reading, every probe updated in
+    /// every frame.
+    const PROBE_SETTLING_FRAMES: usize = 60;
+
+    /// Adds to `renderer` a mesh made of `boxes`, each given by two
+    /// corners.
+    fn boxes_mesh(renderer: &mut Renderer, boxes: &[(Vec3, Vec3)]) -> MeshHandle {
+        let solids: Vec<Aabb> = boxes
+            .iter()
+            .map(|(a, b)| Aabb::from_corners(*a, *b))
+            .collect();
+        let mesh = Mesh::from_solids(solids.iter().map(|solid| Solid::Box(*solid))).unwrap();
+        let (low, high) = solids.iter().fold(
+            (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+            |(low, high), solid| (low.min(solid.min()), high.max(solid.max())),
+        );
+        let clustered = ClusteredMesh::build(&mesh).unwrap();
+        renderer
+            .add_mesh(
+                &DetailedMesh::from_parts(
+                    vec![clustered.clone()],
+                    vec![0.0],
+                    clustered.bounds(),
+                    high - low,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+    }
+
+    /// A grey instance of `mesh` where it was built.
+    fn grey(mesh: MeshHandle) -> Instance {
+        Instance {
+            mesh,
+            material: Material::plain(Vec3::splat(0.5)).into(),
+            tint: Vec3::ONE,
+            emissive: 1.0,
+            world_from_local: Mat4::IDENTITY,
+            levels: LevelSettings::default(),
+        }
+    }
+
+    /// Sets as the scene of `renderer` a wide ground and on it a room 4 m
+    /// by 4 m and 3 m high inside, its walls and roof 0.2 m thick, with a
+    /// doorway 2 m wide and 2 m high through its south wall when
+    /// `is_open`; and gives the mesh of a panel that closes that doorway.
+    fn probe_room(renderer: &mut Renderer, is_open: bool) -> MeshHandle {
+        let ground = (Vec3::new(-50.0, -50.0, -0.2), Vec3::new(50.0, 50.0, 0.0));
+        let mut boxes = vec![
+            ground,
+            (Vec3::new(-2.2, -2.2, 0.0), Vec3::new(-2.0, 2.2, 3.2)),
+            (Vec3::new(2.0, -2.2, 0.0), Vec3::new(2.2, 2.2, 3.2)),
+            (Vec3::new(-2.0, 2.0, 0.0), Vec3::new(2.0, 2.2, 3.2)),
+            (Vec3::new(-2.2, -2.2, 3.0), Vec3::new(2.2, 2.2, 3.2)),
+        ];
+        let doorway = (Vec3::new(-1.0, -2.2, 0.0), Vec3::new(1.0, -2.0, 2.0));
+        if is_open {
+            boxes.extend([
+                (Vec3::new(-2.0, -2.2, 0.0), Vec3::new(-1.0, -2.0, 3.2)),
+                (Vec3::new(1.0, -2.2, 0.0), Vec3::new(2.0, -2.0, 3.2)),
+                (Vec3::new(-1.0, -2.2, 2.0), Vec3::new(1.0, -2.0, 3.2)),
+            ]);
+        } else {
+            boxes.push((Vec3::new(-2.0, -2.2, 0.0), Vec3::new(2.0, -2.0, 3.2)));
+        }
+        let room = boxes_mesh(renderer, &boxes);
+        let panel = boxes_mesh(
+            renderer,
+            &[(doorway.0 - Vec3::Y * 0.1, doorway.1 - Vec3::Y * 0.2)],
+        );
+        renderer.set_scene(&[grey(room)]).unwrap();
+        panel
+    }
+
+    /// The middle of the floor of the room of [`probe_room`], then a point
+    /// of the open ground south of it.
+    const ROOM_SAMPLES: [ProbeSample; 2] = [
+        ProbeSample {
+            position: Vec3::ZERO,
+            normal: Vec3::Z,
+        },
+        ProbeSample {
+            position: Vec3::new(0.0, -12.0, 0.0),
+            normal: Vec3::Z,
+        },
+    ];
+
+    /// A frame inside the room of [`probe_room`], the sun high in the
+    /// south, shining in through its doorway, the light of the probes
+    /// measured at [`ROOM_SAMPLES`].
+    fn room_frame(moving: &[Instance], indirect_light: IndirectLightSettings) -> Frame<'_> {
+        let camera = Camera {
+            position: Vec3::new(0.0, 1.0, 1.5),
+            forward: Vec3::NEG_Y,
+            vertical_fov: 1.0,
+        };
+        let mut frame = Frame {
+            moving,
+            indirect_light,
+            probe_samples: &ROOM_SAMPLES,
+            view: DebugView::Lit,
+            ..frame(camera)
+        };
+        frame.sky.sun.direction = Vec3::new(0.0, -1.0, 1.2);
+        frame
+    }
+
+    /// The brightness of the light of the probes at each of
+    /// [`ROOM_SAMPLES`] in `figures`; none until the readings of a frame
+    /// that measured them come back.
+    fn room_light(figures: &FrameFigures) -> Option<[f32; 2]> {
+        (figures.indirect_light.reading_count == ROOM_SAMPLES.len()).then(|| {
+            [0, 1].map(|sample| {
+                figures.indirect_light.readings[sample]
+                    .light
+                    .dot(crate::probes::LUMINANCE_WEIGHTS)
+            })
+        })
+    }
+
+    /// The light of the probes at [`ROOM_SAMPLES`] once settled in the
+    /// room of [`probe_room`].
+    fn settled_room_light(is_open: bool) -> [f32; 2] {
+        let mut renderer = Renderer::without_window(SurfaceSize {
+            width: 320,
+            height: 240,
+        })
+        .unwrap();
+        probe_room(&mut renderer, is_open);
+        let settling = crate::probes::lighting_file_settings().settling();
+        let mut figures = FrameFigures::default();
+        for _ in 0..PROBE_SETTLING_FRAMES {
+            figures = renderer.draw(room_frame(&[], settling)).unwrap();
+        }
+        room_light(&figures).unwrap()
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_closed_room_stays_dark_inside_under_the_sun() {
+        let [inside, outside] = settled_room_light(false);
+        assert!(outside > 0.0, "{outside}");
+        assert!(
+            inside <= outside * CLOSED_ROOM_SHARE,
+            "{inside} inside, {outside} outside"
+        );
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_room_open_to_the_sun_is_lit_inside() {
+        let [inside, outside] = settled_room_light(true);
+        assert!(
+            inside >= outside * OPEN_ROOM_SHARE,
+            "{inside} inside, {outside} outside"
+        );
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn the_light_of_a_room_follows_its_doorway_opening_within_its_reaction_time() {
+        let mut renderer = Renderer::without_window(SurfaceSize {
+            width: 320,
+            height: 240,
+        })
+        .unwrap();
+        let panel = [grey(probe_room(&mut renderer, true))];
+        let settings = crate::probes::lighting_file_settings();
+        let following =
+            std::time::Duration::from_secs_f32(settings.reaction_time * FOLLOWING_REACTIONS);
+        let mut follow = |moving: &[Instance]| {
+            let started = Instant::now();
+            let mut series = Vec::new();
+            while started.elapsed() < following {
+                let figures = renderer.draw(room_frame(moving, settings)).unwrap();
+                if let Some([inside, _]) = room_light(&figures) {
+                    series.push((started.elapsed().as_secs_f32(), inside));
+                }
+            }
+            series
+        };
+        let closed = follow(&panel);
+        let before = closed.last().unwrap().1;
+        let opened = follow(&[]);
+        let after = opened.last().unwrap().1;
+        assert!(after > before, "{before} closed, {after} open");
+        let reached = opened
+            .iter()
+            .find(|(_, light)| (light - before) / (after - before) >= REACTION_SHARE)
+            .unwrap()
+            .0;
+        assert!(
+            reached <= settings.reaction_time * REACTION_ALLOWANCE,
+            "{reached} s"
+        );
     }
 
     #[test]

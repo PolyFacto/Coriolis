@@ -15,6 +15,7 @@ use coriolis_render::TEMPORAL_CYCLE;
 use serde::Deserialize;
 
 use super::drawing::{Drawer, visit_views};
+use super::probe_measure::{ProbeFigures, ProbeMeasureRecord};
 use super::record::today;
 use super::views::{ReferenceView, ReferenceViews};
 use super::{ReferenceError, fresh_folder, write_file, write_png};
@@ -33,7 +34,7 @@ const REPORT_FILE: &str = "report.txt";
 
 /// The weights of red, green and blue in the brightness of a pixel, as
 /// Rec. 709 gives them.
-const LUMA_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
+pub(super) const LUMA_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
 
 /// Bytes of one pixel of a picture: red, green, blue and alpha.
 const PIXEL_BYTES: usize = 4;
@@ -85,6 +86,8 @@ struct StabilityRecord {
     still_views: Vec<String>,
     /// The slow moves of the camera.
     moves: Vec<MoveRecord>,
+    /// The measures of the probes of indirect light.
+    probes: ProbeMeasureRecord,
 }
 
 impl Record for StabilityRecord {
@@ -113,6 +116,7 @@ impl Record for StabilityRecord {
             "still_views",
             "name a view, or moves be given",
         )?;
+        self.probes.validate()?;
         for travel in &self.moves {
             let (x, y, z) = travel.travel;
             require(
@@ -327,6 +331,7 @@ struct MoveFigures {
 struct ViewFigures {
     still: Vec<StillFigures>,
     moves: Vec<MoveFigures>,
+    probes: Option<ProbeFigures>,
 }
 
 /// The settings of the measure, with the views they name.
@@ -451,6 +456,9 @@ impl Measure<'_> {
                     .push(self.moving(drawer, view, (travel, smoothing))?);
             }
         }
+        if self.record.probes.view == view.name {
+            figures.probes = Some(self.record.probes.measure(drawer, view)?);
+        }
         Ok(figures)
     }
 
@@ -462,6 +470,7 @@ impl Measure<'_> {
             .still_views
             .iter()
             .chain(self.record.moves.iter().map(|travel| &travel.view))
+            .chain(std::iter::once(&self.record.probes.view))
             .cloned()
             .collect();
         if let Some(unknown) = names
@@ -567,6 +576,9 @@ fn report_text(
             );
         }
     }
+    for probes in figures.iter().filter_map(|(_, view)| view.probes.as_ref()) {
+        text.push_str(&record.probes.report_text(probes));
+    }
     text
 }
 
@@ -583,11 +595,9 @@ pub(crate) fn measure(views: &ReferenceViews) -> Result<(), ReferenceError> {
         folder,
     };
     let chosen = measure.named_views()?;
-    let drawn = visit_views(
-        &chosen,
-        (&views.target_points, views.searchlight_point),
-        |drawer, view| measure.view(drawer, view),
-    )?;
+    let drawn = visit_views(&chosen, views.held_points(), |drawer, view| {
+        measure.view(drawer, view)
+    })?;
     let text = report_text(
         &measure.record,
         &drawn.views,

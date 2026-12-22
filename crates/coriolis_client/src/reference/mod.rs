@@ -6,6 +6,7 @@
 mod compare;
 mod drawing;
 mod page;
+mod probe_measure;
 mod record;
 mod stability;
 mod views;
@@ -186,7 +187,7 @@ fn compare(views: &ReferenceViews) -> Result<bool, ReferenceError> {
     let folder = Path::new(REFERENCE_FOLDER);
     let references = References::load(folder)?;
     let all: Vec<&ReferenceView> = views.views.iter().collect();
-    let drawn = draw_views(&all, (&views.target_points, views.searchlight_point))?;
+    let drawn = draw_views(&all, views.held_points())?;
     let page_folder = Path::new(PAGE_FOLDER);
     fresh_folder(page_folder)?;
     let mut verdicts = Vec::with_capacity(drawn.views.len());
@@ -260,7 +261,7 @@ fn accept(views: &ReferenceViews, names: &[String]) -> Result<(), ReferenceError
     // A record that cannot be used refuses everything before anything is
     // drawn.
     let mut references = References::load(folder)?;
-    let drawn = draw_views(&chosen, (&views.target_points, views.searchlight_point))?;
+    let drawn = draw_views(&chosen, views.held_points())?;
     fs::create_dir_all(folder).map_err(|error| ReferenceError::Write {
         path: folder.to_owned(),
         error,

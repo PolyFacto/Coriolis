@@ -260,7 +260,7 @@ impl PostPipelines {
         pipelines.present = create_graphics_pipeline(
             gpu,
             &PipelineDescription {
-                shape: Shape::Fullscreen {
+                shape: Shape::Generated {
                     vertex_shader: FULLSCREEN_SHADER,
                 },
                 fragment_shader: Some(PRESENT_SHADER),

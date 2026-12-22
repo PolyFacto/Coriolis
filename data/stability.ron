@@ -27,8 +27,9 @@
     // as an edge of the picture rather than grain, and is left out.
     edge_levels: 8,
     // The views measured under a still camera: the shadows of a low sun,
-    // the long shadows of dawn, a room by day and the wire fence.
-    still_views: ["low_sun_ground", "low_sun_stairs", "dawn", "room_by_day", "fence"],
+    // the long shadows of dawn, a room by day, the wire fence and the pair
+    // of rooms lit by the probes of indirect light.
+    still_views: ["low_sun_ground", "low_sun_stairs", "dawn", "room_by_day", "fence", "leak_rooms"],
     // The slow moves of the camera, each from a settled view: how far the
     // camera travels, in metres (X east, Y north, Z up), how far it turns,
     // in radians (above 0 towards the west), and in how many frames. At 60
@@ -39,4 +40,28 @@
         // Over the ground of low_sun_ground, walking forward.
         (view: "low_sun_ground", travel: (0.0, 2.0, 0.0), turn: 0.0, frames: 120),
     ],
+    // The measures of the probes of indirect light on the test ground's
+    // pair of rooms, written at the end of the report.
+    probes: (
+        // The reference view of the pair of rooms they start from.
+        view: "leak_rooms",
+        // The leak, the light the dark room gets at the foot of the wall
+        // the rooms share, is measured at the view's hour and at this hour
+        // of a low sun, in local solar time: 18.1 is the sun of
+        // low_sun_ground, 8 degrees high in the west.
+        low_sun_hour: 18.1,
+        // And from these distances north of the view's place too, in
+        // metres, where the rooms fall in coarser grids of probes: the
+        // fairness of a room seen through a scope. Each above 0.
+        distances: [50.0, 150.0],
+        // Seconds the light of the lit room follows its shutter, closed
+        // before it opens, then after it opens and after it closes again.
+        // Several times the reaction time of data/lighting.ron, so that the
+        // light has reached its new value. Above 0.
+        following_seconds: 4.0,
+        // The share of the way to its new value the light of the lit room
+        // must go for the time of reaction: 0.9 is the 90 % of the
+        // reaction time. Above 0 and below 1.
+        reaction_share: 0.9,
+    ),
 )

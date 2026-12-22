@@ -40,9 +40,11 @@ pub(crate) enum Shape<'a> {
         /// Compiled mesh stage.
         mesh_shader: &'a [u8],
     },
-    /// One triangle that covers the screen, from a vertex shader that
-    /// reads no vertex buffer: three vertices are drawn.
-    Fullscreen {
+    /// Triangles a vertex shader makes up from the index of each vertex,
+    /// reading no vertex buffer: the one triangle that covers the screen,
+    /// of three vertices, or the squares the probes of indirect light are
+    /// drawn on.
+    Generated {
         /// Compiled vertex stage.
         vertex_shader: &'a [u8],
     },
@@ -132,7 +134,7 @@ pub(crate) fn create_graphics_pipeline(
             vertex_attributes,
             topology,
         ),
-        Shape::Clusters { .. } | Shape::Fullscreen { .. } => {
+        Shape::Clusters { .. } | Shape::Generated { .. } => {
             (Vec::new(), &[][..], vk::PrimitiveTopology::TRIANGLE_LIST)
         }
     };
@@ -204,7 +206,7 @@ fn shader_stages<'a>(
     description: &PipelineDescription<'a>,
 ) -> Vec<(vk::ShaderStageFlags, &'a [u8])> {
     let mut stages = match description.shape {
-        Shape::Vertices { vertex_shader, .. } | Shape::Fullscreen { vertex_shader } => {
+        Shape::Vertices { vertex_shader, .. } | Shape::Generated { vertex_shader } => {
             vec![(vk::ShaderStageFlags::VERTEX, vertex_shader)]
         }
         Shape::Clusters {
