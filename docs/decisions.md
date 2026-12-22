@@ -1163,3 +1163,13 @@ Reason: seen by the owner on 2026-12-21: probes near walls moved at every frame,
 
 Giving a point that few probes see the mean of those that see it, instead of their weighed sum, was tried and withdrawn.
 Reason: the owner judged on 2026-12-22 that it made the far leak more visible; measured, it did not change the rooms seen from 50 and 150 m and darkened the inside of far windows.
+
+## 2026-12-22 — 400,000 rays per frame for the probes
+
+The probes cast at most 400,000 rays per frame instead of 500,000, and their reflections stay on.
+Reason: chosen by the owner on 2026-12-22. With lamps, emissive surfaces and reflections, 500,000 rays took about 1.07 ms at night, over the budget of 1 ms; 400,000 take about 0.93 ms, with no added lag measured on the test ground.
+
+## 2026-12-22 — Wicked Engine is a point of comparison, Unreal's code is not used
+
+When our probes are wrong or noisy, they may be compared with those of Wicked Engine (MIT); none of its code is taken without asking the owner first. Unreal's source is not translated into the engine: its published formulas and its vocabulary stay the model.
+Reason: the owner asked on 2026-12-22 whether Unreal's rendering could be translated. Its licence lets its source be published since version 5.9 but, by the summaries found (Epic's own text could not be read), code translated from it stays under Epic's terms, royalties included. The owner agreed to the comparison with Wicked Engine.

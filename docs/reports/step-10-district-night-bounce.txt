@@ -1,0 +1,59 @@
+Coriolis flight report
+
+Flight: data/flights/district.ron (6168 frames)
+Scene: district
+Engine build: Coriolis 0.1.0
+Renderer: clusters of triangles through mesh shaders, culled by the graphics card when out of view, facing away or hidden behind what the previous frame showed, in two passes around a pyramid of depths, each object at the level of detail the graphics card chose for it, cross-faded from one level to the next, small distant objects left out; deferred: the standard material written to a G-buffer, then lit once per pixel by the sun, the moon, the computed sky and the point and spot lights its cell of a clustered light grid lists, the nearest of those that cast shadowed by a map of their own, a cube for a point light, the scenery's shadow of an immobile light kept until something changes and what moves drawn over a copy each frame, the brighter of the sun and the moon shadowed by four fine cascades and a far one drawn over four frames, its casters chosen by the graphics card, and by contact shadows, the light of the sky and what it, the sun, the moon, the point and spot lights and the surfaces that glow bounce read from four nested grids of probes around the camera, updated by hardware ray tracing within a ceiling of rays a frame, darkened at contact by how much of the sky each pixel sees within a metre, traced at half resolution and smoothed by a blur that depth and normals stop, the reflections of what is around read from the same probes, a blur of the surfaces they see and the sky where they see it open, leaves lit from behind too, seen through the haze of the atmosphere; then glass, one draw per object from the farthest to the nearest, filtering what is behind it; then smoothed over time, each frame drawn from a camera shifted by a fraction of a pixel along a cycle of 16 and mixed with the frames before it, found where each surface was, its history held to the colours around each pixel, or for a still pixel to how much it varies from frame to frame when that is wider, and lightly sharpened; then exposed around a base that follows the light, the eye adapting far towards light and little towards darkness and measuring the lit part of the picture at night, with Unreal's Standard bloom held below a ceiling and filmic tone mapping (step 10, second branch)
+Graphics card: NVIDIA GeForce RTX 4070 Ti
+Driver: NVIDIA 616.92
+Resolution: 1920 x 1080
+World time: 2026-08-21 22:00 (local solar time)
+Presentation: not waiting for the display
+
+Frame time, mean: 3.387 ms
+Frame time, worst: 7.054 ms
+Frame time, worst without the slowest 1 %: 4.923 ms
+Video memory, peak: 667.1 MiB
+Objects in the scene: 5213
+Clusters in the scene: 170758
+Triangles in the scene: 13686892
+Objects left after culling: mean 473, peak 2404
+Clusters culled, out of view: mean 21718, peak 35177
+Clusters culled, facing away: mean 60, peak 554
+Clusters culled, hidden: mean 9623, peak 21150
+Clusters drawn: mean 3459, peak 16579
+Triangles drawn: mean 162380, peak 784655
+Objects drawn at level of detail 0: mean 27, peak 64
+Objects drawn at level of detail 1: mean 1, peak 4
+Objects drawn at level of detail 2: mean 13, peak 60
+Objects drawn at level of detail 3: mean 224, peak 987
+Objects drawn at level of detail 4: mean 208, peak 1375
+Objects fading between two levels: mean 13, peak 131
+Objects left out as too small: mean 8, peak 58
+(Counted by the graphics card and read back a few frames late: the first view of
+the flight stands in for its last few.)
+Draw calls: mean 22, peak 22
+Point and spot lights in the scene, immobile: mean 96, peak 96
+Point and spot lights in the scene, moving: mean 0, peak 0
+Point and spot lights in view: mean 43, peak 96
+Point and spot lights in view left out of a full frame: mean 0, peak 0
+Most lights touching one cell of the light grid: mean 7, peak 12
+Lights left out of full cells of the light grid: mean 0, peak 0
+Priority lights in view: mean 0, peak 0
+Priority lights in view with a shadow: mean 0, peak 0
+Other lights in view that cast a shadow: mean 43, peak 96
+Other lights in view with a shadow: mean 8, peak 8
+Other lights in view left without a shadow: mean 35, peak 88
+Kept shadows of immobile lights reused: mean 8, peak 8
+Kept shadows of immobile lights drawn again: mean 0, peak 3
+Lights that bounce through the probes: mean 96, peak 96
+Lights that do not bounce, left out of a full frame: mean 0, peak 0
+Lights left out of full cells of the probes: mean 0, peak 0
+Shadows of the sun and the moon on the graphics card, mean: 0.468 ms (of which the far cascade 0.043 ms)
+Shadows of point and spot lights on the graphics card, mean: 0.001 ms
+Sky occlusion on the graphics card, mean: 0.366 ms
+Probes of indirect light on the graphics card, mean: 0.613 ms
+Top-level acceleration structure on the graphics card, mean: 0.000 ms
+Light grid on the graphics card, mean: 0.024 ms
+Lighting pass on the graphics card, mean: 0.633 ms
+Temporal anti-aliasing on the graphics card, mean: 0.161 ms

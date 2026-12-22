@@ -249,7 +249,7 @@
         // updated most often, up to 4194304: what holds the cost of the
         // probes, measured against a budget of 1 ms. Less updates the
         // probes less often, so the light follows a change more slowly.
-        rays_per_frame: 500000,
+        rays_per_frame: 400000,
         // Seconds the light of a probe takes to reach 90 % of a change, as
         // DDGI's Probe Hysteresis told as a time: a shutter opened on a
         // dark room lights it within about this. Shorter follows sooner but
