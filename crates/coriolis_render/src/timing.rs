@@ -1,7 +1,8 @@
 //! How long the graphics card takes over the passes whose cost is followed
 //! from one change to the next: the shadows of the sun and the moon, those
-//! of point and spot lights, sky occlusion, the light grid, the building
-//! of the top-level acceleration structure and the temporal anti-aliasing.
+//! of point and spot lights, sky occlusion, the probes of indirect light,
+//! the light grid, the lighting pass, the building of the top-level
+//! acceleration structure and the temporal anti-aliasing.
 //!
 //! A frame that counts what it draws also notes the time at the start and
 //! at the end of each of these passes, by timestamps the graphics card
@@ -53,10 +54,18 @@ pub(crate) enum Mark {
     TemporalAaStart,
     /// Once the picture is sharpened.
     TemporalAaEnd,
+    /// Before the probes of indirect light are updated.
+    ProbesStart,
+    /// Once they are updated.
+    ProbesEnd,
+    /// Before the lighting pass.
+    LightingStart,
+    /// Once it is drawn.
+    LightingEnd,
 }
 
 /// Number of marks of a frame, as Vulkan counts queries.
-const MARK_QUERIES: u32 = 13;
+const MARK_QUERIES: u32 = 17;
 
 /// Number of marks of a frame.
 pub(crate) const MARK_COUNT: usize = MARK_QUERIES as usize;
@@ -78,6 +87,10 @@ impl Mark {
             Self::LightShadowsEnd => 10,
             Self::TemporalAaStart => 11,
             Self::TemporalAaEnd => 12,
+            Self::ProbesStart => 13,
+            Self::ProbesEnd => 14,
+            Self::LightingStart => 15,
+            Self::LightingEnd => 16,
         }
     }
 }
@@ -107,6 +120,11 @@ pub struct PassTimes {
     /// Mixing the frame with its history and sharpening it; nothing in a
     /// frame drawn without the temporal anti-aliasing.
     pub temporal_aa: f64,
+    /// Updating the probes of indirect light: tracing their rays and
+    /// mixing them in; about nothing while they are off.
+    pub probes: f64,
+    /// The lighting pass, which reads the probes among the rest.
+    pub lighting: f64,
 }
 
 impl PassTimes {
@@ -135,6 +153,8 @@ impl PassTimes {
             light_grid: span(Mark::LightGridStart, Mark::LightGridEnd),
             light_shadows: span(Mark::LightShadowsStart, Mark::LightShadowsEnd),
             temporal_aa: span(Mark::TemporalAaStart, Mark::TemporalAaEnd),
+            probes: span(Mark::ProbesStart, Mark::ProbesEnd),
+            lighting: span(Mark::LightingStart, Mark::LightingEnd),
         }
     }
 
@@ -152,6 +172,8 @@ impl PassTimes {
             sum.light_grid += time.light_grid;
             sum.light_shadows += time.light_shadows;
             sum.temporal_aa += time.temporal_aa;
+            sum.probes += time.probes;
+            sum.lighting += time.lighting;
         }
         (count > 0).then(|| {
             let count = f64::from(count);
@@ -163,6 +185,8 @@ impl PassTimes {
                 light_grid: sum.light_grid / count,
                 light_shadows: sum.light_shadows / count,
                 temporal_aa: sum.temporal_aa / count,
+                probes: sum.probes / count,
+                lighting: sum.lighting / count,
             }
         })
     }
@@ -280,9 +304,9 @@ mod tests {
         valid_bits: 64,
     };
 
-    fn marks(times: [(Mark, u64); MARK_COUNT]) -> [u64; MARK_COUNT] {
+    fn marks(times: &[(Mark, u64); MARK_COUNT]) -> [u64; MARK_COUNT] {
         let mut ticks = [0; MARK_COUNT];
-        for (mark, tick) in times {
+        for &(mark, tick) in times {
             ticks[mark.query() as usize] = tick;
         }
         ticks
@@ -304,6 +328,10 @@ mod tests {
             Mark::LightShadowsEnd,
             Mark::TemporalAaStart,
             Mark::TemporalAaEnd,
+            Mark::ProbesStart,
+            Mark::ProbesEnd,
+            Mark::LightingStart,
+            Mark::LightingEnd,
         ]
         .map(Mark::query)
         .to_vec();
@@ -314,7 +342,7 @@ mod tests {
 
     #[test]
     fn the_times_of_the_passes_are_the_ticks_between_their_marks() {
-        let ticks = marks([
+        let ticks = marks(&[
             (Mark::TopLevelStart, 1_000),
             (Mark::TopLevelEnd, 51_000),
             (Mark::ShadowsStart, 100_000),
@@ -328,8 +356,14 @@ mod tests {
             (Mark::LightShadowsEnd, 690_000),
             (Mark::TemporalAaStart, 950_000),
             (Mark::TemporalAaEnd, 1_010_000),
+            (Mark::ProbesStart, 60_000),
+            (Mark::ProbesEnd, 310_000),
+            (Mark::LightingStart, 860_000),
+            (Mark::LightingEnd, 890_000),
         ]);
         let times = PassTimes::between(&ticks, CLOCK);
+        assert!((times.probes - 0.5).abs() < 1e-12);
+        assert!((times.lighting - 0.06).abs() < 1e-12);
         assert!((times.temporal_aa - 0.12).abs() < 1e-12);
         assert!((times.light_shadows - 0.18).abs() < 1e-12);
         assert!((times.light_grid - 0.05).abs() < 1e-12);
@@ -347,7 +381,7 @@ mod tests {
             valid_bits: 36,
         };
         let last = (1_u64 << 36) - 1;
-        let ticks = marks([
+        let ticks = marks(&[
             (Mark::TopLevelStart, last - 999),
             (Mark::TopLevelEnd, 1_000),
             (Mark::ShadowsStart, 0),
@@ -361,6 +395,10 @@ mod tests {
             (Mark::LightShadowsEnd, 0),
             (Mark::TemporalAaStart, 0),
             (Mark::TemporalAaEnd, 0),
+            (Mark::ProbesStart, 0),
+            (Mark::ProbesEnd, 0),
+            (Mark::LightingStart, 0),
+            (Mark::LightingEnd, 0),
         ]);
         let times = PassTimes::between(&ticks, clock);
         assert!((times.top_level - 0.002).abs() < 1e-12);
@@ -377,6 +415,8 @@ mod tests {
             light_grid: 0.02,
             light_shadows: 0.6,
             temporal_aa: 0.1,
+            probes: 0.4,
+            lighting: 0.2,
         };
         let other = PassTimes {
             shadows: 2.0,
@@ -386,6 +426,8 @@ mod tests {
             light_grid: 0.04,
             light_shadows: 0.8,
             temporal_aa: 0.3,
+            probes: 0.6,
+            lighting: 0.4,
         };
         let mean = PassTimes::mean([one, other]).unwrap();
         assert!((mean.shadows - 1.5).abs() < 1e-12);
@@ -395,6 +437,8 @@ mod tests {
         assert!((mean.light_grid - 0.03).abs() < 1e-12);
         assert!((mean.light_shadows - 0.7).abs() < 1e-12);
         assert!((mean.temporal_aa - 0.2).abs() < 1e-12);
+        assert!((mean.probes - 0.5).abs() < 1e-12);
+        assert!((mean.lighting - 0.3).abs() < 1e-12);
         assert_eq!(PassTimes::mean([]), None);
     }
 }

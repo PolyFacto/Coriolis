@@ -23,8 +23,9 @@ use crate::interface::{
     GBUFFER_NORMAL_BINDING, GBUFFER_SUBSURFACE_BINDING, GBUFFER_SURFACE_BINDING, GEOMETRY_SET,
     INSTANCES_BINDING, LEVELS_BINDING, LIGHT_GRID_BINDING, LIGHT_SHADOWS_BINDING,
     LIGHT_VIEWS_BINDING, LIGHTS_BINDING, MATERIALS_BINDING, MAX_TEXTURES, MOON_BINDING,
-    MOTIONS_BINDING, OVERDRAW_BINDING, POINT_SHADOWS_BINDING, PYRAMID_BINDING, RUNS_BINDING,
-    SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SHADOW_UNIFORMS_BINDING, SKY_BINDING,
+    MOTIONS_BINDING, OVERDRAW_BINDING, POINT_SHADOWS_BINDING, PROBE_DISTANCE_BINDING,
+    PROBE_IRRADIANCE_BINDING, PROBE_RECORDS_BINDING, PROBE_UNIFORMS_BINDING, PYRAMID_BINDING,
+    RUNS_BINDING, SCENE_COLOUR_BINDING, SCENE_DEPTH_BINDING, SHADOW_UNIFORMS_BINDING, SKY_BINDING,
     SKY_IRRADIANCE_BINDING, SKY_VIEW_BINDING, SKY_VISIBILITY_BINDING, SPOT_SHADOWS_BINDING,
     TEXTURES_BINDING, TRANSMITTANCE_BINDING, VERTICES_BINDING, VISIBILITY_BINDING,
 };
@@ -32,6 +33,7 @@ use crate::pipeline::{
     Blend, DepthUse, PipelineDescription, Shape, create_graphics_pipeline, size_as_u32,
     vertex_attribute,
 };
+use crate::probes::{PROBE_LAYOUT, ProbeViews};
 use crate::sky::{SKY_LAYOUT, SkyViews};
 use crate::sky_occlusion::SKY_OCCLUSION_LAYOUT;
 
@@ -58,6 +60,12 @@ pub(crate) const FULLSCREEN_SHADER: &[u8] =
 /// Compiled fragment stage of the lighting pass in `shaders/deferred.slang`.
 const LIGHTING_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lighting.frag.spv"));
 
+/// Compiled stages of `shaders/probe_view.slang`.
+const PROBE_VIEW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/probe_view.vert.spv"));
+const PROBE_VIEW_FRAGMENT_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/probe_view.frag.spv"));
+
 /// Compiled vertex stage of `shaders/stars.slang`.
 const STARS_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stars.vert.spv"));
 
@@ -78,8 +86,9 @@ const GEOMETRY_IMAGE_BINDINGS: [u32; GEOMETRY_IMAGE_COUNT] = [
 /// Number of storage buffers of a frame set: the counters, what the centre
 /// of the screen shows, the materials, the count of what drew each pixel,
 /// the spherical harmonics of the sky, the point and spot lights, the
-/// light grid, and the shadows of lights and the views of their maps.
-const FRAME_BUFFER_COUNT: u32 = 9;
+/// light grid, the shadows of lights and the views of their maps, and the
+/// records of the probes of indirect light.
+const FRAME_BUFFER_COUNT: u32 = 10;
 
 /// Number of images a frame set reads without a sampler: the pyramid of
 /// depths, the images of the G-buffer and the scene colour, the depth
@@ -94,12 +103,13 @@ const FRAME_IMAGE_COUNT: u32 = 3 + GEOMETRY_IMAGE_COUNT as u32;
 /// the table of the environment BRDF, the sky seen from the camera, the
 /// haze between the camera and what it sees, the table of transmittance,
 /// the colour map of the moon, the shadow maps of the fine cascades and of
-/// the far one, and those of spot and of point lights.
-const FRAME_SAMPLED_COUNT: u32 = 10;
+/// the far one, those of spot and of point lights, and the maps of light
+/// and of distances of the probes of indirect light.
+const FRAME_SAMPLED_COUNT: u32 = 12;
 
-/// Number of uniform buffers of a frame set: the values of the frame and
-/// those of its shadows.
-const FRAME_UNIFORM_COUNT: u32 = 2;
+/// Number of uniform buffers of a frame set: the values of the frame, those
+/// of its shadows and those of its probes of indirect light.
+const FRAME_UNIFORM_COUNT: u32 = 3;
 
 /// Sharpest anisotropic filtering asked for, when the card allows it.
 const MAX_ANISOTROPY: f32 = 16.0;
@@ -194,13 +204,13 @@ fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         binding(GBUFFER_SURFACE_BINDING, image, 1, fragment),
         binding(SCENE_DEPTH_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
         binding(SCENE_COLOUR_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
-        binding(SKY_BINDING, sampled, 1, fragment),
+        binding(SKY_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
         binding(ENVIRONMENT_BRDF_BINDING, sampled, 1, fragment),
         binding(GBUFFER_SUBSURFACE_BINDING, image, 1, fragment),
         binding(OVERDRAW_BINDING, storage, 1, fragment),
         binding(SKY_VIEW_BINDING, sampled, 1, fragment),
         binding(AERIAL_PERSPECTIVE_BINDING, sampled, 1, fragment),
-        binding(SKY_IRRADIANCE_BINDING, storage, 1, fragment),
+        binding(SKY_IRRADIANCE_BINDING, storage, 1, FRAGMENT_AND_COMPUTE),
         binding(TRANSMITTANCE_BINDING, sampled, 1, fragment),
         binding(MOON_BINDING, sampled, 1, fragment),
         binding(SHADOW_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
@@ -214,6 +224,10 @@ fn frame_bindings() -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         binding(LIGHT_SHADOWS_BINDING, storage, 1, fragment),
         binding(LIGHT_VIEWS_BINDING, storage, 1, TASK_AND_MESH),
         binding(GBUFFER_MOTION_BINDING, image, 1, FRAGMENT_AND_COMPUTE),
+        binding(PROBE_UNIFORMS_BINDING, uniform, 1, ALL_STAGES),
+        binding(PROBE_IRRADIANCE_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
+        binding(PROBE_DISTANCE_BINDING, sampled, 1, FRAGMENT_AND_COMPUTE),
+        binding(PROBE_RECORDS_BINDING, storage, 1, ALL_STAGES),
     ]
 }
 
@@ -265,6 +279,9 @@ pub(crate) struct ClusterPipeline {
     transparent: vk::Pipeline,
     /// Adds the light of the stars to the scene colour where the sky shows.
     stars: vk::Pipeline,
+    /// Draws the probes of indirect light over the scene colour, tested
+    /// against the depth buffer.
+    probe_view: vk::Pipeline,
 }
 
 impl ClusterPipeline {
@@ -282,6 +299,7 @@ impl ClusterPipeline {
             lighting: vk::Pipeline::null(),
             transparent: vk::Pipeline::null(),
             stars: vk::Pipeline::null(),
+            probe_view: vk::Pipeline::null(),
         };
         pipeline.create_set_layouts()?;
         pipeline.create_layout_pool_and_samplers(frame_count)?;
@@ -305,7 +323,7 @@ impl ClusterPipeline {
         pipeline.lighting = create_graphics_pipeline(
             gpu,
             &PipelineDescription {
-                shape: Shape::Fullscreen {
+                shape: Shape::Generated {
                     vertex_shader: FULLSCREEN_SHADER,
                 },
                 fragment_shader: Some(LIGHTING_SHADER),
@@ -333,30 +351,16 @@ impl ClusterPipeline {
                 depth: DepthUse::Tested,
             },
         )?;
-        // A star is a point, added where nothing nearer than the sky stands:
-        // its light filters nothing.
-        let star_attributes = [
-            vertex_attribute(
-                0,
-                vk::Format::R32G32B32_SFLOAT,
-                offset_of!(StarVertex, direction),
-            )?,
-            vertex_attribute(
-                1,
-                vk::Format::R32G32B32_SFLOAT,
-                offset_of!(StarVertex, illuminance),
-            )?,
-        ];
-        pipeline.stars = create_graphics_pipeline(
+        pipeline.stars = create_stars_pipeline(gpu, pipeline.layout)?;
+        // A probe is a square that covers its sphere, two triangles a
+        // vertex shader places, which replaces what it covers.
+        pipeline.probe_view = create_graphics_pipeline(
             gpu,
             &PipelineDescription {
-                shape: Shape::Vertices {
-                    vertex_shader: STARS_VERTEX_SHADER,
-                    vertex_stride: size_as_u32::<StarVertex>()?,
-                    vertex_attributes: &star_attributes,
-                    topology: vk::PrimitiveTopology::POINT_LIST,
+                shape: Shape::Generated {
+                    vertex_shader: PROBE_VIEW_VERTEX_SHADER,
                 },
-                fragment_shader: Some(STARS_FRAGMENT_SHADER),
+                fragment_shader: Some(PROBE_VIEW_FRAGMENT_SHADER),
                 cull_mode: vk::CullModeFlags::NONE,
                 layout: pipeline.layout,
                 color_formats: &[SCENE_COLOUR_FORMAT],
@@ -370,6 +374,11 @@ impl ClusterPipeline {
     /// The pipeline that adds the light of the stars.
     pub(crate) fn stars(&self) -> vk::Pipeline {
         self.stars
+    }
+
+    /// The pipeline that draws the probes of indirect light.
+    pub(crate) fn probe_view(&self) -> vk::Pipeline {
+        self.probe_view
     }
 
     /// The pipeline of the geometry passes.
@@ -422,6 +431,43 @@ impl ClusterPipeline {
                 .image_view(view)
                 .image_layout(SKY_OCCLUSION_LAYOUT),
         );
+    }
+
+    /// Points a frame set to the values of the probes of indirect light of
+    /// its frames, `uniforms`, and to what the probes hold. No frame that
+    /// uses the set may still be drawing.
+    pub(crate) fn write_probes(
+        &self,
+        set: vk::DescriptorSet,
+        uniforms: vk::Buffer,
+        views: &ProbeViews,
+    ) {
+        self.write_buffer(
+            set,
+            PROBE_UNIFORMS_BINDING,
+            vk::DescriptorType::UNIFORM_BUFFER,
+            uniforms,
+        );
+        self.write_buffer(
+            set,
+            PROBE_RECORDS_BINDING,
+            vk::DescriptorType::STORAGE_BUFFER,
+            views.records,
+        );
+        for (place, view) in [
+            (PROBE_IRRADIANCE_BINDING, views.irradiance),
+            (PROBE_DISTANCE_BINDING, views.distance),
+        ] {
+            self.write_image(
+                set,
+                place,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorImageInfo::default()
+                    .sampler(self.environment_sampler)
+                    .image_view(view)
+                    .image_layout(PROBE_LAYOUT),
+            );
+        }
     }
 
     /// Points a frame set to the point and spot lights of its frames. No
@@ -947,7 +993,13 @@ impl Drop for ClusterPipeline {
         // handles is allowed, and the renderer waits for the device to be
         // idle before dropping resources.
         unsafe {
-            for pipeline in [self.geometry, self.lighting, self.stars, self.transparent] {
+            for pipeline in [
+                self.geometry,
+                self.lighting,
+                self.stars,
+                self.transparent,
+                self.probe_view,
+            ] {
                 device.destroy_pipeline(pipeline, None);
             }
             device.destroy_sampler(self.sampler, None);
@@ -959,6 +1011,43 @@ impl Drop for ClusterPipeline {
             }
         }
     }
+}
+
+/// The pipeline of the stars: a star is a point, added where nothing
+/// nearer than the sky stands, whose light filters nothing.
+fn create_stars_pipeline(
+    gpu: &Arc<Gpu>,
+    layout: vk::PipelineLayout,
+) -> Result<vk::Pipeline, RenderError> {
+    let star_attributes = [
+        vertex_attribute(
+            0,
+            vk::Format::R32G32B32_SFLOAT,
+            offset_of!(StarVertex, direction),
+        )?,
+        vertex_attribute(
+            1,
+            vk::Format::R32G32B32_SFLOAT,
+            offset_of!(StarVertex, illuminance),
+        )?,
+    ];
+    create_graphics_pipeline(
+        gpu,
+        &PipelineDescription {
+            shape: Shape::Vertices {
+                vertex_shader: STARS_VERTEX_SHADER,
+                vertex_stride: size_as_u32::<StarVertex>()?,
+                vertex_attributes: &star_attributes,
+                topology: vk::PrimitiveTopology::POINT_LIST,
+            },
+            fragment_shader: Some(STARS_FRAGMENT_SHADER),
+            cull_mode: vk::CullModeFlags::NONE,
+            layout,
+            color_formats: &[SCENE_COLOUR_FORMAT],
+            blend: Blend::Filter,
+            depth: DepthUse::Tested,
+        },
+    )
 }
 
 #[cfg(test)]

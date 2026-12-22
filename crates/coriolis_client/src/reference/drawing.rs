@@ -9,7 +9,8 @@ use coriolis_core::image::Image;
 use coriolis_core::math::{Mat4, Vec3, ViewAngles};
 use coriolis_import::TexturePace;
 use coriolis_render::{
-    DebugView, DetailSettings, DeviceInfo, Eye, Frame, Instance, Picture, Renderer,
+    DebugView, DetailSettings, DeviceInfo, Eye, Frame, FrameFigures, Instance, Picture,
+    ProbeSample, Renderer,
 };
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
@@ -121,6 +122,13 @@ pub(crate) struct Drawer {
     /// Where the other characters are held since the view started, once
     /// its first frame placed them.
     held: Option<Vec<Instance>>,
+    /// Whether the probes of indirect light settle, each update weighing a
+    /// fixed share, as the reference images need to come out the same at
+    /// every drawing; otherwise they follow changes in their reaction time,
+    /// as in game, which a measure of that time needs.
+    probes_settle: bool,
+    /// The points whose light of the probes each frame measures.
+    probe_samples: Vec<ProbeSample>,
 }
 
 impl Drawer {
@@ -144,6 +152,18 @@ impl Drawer {
         self.stage.hold_shutter(share);
     }
 
+    /// Lets the probes of indirect light follow changes in their reaction
+    /// time, as in game, or settle, as the reference images draw them.
+    pub(crate) fn follow_light_in_time(&mut self, follows: bool) {
+        self.probes_settle = !follows;
+    }
+
+    /// Measures the light of the probes at `samples` in every frame drawn
+    /// from now on.
+    pub(crate) fn measure_probes_at(&mut self, samples: Vec<ProbeSample>) {
+        self.probe_samples = samples;
+    }
+
     /// Draws one frame of `view` from `position`, looking along `angles`,
     /// smoothed over time or not. Objects change level at once and the eye
     /// settles at once where it comes to rest: a fade or an adaptation at
@@ -156,7 +176,7 @@ impl Drawer {
         view: &ReferenceView,
         (position, angles): (Vec3, ViewAngles),
         smoothing: Smoothing,
-    ) -> Result<(), ReferenceError> {
+    ) -> Result<FrameFigures, ReferenceError> {
         let stage = &mut self.stage;
         self.clock.step(stage, view.mode)?;
         let placed = self
@@ -176,16 +196,23 @@ impl Drawer {
             },
             &stage.light_at(view.time),
         );
-        stage.renderer.draw(Frame {
+        let figures = stage.renderer.draw(Frame {
             view: view.mode,
             picture: Picture {
                 eye: Eye::Settles,
                 ..frame.picture
             },
+            indirect_light: if self.probes_settle {
+                frame.indirect_light.settling()
+            } else {
+                frame.indirect_light
+            },
+            probe_samples: &self.probe_samples,
+            counts_culling: !self.probe_samples.is_empty(),
             temporal_aa: frame.temporal_aa.filter(|_| smoothing == Smoothing::On),
             ..frame
         })?;
-        Ok(())
+        Ok(figures)
     }
 
     /// Draws `view` from its start through the warm-up of a replay, from
@@ -196,11 +223,24 @@ impl Drawer {
         view: &ReferenceView,
         smoothing: Smoothing,
     ) -> Result<(), ReferenceError> {
+        self.settle_from(view, (view.position, view.angles), smoothing)
+            .map(drop)
+    }
+
+    /// Draws `view` as [`Drawer::settle`] does, but from `position`,
+    /// looking along `angles`, and gives the figures of the last frame.
+    pub(crate) fn settle_from(
+        &mut self,
+        view: &ReferenceView,
+        place: (Vec3, ViewAngles),
+        smoothing: Smoothing,
+    ) -> Result<FrameFigures, ReferenceError> {
         self.start(view);
-        for _ in 0..=WARM_UP_FRAMES {
-            self.frame(view, (view.position, view.angles), smoothing)?;
+        let mut figures = self.frame(view, place, smoothing)?;
+        for _ in 0..WARM_UP_FRAMES {
+            figures = self.frame(view, place, smoothing)?;
         }
-        Ok(())
+        Ok(figures)
     }
 
     /// The picture of the latest frame.
@@ -263,6 +303,8 @@ pub(crate) fn visit_views<T>(
             searchlight_point: held.searchlight,
             shutter_point: held.shutter,
             held: None,
+            probes_settle: true,
+            probe_samples: Vec::new(),
         };
         let started = Instant::now();
         load(&mut drawer.stage, &mut drawer.clock, scene)?;

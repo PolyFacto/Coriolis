@@ -6,6 +6,7 @@
 mod compare;
 mod drawing;
 mod page;
+mod probe_measure;
 mod record;
 mod stability;
 mod views;

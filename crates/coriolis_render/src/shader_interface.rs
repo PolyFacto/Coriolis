@@ -80,6 +80,9 @@ shader_interface! {
         /// Unreal's velocity visualisation: black where it stands still, a
         /// colour per direction, brighter the farther it moved.
         VIEW_MOTION_VECTORS = 18;
+        /// View mode: the light the probes of indirect light give alone, on
+        /// a white surface, as Unreal's Lumen Global Illumination view.
+        VIEW_INDIRECT_LIGHT = 19;
 
         /// Most textures that can exist at once, the missing-texture
         /// pattern included.
@@ -280,8 +283,13 @@ shader_interface! {
         /// Counter of the lights left out of a cell of the light grid that
         /// had no room for them, one per light and cell.
         COUNTER_LIGHTS_LEFT_OUT = 17;
+        /// Counter of the probes of indirect light that stand inside
+        /// something and give no light.
+        COUNTER_PROBES_OFF = 18;
+        /// Counter of the probes not updated since they were placed.
+        COUNTER_PROBES_WAITING = 19;
         /// Number of counters.
-        COUNTER_COUNT = 18;
+        COUNTER_COUNT = 20;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -372,6 +380,16 @@ shader_interface! {
         /// in the previous frame, in shares of the width and height of the
         /// picture, the shift of the camera of either frame left out.
         GBUFFER_MOTION_BINDING = 29;
+        /// Binding of the values of the probes of indirect light.
+        PROBE_UNIFORMS_BINDING = 30;
+        /// Binding of the octahedral maps of the light each probe receives,
+        /// one layer per grid.
+        PROBE_IRRADIANCE_BINDING = 31;
+        /// Binding of the octahedral maps of how far each probe sees, and
+        /// the square of it, one layer per grid.
+        PROBE_DISTANCE_BINDING = 32;
+        /// Binding of the records of the probes.
+        PROBE_RECORDS_BINDING = 33;
 
         /// Side of the square of pixels of one tile of the light grid, as
         /// Unreal's light grid.
@@ -559,13 +577,14 @@ shader_interface! {
         /// Binding of the acceleration structure of the scene, around the
         /// camera.
         SKY_OCCLUSION_SCENE_BINDING = 0;
-        /// Binding of the instances cut out by their alpha, each its
-        /// material and the place of its first triangle among the traced
-        /// corners: what the custom index of such an instance names.
-        SKY_OCCLUSION_CUTOUTS_BINDING = 1;
-        /// Binding of the corners of the traced triangles of the meshes cut
-        /// out by their alpha, three places among the vertices of every
-        /// mesh per triangle.
+        /// Binding of the surfaces the rays meet, one per instance of the
+        /// top-level structure: its material and the place of the first
+        /// triangle of its mesh among the traced corners, what the custom
+        /// index of the instance names.
+        SKY_OCCLUSION_SURFACES_BINDING = 1;
+        /// Binding of the corners of the traced triangles of every mesh the
+        /// rays meet, three places among the vertices of every mesh per
+        /// triangle.
         SKY_OCCLUSION_CORNERS_BINDING = 2;
         /// Binding of what the traced pixels stand on: their normal, then
         /// their distance from the camera, zero where the sky shows.
@@ -601,6 +620,80 @@ shader_interface! {
         /// Flag of a frame whose sky occlusion keeps nothing of the frames
         /// before it.
         SKY_HISTORY_RESTARTS = 2;
+
+        /// Most nested grids of probes of indirect light.
+        MAX_PROBE_GRIDS = 4;
+        /// Most rays a probe casts each time it is updated: what the pass
+        /// that updates it holds at once.
+        MAX_PROBE_RAYS = 256;
+        /// One ray in this many of a probe, its first ones, is cast the same
+        /// way at every update, as RTXGI's fixed rays: they alone move the
+        /// probe and tell whether it stands inside something, so that a
+        /// probe near a surface finds its place once and keeps it; the
+        /// others turn at each update and alone give its light.
+        PROBE_FIXED_RAY_DIVISOR = 4;
+        /// Number of texels along each side of the octahedral map of the
+        /// light a probe receives, its border left out.
+        PROBE_IRRADIANCE_SIDE = 8;
+        /// Number of texels along each side of the octahedral map of how
+        /// far a probe sees, its border left out.
+        PROBE_DISTANCE_SIDE = 16;
+        /// Number of texels of the border around each octahedral map, which
+        /// repeats the texels across its edge so that filtering wraps.
+        PROBE_BORDER = 1;
+        /// Number of threads of one group of the passes that go through
+        /// every probe or every ray.
+        PROBE_GROUP_SIZE = 128;
+        /// Number of threads along each side of the square one group of the
+        /// pass that updates a probe runs: one per texel of its map of
+        /// distances, border included.
+        PROBE_UPDATE_GROUP_SIDE = 18;
+        /// State of a probe not updated since it was placed: it gives no
+        /// light.
+        PROBE_WAITING = 0;
+        /// State of a probe that gives light.
+        PROBE_ACTIVE = 1;
+        /// State of a probe that stands inside something even moved
+        /// within its cell: it gives no light.
+        PROBE_OFF = 2;
+        /// Shift of the grid of a probe in an entry of the list of the
+        /// probes a frame updates, above the place of the probe in its grid.
+        PROBE_GRID_SHIFT = 24;
+        /// Flag of a frame whose probes give the light of the sky and what
+        /// bounces; without it, the sky's harmonics give it, as before the
+        /// probes.
+        PROBES_ENABLED = 1;
+        /// Flag of a frame whose probes settle: each update weighs at least
+        /// a fixed share, whatever the time, as the reference images need.
+        PROBES_SETTLE = 2;
+        /// Most points whose light of the probes a frame measures.
+        MAX_PROBE_SAMPLES = 8;
+        /// Descriptor set of the passes of the probes, after the frame set
+        /// and the geometry set.
+        PROBE_SET = 2;
+        /// Binding of the acceleration structure of the scene, around the
+        /// camera.
+        PROBE_SCENE_BINDING = 0;
+        /// Binding of the surfaces the rays meet, as for sky occlusion.
+        PROBE_SURFACES_BINDING = 1;
+        /// Binding of the corners of the traced triangles, as for sky
+        /// occlusion.
+        PROBE_CORNERS_BINDING = 2;
+        /// Binding of the rays the probes of the frame cast: the light each
+        /// brings, then how far it went, below zero when it met the back of
+        /// a surface.
+        PROBE_RAYS_BINDING = 3;
+        /// Binding of the list of the probes the frame updates.
+        PROBE_UPDATES_BINDING = 4;
+        /// Binding of the maps of the light each probe receives, written.
+        PROBE_IRRADIANCE_TARGET_BINDING = 5;
+        /// Binding of the maps of how far each probe sees, written.
+        PROBE_DISTANCE_TARGET_BINDING = 6;
+        /// Binding of the records of the probes, written.
+        PROBE_RECORDS_TARGET_BINDING = 7;
+        /// Binding of the light of the probes measured at the points of the
+        /// frame.
+        PROBE_SAMPLES_BINDING = 8;
 
         /// Descriptor set of the lists of the shadows of the sun and the
         /// moon, after the frame set, the geometry set and the batch set.
@@ -1218,6 +1311,81 @@ shader_interface! {
         traced_width: uint,
         /// Their height.
         traced_height: uint,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+        /// Unused.
+        padding_2: uint,
+    }
+
+    /// Values of the probes of indirect light that the passes that update
+    /// them and those that read them share: the rules of `probes.rs`.
+    struct ProbeUniforms {
+        /// For each grid, the cell of the world its first probe stands at,
+        /// in whole cells along each axis, then the distance between two
+        /// probes, in metres.
+        grid_origins: [float4; 4],
+        /// Where the anchor the top-level structure places the instances
+        /// around is in the world, then how far a probe ray looks, in
+        /// metres.
+        anchor: float4,
+        /// How far the point that reads the probes is pushed along its
+        /// normal and towards the camera, as shares of the distance between
+        /// the probes it reads; then the seconds the light of a probe takes
+        /// to reach nine tenths of a change; then the share of each update
+        /// while the probes settle.
+        biases: float4,
+        /// The points whose light of the probes the frame measures, in the
+        /// world.
+        sample_positions: [float4; 8],
+        /// The unit normal of the surface at each point.
+        sample_normals: [float4; 8],
+        /// Number of probes of a grid across X.
+        probes_x: uint,
+        /// Across Y.
+        probes_y: uint,
+        /// Up Z.
+        probes_z: uint,
+        /// Number of grids.
+        grid_count: uint,
+        /// Rays a probe casts each time it is updated.
+        rays_per_probe: uint,
+        /// Number of probes the frame updates.
+        update_count: uint,
+        /// Flags of the frame.
+        flags: uint,
+        /// Number of points whose light the frame measures.
+        sample_count: uint,
+        /// The time of the frame, in seconds, as the frame counts time.
+        now: float,
+        /// Unused.
+        padding_0: uint,
+        /// Unused.
+        padding_1: uint,
+        /// Unused.
+        padding_2: uint,
+    }
+
+    /// One probe of indirect light, as the passes keep it from frame to
+    /// frame.
+    struct ProbeRecord {
+        /// How far it was moved from its place on the lattice to stand
+        /// clear of what is near it, in metres, then the time of its last
+        /// update, in seconds, as the frame counts time.
+        offset_time: float4,
+        /// The cell of the world it stands at along X, as the bits of a
+        /// signed integer: a probe whose grid moved on stands somewhere
+        /// else and starts afresh.
+        cell_x: uint,
+        /// Along Y.
+        cell_y: uint,
+        /// Along Z.
+        cell_z: uint,
+        /// One of the states of a probe.
+        state: uint,
+        /// Number of its updates since it was placed.
+        update_count: uint,
         /// Unused.
         padding_0: uint,
         /// Unused.

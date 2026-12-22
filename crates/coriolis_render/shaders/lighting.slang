@@ -2,8 +2,9 @@
 // pass of `deferred.slang`, which lights the G-buffer, and the pass of
 // `clusters.slang` that draws what is seen through. The file that includes
 // this one declares `frame`, the values of the frame, `sky`, the sky
-// prefiltered by roughness, `sky_harmonics`, its spherical harmonics, and
-// `environment_brdf`, the table of the environment BRDF. Everything it
+// prefiltered by roughness, `environment_brdf`, the table of the
+// environment BRDF, and what `indirect_light.slang` reads: the light of the
+// sky and of what bounces comes from the probes of indirect light. Everything it
 // returns is pre-exposed, as the sky is. The shadows of the sun and the
 // moon come from `shadow.slang`: what lights a surface is told how much of
 // each light reaches it. The point and spot lights come from `lights.slang`,
@@ -12,24 +13,10 @@
 // The rules are those of `shading.rs`, where they are tested; the frame
 // gives the constants they share.
 
-#include "harmonics.slang"
+#include "indirect_light.slang"
 #include "shadow.slang"
 
 static const float PI = 3.14159265358979;
-
-// The light a white Lambert surface of unit `normal` reflects from the sky,
-// from its spherical harmonics.
-float3 sky_irradiance(float3 normal)
-{
-    float harmonics[SKY_IRRADIANCE_COEFFICIENTS];
-    harmonic_polynomials(normal, harmonics);
-    float3 sum = float3(0.0);
-    for (uint place = 0; place < SKY_IRRADIANCE_COEFFICIENTS; place++)
-    {
-        sum += sky_harmonics[place].rgb * harmonics[place];
-    }
-    return max(sum, 0.0);
-}
 
 // The light of the sun at the camera, pre-exposed.
 float3 sun_light()
@@ -147,19 +134,23 @@ float3 direct_light(Surface surface, float3 to_viewer, float3 to_light, float3 r
 
 // The light a surface reflects towards the viewer from the sun and the
 // moon, each times the share of it `visibility` says reaches the surface,
-// and from the sky, darkened by ambient occlusion.
-float3 reflected_light(Surface surface, float occlusion, float3 to_viewer, float2 visibility)
+// and from the sky and what bounces, `irradiance` the pre-exposed light a
+// white surface there reflects of it, darkened by ambient occlusion. The
+// reflection of the sky is darkened as much as the probes find the surface
+// darker than the open sky would make it.
+float3 reflected_light(Surface surface, float occlusion, float3 to_viewer, float2 visibility, float3 irradiance)
 {
     float3 lights = direct_light(surface, to_viewer, frame.direction_to_sun.xyz, sun_light(), sun_sin_radius())
             * visibility.x
         + direct_light(surface, to_viewer, frame.direction_to_moon.xyz, moon_light(), frame.celestial.y)
             * visibility.y;
-    float3 ambient = sky_irradiance(surface.normal) * surface.base_colour * (1.0 - surface.metal);
+    float3 ambient = irradiance * surface.base_colour * (1.0 - surface.metal);
     float n_dot_v = clamp(dot(surface.normal, to_viewer), frame.shading_rules.z, 1.0);
     float level = saturate(surface.roughness) * frame.environment.x;
     float3 prefiltered = sky.SampleLevel(reflect(-to_viewer, surface.normal), level).rgb;
     float2 brdf = environment_brdf.SampleLevel(float2(n_dot_v, saturate(surface.roughness)), 0.0).rg;
-    float3 reflection = prefiltered * (specular_colour(surface) * brdf.x + brdf.y);
+    float3 reflection = prefiltered * (specular_colour(surface) * brdf.x + brdf.y)
+        * sky_reflection_share(surface.normal, irradiance);
     return lights + (ambient + reflection) * occlusion;
 }
 
@@ -176,10 +167,12 @@ float3 foliage_transmission(float3 normal, float3 to_viewer, float3 to_light, fl
 
 // The light a leaf lets through towards the viewer: the sun's and the
 // moon's behind it, each times the share of it `visibility` says reaches
-// the leaf, and the sky's from behind it, darkened by ambient occlusion.
-float3 foliage_light(float3 normal, float3 to_viewer, float3 subsurface, float occlusion, float2 visibility)
+// the leaf, and that of the sky and of what bounces from behind it,
+// `behind` the pre-exposed light a white surface facing away there
+// reflects of it, darkened by ambient occlusion.
+float3 foliage_light(float3 normal, float3 to_viewer, float3 subsurface, float occlusion, float2 visibility, float3 behind)
 {
-    float3 sky_behind = sky_irradiance(-normal) * subsurface * occlusion;
+    float3 sky_behind = behind * subsurface * occlusion;
     return foliage_transmission(normal, to_viewer, frame.direction_to_sun.xyz, sun_light(), subsurface)
             * visibility.x
         + foliage_transmission(normal, to_viewer, frame.direction_to_moon.xyz, moon_light(), subsurface)

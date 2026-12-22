@@ -5,9 +5,10 @@
 //! clusters are worth drawing. It draws them deferred: each surface with
 //! its material into a G-buffer, then lit once per pixel by the sun, the
 //! moon, the sky of a computed atmosphere and the point and spot lights a
-//! clustered grid lists for its cell, the sky darkened by how much
-//! of it each pixel sees through rays traced by the graphics card, seen
-//! through its haze, then
+//! clustered grid lists for its cell, the sky and the light that bounces
+//! held by probes kept up to date by rays the graphics card traces, the
+//! sky darkened close around each pixel by more rays, seen through its
+//! haze, then
 //! brought to the screen through exposure, bloom and Unreal's filmic tone
 //! mapping, with debug lines and an optional debug overlay, into a window.
 //! It knows nothing about windowing libraries beyond the raw
@@ -43,6 +44,7 @@ mod material;
 pub mod occlusion;
 mod pipeline;
 mod post;
+pub mod probes;
 mod projection;
 mod renderer;
 mod scene;
@@ -71,6 +73,11 @@ pub use lights::{
     Light, LightFigures, LightGridFigures, LightKey, LightPlacement, LightShadow, LightShape,
 };
 pub use material::{LayeredMaterial, Look, Material, MaterialMap, Transmission};
+pub use probes::{
+    IndirectLightFigures, IndirectLightSettings, PROBE_GRID_LIMIT, PROBE_RAYS_LIMIT,
+    PROBE_RAYS_PER_FRAME_LIMIT, PROBE_SAMPLE_LIMIT, PROBES_PER_AXIS_LIMIT, ProbeReading,
+    ProbeSample,
+};
 pub use renderer::{
     Camera, CullingFigures, DETAIL_LEVEL_COUNT, DebugOverlay, DebugView, DetailSettings, Frame,
     FrameFigures, Line, Pacing, Renderer, SurfaceSize,

@@ -38,7 +38,7 @@
 [[vk::binding(TEXTURES_BINDING, GEOMETRY_SET)]] Sampler2D textures[];
 
 [[vk::binding(SKY_OCCLUSION_SCENE_BINDING, SKY_OCCLUSION_SET)]] RaytracingAccelerationStructure scene;
-[[vk::binding(SKY_OCCLUSION_CUTOUTS_BINDING, SKY_OCCLUSION_SET)]] StructuredBuffer<uint2> cutouts;
+[[vk::binding(SKY_OCCLUSION_SURFACES_BINDING, SKY_OCCLUSION_SET)]] StructuredBuffer<uint2> surfaces;
 [[vk::binding(SKY_OCCLUSION_CORNERS_BINDING, SKY_OCCLUSION_SET)]] StructuredBuffer<uint> corners;
 [[vk::binding(SKY_OCCLUSION_GUIDE_BINDING, SKY_OCCLUSION_SET)]] [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> guide;
@@ -55,6 +55,8 @@ RWTexture2D<float2> history;
 
 [[vk::push_constant]] ConstantBuffer<SkyOcclusionConstants> constants;
 
+#include "tracing.slang"
+
 static const float PI = 3.14159265358979;
 
 // Depth of the far plane, at infinity, with reversed depth: where nothing
@@ -70,9 +72,6 @@ static const float PIXEL_CENTRE = 0.5;
 // Shortest sum of the normal and a point of the sphere taken as the
 // direction of a ray, as `sky_occlusion::NORMALISABLE_LENGTH`.
 static const float NORMALISABLE_LENGTH = 1e-6;
-
-// Every ray meets every instance, as `acceleration::EVERY_RAY`.
-static const uint EVERY_RAY = 0xFF;
 
 // How much of the sky a pixel where the sky shows sees, and the distance
 // the guide stores for it.
@@ -211,54 +210,6 @@ float3 ray_direction(float3 normal, uint2 traced_pixel, uint ray)
     return direction_length > NORMALISABLE_LENGTH ? direction / direction_length : normal;
 }
 
-// Whether the surface of the instance cut out by its alpha at `cutout` is
-// drawn where a ray meets its triangle `primitive` at `barycentrics`, as
-// the geometry passes cut it out.
-bool is_drawn_at(uint cutout, uint primitive, float2 barycentrics)
-{
-    uint2 record = cutouts[cutout];
-    MaterialRecord material = materials[record.x];
-    uint first = record.y + primitive * 3;
-    float3 weights = float3(1.0 - barycentrics.x - barycentrics.y, barycentrics.x, barycentrics.y);
-    float4 uvs = float4(0.0);
-    for (uint corner = 0; corner < 3; corner++)
-    {
-        VertexRecord vertex = vertices[corners[first + corner]];
-        uvs += weights[corner] * float4(
-            vertex.position_u.w, vertex.normal_v.w, asfloat(vertex.uv1_u), asfloat(vertex.uv1_v));
-    }
-    float2 uv = (material.flags & MATERIAL_BASE_COLOUR_UV1) != 0 ? uvs.zw : uvs.xy * material.tiling.xy;
-    float alpha = material.base_colour_opacity.a;
-    if (material.base_colour_map != NO_TEXTURE)
-    {
-        alpha *= textures[NonUniformResourceIndex(material.base_colour_map)].SampleLevel(uv, 0.0).a;
-    }
-    return alpha >= material.factors.w;
-}
-
-// Whether a ray from `origin` along unit `direction` meets anything within
-// the distance it looks.
-bool meets_something(float3 origin, float3 direction)
-{
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = direction;
-    ray.TMin = 0.0;
-    ray.TMax = constants.tracing.x;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, EVERY_RAY, ray);
-    while (query.Proceed())
-    {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE
-            && is_drawn_at(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
-                query.CandidateTriangleBarycentrics()))
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
-    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-}
-
 // Where the traced pixel standing on the picture pixel `pixel` stood in the
 // traced images of the previous frame, in traced pixels, the centre of the
 // first at 0, as `sky_occlusion::previous_place`.
@@ -351,7 +302,7 @@ void trace_main(uint3 thread : SV_DispatchThreadID)
     uint open = 0;
     for (uint ray = 0; ray < constants.rays_per_pixel; ray++)
     {
-        if (!meets_something(origin, ray_direction(normal, traced_pixel, ray)))
+        if (!meets_something(origin, ray_direction(normal, traced_pixel, ray), constants.tracing.x))
         {
             open++;
         }

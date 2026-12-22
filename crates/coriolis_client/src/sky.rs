@@ -12,15 +12,18 @@ use coriolis_core::texture::{TextureRole, mean_luminance};
 use coriolis_import::decode_png;
 use coriolis_render::{
     AtmosphereLight, BloomBlur, BloomSettings, CelestialSphere, ExposureSettings, Eye,
-    LightShadowSettings, MAX_BLOOM_BLURS, Picture, Renderer, ShadowSettings, SkyLights,
-    SkyOcclusionSettings, Star, TemporalAaSettings, horizontal_illuminance,
+    IndirectLightSettings, LightShadowSettings, MAX_BLOOM_BLURS, PROBE_GRID_LIMIT,
+    PROBE_RAYS_LIMIT, PROBE_RAYS_PER_FRAME_LIMIT, PROBES_PER_AXIS_LIMIT, Picture, Renderer,
+    ShadowSettings, SkyLights, SkyOcclusionSettings, Star, TemporalAaSettings,
+    horizontal_illuminance,
 };
 use coriolis_sim::astronomy::sky_bodies;
 use coriolis_sim::calendar::CalendarDate;
 use coriolis_sim::clock::WorldTime;
 use coriolis_sim::{
-    BloomTuning, ExposureTuning, LightingTuning, LocalLightTuning, ShadowTuning,
-    SkyOcclusionTuning, TemporalAaTuning,
+    BloomTuning, ExposureTuning, IndirectLightTuning, LightingTuning, LocalLightTuning,
+    MAX_GRID_PROBES_PER_AXIS, MAX_PROBE_GRIDS, MAX_PROBE_RAYS_PER_FRAME, MAX_RAYS_PER_PROBE,
+    ShadowTuning, SkyOcclusionTuning, TemporalAaTuning,
 };
 
 use crate::app::ClientError;
@@ -57,6 +60,8 @@ pub(crate) struct SceneLight {
     pub(crate) picture: Picture,
     /// How much of the sky each pixel sees is worked out.
     pub(crate) sky_occlusion: SkyOcclusionSettings,
+    /// How the probes of indirect light are placed, traced and mixed.
+    pub(crate) indirect_light: IndirectLightSettings,
     /// How the sun and the moon cast shadows.
     pub(crate) shadows: ShadowSettings,
     /// How many point and spot lights cast shadows, and how those are read.
@@ -93,6 +98,7 @@ impl SceneLight {
                 eye: Eye::Adapts,
             },
             sky_occlusion: sky_occlusion_settings(&lighting.sky_occlusion),
+            indirect_light: indirect_light_settings(&lighting.indirect_light),
             shadows: shadow_settings(&lighting.shadows),
             light_shadows: light_shadow_settings(&lighting.lights),
             temporal_aa: temporal_aa_settings(&lighting.temporal_aa),
@@ -124,9 +130,39 @@ fn light_shadow_settings(tuning: &LocalLightTuning) -> LightShadowSettings {
     }
 }
 
+// Every value of probes the server may impose is within what the renderer
+// holds.
+const _: () = assert!(MAX_PROBE_GRIDS <= PROBE_GRID_LIMIT);
+const _: () = assert!(MAX_GRID_PROBES_PER_AXIS <= PROBES_PER_AXIS_LIMIT);
+const _: () = assert!(MAX_RAYS_PER_PROBE <= PROBE_RAYS_LIMIT);
+const _: () = assert!(MAX_PROBE_RAYS_PER_FRAME <= PROBE_RAYS_PER_FRAME_LIMIT);
+
+/// The values of the lighting file for the probes of indirect light as the
+/// renderer takes them: they follow changes in their reaction time.
+fn indirect_light_settings(tuning: &IndirectLightTuning) -> IndirectLightSettings {
+    let mut spacings = [0.0; PROBE_GRID_LIMIT];
+    for (spacing, value) in spacings.iter_mut().zip(&tuning.spacings) {
+        *spacing = *value;
+    }
+    IndirectLightSettings {
+        enabled: tuning.enabled,
+        grid_probes: tuning.grid_probes,
+        spacings,
+        grid_count: tuning.spacings.len().min(PROBE_GRID_LIMIT),
+        rays_per_probe: tuning.rays_per_probe,
+        rays_per_frame: tuning.rays_per_frame,
+        reaction_time: tuning.reaction_time,
+        ray_distance: tuning.ray_distance,
+        normal_bias: tuning.normal_bias,
+        view_bias: tuning.view_bias,
+        settles: false,
+    }
+}
+
 /// The sky occlusion values of the lighting file as the renderer takes them.
 fn sky_occlusion_settings(tuning: &SkyOcclusionTuning) -> SkyOcclusionSettings {
     SkyOcclusionSettings {
+        enabled: tuning.enabled,
         rays_per_pixel: tuning.rays_per_pixel,
         max_distance: tuning.max_distance,
         blur_radius: tuning.blur_radius,
@@ -321,6 +357,22 @@ mod tests {
             light.sky_occlusion.max_distance,
             values.sky_occlusion.max_distance
         );
+        assert!(light.sky_occlusion.enabled);
+        let indirect = &values.indirect_light;
+        assert_eq!(light.indirect_light.enabled, indirect.enabled);
+        assert_eq!(light.indirect_light.grid_probes, indirect.grid_probes);
+        assert_eq!(light.indirect_light.grid_count, indirect.spacings.len());
+        assert_eq!(
+            &light.indirect_light.spacings[..indirect.spacings.len()],
+            indirect.spacings.as_slice()
+        );
+        assert_eq!(light.indirect_light.rays_per_probe, indirect.rays_per_probe);
+        assert_eq!(light.indirect_light.rays_per_frame, indirect.rays_per_frame);
+        assert_eq!(light.indirect_light.reaction_time, indirect.reaction_time);
+        assert_eq!(light.indirect_light.ray_distance, indirect.ray_distance);
+        assert_eq!(light.indirect_light.normal_bias, indirect.normal_bias);
+        assert_eq!(light.indirect_light.view_bias, indirect.view_bias);
+        assert!(!light.indirect_light.settles);
         assert_eq!(light.shadows.far_distance, 800.0);
         assert_eq!(light.shadows.contact_length, 0.0);
         assert_eq!(light.shadows.filter_radius, 3.5);

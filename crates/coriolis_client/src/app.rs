@@ -1264,6 +1264,8 @@ pub(crate) fn frame_of<'a>(
         celestial: light.celestial,
         picture: light.picture,
         sky_occlusion: light.sky_occlusion,
+        indirect_light: light.indirect_light,
+        probe_samples: &[],
         shadows: light.shadows,
         light_shadows: light.light_shadows,
         moving,

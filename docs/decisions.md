@@ -1143,3 +1143,23 @@ Reason: chosen by the owner on 2026-12-21 while planning step 10. Kept as it is,
 
 The first branch of step 10 starts by looking for why the reference images differ from run to run, among causes listed beforehand (the hazard of the depth buffer, reads out of bounds or uninitialised in the tracing shaders under GPU-assisted validation, a texture read while still in its fast compression), and stops there if none is the cause.
 Reason: chosen by the owner on 2026-12-21. The differences come from rays through cut-out surfaces, which the probes trace too, while the step changes nearly every view; a tolerance in the comparison would hide small real changes. If the cause is not found, changed views are drawn three times before being shown, and the question stays open.
+
+## 2026-12-22 — What the bounded search on reference images found
+
+The hazard of the depth buffer is fixed; the reference images still differ from run to run; GPU-assisted validation could not run on the owner's driver; the reference images read textures in their final compression only. The question stays open in `docs/domains/rendering.md`, and views that change are drawn three times before they are shown.
+Reason: the search was bounded beforehand by the owner (entry of 2026-12-21); none of the causes listed made the drawings identical.
+
+## 2026-12-22 — Probe grids of 32 by 32 by 12
+
+Each of the four grids of probes holds 32 by 32 by 12 probes (`grid_probes` in `data/lighting.ron`), so the finest reaches 16 m around the camera instead of 12 m.
+Reason: chosen by the owner on 2026-12-22, after seeing the far end of a dark corridor lit by the coarser grid. The probes stay within the budget of 1 ms (0.53 to 0.65 ms, the rays per frame being capped) and take about 50 MiB more of video memory. A grid over the whole map was set aside for its memory.
+
+## 2026-12-22 — A probe moves only by its fixed rays
+
+A quarter of a probe's rays go the same way at every update and alone move the probe and decide whether it is inside something; the others turn and alone give its light. A probe moves back towards its point only when what it sees is farther than the way back. Both as RTXGI does.
+Reason: seen by the owner on 2026-12-21: probes near walls moved at every frame, their rays turning at random; a test then showed a probe swinging between two places by the floor.
+
+## 2026-12-22 — A light remedy tried and withdrawn: the mean of the probes that see a point
+
+Giving a point that few probes see the mean of those that see it, instead of their weighed sum, was tried and withdrawn.
+Reason: the owner judged on 2026-12-22 that it made the far leak more visible; measured, it did not change the rooms seen from 50 and 150 m and darkened the inside of far windows.

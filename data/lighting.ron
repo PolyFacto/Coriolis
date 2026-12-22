@@ -233,11 +233,11 @@
         // as a DDGI volume's Probe Counts: each from 4 to 64, and at most
         // 32768 in all. More reaches farther at the same spacing, at a
         // cost in memory and rays.
-        grid_probes: (24, 24, 12),
+        grid_probes: (32, 32, 12),
         // Metres between neighbouring probes of each grid, the finest grid
         // first, as a volume's Probe Spacing, one to four grids each wider
-        // than the one before. With 24 probes across, 1 m covers 24 m
-        // around the camera, the size of a few rooms, and 27 m covers 648
+        // than the one before. With 32 probes across, 1 m covers 32 m
+        // around the camera, the size of a few rooms, and 27 m covers 864
         // m. Closer probes follow the shape of a room more finely; a wall
         // thinner than the finest spacing may still leak a little.
         spacings: [1.0, 3.0, 9.0, 27.0],
