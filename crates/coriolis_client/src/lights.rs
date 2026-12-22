@@ -38,6 +38,9 @@ pub(crate) enum LightSource {
     },
     /// The searchlight of the test ground.
     Searchlight,
+    /// The lamp a measure of the probes of indirect light carries, on no
+    /// map.
+    Measure,
 }
 
 impl LightSource {
@@ -49,6 +52,7 @@ impl LightSource {
             Self::Map(place) => (2, wide(place)),
             Self::Copy { copy, light } => (3, (wide(copy) << COPY_SHIFT) | wide(light)),
             Self::Searchlight => (4, 0),
+            Self::Measure => (5, 0),
         };
         LightKey((kind << KIND_SHIFT) | place)
     }
@@ -115,10 +119,22 @@ pub(crate) fn drawn_lights<'a>(
     (immobile, mobile)
 }
 
-/// What a material glows with: the switch of a light and whether that
-/// light is declared on, which say how bright its emissive is.
+/// What gives the light of a material that glows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlowSource {
+    /// A light, which already lights what is around it: the material only
+    /// shows it.
+    Light,
+    /// The material itself, as a lit window: no light goes with it.
+    Alone,
+}
+
+/// What a material glows with: the switch it follows, that of its light if
+/// it has one, and whether it is declared on, which say how bright its
+/// emissive is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Glow {
+    source: GlowSource,
     switch: Option<String>,
     on: bool,
 }
@@ -127,8 +143,19 @@ impl Glow {
     /// What glows with `light`.
     pub(crate) fn of(light: &LightSettings) -> Self {
         Self {
+            source: GlowSource::Light,
             switch: light.switch.clone(),
             on: light.on,
+        }
+    }
+
+    /// What glows by itself, without a light, while `switch` is on: dark
+    /// until the server says so.
+    pub(crate) fn alone(switch: &str) -> Self {
+        Self {
+            source: GlowSource::Alone,
+            switch: Some(switch.to_owned()),
+            on: false,
         }
     }
 
@@ -238,6 +265,22 @@ mod tests {
     }
 
     #[test]
+    fn what_glows_without_a_light_follows_its_switch_and_is_dark_before_it_is_set() {
+        let window = Glow::alone("porch");
+        assert_eq!(window.source, GlowSource::Alone);
+        assert_eq!(
+            Glow::of(&declared()[1].light.settings).source,
+            GlowSource::Light
+        );
+        let mut switches = LightSwitches::new();
+        assert!(window.emissive(&switches).abs() < f32::EPSILON);
+        switches.set("porch", LightSwitch::ON).unwrap();
+        assert!((window.emissive(&switches) - 1.0).abs() < f32::EPSILON);
+        switches.set("porch", LightSwitch::OFF).unwrap();
+        assert!(window.emissive(&switches).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn every_source_has_its_own_key() {
         let sources = [
             LightSource::Generated(0),
@@ -248,6 +291,7 @@ mod tests {
             LightSource::Copy { copy: 0, light: 1 },
             LightSource::Copy { copy: 1, light: 0 },
             LightSource::Searchlight,
+            LightSource::Measure,
         ];
         for (place, source) in sources.iter().enumerate() {
             for other in &sources[place + 1..] {

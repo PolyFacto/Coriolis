@@ -17,6 +17,7 @@
 mod building;
 mod lamps;
 mod models;
+mod windows;
 
 use coriolis_core::math::{Aabb, StartPoint, Vec3, ViewAngles};
 use coriolis_core::mesh::{Mesh, MeshTooLarge};
@@ -28,6 +29,7 @@ pub use lamps::{
     street_lamps_lit,
 };
 pub use models::{ObjectModel, PlacedObject};
+pub use windows::{LIT_CURTAIN, lit_curtain_nits};
 
 use building::{BUILDING_DEPTH, Site};
 
@@ -305,6 +307,8 @@ pub struct District {
     buildings: Vec<Building>,
     /// The panes of each building, in the order of `buildings`.
     panes: Vec<Vec<Pane>>,
+    /// The curtains lit at night of each building, in the same order.
+    lit_curtains: Vec<Vec<Aabb>>,
 }
 
 impl District {
@@ -316,6 +320,7 @@ impl District {
             objects: Vec::new(),
             buildings: Vec::new(),
             panes: Vec::new(),
+            lit_curtains: Vec::new(),
         };
         district.add_ground();
         for (index, block) in city_blocks().into_iter().enumerate() {
@@ -372,8 +377,31 @@ impl District {
             .collect()
     }
 
+    /// The curtains of each building that are lit at night, in the order of
+    /// [`District::buildings`]: a closed volume each, just behind the pane
+    /// of its window. They are only drawn, as the panes.
+    #[must_use]
+    pub fn lit_curtains(&self) -> &[Vec<Aabb>] {
+        &self.lit_curtains
+    }
+
+    /// One mesh per building that has lit curtains.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the curtains of a building need more vertices than a mesh
+    /// can index.
+    pub fn lit_curtain_meshes(&self) -> Result<Vec<Mesh>, MeshTooLarge> {
+        self.lit_curtains
+            .iter()
+            .filter(|curtains| !curtains.is_empty())
+            .map(|curtains| Mesh::from_solids(curtains.iter().copied().map(Solid::Box)))
+            .collect()
+    }
+
     /// Every volume to collide against: the scenery, then each repeated
-    /// object as one box. The panes of the windows are not among them.
+    /// object as one box. The panes and the curtains of the windows are not
+    /// among them.
     pub fn solids(&self) -> impl Iterator<Item = Solid> {
         let scenery = self.blocks.iter().map(|block| block.solid);
         scenery.chain(
@@ -468,15 +496,18 @@ impl District {
                 PAVEMENT_HEIGHT,
             );
             let storeys = STOREY_CYCLE[self.buildings.len() % STOREY_CYCLE.len()];
-            let building = Building::new(origin, plot.along, plot.bays, storeys);
-            let mut panes = Vec::new();
+            let number = u16::try_from(self.buildings.len()).unwrap_or(u16::MAX);
+            let building = Building::new(origin, plot.along, plot.bays, storeys, number);
+            let (mut panes, mut curtains) = (Vec::new(), Vec::new());
             building.build(&mut Site {
                 blocks: &mut self.blocks,
                 objects: &mut self.objects,
                 panes: &mut panes,
+                curtains: &mut curtains,
             });
             self.buildings.push(building);
             self.panes.push(panes);
+            self.lit_curtains.push(curtains);
         }
 
         let away = block.away_from_avenue();
@@ -638,6 +669,61 @@ mod tests {
         assert_eq!(
             district.solids().count(),
             district.blocks().len() + district.objects().len()
+        );
+    }
+
+    #[test]
+    fn a_few_windows_have_a_curtain_lit_at_night_just_behind_their_pane() {
+        let district = District::generate();
+        assert_eq!(district.lit_curtains().len(), BUILDING_COUNT);
+        let boxes: Vec<Aabb> = district.solids().map(Solid::bounds).collect();
+        let mut lit = 0;
+        for ((building, panes), curtains) in district
+            .buildings()
+            .iter()
+            .zip(district.panes())
+            .zip(district.lit_curtains())
+        {
+            lit += curtains.len();
+            let bounds = building.bounds();
+            for curtain in curtains {
+                // A closed volume within the wall, clear of every solid.
+                assert!(curtain.size().min_element() > 0.0, "{curtain:?}");
+                assert!(curtain.size().min_element() < 0.1, "{curtain:?}");
+                assert!(holds(bounds, curtain.center()), "{curtain:?}");
+                let inside =
+                    Aabb::from_corners(curtain.min() + TOLERANCE, curtain.max() - TOLERANCE);
+                assert!(!boxes.iter().any(|solid| solid.overlaps(inside)));
+                // Exactly one pane in front of it, as large, on its outer side.
+                let covered = panes
+                    .iter()
+                    .filter(|pane| {
+                        let centre = pane.corners.iter().sum::<Vec3>() / 4.0;
+                        let out = centre - curtain.center();
+                        out.dot(pane.outwards) > 0.0 && out.length() < 0.1
+                    })
+                    .count();
+                assert_eq!(covered, 1, "{curtain:?}");
+            }
+        }
+        // Sparse: between one window in thirty and one in ten.
+        let windows: usize = district.panes().iter().map(Vec::len).sum();
+        assert!(
+            (windows / 30..=windows / 10).contains(&lit),
+            "{lit} of {windows}"
+        );
+        // Not gathered in a few buildings.
+        let dark = district
+            .lit_curtains()
+            .iter()
+            .filter(|c| c.is_empty())
+            .count();
+        assert!(dark <= BUILDING_COUNT / 4, "{dark}");
+        let meshes = district.lit_curtain_meshes().unwrap();
+        assert_eq!(meshes.len(), BUILDING_COUNT - dark);
+        assert_eq!(
+            meshes.iter().map(Mesh::triangle_count).sum::<usize>(),
+            lit * 12
         );
     }
 

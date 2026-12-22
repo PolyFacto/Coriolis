@@ -5,6 +5,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use coriolis_core::content::PlacedLight;
 use coriolis_core::image::Image;
 use coriolis_core::math::{Mat4, Vec3, ViewAngles};
 use coriolis_import::TexturePace;
@@ -14,6 +15,7 @@ use coriolis_render::{
 };
 use coriolis_samples::SampleScene;
 use coriolis_server::TargetMotion;
+use coriolis_sim::LightSwitches;
 use coriolis_sim::character::MovementIntent;
 
 use super::ReferenceError;
@@ -21,6 +23,7 @@ use super::views::{HeldPoints, ReferenceView};
 use crate::app::{ClientError, Smoothing, frame_of, replay_size};
 use crate::arguments::ServerChoice;
 use crate::flight::WARM_UP_FRAMES;
+use crate::lights::{DeclaredLight, LightSource};
 use crate::stage::Stage;
 
 /// Pause between two frames while a scene loads and settles: the server
@@ -129,6 +132,8 @@ pub(crate) struct Drawer {
     probes_settle: bool,
     /// The points whose light of the probes each frame measures.
     probe_samples: Vec<ProbeSample>,
+    /// The lamp a measure carries, which no map holds.
+    lamp: Option<PlacedLight>,
 }
 
 impl Drawer {
@@ -164,6 +169,13 @@ impl Drawer {
         self.probe_samples = samples;
     }
 
+    /// Shines `lamp`, which moves and is on no map, from the next frame
+    /// drawn on, or nothing more: what a measure of how the light of a
+    /// mobile lamp bounces carries. It stays until it is held elsewhere.
+    pub(crate) fn hold_lamp(&mut self, lamp: Option<PlacedLight>) {
+        self.lamp = lamp;
+    }
+
     /// Draws one frame of `view` from `position`, looking along `angles`,
     /// smoothed over time or not. Objects change level at once and the eye
     /// settles at once where it comes to rest: a fade or an adaptation at
@@ -184,6 +196,13 @@ impl Drawer {
             .get_or_insert_with(|| stage.moving.iter().map(on_held_grid).collect());
         stage.moving.clone_from(placed);
         stage.place_shutter(Instant::now());
+        let lamp = self.lamp.as_ref().map(|light| DeclaredLight {
+            source: LightSource::Measure,
+            light: light.clone(),
+        });
+        stage
+            .moving_lights
+            .extend(lamp.and_then(|lamp| lamp.drawn(&LightSwitches::new())));
         let frame = frame_of(
             (&stage.moving, &stage.moving_lights),
             position,
@@ -305,6 +324,7 @@ pub(crate) fn visit_views<T>(
             held: None,
             probes_settle: true,
             probe_samples: Vec::new(),
+            lamp: None,
         };
         let started = Instant::now();
         load(&mut drawer.stage, &mut drawer.clock, scene)?;

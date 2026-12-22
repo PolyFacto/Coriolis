@@ -17,6 +17,7 @@ use coriolis_core::math::{Aabb, Vec3};
 use coriolis_core::solid::{Heading, Solid};
 
 use super::models::{ObjectModel, PlacedObject};
+use super::windows::{CURTAIN_GAP, CURTAIN_THICKNESS, has_lit_curtain};
 use super::{DistrictBlock, DistrictKind, Pane};
 
 /// Thickness of every wall.
@@ -345,6 +346,12 @@ fn bay_start(bay: u16) -> f32 {
     WALL_THICKNESS + BAY_PITCH * f32::from(bay)
 }
 
+/// Where the middle of the room of a bay is along the corridor: that of its
+/// door and of its window too.
+fn bay_middle(bay: u16) -> f32 {
+    bay_start(bay) + ROOM_WIDTH / 2.0
+}
+
 /// Height of the floor of a storey above the ground the building stands on.
 fn floor_height(storey: u16) -> f32 {
     STOREY_RISE * f32::from(storey)
@@ -356,6 +363,9 @@ pub struct Building {
     frame: Frame,
     bays: u16,
     storeys: u16,
+    /// Its place among the buildings of the district, which decides what
+    /// windows are lit.
+    number: u16,
 }
 
 /// Where the pieces of a building are added while it is built.
@@ -364,16 +374,20 @@ pub(super) struct Site<'a> {
     pub(super) objects: &'a mut Vec<PlacedObject>,
     /// The panes of the windows of the facades of the building.
     pub(super) panes: &'a mut Vec<Pane>,
+    /// The curtains of the windows of the building that are lit at night.
+    pub(super) curtains: &'a mut Vec<Aabb>,
 }
 
 impl Building {
     /// A building whose corner with the smallest coordinates is at
-    /// `origin`, with `bays` rooms along each side of its corridor.
-    pub(super) fn new(origin: Vec3, along: Axis, bays: u16, storeys: u16) -> Self {
+    /// `origin`, with `bays` rooms along each side of its corridor, the
+    /// `number`th of the district.
+    pub(super) fn new(origin: Vec3, along: Axis, bays: u16, storeys: u16, number: u16) -> Self {
         Self {
             frame: Frame { origin, along },
             bays,
             storeys,
+            number,
         }
     }
 
@@ -456,6 +470,7 @@ impl Building {
             self.add_walls(site, storey);
             self.add_slab(site, storey);
             self.add_stairs(site, storey);
+            self.add_lit_curtains(site, storey);
         }
         self.add_furniture(site);
         // The wall between the two flights, over the whole height.
@@ -480,6 +495,41 @@ impl Building {
                 self.frame.point(u.1, v.1, z.1),
             )),
         });
+    }
+
+    /// Adds the curtains drawn behind the windows of the rooms of a storey
+    /// that are lit at night, each filling its opening just behind the pane.
+    /// The staircase, whose bay has no window, has none.
+    fn add_lit_curtains(&self, site: &mut Site<'_>, storey: u16) {
+        let floor = floor_height(storey);
+        // From the pane, in the middle of the outer wall, into the room.
+        let (near, far) = (CURTAIN_GAP, CURTAIN_GAP + CURTAIN_THICKNESS);
+        for (number, row) in (0..).zip([Row::South, Row::North]) {
+            let (pane, inwards) = match row {
+                Row::South => (WALL_THICKNESS / 2.0, 1.0),
+                Row::North => (NORTH_WALL_V + WALL_THICKNESS / 2.0, -1.0),
+            };
+            for bay in 0..self.bays {
+                let is_staircase = row == Row::North && bay == STAIR_BAY;
+                if is_staircase || !has_lit_curtain(self.number, storey, number, bay) {
+                    continue;
+                }
+                let window = Opening::window(bay_middle(bay));
+                let half_width = window.width / 2.0;
+                site.curtains.push(Aabb::from_corners(
+                    self.frame.point(
+                        window.center - half_width,
+                        pane + inwards * near,
+                        floor + window.sill,
+                    ),
+                    self.frame.point(
+                        window.center + half_width,
+                        pane + inwards * far,
+                        floor + window.head,
+                    ),
+                ));
+            }
+        }
     }
 
     /// Adds a wall of one storey, pierced by `openings`, which follow each
@@ -569,7 +619,6 @@ impl Building {
         let floor = floor_height(storey);
         let length = Self::length_of(self.bays);
         let inside = (WALL_THICKNESS, length - WALL_THICKNESS);
-        let bay_middle = |bay: u16| bay_start(bay) + ROOM_WIDTH / 2.0;
 
         let end_opening = if storey == 0 {
             Opening::door(CORRIDOR_MIDDLE_V)
@@ -797,12 +846,13 @@ mod tests {
 
     #[test]
     fn a_wall_with_a_window_is_made_of_two_piers_a_sill_and_a_lintel() {
-        let building = Building::new(Vec3::ZERO, Axis::X, 2, 3);
+        let building = Building::new(Vec3::ZERO, Axis::X, 2, 3, 0);
         let (mut blocks, mut objects, mut panes) = (Vec::new(), Vec::new(), Vec::new());
         let mut site = Site {
             blocks: &mut blocks,
             objects: &mut objects,
             panes: &mut panes,
+            curtains: &mut Vec::new(),
         };
         building.add_wall(
             &mut site,
@@ -838,7 +888,7 @@ mod tests {
     fn every_room_but_the_staircase_is_furnished_in_turn() {
         const BAYS: u16 = 8;
         const STOREYS: u16 = 4;
-        let building = Building::new(Vec3::ZERO, Axis::Y, BAYS, STOREYS);
+        let building = Building::new(Vec3::ZERO, Axis::Y, BAYS, STOREYS, 0);
         let rooms = usize::from(STOREYS) * (2 * usize::from(BAYS) - 1);
         assert_eq!(building.room_count(), rooms);
         let (mut blocks, mut objects, mut panes) = (Vec::new(), Vec::new(), Vec::new());
@@ -846,6 +896,7 @@ mod tests {
             blocks: &mut blocks,
             objects: &mut objects,
             panes: &mut panes,
+            curtains: &mut Vec::new(),
         });
         // A window per room on the facades, the staircase's side aside, and
         // one at each end of the corridor above the ground floor.

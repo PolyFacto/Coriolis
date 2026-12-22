@@ -669,6 +669,16 @@ mod tests {
         );
         assert_eq!(refused("edge_levels: 8", "edge_levels: 0"), "edge_levels");
         assert_eq!(refused("frames: 120", "frames: 1"), "moves");
+        for (from, to, field) in [
+            ("hour: 22.0", "hour: 24.0", "lamp.hour"),
+            ("lumens: 800.0", "lumens: 0.0", "lamp.lumens"),
+            ("height: 1.5", "height: -1.0", "lamp.height"),
+            ("speed: 1.4", "speed: 0.0", "lamp.speed"),
+            ("crossings: 6", "crossings: 2", "lamp.crossings"),
+            ("stations: 13", "stations: 1", "lamp.stations"),
+        ] {
+            assert_eq!(refused(from, to), field);
+        }
     }
 
     #[test]

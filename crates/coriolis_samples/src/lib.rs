@@ -12,9 +12,9 @@ mod scene;
 mod test_ground;
 
 pub use district::{
-    Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, ObjectModel, Pane,
-    PlacedObject, STREET_LAMP_GLOW, STREET_LAMP_SWITCH, STREET_LAMPS_SUN_ALTITUDE,
-    street_lamp_glow_nits, street_lamps_lit,
+    Axis, BUILDING_COUNT, Building, District, DistrictBlock, DistrictKind, LIT_CURTAIN,
+    ObjectModel, Pane, PlacedObject, STREET_LAMP_GLOW, STREET_LAMP_SWITCH,
+    STREET_LAMPS_SUN_ALTITUDE, lit_curtain_nits, street_lamp_glow_nits, street_lamps_lit,
 };
 pub use fittings::{Fitting, OverheadLine, WireFence};
 pub use materials::{

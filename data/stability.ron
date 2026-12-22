@@ -63,5 +63,29 @@
         // must go for the time of reaction: 0.9 is the 90 % of the
         // reaction time. Above 0 and below 1.
         reaction_share: 0.9,
+        // The lamp of the measures at night, which is on no map. It shines
+        // in the middle of the lit room for the leak at night. For how late
+        // the light it bounces is, it is lit in the dark room above the
+        // foot of the common wall, where the light of the probes is
+        // measured, moved at once to the far end of the room and back, put
+        // out, then carried to and fro at a walk.
+        lamp: (
+            // The hour of the night, in local solar time: 22.0 is that of
+            // the views of the night.
+            hour: 22.0,
+            // Its light in lumens, that of a house bulb, and its height
+            // above the floor in metres, that of a lamp held in the hand.
+            // Each above 0.
+            lumens: 800.0,
+            height: 1.5,
+            // How fast it is carried, in metres per second: a walk.
+            speed: 1.4,
+            // How many times it crosses the room, there and back counting
+            // two: the first two are left out. 3 or more.
+            crossings: 6,
+            // At how many places along its way the light of a lamp that
+            // stays is measured, to match the carried one to. 2 or more.
+            stations: 13,
+        ),
     ),
 )

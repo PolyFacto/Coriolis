@@ -18,8 +18,9 @@ use coriolis_render::{
     Transmission,
 };
 use coriolis_samples::{
-    BlockKind, District, DistrictKind, GeneratedMaterial, ObjectModel, STREET_LAMP_GLOW,
-    SampleScene, Shutter, SpotRail, TestGround, prototype_grid_texture, street_lamp_glow_nits,
+    BlockKind, District, DistrictKind, GeneratedMaterial, LIT_CURTAIN, ObjectModel,
+    STREET_LAMP_GLOW, STREET_LAMP_SWITCH, SampleScene, Shutter, SpotRail, TestGround,
+    lit_curtain_nits, prototype_grid_texture, street_lamp_glow_nits,
 };
 use coriolis_sim::HitZonesTuning;
 use coriolis_sim::collision::{Capsule, PlacedCapsule};
@@ -58,6 +59,10 @@ const LENS_COLOUR: Vec3 = Vec3::splat(0.8);
 
 /// Roughness of the frosted lens of a street lamp.
 const LENS_ROUGHNESS: f32 = 0.4;
+
+/// Base colour of the curtains of the district that are lit at night, a
+/// plain unbleached fabric by day.
+const CURTAIN_COLOUR: Vec3 = Vec3::new(0.6, 0.55, 0.45);
 
 /// Tint of the other characters' volume while nothing says where their hit
 /// zones are, an orange no part of the test ground has.
@@ -311,8 +316,8 @@ pub(crate) struct Generated {
     pub(crate) material: &'static str,
     /// The name of the surface type it is made of, when it names one.
     pub(crate) surface: Option<&'static str>,
-    /// The light it glows with, when it is the glowing part of a model
-    /// with lights.
+    /// What it glows with: its light, when it is the glowing part of a model
+    /// with lights, or a switch alone.
     pub(crate) glow: Option<Glow>,
 }
 
@@ -332,6 +337,8 @@ pub(crate) struct SceneMaterials {
     window_glass: Material,
     /// The lens of the street lamps, which glows with their light.
     street_lamp_glow: Material,
+    /// The curtains of the district lit at night.
+    lit_curtain: Material,
 }
 
 impl SceneMaterials {
@@ -434,6 +441,10 @@ pub(crate) fn upload_materials(renderer: &mut Renderer) -> Result<SceneMaterials
             roughness: LENS_ROUGHNESS,
             emissive_nits: street_lamp_glow_nits(),
             ..Material::plain(LENS_COLOUR)
+        },
+        lit_curtain: Material {
+            emissive_nits: lit_curtain_nits(),
+            ..Material::plain(CURTAIN_COLOUR)
         },
     })
 }
@@ -677,8 +688,8 @@ fn test_ground(
 }
 
 /// The district: one mesh per kind of block, then each repeated object as
-/// an instance of the mesh of its model, then the panes of each building as
-/// one mesh, which nothing collides with.
+/// an instance of the mesh of its model, then the curtains lit at night and
+/// the panes of each building as one mesh each, which nothing collides with.
 fn district(
     renderer: &mut Renderer,
     materials: &SceneMaterials,
@@ -730,6 +741,17 @@ fn district(
             });
         }
         lights.extend(placed);
+    }
+    for curtains in district.lit_curtain_meshes()? {
+        let mesh = add_scenery_mesh(renderer, &curtains)?;
+        instances.push(Generated {
+            instance: scenery_instance(mesh, materials.lit_curtain, PLAIN, Mat4::IDENTITY),
+            material: LIT_CURTAIN,
+            surface: None,
+            // Lit with the street lamps, but by no light of its own: it
+            // lights what is around it through the probes.
+            glow: Some(Glow::alone(STREET_LAMP_SWITCH)),
+        });
     }
     for panes in district.glass_meshes()? {
         let mesh = add_scenery_mesh(renderer, &panes)?;

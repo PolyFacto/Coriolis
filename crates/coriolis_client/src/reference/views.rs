@@ -296,7 +296,7 @@ mod tests {
     use coriolis_core::content::MapSettings;
     use coriolis_core::data::{DataError, parse_record};
     use coriolis_core::solid::Solid;
-    use coriolis_samples::TestGround;
+    use coriolis_samples::{District, TestGround};
     use coriolis_sim::astronomy::sky_bodies;
 
     use super::*;
@@ -470,6 +470,24 @@ mod tests {
         assert_eq!(refused_field(&twice), Some("views"));
         let bad_name = SHIPPED.replacen("name: \"street\"", "name: \"Street view\"", 1);
         assert_eq!(refused_field(&bad_name), Some("views"));
+    }
+
+    #[test]
+    fn no_curtain_hangs_in_the_rooms_seen_from_inside_by_day() {
+        let views = read(SHIPPED).unwrap();
+        let district = District::generate();
+        for name in ["room", "room_by_day"] {
+            let eye = view(&views, name).position;
+            // Farther than the width of the room.
+            assert!(
+                district
+                    .lit_curtains()
+                    .iter()
+                    .flatten()
+                    .all(|curtain| curtain.center().distance(eye) > 5.0),
+                "{name}"
+            );
+        }
     }
 
     #[test]
