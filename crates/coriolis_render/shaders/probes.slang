@@ -253,17 +253,27 @@ void lamp_main(uint3 thread : SV_DispatchThreadID)
     }
 }
 
-// The base colour of `material` at texture coordinates `uvs`, its map read
-// at a coarse level.
-float3 base_colour_at(MaterialRecord material, float4 uvs)
+// Map `map` of `material`, whose second texture coordinates flag `uv1`
+// asks for, at `uvs`, read at a coarse level; white without a map.
+float3 coarse_map(MaterialRecord material, uint map, uint uv1, float4 uvs)
 {
-    float3 colour = material.base_colour_opacity.rgb;
-    if (material.base_colour_map != NO_TEXTURE)
-    {
-        float2 uv = map_uv(material, MATERIAL_BASE_COLOUR_UV1, uvs);
-        colour *= textures[NonUniformResourceIndex(material.base_colour_map)].SampleLevel(uv, PROBE_TEXTURE_LEVEL).rgb;
-    }
-    return colour;
+    return map == NO_TEXTURE
+        ? float3(1.0)
+        : textures[NonUniformResourceIndex(map)].SampleLevel(map_uv(material, uv1, uvs), PROBE_TEXTURE_LEVEL).rgb;
+}
+
+// The colour `material` reflects light with diffusely at texture
+// coordinates `uvs`: its base colour where it is not metal, a metal
+// reflecting nothing diffusely. Its metal factor multiplies the blue of its
+// map, as `clusters.slang` reads it: most materials with a map have a
+// factor of 1, and the map alone says that they are not metal.
+float3 diffuse_colour_at(MaterialRecord material, float4 uvs)
+{
+    float3 colour = material.base_colour_opacity.rgb
+        * coarse_map(material, material.base_colour_map, MATERIAL_BASE_COLOUR_UV1, uvs);
+    float metal = material.factors.y
+        * coarse_map(material, material.roughness_metal_map, MATERIAL_ROUGHNESS_METAL_UV1, uvs).b;
+    return colour * (1.0 - saturate(metal));
 }
 
 // The light `material` emits at texture coordinates `uvs`, in nits, its map
@@ -271,12 +281,9 @@ float3 base_colour_at(MaterialRecord material, float4 uvs)
 float3 emitted_at(MaterialRecord material, float4 uvs)
 {
     float3 emitted = material.emissive_normal_scale.rgb;
-    if (material.emissive_map != NO_TEXTURE && any(emitted > 0.0))
-    {
-        float2 uv = map_uv(material, MATERIAL_EMISSIVE_UV1, uvs);
-        emitted *= textures[NonUniformResourceIndex(material.emissive_map)].SampleLevel(uv, PROBE_TEXTURE_LEVEL).rgb;
-    }
-    return emitted;
+    return any(emitted > 0.0)
+        ? emitted * coarse_map(material, material.emissive_map, MATERIAL_EMISSIVE_UV1, uvs)
+        : emitted;
 }
 
 // What a ray sees of the surface it met: the colour that reflects light
@@ -290,7 +297,7 @@ struct SeenSurface
 // What a ray that met triangle `primitive` of `surface`, whose material is
 // `material`, at `barycentrics` sees there, for the light that bounces: its
 // maps at a coarse level, the mix of its layers by the colour painted on its
-// vertices for a layered material; a metal reflects nothing diffusely.
+// vertices for a layered material.
 SeenSurface seen_surface(uint2 surface, MaterialRecord material, uint primitive, float2 barycentrics)
 {
     float4 uvs = traced_uvs(surface, primitive, barycentrics);
@@ -311,16 +318,15 @@ SeenSurface seen_surface(uint2 surface, MaterialRecord material, uint primitive,
         for (uint place = 0; place < LAYER_COUNT; place++)
         {
             MaterialRecord layer = materials[surface.x + 1 + place];
-            seen.colour += shares[place] * base_colour_at(layer, uvs);
+            seen.colour += shares[place] * diffuse_colour_at(layer, uvs);
             seen.emitted += shares[place] * emitted_at(layer, uvs);
         }
     }
     else
     {
-        seen.colour = base_colour_at(material, uvs);
+        seen.colour = diffuse_colour_at(material, uvs);
         seen.emitted = emitted_at(material, uvs);
     }
-    seen.colour *= 1.0 - saturate(material.factors.y);
     return seen;
 }
 

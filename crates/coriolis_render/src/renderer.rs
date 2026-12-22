@@ -3944,7 +3944,7 @@ mod tests {
     use crate::atmosphere::AtmosphereLight;
     use crate::exposure::{BloomBlur, BloomSettings, ExposureSettings, Eye, MAX_BLOOM_BLURS};
     use crate::lights::{LightKey, LightShadow, LightShape};
-    use crate::material::Material;
+    use crate::material::{Material, MaterialMap};
     use crate::scene::LevelSettings;
     use crate::temporal::TEMPORAL_CYCLE;
     use crate::temporal_aa::{jitter, screen_share, shifted};
@@ -4534,7 +4534,7 @@ mod tests {
     fn grey(mesh: MeshHandle) -> Instance {
         Instance {
             mesh,
-            material: Material::plain(Vec3::splat(0.5)).into(),
+            material: plain_grey().into(),
             tint: Vec3::ONE,
             emissive: 1.0,
             emissive_bounces: true,
@@ -4546,8 +4546,9 @@ mod tests {
     /// Sets as the scene of `renderer` a wide ground and on it a room 4 m
     /// by 4 m and 3 m high inside, its walls and roof 0.2 m thick, with a
     /// doorway 2 m wide and 2 m high through its south wall when
-    /// `is_open`; and gives the mesh of a panel that closes that doorway.
-    fn probe_room(renderer: &mut Renderer, is_open: bool) -> MeshHandle {
+    /// `is_open`, all of `material`; and gives the mesh of a panel that
+    /// closes that doorway.
+    fn probe_room(renderer: &mut Renderer, is_open: bool, material: Material) -> MeshHandle {
         let ground = (Vec3::new(-50.0, -50.0, -0.2), Vec3::new(50.0, 50.0, 0.0));
         let mut boxes = vec![
             ground,
@@ -4571,8 +4572,39 @@ mod tests {
             renderer,
             &[(doorway.0 - Vec3::Y * 0.1, doorway.1 - Vec3::Y * 0.2)],
         );
-        renderer.set_scene(&[grey(room)]).unwrap();
+        let room = Instance {
+            material: material.into(),
+            ..grey(room)
+        };
+        renderer.set_scene(&[room]).unwrap();
         panel
+    }
+
+    /// The material of a [`grey`] instance.
+    fn plain_grey() -> Material {
+        Material::plain(Vec3::splat(0.5))
+    }
+
+    /// A grey material whose map holds how much of it is metal, `metal` of
+    /// 255 everywhere, under a factor of 1, as every material with maps.
+    fn mapped_grey(renderer: &mut Renderer, metal: u8) -> Material {
+        const SIDE: u32 = 32;
+        let map = MipChain::build(
+            Image::plain(SIDE, SIDE, [u8::MAX, u8::MAX, metal, u8::MAX]),
+            TextureRole::Data,
+            None,
+        );
+        let texture = renderer
+            .add_texture(&EncodedTexture::uncompressed(&map), TextureRole::Data)
+            .unwrap();
+        Material {
+            metal: 1.0,
+            roughness_metal_map: Some(MaterialMap {
+                texture: Some(texture),
+                second_uv: false,
+            }),
+            ..plain_grey()
+        }
     }
 
     /// The middle of the floor of the room of [`probe_room`], then a point
@@ -4629,7 +4661,7 @@ mod tests {
             height: 240,
         })
         .unwrap();
-        probe_room(&mut renderer, is_open);
+        probe_room(&mut renderer, is_open, plain_grey());
         let settling = crate::probes::lighting_file_settings().settling();
         let mut figures = FrameFigures::default();
         for _ in 0..PROBE_SETTLING_FRAMES {
@@ -4664,12 +4696,22 @@ mod tests {
     /// and by `panel`: the brightness and whether the emissive of a panel
     /// under its ceiling bounces.
     fn night_room_light(lamps: &[Light], panel: Option<(f32, bool)>) -> [f32; 2] {
+        night_light_in_room_of(|_| plain_grey(), lamps, panel)
+    }
+
+    /// The same, the room and the ground of the material `material` makes.
+    fn night_light_in_room_of(
+        material: impl FnOnce(&mut Renderer) -> Material,
+        lamps: &[Light],
+        panel: Option<(f32, bool)>,
+    ) -> [f32; 2] {
         let mut renderer = Renderer::without_window(SurfaceSize {
             width: 320,
             height: 240,
         })
         .unwrap();
-        probe_room(&mut renderer, false);
+        let material = material(&mut renderer);
+        probe_room(&mut renderer, false, material);
         renderer.set_lights(lamps).unwrap();
         let glowing: Vec<Instance> = panel
             .map(|(nits, bounces)| {
@@ -4743,6 +4785,29 @@ mod tests {
 
     #[test]
     #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn light_bounces_off_what_the_map_of_a_material_says_is_not_metal() {
+        let lamp = [pointed_lamp(Vec3::new(0.0, 1.6, 1.5), Vec3::Z)];
+        let [plain, _] = night_room_light(&lamp, None);
+        let light = |metal| {
+            let [inside, _] =
+                night_light_in_room_of(|renderer| mapped_grey(renderer, metal), &lamp, None);
+            inside
+        };
+        let (unmetallic, metallic) = (light(0), light(u8::MAX));
+        assert!(plain > LEAST_BOUNCED_NITS, "{plain}");
+        // The same surface, told by a factor or by a map.
+        assert!(
+            (unmetallic - plain).abs() <= plain * CLOSED_ROOM_SHARE,
+            "{unmetallic} with a map, {plain} without"
+        );
+        assert!(
+            metallic <= plain * CLOSED_ROOM_SHARE,
+            "{metallic} off metal, {plain} off grey"
+        );
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
     fn a_lamp_behind_a_wall_does_not_bounce_into_the_room() {
         let lamp = pointed_lamp(Vec3::new(0.0, -9.0, 3.0), Vec3::new(0.0, 0.8, -0.6));
         let [inside, outside] = night_room_light(&[lamp], None);
@@ -4771,7 +4836,7 @@ mod tests {
             height: 240,
         })
         .unwrap();
-        let panel = [grey(probe_room(&mut renderer, true))];
+        let panel = [grey(probe_room(&mut renderer, true, plain_grey()))];
         let settings = crate::probes::lighting_file_settings();
         let following =
             std::time::Duration::from_secs_f32(settings.reaction_time * FOLLOWING_REACTIONS);
