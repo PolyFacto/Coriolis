@@ -53,6 +53,10 @@ const DELAY_STEP: f64 = 0.01;
 /// matched to its path: there and back once, until it repeats.
 const CROSSINGS_LEFT_OUT: f64 = 2.0;
 
+/// The least change of light that is measured, in nits: below it, what the
+/// probes read is their own noise, far under what a lamp bounces.
+const LEAST_CHANGE: f64 = 0.01;
+
 /// Milliseconds in a second.
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
@@ -336,10 +340,10 @@ fn measured(figures: &FrameFigures) -> Vec<f64> {
 
 /// Seconds from a change to the first of `series`, seconds since the
 /// change and brightness, that went `share` of the way from `before` to
-/// `after`; none when none did, or when nothing changed.
+/// `after`; none when none did, or when it changed less than is measured.
 fn reaction_seconds(series: &[(f64, f64)], (before, after): (f64, f64), share: f64) -> Option<f64> {
     let change = after - before;
-    if change == 0.0 {
+    if change.abs() < LEAST_CHANGE {
         return None;
     }
     series
@@ -402,8 +406,22 @@ fn likeness(pairs: &[(f64, f64)]) -> Option<(f64, f64)> {
 
 /// How far `series`, seconds and brightness, is behind `expected`, the
 /// brightness it would have at each second without delay: the delay, up to
-/// `longest`, at which the two vary most alike, whatever their size.
+/// `longest`, at which the two vary most alike, whatever their size; none
+/// when either changes less than is measured.
 fn trail(series: &[(f64, f64)], expected: impl Fn(f64) -> f64, longest: f64) -> TrailFigures {
+    let changes = |value: &dyn Fn(&(f64, f64)) -> f64| {
+        let (least, most) = series.iter().map(value).fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(least, most), value| (least.min(value), most.max(value)),
+        );
+        most - least >= LEAST_CHANGE
+    };
+    if !(changes(&|(_, value)| *value) && changes(&|(seconds, _)| expected(*seconds))) {
+        return TrailFigures {
+            seconds: None,
+            swing: None,
+        };
+    }
     let mut best: Option<(f64, f64, f64)> = None;
     let mut delay = 0.0;
     while delay <= longest {
@@ -768,6 +786,7 @@ mod tests {
         let down = [(0.2, 8.0), (0.6, 2.0), (1.0, 0.5)];
         assert_eq!(reaction_seconds(&down, (10.0, 0.0), 0.9), Some(1.0));
         assert_eq!(reaction_seconds(&down, (10.0, 10.0), 0.9), None);
+        assert_eq!(reaction_seconds(&down, (0.0, 1e-5), 0.9), None);
         assert_eq!(reaction_seconds(&[(0.1, 1.0)], (0.0, 10.0), 0.9), None);
     }
 
@@ -854,6 +873,9 @@ mod tests {
         let flat: Vec<(f64, f64)> = series.iter().map(|(seconds, _)| (*seconds, 1.0)).collect();
         assert_eq!(trail(&flat, expected, crossing).seconds, None);
         assert_eq!(trail(&series, |_| 1.0, crossing).seconds, None);
+        // Nor does the noise of probes no lamp lights.
+        let noise = |seconds: f64| 1e-5 * expected(seconds);
+        assert_eq!(trail(&series, noise, crossing).seconds, None);
     }
 
     #[test]
