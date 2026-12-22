@@ -288,8 +288,11 @@ shader_interface! {
         COUNTER_PROBES_OFF = 18;
         /// Counter of the probes not updated since they were placed.
         COUNTER_PROBES_WAITING = 19;
+        /// Counter of the lights left out of a cell of the lamps of the
+        /// probes that had no room for them, one per light and cell.
+        COUNTER_PROBE_LAMPS_LEFT_OUT = 20;
         /// Number of counters.
-        COUNTER_COUNT = 20;
+        COUNTER_COUNT = 21;
 
         /// Descriptor set of what belongs to one frame.
         FRAME_SET = 0;
@@ -666,9 +669,6 @@ shader_interface! {
         /// Flag of a frame whose probes settle: each update weighs at least
         /// a fixed share, whatever the time, as the reference images need.
         PROBES_SETTLE = 2;
-        /// Flag of a frame whose point and spot lights bounce through the
-        /// probes.
-        PROBES_LAMPS = 4;
         /// Flag of a frame whose glowing surfaces light what is around them
         /// through the probes.
         PROBES_EMISSIVE = 8;
@@ -702,6 +702,22 @@ shader_interface! {
         /// Binding of the light of the probes measured at the points of the
         /// frame.
         PROBE_SAMPLES_BINDING = 8;
+        /// Binding of what multiplies the light each surface the rays meet
+        /// emits, for the probes: 0 for one whose light already lights.
+        PROBE_GLOWS_BINDING = 9;
+        /// Binding of the point and spot lights that bounce through the
+        /// probes, relative to the anchor, whatever the camera looks at.
+        PROBE_LAMPS_BINDING = 10;
+        /// Binding of the cells around the camera that list them.
+        PROBE_LAMP_CELLS_BINDING = 11;
+        /// Number of nested grids of cells that list them.
+        LAMP_GRID_COUNT = 3;
+        /// Number of cells of a grid across X and across Y.
+        LAMP_CELLS_ACROSS = 32;
+        /// Number of cells of a grid up Z.
+        LAMP_CELLS_HIGH = 8;
+        /// Most lights that bounce through the probes in a frame.
+        MAX_PROBE_LAMPS = 1024;
 
         /// Descriptor set of the lists of the shadows of the sun and the
         /// moon, after the frame set, the geometry set and the batch set.
@@ -1344,6 +1360,10 @@ shader_interface! {
         /// to reach nine tenths of a change; then the share of each update
         /// while the probes settle.
         biases: float4,
+        /// For each grid of cells that list the lights that bounce, the
+        /// first cell, in whole cells from the anchor, then the side of its
+        /// cells, in metres.
+        lamp_grids: [float4; 3],
         /// The points whose light of the probes the frame measures, in the
         /// world.
         sample_positions: [float4; 8],
@@ -1367,8 +1387,9 @@ shader_interface! {
         sample_count: uint,
         /// The time of the frame, in seconds, as the frame counts time.
         now: float,
-        /// Unused.
-        padding_0: uint,
+        /// Number of point and spot lights that bounce; none when the
+        /// settings keep them from it.
+        lamp_count: uint,
         /// Unused.
         padding_1: uint,
         /// Unused.

@@ -55,13 +55,15 @@ use crate::gpu::Gpu;
 use crate::interface::{
     FRAME_SET, GEOMETRY_SET, MAX_PROBE_GRIDS, MAX_PROBE_RAYS, MAX_PROBE_SAMPLES, PROBE_ACTIVE,
     PROBE_BORDER, PROBE_CORNERS_BINDING, PROBE_DISTANCE_SIDE, PROBE_DISTANCE_TARGET_BINDING,
-    PROBE_FIXED_RAY_DIVISOR, PROBE_GRID_SHIFT, PROBE_GROUP_SIZE, PROBE_IRRADIANCE_SIDE,
-    PROBE_IRRADIANCE_TARGET_BINDING, PROBE_OFF, PROBE_RAYS_BINDING, PROBE_RECORDS_TARGET_BINDING,
+    PROBE_FIXED_RAY_DIVISOR, PROBE_GLOWS_BINDING, PROBE_GRID_SHIFT, PROBE_GROUP_SIZE,
+    PROBE_IRRADIANCE_SIDE, PROBE_IRRADIANCE_TARGET_BINDING, PROBE_LAMP_CELLS_BINDING,
+    PROBE_LAMPS_BINDING, PROBE_OFF, PROBE_RAYS_BINDING, PROBE_RECORDS_TARGET_BINDING,
     PROBE_SAMPLES_BINDING, PROBE_SCENE_BINDING, PROBE_SET, PROBE_SURFACES_BINDING,
     PROBE_UPDATE_GROUP_SIDE, PROBE_UPDATES_BINDING, PROBE_WAITING, PROBES_EMISSIVE, PROBES_ENABLED,
-    PROBES_LAMPS, PROBES_REFLECTIONS, PROBES_SETTLE, ProbeRecord, ProbeUniforms,
+    PROBES_REFLECTIONS, PROBES_SETTLE, ProbeRecord, ProbeUniforms,
 };
 use crate::pipeline::create_compute_pipeline;
+use crate::probe_lamps::{BouncingLamps, LAMP_CELL_COUNT, ProbeLamps, lamp_grids};
 use crate::renderer::FRAMES_IN_FLIGHT;
 use crate::sky_occlusion::{mixed_bits, unit_share};
 use crate::texture::{
@@ -70,6 +72,7 @@ use crate::texture::{
 
 /// Compiled stages of `shaders/probes.slang`, in the order they run.
 const SCROLL_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_scroll.comp.spv"));
+const LAMP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_lamps.comp.spv"));
 const TRACE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_trace.comp.spv"));
 const UPDATE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_update.comp.spv"));
 const SAMPLE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_sample.comp.spv"));
@@ -208,6 +211,26 @@ pub const MAX_OFFSET_SHARE: f32 = 0.45;
 /// of distances keeps.
 pub const BACKFACE_DISTANCE_SHARE: f32 = 0.2;
 
+/// The brightest light a surface emits the probes take, in nits: about that
+/// of white paper in full sun. A lit window, a screen or a neon is far
+/// below it; what is brighter, a filament or a flame, is so small that few
+/// of the rays of a probe meet it, and each would make the probe flicker: it
+/// lights through a light of its own.
+pub const MAX_BOUNCED_EMISSION: f32 = 32_000.0;
+
+/// Light `emitted` by a surface, in nits, held to
+/// [`MAX_BOUNCED_EMISSION`], its colour kept. The rule of `held_emission` in
+/// `shaders/probes.slang`.
+#[must_use]
+pub fn held_emission(emitted: Vec3) -> Vec3 {
+    let most = emitted.max_element();
+    if most > MAX_BOUNCED_EMISSION {
+        emitted * (MAX_BOUNCED_EMISSION / most)
+    } else {
+        emitted
+    }
+}
+
 /// The share of a change the light of a probe has still to make once the
 /// reaction time has passed: a tenth, so that it reaches nine tenths.
 pub const REACTION_LEFT: f32 = 0.1;
@@ -326,6 +349,14 @@ pub struct IndirectLightFigures {
     pub off: Option<u64>,
     /// Number of probes not yet updated since they were placed, likewise.
     pub waiting: Option<u64>,
+    /// Number of point and spot lights that bounce through the probes.
+    pub lamps: u64,
+    /// Number of lights around the camera that do not, the farthest, since a
+    /// frame holds no more.
+    pub lamps_left_out: u64,
+    /// Number of lights left out of a cell that had no room for them, one
+    /// per light and cell, as the graphics card counted them.
+    pub lamps_left_out_of_cells: Option<u64>,
     /// Graphics memory the probes hold, in bytes.
     pub video_memory: u64,
     /// The light measured at the points the frame asked for, in their
@@ -814,14 +845,15 @@ impl ProbeSchedule {
 
 /// The values the passes of the probes share for a frame: `settings`, the
 /// grids whose first probes stand at `origins`, the anchor of the scene
-/// the rays meet at `anchor`, `update_count` probes updated, the points
-/// `samples` measured and the time of the frame `now`.
+/// the rays meet at `anchor`, the camera at `camera`, `update_count` probes
+/// updated, `lamp_count` lights that bounce, the points `samples` measured
+/// and the time of the frame `now`.
 #[must_use]
 pub(crate) fn probe_uniforms(
     settings: &IndirectLightSettings,
     origins: &[Cell],
-    (anchor, now): (Vec3, f32),
-    update_count: u32,
+    (camera, anchor, now): (Vec3, Vec3, f32),
+    (update_count, lamp_count): (u32, u32),
     samples: &[ProbeSample],
 ) -> ProbeUniforms {
     let mut grid_origins = [[0.0; 4]; PROBE_GRID_LIMIT];
@@ -851,9 +883,6 @@ pub(crate) fn probe_uniforms(
     if settings.settles {
         flags |= PROBES_SETTLE;
     }
-    if settings.sources.lamps {
-        flags |= PROBES_LAMPS;
-    }
     if settings.sources.emissive {
         flags |= PROBES_EMISSIVE;
     }
@@ -870,6 +899,7 @@ pub(crate) fn probe_uniforms(
             SETTLE_SHARE,
         )
         .to_array(),
+        lamp_grids: lamp_grids(camera - anchor),
         sample_positions,
         sample_normals,
         probes_x: settings.grid_probes[0],
@@ -881,7 +911,7 @@ pub(crate) fn probe_uniforms(
         flags,
         sample_count: u32::try_from(samples.len().min(PROBE_SAMPLE_LIMIT)).unwrap_or(0),
         now,
-        padding_0: 0,
+        lamp_count,
         padding_1: 0,
         padding_2: 0,
     }
@@ -971,9 +1001,8 @@ struct ProbeSlot {
     uniforms: Buffer,
     /// The light measured at its points, which the CPU reads back.
     samples: Buffer,
-    /// How many probes it updated and how many points it measured, when
-    /// it is to be read back.
-    awaited: Option<(u32, usize)>,
+    /// What it did, when it is to be read back.
+    awaited: Option<ProbeWork>,
 }
 
 /// What the passes of the probes do in a frame, worked out before it is
@@ -988,12 +1017,17 @@ pub(crate) struct ProbeWork {
     ray_count: u32,
     /// Number of points whose light it measures.
     sample_count: u32,
+    /// Number of lights that bounce.
+    lamp_count: u32,
+    /// Number of lights around the camera that do not, beyond the limit.
+    lamps_left_out: usize,
 }
 
 /// The pipelines of the passes.
 #[derive(Default)]
 struct Pipelines {
     scroll: vk::Pipeline,
+    lamps: vk::Pipeline,
     trace: vk::Pipeline,
     update: vk::Pipeline,
     sample: vk::Pipeline,
@@ -1011,6 +1045,7 @@ pub(crate) struct Probes {
     sets: Vec<vk::DescriptorSet>,
     slots: Vec<ProbeSlot>,
     held: Held,
+    lamps: ProbeLamps,
     schedule: ProbeSchedule,
     /// Whether the next frame clears the records first, so that every probe
     /// starts afresh.
@@ -1059,6 +1094,7 @@ impl Probes {
             sets: Vec::new(),
             slots,
             held,
+            lamps: ProbeLamps::new(gpu)?,
             schedule: ProbeSchedule::default(),
             restarts: true,
         };
@@ -1101,8 +1137,8 @@ impl Probes {
 
     /// Works out what the frame of `slot` does with the probes, for a camera
     /// at `camera` and the anchor of the scene the rays meet at `anchor`,
-    /// at time `now`, measuring the light at `samples`, and writes its
-    /// values. When `settings` ask for probes of another shape, waits for
+    /// at time `now`, measuring the light at `samples` and bouncing `lamps`,
+    /// placed relative to the anchor, and writes its values. When `settings` ask for probes of another shape, waits for
     /// the device to be idle and replaces what the probes hold, which
     /// starts every probe afresh: then returns their views, which every
     /// frame set is to be pointed to before the frame is recorded. The GPU
@@ -1113,6 +1149,7 @@ impl Probes {
         settings: &IndirectLightSettings,
         (camera, anchor, now): (Vec3, Vec3, f32),
         samples: &[ProbeSample],
+        lamps: &BouncingLamps,
     ) -> Result<(ProbeWork, Option<ProbeViews>), RenderError> {
         let shape = Shape::of(settings);
         let replaced = if settings.enabled && shape != self.held.shape {
@@ -1145,7 +1182,14 @@ impl Probes {
         let samples = &samples[..samples.len().min(PROBE_SAMPLE_LIMIT)];
         let update_count =
             u32::try_from(entries.len()).map_err(|_| RenderError::ResourceTooLarge)?;
-        let uniforms = probe_uniforms(&settings, &origins, (anchor, now), update_count, samples);
+        let lamp_count = self.lamps.write(slot, &lamps.records)?;
+        let uniforms = probe_uniforms(
+            &settings,
+            &origins,
+            (camera, anchor, now),
+            (update_count, lamp_count),
+            samples,
+        );
         let probe_slot = self
             .slots
             .get_mut(slot)
@@ -1163,6 +1207,8 @@ impl Probes {
             update_count,
             ray_count: update_count * settings.rays_per_probe,
             sample_count: uniforms.sample_count,
+            lamp_count,
+            lamps_left_out: lamps.left_out,
         };
         Ok((work, replaced))
     }
@@ -1171,7 +1217,7 @@ impl Probes {
     /// back once drawn.
     pub(crate) fn await_figures(&mut self, slot: usize, work: ProbeWork) {
         if let Some(probe_slot) = self.slots.get_mut(slot) {
-            probe_slot.awaited = Some((work.update_count, work.sample_count as usize));
+            probe_slot.awaited = Some(work);
         }
     }
 
@@ -1181,16 +1227,15 @@ impl Probes {
     pub(crate) fn take_figures(
         &mut self,
         slot: usize,
-        (off, waiting): (u64, u64),
+        (off, waiting, lamps_left_out_of_cells): (u64, u64, u64),
     ) -> Result<Option<IndirectLightFigures>, RenderError> {
-        let video_memory = self.video_memory();
-        let probes = u64::from(self.held.shape.total());
         let Some(probe_slot) = self.slots.get_mut(slot) else {
             return Ok(None);
         };
-        let Some((updated, reading_count)) = probe_slot.awaited.take() else {
+        let Some(work) = probe_slot.awaited.take() else {
             return Ok(None);
         };
+        let reading_count = work.sample_count as usize;
         let mut readings = [ProbeReading::default(); PROBE_SAMPLE_LIMIT];
         let read: &[[f32; 4]] =
             bytemuck::try_cast_slice(probe_slot.samples.read(SAMPLE_BYTES * PROBE_SAMPLE_LIMIT)?)
@@ -1202,13 +1247,12 @@ impl Probes {
             };
         }
         Ok(Some(IndirectLightFigures {
-            probes,
-            updated: u64::from(updated),
             off: Some(off),
             waiting: Some(waiting),
-            video_memory,
+            lamps_left_out_of_cells: Some(lamps_left_out_of_cells),
             readings,
             reading_count,
+            ..self.figures(work)
         }))
     }
 
@@ -1221,7 +1265,7 @@ impl Probes {
     /// Graphics memory the probes hold, in bytes.
     pub(crate) fn video_memory(&self) -> u64 {
         let per_slot = size_of::<ProbeUniforms>() + SAMPLE_BYTES * PROBE_SAMPLE_LIMIT;
-        self.held.bytes() + (per_slot * self.slots.len()) as u64
+        self.held.bytes() + self.lamps.bytes() + (per_slot * self.slots.len()) as u64
     }
 
     /// The figures of a frame that does `work`, before the graphics card
@@ -1230,6 +1274,8 @@ impl Probes {
         IndirectLightFigures {
             probes: u64::from(self.held.shape.total()),
             updated: u64::from(work.update_count),
+            lamps: u64::from(work.lamp_count),
+            lamps_left_out: work.lamps_left_out as u64,
             video_memory: self.video_memory(),
             ..IndirectLightFigures::default()
         }
@@ -1264,6 +1310,9 @@ impl Probes {
             binding(PROBE_DISTANCE_TARGET_BINDING, image),
             binding(PROBE_RECORDS_TARGET_BINDING, storage),
             binding(PROBE_SAMPLES_BINDING, storage),
+            binding(PROBE_GLOWS_BINDING, storage),
+            binding(PROBE_LAMPS_BINDING, storage),
+            binding(PROBE_LAMP_CELLS_BINDING, storage),
         ];
         let set_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let device = &self.gpu.device;
@@ -1280,6 +1329,7 @@ impl Probes {
             self.layout = device.create_pipeline_layout(&layout_info, None)?;
         }
         self.pipelines.scroll = create_compute_pipeline(&self.gpu, self.layout, SCROLL_SHADER)?;
+        self.pipelines.lamps = create_compute_pipeline(&self.gpu, self.layout, LAMP_SHADER)?;
         self.pipelines.trace = create_compute_pipeline(&self.gpu, self.layout, TRACE_SHADER)?;
         self.pipelines.update = create_compute_pipeline(&self.gpu, self.layout, UPDATE_SHADER)?;
         self.pipelines.sample = create_compute_pipeline(&self.gpu, self.layout, SAMPLE_SHADER)?;
@@ -1288,8 +1338,9 @@ impl Probes {
 
     fn create_sets(&mut self) -> Result<(), RenderError> {
         /// Storage buffers of a set: the surfaces, the corners, the rays,
-        /// the updates, the records and the samples.
-        const BUFFERS_PER_SET: u32 = 6;
+        /// the updates, the records, the samples, the glows, the lamps and
+        /// their cells.
+        const BUFFERS_PER_SET: u32 = 9;
         /// Storage images of a set: the maps of light and of distances.
         const IMAGES_PER_SET: u32 = 2;
         let frame_count = self.slots.len();
@@ -1343,8 +1394,12 @@ impl Probes {
             whole(self.held.rays.handle()),
             whole(self.held.records.handle()),
         );
-        for ((set, slot), updates) in self.sets.iter().zip(&self.slots).zip(&self.held.updates) {
+        let cells = whole(self.lamps.cells());
+        let slots = self.sets.iter().zip(&self.slots);
+        for (((set, slot), updates), lamps) in slots.zip(&self.held.updates).zip(self.lamps.lamps())
+        {
             let (updates, samples) = (whole(updates.handle()), whole(slot.samples.handle()));
+            let lamps = whole(lamps);
             let buffer = |place: u32, info| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(*set)
@@ -1364,6 +1419,8 @@ impl Probes {
                 buffer(PROBE_UPDATES_BINDING, &updates),
                 buffer(PROBE_RECORDS_TARGET_BINDING, &records),
                 buffer(PROBE_SAMPLES_BINDING, &samples),
+                buffer(PROBE_LAMPS_BINDING, &lamps),
+                buffer(PROBE_LAMP_CELLS_BINDING, &cells),
                 image(PROBE_IRRADIANCE_TARGET_BINDING, &irradiance),
                 image(PROBE_DISTANCE_TARGET_BINDING, &distance),
             ];
@@ -1388,7 +1445,11 @@ impl Probes {
                 .buffer(buffer)
                 .range(vk::WHOLE_SIZE)]
         };
-        let (surfaces, corners) = (buffer(traced.surfaces), buffer(traced.corners));
+        let (surfaces, corners, glows) = (
+            buffer(traced.surfaces),
+            buffer(traced.corners),
+            buffer(traced.glows),
+        );
         let mut scene_write = vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(PROBE_SCENE_BINDING)
@@ -1407,6 +1468,11 @@ impl Probes {
                 .dst_binding(PROBE_CORNERS_BINDING)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&corners),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(PROBE_GLOWS_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&glows),
         ];
         // SAFETY: the set, the structure and the buffers belong to this
         // device, the bindings have these types in the layout of the set, and
@@ -1471,6 +1537,13 @@ impl Probes {
             self.pipelines.scroll,
             self.held.shape.total().div_ceil(PROBE_GROUP_SIZE),
         );
+        if work.lamp_count > 0 {
+            self.dispatch(
+                commands,
+                self.pipelines.lamps,
+                LAMP_CELL_COUNT.div_ceil(PROBE_GROUP_SIZE),
+            );
+        }
         self.barrier(commands, after_pass, vk::AccessFlags::SHADER_WRITE);
         if work.update_count > 0 {
             self.dispatch(
@@ -1666,6 +1739,7 @@ impl Drop for Probes {
         unsafe {
             for pipeline in [
                 self.pipelines.scroll,
+                self.pipelines.lamps,
                 self.pipelines.trace,
                 self.pipelines.update,
                 self.pipelines.sample,
@@ -2104,6 +2178,15 @@ mod tests {
     }
 
     #[test]
+    fn what_shines_brighter_than_paper_in_the_sun_is_held_and_keeps_its_colour() {
+        let screen = Vec3::new(300.0, 200.0, 100.0);
+        assert_eq!(held_emission(screen), screen);
+        let filament = held_emission(Vec3::new(4.0, 2.0, 1.0) * MAX_BOUNCED_EMISSION);
+        let expected = Vec3::new(1.0, 0.5, 0.25) * MAX_BOUNCED_EMISSION;
+        assert!((filament - expected).length() < 0.1, "{filament}");
+    }
+
+    #[test]
     fn the_tiles_of_the_probes_of_a_layer_lie_side_by_side() {
         let probes = [24, 24, 12];
         let (origin, layer) =
@@ -2123,8 +2206,8 @@ mod tests {
         let values = probe_uniforms(
             &settings,
             &origins,
-            (Vec3::new(512.0, 0.0, 0.0), 12.5),
-            3906,
+            (Vec3::new(520.0, 0.0, 0.0), Vec3::new(512.0, 0.0, 0.0), 12.5),
+            (3906, 5),
             &samples,
         );
         let near = |values: [f32; 4], expected: [f32; 4]| {
@@ -2150,9 +2233,11 @@ mod tests {
         );
         assert_eq!(
             values.flags,
-            PROBES_ENABLED | PROBES_LAMPS | PROBES_EMISSIVE | PROBES_REFLECTIONS
+            PROBES_ENABLED | PROBES_EMISSIVE | PROBES_REFLECTIONS
         );
-        assert_eq!(values.sample_count, 1);
+        assert_eq!((values.sample_count, values.lamp_count), (1, 5));
+        // Cells of 4 m around a camera 8 m east of the anchor.
+        assert!(near(values.lamp_grids[0], [-14.0, -16.0, -4.0, 4.0]));
         assert!(near(values.sample_normals[0], [0.0, 0.0, 1.0, 0.0]));
         assert!((values.now - 12.5).abs() < TOLERANCE);
         let settling = IndirectLightSettings {
@@ -2166,7 +2251,14 @@ mod tests {
             ..settings
         };
         assert_eq!(
-            probe_uniforms(&settling, &origins, (Vec3::ZERO, 0.0), 0, &[]).flags,
+            probe_uniforms(
+                &settling,
+                &origins,
+                (Vec3::ZERO, Vec3::ZERO, 0.0),
+                (0, 0),
+                &[]
+            )
+            .flags,
             PROBES_SETTLE
         );
     }

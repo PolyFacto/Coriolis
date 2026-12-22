@@ -15,6 +15,7 @@
 [[vk::binding(LIGHT_GRID_BINDING, FRAME_SET)]] RWStructuredBuffer<uint> light_grid;
 
 #include "light_grid.slang"
+#include "light_rules.slang"
 
 // Depth of the near plane in clip space: depth is reversed.
 static const float NEAR_CLIP_DEPTH = 1.0;
@@ -89,21 +90,6 @@ CellBounds cell_bounds(uint2 tile, uint slice)
     }
     bounds.ball = float4(centre, radius);
     return bounds;
-}
-
-// Whether the cone of a spot, cut at its radius, misses a ball, as
-// `light_grid::cone_misses`.
-bool cone_misses(LightRecord light, float4 ball)
-{
-    float cos_outer = light.direction_cone.w;
-    float sin_outer = sqrt(max(1.0 - cos_outer * cos_outer, 0.0));
-    float3 offset = ball.xyz - light.position_radius.xyz;
-    float along = dot(offset, light.direction_cone.xyz);
-    float across = sqrt(max(dot(offset, offset) - along * along, 0.0));
-    bool beside = cos_outer * across - along * sin_outer > ball.w;
-    bool beyond = along > ball.w + light.position_radius.w;
-    bool behind = along < -ball.w;
-    return beside || beyond || behind;
 }
 
 // Whether the grid lists a light in a cell, as `light_grid::touches`.

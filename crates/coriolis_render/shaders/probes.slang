@@ -8,10 +8,12 @@
 // - the scroll pass gives every probe whose grid moved on, as it follows
 //   the camera, a fresh start at its new place, and counts the probes that
 //   give no light;
+// - the lamp pass lists the point and spot lights that may reach each cell
+//   of the grids of `probe_lamps.slang`, when some bounce;
 // - the trace pass casts the rays of the probes the frame updates, by
 //   hardware ray tracing: a ray that meets a surface brings the light the
-//   surface reflects from the sun and the moon, a shadow ray deciding
-//   whether they reach it, and from the sky and what bounces, which the
+//   surface emits, and that it reflects from the sun, the moon and the
+//   point and spot lights, a shadow ray deciding whether they reach it, and from the sky and what bounces, which the
 //   probes themselves give it as the previous frame left them; a ray that
 //   meets nothing brings the light of the sky; one that meets the back of
 //   a surface brings nothing and says so;
@@ -49,9 +51,13 @@
 [[vk::binding(PROBE_DISTANCE_TARGET_BINDING, PROBE_SET)]] RWTexture2DArray<float2> distance_target;
 [[vk::binding(PROBE_RECORDS_TARGET_BINDING, PROBE_SET)]] RWStructuredBuffer<ProbeRecord> records_target;
 [[vk::binding(PROBE_SAMPLES_BINDING, PROBE_SET)]] RWStructuredBuffer<float4> samples;
+[[vk::binding(PROBE_GLOWS_BINDING, PROBE_SET)]] StructuredBuffer<float> glows;
+[[vk::binding(PROBE_LAMPS_BINDING, PROBE_SET)]] StructuredBuffer<LightRecord> lamps;
+[[vk::binding(PROBE_LAMP_CELLS_BINDING, PROBE_SET)]] RWStructuredBuffer<uint> lamp_cells;
 
 #include "tracing.slang"
 #include "indirect_light.slang"
+#include "probe_lamps.slang"
 
 static const float PI = 3.14159265358979;
 
@@ -67,6 +73,10 @@ static const float PROBE_TEXTURE_LEVEL = 4.0;
 // The roughness whose level of the prefiltered sky a ray that meets
 // nothing reads: a ray stands for a patch of directions, not a point.
 static const float PROBE_SKY_ROUGHNESS = 0.5;
+
+// The brightest light a surface emits the probes take, in nits, as
+// `probes::MAX_BOUNCED_EMISSION`.
+static const float MAX_BOUNCED_EMISSION = 32000.0;
 
 // How far above a surface a shadow ray starts, in metres, per metre of the
 // ray that met it, and at least.
@@ -94,6 +104,9 @@ static const float BACKFACE_DISTANCE_SHARE = 0.2;
 // of a cube of side one.
 static const float DISTANCE_REACH = 1.5;
 static const float CELL_DIAGONAL = 1.7320508;
+
+// Half the diagonal of a cube of side one.
+static const float CELL_HALF_DIAGONAL = CELL_DIAGONAL * 0.5;
 
 // The share of the rays of a probe that meet the back of a surface above
 // which it stands inside something, as `probes::BACKFACE_SHARE`.
@@ -230,6 +243,16 @@ void scroll_main(uint3 thread : SV_DispatchThreadID)
     }
 }
 
+[shader("compute")]
+[numthreads(PROBE_GROUP_SIZE, 1, 1)]
+void lamp_main(uint3 thread : SV_DispatchThreadID)
+{
+    if (thread.x < LAMP_GRID_COUNT * LAMP_CELLS_PER_GRID)
+    {
+        list_lamps(thread.x);
+    }
+}
+
 // The base colour of `material` at texture coordinates `uvs`, its map read
 // at a coarse level.
 float3 base_colour_at(MaterialRecord material, float4 uvs)
@@ -243,15 +266,35 @@ float3 base_colour_at(MaterialRecord material, float4 uvs)
     return colour;
 }
 
-// The colour a ray that met triangle `primitive` of `surface`, whose
-// material is `material`, at `barycentrics` sees there, for the light that
-// bounces: its base colour at a coarse level of its map, the mix of its
-// layers by the colour painted on its vertices for a layered material, as
-// `probes::bounce_colour`; a metal reflects none of it diffusely.
-float3 bounce_colour(uint2 surface, MaterialRecord material, uint primitive, float2 barycentrics)
+// The light `material` emits at texture coordinates `uvs`, in nits, its map
+// read at a coarse level.
+float3 emitted_at(MaterialRecord material, float4 uvs)
+{
+    float3 emitted = material.emissive_normal_scale.rgb;
+    if (material.emissive_map != NO_TEXTURE && any(emitted > 0.0))
+    {
+        float2 uv = map_uv(material, MATERIAL_EMISSIVE_UV1, uvs);
+        emitted *= textures[NonUniformResourceIndex(material.emissive_map)].SampleLevel(uv, PROBE_TEXTURE_LEVEL).rgb;
+    }
+    return emitted;
+}
+
+// What a ray sees of the surface it met: the colour that reflects light
+// diffusely, and the light emitted, in nits.
+struct SeenSurface
+{
+    float3 colour;
+    float3 emitted;
+};
+
+// What a ray that met triangle `primitive` of `surface`, whose material is
+// `material`, at `barycentrics` sees there, for the light that bounces: its
+// maps at a coarse level, the mix of its layers by the colour painted on its
+// vertices for a layered material; a metal reflects nothing diffusely.
+SeenSurface seen_surface(uint2 surface, MaterialRecord material, uint primitive, float2 barycentrics)
 {
     float4 uvs = traced_uvs(surface, primitive, barycentrics);
-    float3 colour;
+    SeenSurface seen;
     if ((material.flags & MATERIAL_LAYERED) != 0)
     {
         float3 weights = corner_weights(barycentrics);
@@ -263,17 +306,30 @@ float3 bounce_colour(uint2 surface, MaterialRecord material, uint primitive, flo
         float second = saturate(painted.r);
         float third = saturate(painted.g);
         float3 shares = float3((1.0 - second) * (1.0 - third), second * (1.0 - third), third);
-        colour = float3(0.0);
+        seen.colour = float3(0.0);
+        seen.emitted = float3(0.0);
         for (uint place = 0; place < LAYER_COUNT; place++)
         {
-            colour += shares[place] * base_colour_at(materials[surface.x + 1 + place], uvs);
+            MaterialRecord layer = materials[surface.x + 1 + place];
+            seen.colour += shares[place] * base_colour_at(layer, uvs);
+            seen.emitted += shares[place] * emitted_at(layer, uvs);
         }
     }
     else
     {
-        colour = base_colour_at(material, uvs);
+        seen.colour = base_colour_at(material, uvs);
+        seen.emitted = emitted_at(material, uvs);
     }
-    return colour * (1.0 - saturate(material.factors.y));
+    seen.colour *= 1.0 - saturate(material.factors.y);
+    return seen;
+}
+
+// Light `emitted` by a surface, in nits, held to the brightest the probes
+// take, its colour kept, as `probes::held_emission`.
+float3 held_emission(float3 emitted)
+{
+    float most = max(emitted.r, max(emitted.g, emitted.b));
+    return most > MAX_BOUNCED_EMISSION ? emitted * (MAX_BOUNCED_EMISSION / most) : emitted;
 }
 
 // The light of the sun or the moon a surface of unit `normal` at `origin`,
@@ -287,6 +343,46 @@ float3 received_light(float3 origin, float3 normal, float3 to_light, float3 illu
         return float3(0.0);
     }
     return meets_something(origin, to_light, probe_uniforms.anchor.w) ? float3(0.0) : illuminance * n_dot_l;
+}
+
+// The light a surface of unit `normal` at `origin`, relative to the anchor,
+// receives from the point and spot lights its cell lists, in lux, a shadow
+// ray deciding for each whether it reaches it.
+float3 lamp_light(float3 origin, float3 normal)
+{
+    if (probe_uniforms.lamp_count == 0)
+    {
+        return float3(0.0);
+    }
+    uint cell = lamp_cell(origin);
+    if (cell == NO_LAMP_CELL)
+    {
+        return float3(0.0);
+    }
+    uint start = cell * LIGHT_CELL_WORDS;
+    uint count = lamp_cells[start];
+    float3 sum = float3(0.0);
+    for (uint entry = 1; entry <= count; entry++)
+    {
+        LightRecord lamp = lamps[lamp_cells[start + entry]];
+        float3 to_lamp;
+        float3 illuminance;
+        if (!light_reaches(lamp, origin, to_lamp, illuminance))
+        {
+            continue;
+        }
+        float n_dot_l = dot(normal, to_lamp);
+        if (n_dot_l <= 0.0 || all(illuminance <= 0.0))
+        {
+            continue;
+        }
+        float distance = length(lamp.position_radius.xyz - origin);
+        if (!meets_something(origin, to_lamp, shadow_reach(lamp, to_lamp, distance)))
+        {
+            sum += illuminance * n_dot_l;
+        }
+    }
+    return sum;
 }
 
 // What a ray from `origin`, relative to the anchor, along unit `direction`
@@ -365,10 +461,16 @@ float4 traced_light(float3 origin, float3 direction)
     float3 hit = origin + direction * distance;
     float3 lifted = hit + normal * (SHADOW_RAY_OFFSET + SHADOW_RAY_OFFSET_PER_METRE * distance);
     float3 direct = received_light(lifted, normal, frame.direction_to_sun.xyz, frame.sun_illuminance.rgb)
-        + received_light(lifted, normal, frame.direction_to_moon.xyz, frame.moon_illuminance.rgb);
+        + received_light(lifted, normal, frame.direction_to_moon.xyz, frame.moon_illuminance.rgb)
+        + lamp_light(lifted, normal);
     float3 bounced = absolute_indirect_irradiance(hit + probe_uniforms.anchor.xyz, normal, -direction);
-    float3 colour = bounce_colour(surface, material, primitive, barycentrics);
-    return float4(colour * (direct / PI + bounced), distance);
+    SeenSurface seen = seen_surface(surface, material, primitive, barycentrics);
+    float3 light = seen.colour * (direct / PI + bounced);
+    if ((probe_uniforms.flags & PROBES_EMISSIVE) != 0)
+    {
+        light += held_emission(seen.emitted * glows[query.CommittedInstanceID()]);
+    }
+    return float4(light, distance);
 }
 
 [shader("compute")]

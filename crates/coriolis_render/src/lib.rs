@@ -44,6 +44,7 @@ mod material;
 pub mod occlusion;
 mod pipeline;
 mod post;
+pub mod probe_lamps;
 pub mod probes;
 mod projection;
 mod renderer;

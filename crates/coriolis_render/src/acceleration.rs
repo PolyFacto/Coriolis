@@ -188,6 +188,23 @@ impl TracedScene {
     }
 }
 
+/// What multiplies the light each of `instances` the rays meet emits, for
+/// the probes, in the order the rays know them by: 0 for one whose emissive
+/// does not bounce. Kept apart from what the rays meet, so that a lamp
+/// switched on or off leaves the structures as they are.
+fn glows(instances: &[Instance]) -> impl Iterator<Item = f32> + '_ {
+    instances
+        .iter()
+        .filter(|instance| !instance.material.is_transparent())
+        .map(|instance| {
+            if instance.emissive_bounces {
+                instance.emissive
+            } else {
+                0.0
+            }
+        })
+}
+
 /// The instances that move in a frame as the rays meet them, `records`
 /// those the renderer drew up for them in the same order: whole, glass
 /// left out.
@@ -779,6 +796,11 @@ struct TopLevel {
     surfaces: Buffer,
     /// What `surfaces` holds.
     written_surfaces: Vec<SurfaceRecord>,
+    /// What multiplies the light those surfaces emit for the probes,
+    /// likewise.
+    glows: Buffer,
+    /// What `glows` holds.
+    written_glows: Vec<f32>,
     structure: Structure,
     scratch: Buffer,
     /// Most instances it holds.
@@ -805,6 +827,12 @@ impl TopLevel {
             gpu,
             "traced surfaces",
             capacity.max(1) as usize * size_of::<SurfaceRecord>(),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let glows = Buffer::cpu_writable(
+            gpu,
+            "traced glows",
+            capacity.max(1) as usize * size_of::<f32>(),
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let geometry = instances_geometry(instances.device_address());
@@ -840,6 +868,8 @@ impl TopLevel {
             instances,
             surfaces,
             written_surfaces: Vec::new(),
+            glows,
+            written_glows: Vec::new(),
             structure,
             scratch,
             capacity,
@@ -886,6 +916,8 @@ pub(crate) struct Acceleration {
     bottom_levels: HashMap<usize, (MeshHandle, Structure)>,
     /// What the rays meet of the scene.
     scene: TracedScene,
+    /// What multiplies the light its instances emit, for the probes.
+    scene_glows: Vec<f32>,
     /// The corners of the meshes of every bottom-level structure, and where
     /// those of each mesh start.
     traced_corners: TracedCorners,
@@ -911,6 +943,7 @@ impl Acceleration {
             gpu: Arc::clone(gpu),
             bottom_levels: HashMap::new(),
             scene: TracedScene::default(),
+            scene_glows: Vec::new(),
             traced_corners,
             corners,
             generation: 0,
@@ -950,6 +983,7 @@ impl Acceleration {
             }
             self.replace_corners(upload_pool, traced_corners)?;
         }
+        self.scene_glows = glows(instances).collect();
         let scene = TracedScene::new(instances, records, materials);
         if scene == self.scene {
             return Ok(());
@@ -1074,7 +1108,8 @@ impl Acceleration {
     /// and writes its instances when it changes them: those of the scene,
     /// then those of `moving`, whose records the renderer drew up as
     /// `moving_records`, all placed relative to the anchor of the camera at
-    /// `camera`; and the surfaces they name when those change. The GPU must
+    /// `camera`; and the surfaces they name, and what those emit, when they
+    /// change. The GPU must
     /// be done with the slot's last frame, and [`Acceleration::prepare`]
     /// must have seen `moving`.
     pub(crate) fn write_instances(
@@ -1118,6 +1153,18 @@ impl Acceleration {
                 top.surfaces.write(bytemuck::cast_slice(&surfaces))?;
             }
             top.written_surfaces = surfaces;
+        }
+        let glows: Vec<f32> = self
+            .scene_glows
+            .iter()
+            .copied()
+            .chain(glows(moving))
+            .collect();
+        if glows != top.written_glows {
+            if !glows.is_empty() {
+                top.glows.write(bytemuck::cast_slice(&glows))?;
+            }
+            top.written_glows = glows;
         }
         top.camera_offset = camera - anchor;
         top.work = top_level_work(top.built.as_ref(), anchor, &records);
@@ -1216,17 +1263,20 @@ impl Acceleration {
         Some(TracedBindings {
             scene: top.structure.handle,
             surfaces: top.surfaces.handle(),
+            glows: top.glows.handle(),
             corners: self.corners.handle(),
         })
     }
 }
 
 /// What the shaders that trace rays read: the top-level structure of a
-/// frame, the surfaces its instances name and the corners of their meshes.
+/// frame, the surfaces its instances name, what multiplies the light they
+/// emit for the probes, and the corners of their meshes.
 #[derive(Clone, Copy)]
 pub(crate) struct TracedBindings {
     pub(crate) scene: vk::AccelerationStructureKHR,
     pub(crate) surfaces: vk::Buffer,
+    pub(crate) glows: vk::Buffer,
     pub(crate) corners: vk::Buffer,
 }
 
@@ -1285,6 +1335,7 @@ mod tests {
             material: material.into(),
             tint: Vec3::ONE,
             emissive: 1.0,
+            emissive_bounces: true,
             world_from_local,
             levels: LevelSettings::default(),
         }
@@ -1452,6 +1503,17 @@ mod tests {
         instances[0].world_from_local = Mat4::from_translation(Vec3::Z);
         let moved = TracedScene::new(&instances, &batch.instances, materials.records());
         assert_ne!(moved, traced);
+    }
+
+    #[test]
+    fn a_surface_glows_for_the_probes_as_its_switch_says_unless_its_light_does() {
+        let (_, mut instances, traced) = scene();
+        instances[2].emissive = 0.25;
+        instances[3].emissive_bounces = false;
+        // In the order of the traced instances, the pane left out.
+        let glows: Vec<f32> = glows(&instances).collect();
+        assert_eq!(glows.len(), traced.instances.len());
+        assert_eq!(glows, [1.0, 0.25, 0.0, 1.0]);
     }
 
     #[test]

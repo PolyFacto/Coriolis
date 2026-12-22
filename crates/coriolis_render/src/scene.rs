@@ -122,6 +122,10 @@ pub struct Instance {
     /// [`EMISSIVE_AS_MATERIAL`] as the material says, 0 to turn it off, as
     /// the bulb of a lamp whose light is off.
     pub emissive: f32,
+    /// Whether the light its material emits lights what is around it, through
+    /// the probes of indirect light: false for the bulb or the lens of a
+    /// lamp, whose own light already lights it all.
+    pub emissive_bounces: bool,
     /// Placement of the mesh in the world. It may move, rotate and scale
     /// the mesh along its own axes, but not skew or mirror it.
     pub world_from_local: Mat4,
@@ -581,6 +585,7 @@ mod tests {
             material: Material::plain(Vec3::ONE).into(),
             tint: Vec3::ONE,
             emissive: 1.0,
+            emissive_bounces: true,
             world_from_local,
             levels: LevelSettings::default(),
         }

@@ -72,7 +72,8 @@ const _: () = assert!(COUNTER_OBJECTS_VANISHED + 1 == COUNTER_MOST_LIGHTS_IN_CEL
 const _: () = assert!(COUNTER_MOST_LIGHTS_IN_CELL + 1 == COUNTER_LIGHTS_LEFT_OUT);
 const _: () = assert!(COUNTER_LIGHTS_LEFT_OUT + 1 == COUNTER_PROBES_OFF);
 const _: () = assert!(COUNTER_PROBES_OFF + 1 == COUNTER_PROBES_WAITING);
-const _: () = assert!(COUNTER_PROBES_WAITING + 1 == COUNTER_COUNT);
+const _: () = assert!(COUNTER_PROBES_WAITING + 1 == COUNTER_PROBE_LAMPS_LEFT_OUT);
+const _: () = assert!(COUNTER_PROBE_LAMPS_LEFT_OUT + 1 == COUNTER_COUNT);
 
 // A cell of the light grid holds its count, then a place for each light it
 // may list.

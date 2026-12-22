@@ -828,7 +828,8 @@ fn passes_text(times: &PassTimes) -> String {
 
 /// What the panel says of the probes of indirect light of a frame: how
 /// many there are, how many it updated, how many stand inside something or
-/// wait for their first update, and the graphics memory they hold. What the
+/// wait for their first update, the graphics memory they hold, then how many
+/// lights bounce through them and how many do not for want of room. What the
 /// graphics card counted is missing from the first frames drawn with the
 /// panel open.
 fn indirect_light_text(probes: &IndirectLightFigures) -> String {
@@ -836,11 +837,17 @@ fn indirect_light_text(probes: &IndirectLightFigures) -> String {
         (Some(off), Some(waiting)) => format!(", {off} inside something, {waiting} waiting"),
         _ => String::new(),
     };
+    let cells = probes
+        .lamps_left_out_of_cells
+        .map_or_else(String::new, |count| format!(", {count} left out of cells"));
     format!(
-        "Probes: {} in every grid, {} updated{counted}, {:.1} MiB",
+        "Probes: {} in every grid, {} updated{counted}, {:.1} MiB; \
+         {} lights bounce, {} left out{cells}",
         probes.probes,
         probes.updated,
-        mebibytes(probes.video_memory)
+        mebibytes(probes.video_memory),
+        probes.lamps,
+        probes.lamps_left_out,
     )
 }
 
@@ -1127,17 +1134,20 @@ mod tests {
             probes: 27_648,
             updated: 3906,
             video_memory: 3 * 1_048_576,
+            lamps: 96,
             ..IndirectLightFigures::default()
         };
         assert_eq!(
             indirect_light_text(&probes),
-            "Probes: 27648 in every grid, 3906 updated, 3.0 MiB"
+            "Probes: 27648 in every grid, 3906 updated, 3.0 MiB; 96 lights bounce, 0 left out"
         );
         probes.off = Some(120);
         probes.waiting = Some(0);
+        probes.lamps_left_out_of_cells = Some(2);
         assert_eq!(
             indirect_light_text(&probes),
-            "Probes: 27648 in every grid, 3906 updated, 120 inside something, 0 waiting, 3.0 MiB"
+            "Probes: 27648 in every grid, 3906 updated, 120 inside something, 0 waiting, 3.0 MiB; \
+             96 lights bounce, 0 left out, 2 left out of cells"
         );
     }
 

@@ -255,6 +255,7 @@ impl PlayerMeshes {
             material: self.material.into(),
             tint,
             emissive: EMISSIVE_AS_MATERIAL,
+            emissive_bounces: true,
             world_from_local,
             levels: LevelSettings::default(),
         }
@@ -547,6 +548,7 @@ fn scenery_instance(
         material: material.into(),
         tint,
         emissive: EMISSIVE_AS_MATERIAL,
+        emissive_bounces: true,
         world_from_local,
         levels: LevelSettings::default(),
     }

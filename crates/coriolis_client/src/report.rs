@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use coriolis_core::ENGINE_BUILD;
 use coriolis_render::{
-    CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, LightFigures, LightGridFigures,
-    LightShadowFigures, PassTimes, SurfaceSize,
+    CullingFigures, DETAIL_LEVEL_COUNT, DeviceInfo, IndirectLightFigures, LightFigures,
+    LightGridFigures, LightShadowFigures, PassTimes, SurfaceSize,
 };
 use coriolis_samples::SampleScene;
 use coriolis_sim::clock::WorldTime;
@@ -147,6 +147,13 @@ pub(crate) struct LightCounts {
     pub(crate) grid: Option<LightGridCounts>,
     /// Which lights cast a shadow, and what their shadow maps took.
     pub(crate) shadows: LightShadowCounts,
+    /// Lights that bounced through the probes of indirect light.
+    pub(crate) bouncing: Count,
+    /// Lights around the camera that did not, a frame holding no more.
+    pub(crate) bouncing_left_out: Count,
+    /// Lights left out of full cells of the probes, one per light and cell;
+    /// nothing when the graphics card counted no frame.
+    pub(crate) bouncing_left_out_of_cells: Option<Count>,
 }
 
 /// The shadows of the point and spot lights of the frames of a flight.
@@ -186,6 +193,18 @@ impl LightCounts {
         };
         let counted = || frames.iter().filter_map(|frame| frame.figures.lights.grid);
         let grid_count = |read: fn(LightGridFigures) -> u64| Count::of(counted().map(read));
+        let bouncing = |read: fn(&IndirectLightFigures) -> u64| {
+            Count::of(
+                frames
+                    .iter()
+                    .map(move |frame| read(&frame.figures.indirect_light)),
+            )
+        };
+        let left_out_of_cells = || {
+            frames
+                .iter()
+                .filter_map(|frame| frame.figures.indirect_light.lamps_left_out_of_cells)
+        };
         Self {
             immobile: count(|lights| lights.immobile),
             moving: count(|lights| lights.moving),
@@ -196,6 +215,11 @@ impl LightCounts {
                 left_out_of_cells: grid_count(|grid| grid.left_out_of_cells),
             }),
             shadows: LightShadowCounts::of(frames),
+            bouncing: bouncing(|probes| probes.lamps),
+            bouncing_left_out: bouncing(|probes| probes.lamps_left_out),
+            bouncing_left_out_of_cells: left_out_of_cells()
+                .next()
+                .map(|_| Count::of(left_out_of_cells())),
         }
     }
 }
@@ -414,6 +438,14 @@ fn lights_text(lights: &LightCounts) -> String {
             )
         },
     );
+    let bouncing_cells = lights
+        .bouncing_left_out_of_cells
+        .map_or_else(String::new, |count| {
+            format!(
+                "Lights left out of full cells of the probes: {}\n",
+                count.text()
+            )
+        });
     let shadows = &lights.shadows;
     format!(
         "Point and spot lights in the scene, immobile: {}\n\
@@ -427,7 +459,10 @@ fn lights_text(lights: &LightCounts) -> String {
          Other lights in view with a shadow: {}\n\
          Other lights in view left without a shadow: {}\n\
          Kept shadows of immobile lights reused: {}\n\
-         Kept shadows of immobile lights drawn again: {}\n",
+         Kept shadows of immobile lights drawn again: {}\n\
+         Lights that bounce through the probes: {}\n\
+         Lights that do not bounce, left out of a full frame: {}\n\
+         {bouncing_cells}",
         lights.immobile.text(),
         lights.moving.text(),
         lights.visible.text(),
@@ -439,6 +474,8 @@ fn lights_text(lights: &LightCounts) -> String {
         shadows.others_unshadowed.text(),
         shadows.kept_reused.text(),
         shadows.kept_redrawn.text(),
+        lights.bouncing.text(),
+        lights.bouncing_left_out.text(),
     )
 }
 
@@ -499,7 +536,7 @@ pub(crate) fn write_report(setting: &Setting, figures: &Figures) -> Result<PathB
 
 #[cfg(test)]
 mod tests {
-    use coriolis_render::{FrameFigures, IndirectLightFigures};
+    use coriolis_render::FrameFigures;
 
     use super::*;
 
@@ -559,7 +596,11 @@ mod tests {
                             kept_redrawn: 1 - u64::from(number % 2),
                         },
                     },
-                    indirect_light: IndirectLightFigures::default(),
+                    indirect_light: IndirectLightFigures {
+                        lamps: 12,
+                        lamps_left_out_of_cells: Some(u64::from(number % 2)),
+                        ..IndirectLightFigures::default()
+                    },
                 },
                 memory: u64::from(number) * 1_048_576,
             })
@@ -706,6 +747,9 @@ mod tests {
             "Other lights in view left without a shadow: mean 1, peak 1",
             "Kept shadows of immobile lights reused: mean 4, peak 4",
             "Kept shadows of immobile lights drawn again: mean 0, peak 1",
+            "Lights that bounce through the probes: mean 12, peak 12",
+            "Lights that do not bounce, left out of a full frame: mean 0, peak 0",
+            "Lights left out of full cells of the probes: mean 0, peak 1",
         ] {
             assert!(
                 text.lines().any(|found| found.starts_with(line)),

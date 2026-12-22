@@ -36,14 +36,15 @@ use crate::interface::{
     BATCH_SET, COUNTER_CLUSTERS_DRAWN, COUNTER_CLUSTERS_FACING_AWAY, COUNTER_CLUSTERS_HIDDEN,
     COUNTER_CLUSTERS_OUT_OF_VIEW, COUNTER_COUNT, COUNTER_LIGHTS_LEFT_OUT,
     COUNTER_MOST_LIGHTS_IN_CELL, COUNTER_OBJECTS_AT_LEVEL, COUNTER_OBJECTS_FADING,
-    COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_PROBES_OFF, COUNTER_PROBES_WAITING,
-    COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY, DRAW_KEEPS_LEVELS, DRAW_MOVES, DRAW_REMEMBERS,
-    DrawConstants, FRAME_SET, FrameUniforms, GEOMETRY_SET, InstanceRecord, LightRecord,
-    MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES, MaterialRecord, MotionRecord, RunRecord,
-    VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE, VIEW_INDIRECT_LIGHT, VIEW_LAYERS,
-    VIEW_LIGHT_COMPLEXITY, VIEW_LIGHTING_ONLY, VIEW_LIT, VIEW_LODS, VIEW_METAL,
-    VIEW_MOTION_VECTORS, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW, VIEW_ROUGHNESS,
-    VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT, VIEW_WORLD_NORMAL,
+    COUNTER_OBJECTS_LEFT, COUNTER_OBJECTS_VANISHED, COUNTER_PROBE_LAMPS_LEFT_OUT,
+    COUNTER_PROBES_OFF, COUNTER_PROBES_WAITING, COUNTER_TRIANGLES_DRAWN, DRAW_IS_EARLY,
+    DRAW_KEEPS_LEVELS, DRAW_MOVES, DRAW_REMEMBERS, DrawConstants, FRAME_SET, FrameUniforms,
+    GEOMETRY_SET, InstanceRecord, LightRecord, MAX_DETAIL_LEVELS, MAX_MATERIALS, MAX_TEXTURES,
+    MaterialRecord, MotionRecord, RunRecord, VIEW_BASE_COLOUR, VIEW_CLUSTERS, VIEW_EMISSIVE,
+    VIEW_INDIRECT_LIGHT, VIEW_LAYERS, VIEW_LIGHT_COMPLEXITY, VIEW_LIGHTING_ONLY, VIEW_LIT,
+    VIEW_LODS, VIEW_METAL, VIEW_MOTION_VECTORS, VIEW_OBJECTS, VIEW_OCCLUSION, VIEW_OVERDRAW,
+    VIEW_ROUGHNESS, VIEW_SHADOW_CASCADES, VIEW_SKY_OCCLUSION, VIEW_TEXEL_DENSITY, VIEW_UNLIT,
+    VIEW_WORLD_NORMAL,
 };
 use crate::light_grid::{FIRST_SLICE_END, LightGrid, slices_per_log};
 use crate::light_shadow_maps::{Casters, LightShadowFrame, LightShadowMaps};
@@ -54,6 +55,7 @@ use crate::material::MaterialTable;
 use crate::occlusion::{GridSize, ScreenProjection};
 use crate::pipeline::FAR_DEPTH;
 use crate::post::{Post, SCENE_COLOUR_TO_POST};
+use crate::probe_lamps::bouncing_lamps;
 use crate::probes::{
     IndirectLightFigures, IndirectLightSettings, ProbeSample, ProbeViews, ProbeWork, Probes,
 };
@@ -153,7 +155,8 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            shadowed by four fine \
                            cascades and a far one drawn over four frames, its casters chosen \
                            by the graphics card, and by contact shadows, the light of the \
-                           sky and what it bounces off read from four nested grids of probes \
+                           sky and what it, the sun, the moon, the point and spot lights and \
+                           the surfaces that glow bounce read from four nested grids of probes \
                            around the camera, updated by hardware ray tracing within a \
                            ceiling of rays a frame, darkened at contact by how much of the \
                            sky each pixel sees within a metre, traced at half resolution and \
@@ -169,7 +172,7 @@ const DESCRIPTION: &str = "clusters of triangles through mesh shaders, culled by
                            base that follows the light, the eye adapting far towards light \
                            and little towards darkness and measuring the lit part of the \
                            picture at night, with Unreal's Standard bloom held below a \
-                           ceiling and filmic tone mapping (step 10, first branch)";
+                           ceiling and filmic tone mapping (step 10, second branch)";
 
 /// Number of texels along each side of the table of the environment BRDF.
 const ENVIRONMENT_BRDF_SIZE: u32 = 32;
@@ -1088,6 +1091,7 @@ impl FrameSlot {
         });
         figures.indirect_light.off = Some(read(COUNTER_PROBES_OFF));
         figures.indirect_light.waiting = Some(read(COUNTER_PROBES_WAITING));
+        figures.indirect_light.lamps_left_out_of_cells = Some(read(COUNTER_PROBE_LAMPS_LEFT_OUT));
         figures.pass_times = self.timer.read()?;
         Ok(Some(figures))
     }
@@ -2172,11 +2176,15 @@ impl Renderer {
     ) -> Result<ProbeWork, RenderError> {
         let camera = frame.camera.position;
         let anchor = camera - self.acceleration.camera_offset(index);
+        let bounces = frame.indirect_light.enabled && frame.indirect_light.sources.lamps;
+        let lights = self.light_grid.immobile().iter().chain(frame.moving_lights);
+        let lamps = bouncing_lamps(lights.filter(|_| bounces), camera, anchor);
         let (work, replaced) = self.probes.prepare(
             (index, self.upload_pool.handle),
             &frame.indirect_light,
             (camera, anchor, content.now),
             frame.probe_samples,
+            &lamps,
         )?;
         if let Some(views) = replaced {
             write_probe_views(&self.pipeline, &self.frames, &views);
@@ -2221,6 +2229,7 @@ impl Renderer {
             let probe_counts = (
                 counted.indirect_light.off.unwrap_or(0),
                 counted.indirect_light.waiting.unwrap_or(0),
+                counted.indirect_light.lamps_left_out_of_cells.unwrap_or(0),
             );
             if let Some(probes) = self.probes.take_figures(index, probe_counts)? {
                 counted.indirect_light = probes;
@@ -4528,6 +4537,7 @@ mod tests {
             material: Material::plain(Vec3::splat(0.5)).into(),
             tint: Vec3::ONE,
             emissive: 1.0,
+            emissive_bounces: true,
             world_from_local: Mat4::IDENTITY,
             levels: LevelSettings::default(),
         }
@@ -4649,6 +4659,110 @@ mod tests {
         );
     }
 
+    /// The light of the probes at [`ROOM_SAMPLES`] once settled on a night
+    /// without moon, in the closed room of [`probe_room`], lit by `lamps`
+    /// and by `panel`: the brightness and whether the emissive of a panel
+    /// under its ceiling bounces.
+    fn night_room_light(lamps: &[Light], panel: Option<(f32, bool)>) -> [f32; 2] {
+        let mut renderer = Renderer::without_window(SurfaceSize {
+            width: 320,
+            height: 240,
+        })
+        .unwrap();
+        probe_room(&mut renderer, false);
+        renderer.set_lights(lamps).unwrap();
+        let glowing: Vec<Instance> = panel
+            .map(|(nits, bounces)| {
+                let mesh = boxes_mesh(
+                    &mut renderer,
+                    &[(Vec3::new(-0.5, -0.5, 2.7), Vec3::new(0.5, 0.5, 2.9))],
+                );
+                Instance {
+                    material: Material {
+                        emissive_nits: Vec3::splat(nits),
+                        ..Material::plain(Vec3::splat(0.5))
+                    }
+                    .into(),
+                    emissive_bounces: bounces,
+                    ..grey(mesh)
+                }
+            })
+            .into_iter()
+            .collect();
+        let settling = crate::probes::lighting_file_settings().settling();
+        let mut figures = FrameFigures::default();
+        for _ in 0..PROBE_SETTLING_FRAMES {
+            let mut frame = room_frame(&glowing, settling);
+            let below = Vec3::new(0.0, 0.2, -1.0);
+            frame.sky.sun.direction = below;
+            frame.sky.moon.direction = below;
+            figures = renderer.draw(frame).unwrap();
+        }
+        assert_eq!(figures.indirect_light.lamps, lamps.len() as u64);
+        assert_eq!(figures.indirect_light.lamps_left_out_of_cells, Some(0));
+        room_light(&figures).unwrap()
+    }
+
+    /// A lamp at `position` that points at `direction`, in the tests of the
+    /// light that bounces.
+    fn pointed_lamp(position: Vec3, direction: Vec3) -> Light {
+        Light {
+            shape: LightShape::Spot {
+                inner_angle: 0.3,
+                outer_angle: 0.6,
+            },
+            position,
+            direction,
+            colour: Vec3::ONE,
+            intensity: 1000.0,
+            attenuation_radius: 20.0,
+            shadow: LightShadow::Cast,
+            key: LightKey(1),
+        }
+    }
+
+    /// The least light, in nits, the floor of the room gets from a lamp or a
+    /// panel of the tests once it has bounced.
+    const LEAST_BOUNCED_NITS: f32 = 1.0;
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_lamp_the_camera_does_not_see_lights_by_its_bounce_what_it_does_not_face() {
+        // Behind the camera, which looks south, and pointed at the ceiling:
+        // the floor gets only what bounces, and nothing goes through the
+        // walls.
+        let [_, night_outside] = night_room_light(&[], None);
+        let lamp = pointed_lamp(Vec3::new(0.0, 1.6, 1.5), Vec3::Z);
+        let [inside, outside] = night_room_light(&[lamp], None);
+        assert!(inside > LEAST_BOUNCED_NITS, "{inside} inside");
+        assert!(
+            (outside - night_outside).abs() <= inside * CLOSED_ROOM_SHARE,
+            "{outside} outside, {night_outside} without the lamp, {inside} inside"
+        );
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_lamp_behind_a_wall_does_not_bounce_into_the_room() {
+        let lamp = pointed_lamp(Vec3::new(0.0, -9.0, 3.0), Vec3::new(0.0, 0.8, -0.6));
+        let [inside, outside] = night_room_light(&[lamp], None);
+        assert!(outside > 0.0, "{outside} outside");
+        assert!(
+            inside <= LEAST_BOUNCED_NITS * CLOSED_ROOM_SHARE,
+            "{inside} inside, {outside} outside"
+        );
+    }
+
+    #[test]
+    #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
+    fn a_panel_that_glows_lights_the_room_unless_a_light_does_for_it() {
+        let nits = 1000.0;
+        let [lit, _] = night_room_light(&[], Some((nits, true)));
+        let [unlit, _] = night_room_light(&[], Some((nits, false)));
+        assert!(lit > LEAST_BOUNCED_NITS, "{lit}");
+        assert!(unlit <= lit * CLOSED_ROOM_SHARE, "{unlit}, {lit} bouncing");
+    }
+
     #[test]
     #[ignore = "draws on the graphics card, which CI does not have: run with --ignored"]
     fn the_light_of_a_room_follows_its_doorway_opening_within_its_reaction_time() {
@@ -4719,6 +4833,7 @@ mod tests {
                 material: Material::plain(Vec3::splat(0.5)).into(),
                 tint: Vec3::ONE,
                 emissive: 1.0,
+                emissive_bounces: true,
                 world_from_local: Mat4::IDENTITY,
                 levels: LevelSettings::default(),
             }])
@@ -5024,6 +5139,7 @@ mod tests {
             material: Material::plain(Vec3::splat(0.5)).into(),
             tint: Vec3::ONE,
             emissive: 1.0,
+            emissive_bounces: true,
             world_from_local: Mat4::IDENTITY,
             levels: LevelSettings::default(),
         }

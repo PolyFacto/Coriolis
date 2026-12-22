@@ -314,7 +314,7 @@ fn record_touches(light: &LightRecord, bounds: &CellBounds) -> bool {
 
 /// Whether the cone of a spot, cut at its radius, misses a ball, after
 /// Bart Wronski's "Cull that cone!" (2017).
-fn cone_misses(light: &LightRecord, ball: Vec3, ball_radius: f32) -> bool {
+pub(crate) fn cone_misses(light: &LightRecord, ball: Vec3, ball_radius: f32) -> bool {
     let [x, y, z, range] = light.position_radius;
     let [dx, dy, dz, cos_outer] = light.direction_cone;
     let sin_outer = (1.0 - cos_outer * cos_outer).max(0.0).sqrt();
@@ -428,6 +428,11 @@ impl LightGrid {
     /// is another light's.
     pub(crate) fn check_moving(&self, moving: &[Light]) -> Result<(), RenderError> {
         validate_lights(moving, &self.immobile_keys).map(drop)
+    }
+
+    /// The immobile lights, as last given.
+    pub(crate) fn immobile(&self) -> &[Light] {
+        &self.immobile
     }
 
     /// The lights of a frame, the immobile ones and `moving`, that
