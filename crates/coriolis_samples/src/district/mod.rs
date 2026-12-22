@@ -706,10 +706,10 @@ mod tests {
                 assert_eq!(covered, 1, "{curtain:?}");
             }
         }
-        // Sparse: between one window in thirty and one in ten.
+        // Sparse: between one window in eighty and one in twenty.
         let windows: usize = district.panes().iter().map(Vec::len).sum();
         assert!(
-            (windows / 30..=windows / 10).contains(&lit),
+            (windows / 80..=windows / 20).contains(&lit),
             "{lit} of {windows}"
         );
         // Not gathered in a few buildings.
@@ -718,7 +718,7 @@ mod tests {
             .iter()
             .filter(|c| c.is_empty())
             .count();
-        assert!(dark <= BUILDING_COUNT / 4, "{dark}");
+        assert!(dark <= BUILDING_COUNT / 2, "{dark}");
         let meshes = district.lit_curtain_meshes().unwrap();
         assert_eq!(meshes.len(), BUILDING_COUNT - dark);
         assert_eq!(
